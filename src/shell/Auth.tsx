@@ -514,6 +514,28 @@ export function CloudSignIn({ onDone }: { onDone: () => void }) {
   );
 }
 
+export function CloudPrivatePreview({ onSignedOut }: { onSignedOut: () => void }) {
+  const appUrl = cloudState().appUrl;
+  return (
+    <Frame siteName="OvertCMS Studio" title="private preview" lead="OvertCMS Studio is currently in private preview and is not enabled for this account yet.">
+      <a className="btn btn-primary btn-md auth-submit" href={appUrl}>
+        Open OvertCMS Cloud
+      </a>
+      <div className="auth-links">
+        <button
+          type="button"
+          className="link-btn"
+          onClick={() => {
+            void logoutCloud().then(onSignedOut);
+          }}
+        >
+          Sign out with another account
+        </button>
+      </div>
+    </Frame>
+  );
+}
+
 export function CloudNoProjects({ onRetry, onSignedOut }: { onRetry: () => void; onSignedOut: () => void }) {
   const appUrl = cloudState().appUrl;
   return (

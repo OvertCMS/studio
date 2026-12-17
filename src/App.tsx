@@ -10,13 +10,13 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { offerDemo } from "./ai/keys";
 import { syncCloudThreads } from "./ai/threads";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
-import { cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudProjects, onCloudSignedOut, pickInitialCloudProject, refreshCloudSession } from "./lib/cloud";
+import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudProjects, onCloudSignedOut, pickInitialCloudProject, refreshCloudSession } from "./lib/cloud";
 import { onKeyDown } from "./lib/shortcuts";
 import { store, useStore } from "./lib/store";
 import { applyTheme, asThemePair } from "./lib/theme";
 import type { User } from "./lib/types";
 import { follow, navigate, useRoute } from "./router";
-import { AcceptInvite, CloudNoProjects, CloudSignIn, EnrollTotp, ForgotPassword, ResetPassword, Setup, SignIn, Unreachable } from "./shell/Auth";
+import { AcceptInvite, CloudNoProjects, CloudPrivatePreview, CloudSignIn, EnrollTotp, ForgotPassword, ResetPassword, Setup, SignIn, Unreachable } from "./shell/Auth";
 import { bindCloudProjectTransport, clearCloudRuntime, hydrateCloudAccount } from "./shell/cloudSession";
 import { CommandPalette, HelpSheet } from "./shell/Command";
 import { PublishDialog } from "./shell/Publish";
@@ -37,6 +37,7 @@ type Phase =
   | { kind: "boot" }
   | { kind: "cloud-signin" }
   | { kind: "cloud-empty" }
+  | { kind: "cloud-private-preview" }
   | { kind: "signin" }
   | { kind: "forgot" }
   | { kind: "reset"; token: string }
@@ -296,7 +297,9 @@ export function App() {
         const me = await auth.me();
         await enter(me.user);
       } catch (err) {
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        if (err instanceof CloudApiError && (err.code === "studio_private_preview" || err.code === "studio_disabled")) {
+          setPhase({ kind: "cloud-private-preview" });
+        } else if ((err instanceof ApiError || err instanceof CloudApiError) && (err.status === 401 || err.status === 403)) {
           setPhase({ kind: "cloud-signin" });
         } else {
           setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS Cloud is not reachable." });
@@ -372,6 +375,9 @@ export function App() {
       break;
     case "cloud-empty":
       body = <CloudNoProjects onRetry={() => void boot()} onSignedOut={() => setPhase({ kind: "cloud-signin" })} />;
+      break;
+    case "cloud-private-preview":
+      body = <CloudPrivatePreview onSignedOut={() => setPhase({ kind: "cloud-signin" })} />;
       break;
     case "signin":
       body = <SignIn siteName={siteName} status={status} onDone={(user, res) => void enter(user, res)} onForgot={() => setPhase({ kind: "forgot" })} />;
