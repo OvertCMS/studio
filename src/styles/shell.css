@@ -1865,23 +1865,56 @@ textarea.input {
   font-size: 17px;
   font-weight: 600;
 }
+.auth-logo {
+  display: block;
+  margin-bottom: 16px;
+}
 .auth-title {
   font-size: 22px;
   font-weight: 500;
   line-height: 1.2;
   letter-spacing: -0.02em;
 }
+.auth-title-solo {
+  margin-bottom: 22px;
+}
 .auth-lead {
   margin: 6px 0 24px;
   color: var(--ink-secondary);
   font-size: var(--fs-prose);
+}
+.auth-oauth {
+  display: grid;
+  gap: 8px;
+}
+.auth-oauth-btn {
+  width: 100%;
+  height: 34px;
+  gap: 8px;
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 10px;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
 }
 .auth-links {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px 16px;
-  margin-top: 8px;
+  margin-top: 12px;
   font-size: var(--fs-small);
 }
 .auth-overlay {
@@ -1921,7 +1954,7 @@ textarea.input {
 }
 .auth-submit {
   width: 100%;
-  height: 32px;
+  height: 34px;
   margin-top: 14px;
   font-size: var(--fs-ui);
 }

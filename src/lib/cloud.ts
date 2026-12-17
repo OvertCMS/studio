@@ -259,6 +259,42 @@ export async function refreshCloudSession(): Promise<boolean> {
   return refreshing;
 }
 
+export type CloudOAuthProvider = "google" | "github";
+
+export interface CloudOAuthProviders {
+  google: { enabled: boolean };
+  github: { enabled: boolean };
+}
+
+export async function fetchCloudOAuthProviders(): Promise<CloudOAuthProviders> {
+  if (!state.apiUrl) return { google: { enabled: false }, github: { enabled: false } };
+  const res = await fetch(`${state.apiUrl}/v1/auth/oauth/providers`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) return { google: { enabled: false }, github: { enabled: false } };
+  const data = (await res.json()) as { providers?: Partial<CloudOAuthProviders> };
+  return {
+    google: { enabled: data.providers?.google?.enabled === true },
+    github: { enabled: data.providers?.github?.enabled === true },
+  };
+}
+
+export async function startCloudOAuth(provider: CloudOAuthProvider, nextUrl?: string): Promise<string> {
+  const qs = nextUrl ? `?next=${encodeURIComponent(nextUrl)}` : "";
+  const res = await fetch(`${state.apiUrl}/v1/auth/oauth/${encodeURIComponent(provider)}/start${qs}`, {
+    method: "GET",
+    credentials: "include",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) throw await parseError(res);
+  const data = (await res.json()) as { authorizeUrl?: string };
+  if (!data.authorizeUrl || !/^https:\/\//i.test(data.authorizeUrl)) {
+    throw new CloudApiError("Sign-in provider did not return a valid redirect.", 502);
+  }
+  return data.authorizeUrl;
+}
+
 export async function loginCloud(email: string, password: string): Promise<CloudUser> {
   const res = await fetch(`${state.apiUrl}/v1/auth/login`, {
     method: "POST",

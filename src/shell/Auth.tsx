@@ -4,9 +4,9 @@
  * invitation, and the authenticator enrolment an organisation can require. One quiet column, in
  * the site's colours.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ApiError, auth, type AuthResult, type AuthStatus } from "../lib/api";
-import { CloudApiError, cloudState, loginCloud, logoutCloud } from "../lib/cloud";
+import { CloudApiError, cloudState, fetchCloudOAuthProviders, loginCloud, logoutCloud, startCloudOAuth, type CloudOAuthProvider, type CloudOAuthProviders } from "../lib/cloud";
 import { signChallenge } from "../lib/webauthn";
 import type { User } from "../lib/types";
 import { Button, FieldShell, cx } from "../ui/controls";
@@ -467,12 +467,99 @@ export function Unreachable({ message: text, onRetry }: { message: string; onRet
   );
 }
 
+function OvertLogo({ size = 36 }: { size?: number }) {
+  const uid = useId().replace(/:/g, "");
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 64 64" fill="none" className="auth-logo" aria-hidden="true">
+      <defs>
+        <linearGradient id={`${uid}-body`} x1="0" y1="4" x2="0" y2="51" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#ff6e38" />
+          <stop offset="1" stopColor="#ff5a1f" />
+        </linearGradient>
+        <linearGradient id={`${uid}-spec`} x1="0" y1="4" x2="0" y2="14" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#fff" stopOpacity=".45" />
+          <stop offset="1" stopColor="#fff" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={`${uid}-stud`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#ff8c5e" />
+          <stop offset="1" stopColor="#ff6a33" />
+        </linearGradient>
+        <clipPath id={`${uid}-clip`}>
+          <rect x="4" y="4" width="56" height="56" rx="13" />
+        </clipPath>
+      </defs>
+      <rect x="4" y="4" width="56" height="56" rx="13" fill={`url(#${uid}-body)`} />
+      <g clipPath={`url(#${uid}-clip)`}>
+        <rect x="0" y="51" width="64" height="13" fill="#e2470f" />
+        <rect x="0" y="50.5" width="64" height=".9" fill="#fff" fillOpacity=".3" />
+      </g>
+      <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="12.25" fill="none" stroke={`url(#${uid}-spec)`} strokeWidth="1.5" />
+      <circle cx="20.5" cy="20.5" r="8.4" fill="#c63a07" />
+      <circle cx="20.5" cy="18" r="8.4" fill={`url(#${uid}-stud)`} />
+      <circle cx="20.5" cy="18" r="6.5" fill="#fff" />
+      <circle cx="43.5" cy="20.5" r="8.4" fill="#c63a07" />
+      <circle cx="43.5" cy="18" r="8.4" fill={`url(#${uid}-stud)`} />
+      <circle cx="43.5" cy="18" r="6.5" fill="#fff" />
+      <circle cx="20.5" cy="40" r="8.4" fill="#c63a07" />
+      <circle cx="20.5" cy="37.5" r="8.4" fill={`url(#${uid}-stud)`} />
+      <circle cx="20.5" cy="37.5" r="6.5" fill="#fff" />
+      <circle cx="43.5" cy="40" r="8.4" fill="#c63a07" />
+      <circle cx="43.5" cy="37.5" r="8.4" fill={`url(#${uid}-stud)`} />
+      <circle cx="43.5" cy="37.5" r="6.5" fill="#fff" />
+    </svg>
+  );
+}
+
+function GoogleIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 48 48" width={size} height={size} aria-hidden="true" focusable="false">
+      <path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z" />
+      <path fill="#FF3D00" d="m6.306 14.691 6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z" />
+      <path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238A11.91 11.91 0 0 1 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z" />
+      <path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303a12.04 12.04 0 0 1-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z" />
+    </svg>
+  );
+}
+
+function GitHubIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 16 16" width={size} height={size} fill="currentColor" aria-hidden="true" focusable="false">
+      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+    </svg>
+  );
+}
+
+function CloudFrame({ title, lead, children }: { title: string; lead?: string; children: React.ReactNode }) {
+  return (
+    <main className="auth">
+      <div className="auth-card">
+        <OvertLogo size={36} />
+        <h1 className={cx("auth-title", !lead && "auth-title-solo")}>{title}</h1>
+        {lead && <p className="auth-lead">{lead}</p>}
+        {children}
+      </div>
+    </main>
+  );
+}
+
 export function CloudSignIn({ onDone }: { onDone: () => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState<CloudOAuthProvider | null>(null);
+  const [providers, setProviders] = useState<CloudOAuthProviders | null>(null);
   const appUrl = cloudState().appUrl;
+
+  useEffect(() => {
+    let alive = true;
+    void fetchCloudOAuthProviders().then((p) => {
+      if (alive) setProviders(p);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -488,9 +575,46 @@ export function CloudSignIn({ onDone }: { onDone: () => void }) {
     }
   };
 
+  const beginOAuth = async (provider: CloudOAuthProvider) => {
+    setOauthBusy(provider);
+    setError(null);
+    try {
+      const nextUrl = typeof window !== "undefined" ? window.location.href : undefined;
+      const authorizeUrl = await startCloudOAuth(provider, nextUrl);
+      window.location.assign(authorizeUrl);
+    } catch (err) {
+      setError(message(err, `Could not start ${provider === "google" ? "Google" : "GitHub"} sign-in.`));
+      setOauthBusy(null);
+    }
+  };
+
+  const hasOAuth = Boolean(providers?.google.enabled || providers?.github.enabled);
+  const disabled = busy || oauthBusy !== null;
+
   return (
-    <Frame siteName="OvertCMS Studio" title="OvertCMS Studio" lead="Sign in with your OvertCMS Cloud account to edit your sites.">
-      <form className={cx("form", busy && "busy")} onSubmit={submit} data-cloud-sign-in>
+    <CloudFrame title="OvertCMS Studio">
+      {hasOAuth && (
+        <>
+          <div className="auth-oauth">
+            {providers?.google.enabled && (
+              <Button kind="outline" type="button" disabled={disabled} className="auth-oauth-btn" onClick={() => void beginOAuth("google")} data-cloud-oauth="google">
+                <GoogleIcon />
+                <span>{oauthBusy === "google" ? "Continuing with Google…" : "Continue with Google"}</span>
+              </Button>
+            )}
+            {providers?.github.enabled && (
+              <Button kind="outline" type="button" disabled={disabled} className="auth-oauth-btn" onClick={() => void beginOAuth("github")} data-cloud-oauth="github">
+                <GitHubIcon />
+                <span>{oauthBusy === "github" ? "Continuing with GitHub…" : "Continue with GitHub"}</span>
+              </Button>
+            )}
+          </div>
+          <div className="auth-divider" aria-hidden="true">
+            <span>or</span>
+          </div>
+        </>
+      )}
+      <form className={cx("form", disabled && "busy")} onSubmit={submit} data-cloud-sign-in>
         <FieldShell label="Email" htmlFor="cloud-email">
           <input id="cloud-email" name="email" className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
         </FieldShell>
@@ -498,26 +622,26 @@ export function CloudSignIn({ onDone }: { onDone: () => void }) {
           <input id="cloud-password" name="password" className="input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
         </FieldShell>
         <ErrorLine error={error} />
-        <Button kind="primary" type="submit" disabled={busy} className="auth-submit">
+        <Button kind="primary" type="submit" disabled={disabled} className="auth-submit">
           {busy ? "Signing in…" : "Sign in"}
         </Button>
         <div className="auth-links">
-          <a className="link-btn" href={`${appUrl}/login`}>
-            Sign in with Google or GitHub on OvertCMS Cloud
-          </a>
           <a className="link-btn" href={`${appUrl}/signup`}>
-            Create a free account
+            Create account
+          </a>
+          <a className="link-btn" href={`${appUrl}/forgot-password`}>
+            Forgot password?
           </a>
         </div>
       </form>
-    </Frame>
+    </CloudFrame>
   );
 }
 
 export function CloudPrivatePreview({ onSignedOut }: { onSignedOut: () => void }) {
   const appUrl = cloudState().appUrl;
   return (
-    <Frame siteName="OvertCMS Studio" title="private preview" lead="OvertCMS Studio is currently in private preview and is not enabled for this account yet.">
+    <CloudFrame title="private preview" lead="OvertCMS Studio is currently in private preview and is not enabled for this account yet.">
       <a className="btn btn-primary btn-md auth-submit" href={appUrl}>
         Open OvertCMS Cloud
       </a>
@@ -529,17 +653,17 @@ export function CloudPrivatePreview({ onSignedOut }: { onSignedOut: () => void }
             void logoutCloud().then(onSignedOut);
           }}
         >
-          Sign out with another account
+          Sign out
         </button>
       </div>
-    </Frame>
+    </CloudFrame>
   );
 }
 
 export function CloudNoProjects({ onRetry, onSignedOut }: { onRetry: () => void; onSignedOut: () => void }) {
   const appUrl = cloudState().appUrl;
   return (
-    <Frame siteName="OvertCMS Studio" title="no running project yet" lead="Create or start a project in OvertCMS Cloud, then open it here in Studio.">
+    <CloudFrame title="no running project yet" lead="Create or start a project in OvertCMS Cloud, then open it here in Studio.">
       <a className="btn btn-primary btn-md auth-submit" href={appUrl}>
         Open OvertCMS Cloud
       </a>
@@ -557,6 +681,6 @@ export function CloudNoProjects({ onRetry, onSignedOut }: { onRetry: () => void;
           Sign out
         </button>
       </div>
-    </Frame>
+    </CloudFrame>
   );
 }
