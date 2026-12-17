@@ -285,7 +285,10 @@ export function App() {
         const [projects] = await Promise.all([loadCloudProjects(), hydrateCloudAccount()]);
         const chosen = pickInitialCloudProject(projects);
         if (!chosen || chosen.status !== "running") {
-          setPhase({ kind: "cloud-empty" });
+          // Existing Cloud users with 0 Studio sites yet (or only a provisioning site) land straight on
+          // All sites (`/sites`) with the "New site" creation button instead of a dead-end wall.
+          navigate("/sites", { replace: true });
+          setPhase({ kind: "ready" });
           return;
         }
         bindCloudProjectTransport(chosen);
