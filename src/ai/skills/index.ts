@@ -29,6 +29,7 @@ import { imageryAndMedia } from "./imageryAndMedia";
 import { landingPatterns } from "./landingPatterns";
 import { localization } from "./localization";
 import { motionAndInteraction } from "./motionAndInteraction";
+import { overtcmsCore } from "./overtcmsCore";
 import { pageComposition } from "./pageComposition";
 import { publishingAndSafety } from "./publishingAndSafety";
 import { seoAndAeo } from "./seoAndAeo";
@@ -68,10 +69,11 @@ export const SKILLS: readonly Skill[] = [
   localization,
   landingPatterns,
   astroStaticSite,
+  overtcmsCore,
 ];
 
-/** Characters the always-present index stays within (about 500 tokens), the template's line included. */
-export const INDEX_BUDGET = 2000;
+/** Characters the always-present index stays within (about 550 tokens), the template's line included. */
+export const INDEX_BUDGET = 2250;
 
 /** The longest index line a custom skill can have: "- custom-<slug>: <name>. <description>". */
 export const CUSTOM_LINE_LIMIT = "- custom-".length + CUSTOM_SLUG_LIMIT + ": ".length + CUSTOM_NAME_LIMIT + ". ".length + CUSTOM_INDEX_DESCRIPTION;

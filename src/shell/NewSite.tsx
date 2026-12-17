@@ -14,14 +14,9 @@ import { Select } from "../ui/Select";
 import { switchCloudProject } from "./cloudSession";
 import { switchSite } from "./site";
 
-type Starter = "blank" | "editorial-blog" | "docs-hub" | "company-marketing";
+type Starter = "blank";
 
-const STARTERS: { value: Starter; label: string }[] = [
-  { value: "blank", label: "Blank" },
-  { value: "editorial-blog", label: "Editorial blog" },
-  { value: "docs-hub", label: "Docs hub" },
-  { value: "company-marketing", label: "Company marketing" },
-];
+const STARTERS: { value: Starter; label: string }[] = [{ value: "blank", label: "Blank" }];
 
 const NEW_PROJECT_TARGET = "__new_project__";
 

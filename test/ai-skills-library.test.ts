@@ -26,6 +26,7 @@ const SPEC = [
   "localization",
   "landing-patterns",
   "astro-static-site",
+  "overtcms-core-architecture",
 ];
 
 const loadSkill = skillTools[0]!;
@@ -92,9 +93,9 @@ describe("the library (loaded on demand)", () => {
     for (const s of SKILLS) for (const [, ref] of s.body.matchAll(/\(([a-z]+(?:-[a-z]+)+)\)/g)) expect(SPEC, `${s.id} → ${ref}`).toContain(ref);
   });
 
-  it("teaches motion honestly: principles with numbers, and no animation claimed that the site can't render", () => {
+  it("teaches motion honestly: principles with numbers, reduced-motion safety, and no unverified animation claims", () => {
     const motion = findSkill("motion-and-interaction")!.body;
-    for (const must of ["Purpose first", "150 to 300ms", "ease-out to enter", "ease-in to exit", "40 to 60ms", "One focal motion per view", "prefers-reduced-motion", "lives in the site's code", "developer note"]) expect(motion).toContain(must);
+    for (const must of ["Purpose first", "150 to 300ms", "ease-out to enter", "ease-in to exit", "40 to 60ms", "One focal motion per view", "prefers-reduced-motion", "IntersectionObserver", "build_preview"]) expect(motion).toContain(must);
     expect(motion).toMatch(/Never\n- Claim you added, changed, slowed or sped up an animation/);
   });
 });

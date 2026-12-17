@@ -54,6 +54,15 @@ export interface WorkspaceStatus {
   fileCount: number;
 }
 
+export interface WebFetchDesignSignals {
+  themeColor?: string;
+  fonts?: string[];
+  colors?: string[];
+  headings?: string[];
+  navLinks?: string[];
+  images?: Array<{ url: string; alt?: string }>;
+}
+
 export interface WebFetchResult {
   url: string;
   status: number;
@@ -62,6 +71,7 @@ export interface WebFetchResult {
   description: string;
   text: string;
   truncated: boolean;
+  design?: WebFetchDesignSignals;
 }
 
 export interface WorkspacePreviewState {

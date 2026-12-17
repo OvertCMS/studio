@@ -48,7 +48,7 @@ describe("a template skill", () => {
   });
 
   it("is explained when the template has none", async () => {
-    await expect(loadSkill.run(envWith({ name: "Plain" }), { id: "template" })).rejects.toThrow(/^This site's template has no skill of its own\. Valid ids: page-composition, .*astro-static-site\.$/);
+    await expect(loadSkill.run(envWith({ name: "Plain" }), { id: "template" })).rejects.toThrow(/^This site's template has no skill of its own\. Valid ids: page-composition, .*overtcms-core-architecture\.$/);
   });
 
   it("reaches the system prompt through the manifest Studio keeps for the open site", () => {

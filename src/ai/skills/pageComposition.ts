@@ -5,7 +5,7 @@ export const pageComposition: Skill = {
   id: "page-composition",
   title: "Page composition",
   summary: "Use when creating a page or changing its sections.",
-  body: `Compose pages from the site's own blocks so each one reads as designed, not assembled. Layout lives in the template's code; your levers are which blocks, in what order, how much content, and each block's options.
+  body: `Compose pages so every section reads as deliberately designed, not assembled. Use existing CMS blocks and ordering when editing structured content, and edit or create Astro sections, grids, and layouts directly with edit_file, write_file, and build_preview when designing new page compositions in an attached Studio site.
 
 ## Read first
 1. get_schema on the pages model (the digest names it: the collection whose blocks field lists block types). Note each block type, its required fields, maxLength limits and display options (limit, show, categories, items, date or meta styles, anchor, hidden).

@@ -5,7 +5,7 @@ export const accessibility: Skill = {
   id: "accessibility",
   title: "Accessibility",
   summary: "Use when writing alt text, headings or links, or checking a page.",
-  body: `Make every page usable with a keyboard, a screen reader, zoom and reduced motion. The template's code owns focus rings, landmarks, theme colours and reduced motion; you own everything in the content, and it's where most failures are.
+  body: `Make every page usable with a keyboard, a screen reader, zoom and reduced motion. Own both semantic markup and contrast in the Astro codebase (when attached, via read_file, edit_file, and build_preview) and accessible editorial content in Core (alt text, headings, labels, and link clarity).
 
 ## Text alternatives
 - Every meaningful image has alt text: what it shows and why, under 125 characters, no "Image of". Logos: the organisation's name. Decorative images: empty alt only where the field allows (imagery-and-media).
@@ -32,9 +32,9 @@ export const accessibility: Skill = {
 - When the site's language changes, the interface words change with it (localization).
 
 ## Colour, contrast and motion
-- Colours and contrast belong to the template's theme. You can switch theme options the schema exposes; you can't fix contrast from content. If the person reports a contrast problem, write a developer note: the element, the colours if known, the target (4.5:1 for text, 3:1 for large text and controls).
+- Enforce strong color contrast: at least 4.5:1 for normal text and 3:1 for large text, buttons, and borders. When the Astro codebase is attached, fix contrast or focus-ring issues directly in CSS with edit_file and verify via build_preview. On headless sites, adjust exposed theme options or note the exact contrast target.
 - Never carry meaning by colour alone in content ("the items in green").
-- Reduced motion is the template's job; never rely on an animation to say something (motion-and-interaction).
+- Pair every animation with prefers-reduced-motion support and never rely on motion alone to convey information (motion-and-interaction).
 
 ## Checking a page
 1. get_entry the page; walk its blocks in order. list_media for the default alt of images it uses.

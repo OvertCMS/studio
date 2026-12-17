@@ -252,7 +252,7 @@ export const buildPreviewTool: ToolDef = {
 export const webFetchTool: ToolDef = {
   name: "web_fetch",
   tier: "read",
-  description: "Fetch a public webpage or documentation URL and extract its title, meta description, and readable text. Useful for referencing design inspiration, brand details, or library docs.",
+  description: "Fetch a public webpage or reference URL and extract its title, meta description, readable text, and structured design signals (theme color, fonts, color palette hints, heading outline, navigation links, and image URLs). Use whenever the person shares a link for design inspiration, brand context, or reference.",
   input_schema: obj({ url: str("Public http(s) URL to fetch.") }, ["url"]),
   allowed: (u) => Boolean(u),
   unfit: noWorkspace,

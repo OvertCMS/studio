@@ -1,11 +1,11 @@
-/** Contrast, density and consistency, made with content because the design itself lives in code. */
+/** Visual hierarchy, contrast, density, spacing and theme craft across code and content. */
 import type { Skill } from "./index";
 
 export const visualHierarchy: Skill = {
   id: "visual-hierarchy",
   title: "Visual hierarchy",
   summary: "Use when a page looks flat, busy or inconsistent, or for theme changes.",
-  body: `Make the order of importance obvious on every screen and keep the site consistent, with the levers you have: block choice, order, content length, Markdown emphasis and the options the schema exposes. Colours, type scale and spacing live in the template's code; you cannot write CSS.
+  body: `Make the order of importance obvious on every screen and keep the site cohesive. When the Astro codebase is attached, you can tune colors, type scale, spacing tokens, surfaces, and borders directly in CSS with read_file, edit_file, and build_preview alongside content structure in Core. On headless sites without code edits, work through block choice, order, copy length, and schema theme switches.
 
 ## Read first
 - get_singleton on the settings singleton: theme options (theme_default and similar), show_* switches, style selects.
@@ -30,9 +30,10 @@ export const visualHierarchy: Skill = {
 - One date style across blocks unless a page has a reason; one image treatment per collection (all screenshots or all photos, one ratio).
 - One name for one thing: menu label, page title and heading agree.
 
-## Theme options
-- Change themes only through fields the schema exposes (for example theme_default light, dark or system; show_theme_toggle). Then say what visitors see: "first visit in dark; the switch stays".
-- Asked for a colour, font, size, radius, shadow or spacing the schema doesn't expose: say plainly it lives in the template's code. Offer the closest content lever (a stronger image, a shorter heading, a different block, a theme option) and a short developer note: the element, the change, the reason.
+## Theme options and styling
+- Check schema theme fields first (such as theme_default or theme toggle switches) via get_singleton.
+- When asked for a new color palette, font pairing, type scale, border radius, shadow, or spacing rhythm on a Studio site with an attached Astro codebase, inspect the stylesheet with list_files and read_file, update the CSS custom properties cleanly with edit_file, and run build_preview to verify contrast and balance.
+- On headless sites where frontend code lives outside Studio, say plainly that styling lives in their external frontend and adjust any theme switches the schema exposes.
 
 ## Spend boldness once
 - One memorable element per page: a striking photo, a big greeting, a live demo. Everything around it stays quiet.
