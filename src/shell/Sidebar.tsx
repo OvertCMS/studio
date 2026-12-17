@@ -314,7 +314,23 @@ function Threads({ site, current }: { site: string | null; current: string | nul
   );
 }
 
-export function Sidebar({ route, sites, open, onClose, onCollapse }: { route: Route; sites: SiteInfo[]; open: boolean; onClose: () => void; onCollapse: () => void }) {
+export function Sidebar({
+  route,
+  sites,
+  open,
+  onClose,
+  onCollapse,
+  onResizeStart,
+  onResizeReset,
+}: {
+  route: Route;
+  sites: SiteInfo[];
+  open: boolean;
+  onClose: () => void;
+  onCollapse: () => void;
+  onResizeStart?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onResizeReset?: () => void;
+}) {
   const s = useStore();
   const cloud = useCloud();
   const noCloudSite = isCloudMode() && !cloud.activeProject;
@@ -358,6 +374,17 @@ export function Sidebar({ route, sites, open, onClose, onCollapse }: { route: Ro
       <div className="sidebar-foot">
         <AccountMenu />
       </div>
+      {onResizeStart && (
+        <div
+          className="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          onPointerDown={onResizeStart}
+          onDoubleClick={onResizeReset}
+          data-sidebar-resizer=""
+        />
+      )}
     </aside>
   );
 }

@@ -89,12 +89,28 @@ function Redirect({ to, site }: { to: string; site?: string }) {
 }
 
 const COLLAPSED_KEY = "studio:sidebar";
+const SIDEBAR_WIDTH_KEY = "studio:sidebar-width";
+const SIDEBAR_DEFAULT = 220;
+const SIDEBAR_MIN = 180;
+const SIDEBAR_MAX = 380;
+const SIDEBAR_COLLAPSE_AT = 135;
+
 const readCollapsed = () => {
   try {
     return localStorage.getItem(COLLAPSED_KEY) === "hidden";
   } catch {
     return false;
   }
+};
+
+const readSidebarWidth = () => {
+  try {
+    const raw = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= SIDEBAR_MIN && raw <= SIDEBAR_MAX) return Math.round(raw);
+  } catch {
+    // Use default.
+  }
+  return SIDEBAR_DEFAULT;
 };
 
 /** Below 900px the sidebar slides over the page instead of sitting beside it. */
@@ -136,22 +152,79 @@ function Shell() {
   useLanding(loaded, sites.length);
   const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
+  const [resizing, setResizing] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const hidden = narrow ? !drawer : collapsed;
+  const setDesktopCollapsed = useCallback((next: boolean) => {
+    setCollapsed(next);
+    try {
+      localStorage.setItem(COLLAPSED_KEY, next ? "hidden" : "shown");
+    } catch {
+      // Not remembered.
+    }
+  }, []);
   const toggle = useCallback(() => {
     if (narrow) {
       setDrawer((d) => !d);
       return;
     }
-    setCollapsed((c) => {
-      try {
-        localStorage.setItem(COLLAPSED_KEY, c ? "shown" : "hidden");
-      } catch {
-        // Not remembered.
-      }
-      return !c;
-    });
-  }, [narrow]);
+    setDesktopCollapsed(!collapsed);
+  }, [narrow, collapsed, setDesktopCollapsed]);
+
+  const startSidebarResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (narrow || e.button !== 0) return;
+      e.preventDefault();
+      setResizing(true);
+      let latestWidth = sidebarWidth;
+      let autoCollapsed = false;
+
+      const finish = () => {
+        setResizing(false);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        if (ev.clientX < SIDEBAR_COLLAPSE_AT) {
+          autoCollapsed = true;
+          setDesktopCollapsed(true);
+          finish();
+          return;
+        }
+        const clamped = Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, ev.clientX)));
+        latestWidth = clamped;
+        setSidebarWidth(clamped);
+      };
+
+      const onUp = () => {
+        finish();
+        if (!autoCollapsed) {
+          try {
+            localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latestWidth));
+          } catch {
+            // Not remembered.
+          }
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [narrow, sidebarWidth, setDesktopCollapsed],
+  );
+
+  const resetSidebarWidth = useCallback(() => {
+    setSidebarWidth(SIDEBAR_DEFAULT);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT));
+    } catch {
+      // Not remembered.
+    }
+  }, []);
   // The slide-over closes on its own when the place changes.
   const path = route.name === "chat" ? `chat:${route.threadId}` : route.name;
   useEffect(() => setDrawer(false), [path]);
@@ -201,8 +274,20 @@ function Shell() {
     }
   }
   return (
-    <div className={cx("app", hidden && "sidebar-hidden", narrow && "narrow")} data-route={route.name}>
-      <Sidebar route={route} sites={sites} open={!hidden} onClose={() => setDrawer(false)} onCollapse={toggle} />
+    <div
+      className={cx("app", hidden && "sidebar-hidden", narrow && "narrow", resizing && "sidebar-resizing")}
+      style={!narrow && !hidden ? ({ "--sidebar": `${sidebarWidth}px` } as React.CSSProperties) : undefined}
+      data-route={route.name}
+    >
+      <Sidebar
+        route={route}
+        sites={sites}
+        open={!hidden}
+        onClose={() => setDrawer(false)}
+        onCollapse={toggle}
+        onResizeStart={startSidebarResize}
+        onResizeReset={resetSidebarWidth}
+      />
       {narrow && drawer && <div className="scrim" onClick={() => setDrawer(false)} aria-hidden="true" />}
       <main className="app-main">
         {hidden && (
