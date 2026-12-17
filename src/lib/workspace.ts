@@ -6,6 +6,7 @@
  * - Local dev/preview mode (`/workspace-api/v1/*` served by `scripts/workspace-middleware.ts`)
  */
 import { useSyncExternalStore } from "react";
+import { currentSite } from "./api";
 import { activeCloudProject, cloudJson, cloudRequest, isCloudMode } from "./cloud";
 import { store } from "./store";
 
@@ -149,11 +150,17 @@ async function localJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
+function withSiteQuery(subpath: string, siteSlug?: string): string {
+  const site = (siteSlug ?? currentSite()).trim() || "default";
+  const sep = subpath.includes("?") ? "&" : "?";
+  return `${subpath}${sep}site=${encodeURIComponent(site)}`;
+}
+
 async function wsRequest<T>(subpath: string, init: RequestInit = {}): Promise<T> {
   if (isCloudMode()) {
     const project = activeCloudProject();
     if (!project) throw new Error("No active Cloud project selected.");
-    return cloudJson<T>(`/v1/studio/projects/${encodeURIComponent(project.id)}/workspace${subpath}`, {
+    return cloudJson<T>(`/v1/studio/projects/${encodeURIComponent(project.id)}/workspace${withSiteQuery(subpath)}`, {
       ...init,
       headers: {
         ...(init.body ? { "Content-Type": "application/json" } : {}),
@@ -236,13 +243,13 @@ export const workspaceApi = {
     });
   },
   /** Downloads the full static Astro site source code as a clean `.zip` archive (zero lock-in). */
-  /** Downloads the site's code as a .zip: the active Cloud project's, or another one's by id. */
-  async downloadExportZip(fallbackSlug = "site", projectId?: string): Promise<string> {
+  /** Downloads the site's code as a .zip: the active Cloud project/site's, or another one by id/site. */
+  async downloadExportZip(fallbackSlug = "site", projectId?: string, siteSlug?: string): Promise<string> {
     const res = isCloudMode()
       ? (() => {
           const id = projectId ?? activeCloudProject()?.id;
           if (!id) throw new Error("No active Cloud project selected.");
-          return cloudRequest(`/v1/studio/projects/${encodeURIComponent(id)}/workspace/export`, {
+          return cloudRequest(`/v1/studio/projects/${encodeURIComponent(id)}/workspace${withSiteQuery("/export", siteSlug)}`, {
             method: "GET",
             headers: { Accept: "application/zip" },
           });

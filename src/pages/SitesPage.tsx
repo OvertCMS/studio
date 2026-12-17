@@ -88,11 +88,11 @@ export function cloudCard(p: CloudProject, activeId: string | null): Card {
   };
 }
 
-function localCard(site: SiteInfo, s: ReturnType<typeof useStore>): Card {
+function localCard(site: SiteInfo, s: ReturnType<typeof useStore>, cloudProjectId?: string): Card {
   const st = siteState(site, s);
   const active = site.slug === s.slug;
   return {
-    key: site.slug,
+    key: cloudProjectId ? `${cloudProjectId}:${site.slug}` : site.slug,
     name: site.name || site.slug,
     letter: mark(site),
     host: site.baseUrl ? bare(site.baseUrl) : site.slug,
@@ -105,8 +105,11 @@ function localCard(site: SiteInfo, s: ReturnType<typeof useStore>): Card {
       if (active) return navigate("/");
       void switchSite(site.slug).then((ok) => ok && navigate("/"));
     },
-    // This Studio's workspace is the open site's code.
-    exportCode: active && isWorkspaceAvailable() ? () => workspaceApi.downloadExportZip(site.slug) : null,
+    exportCode: cloudProjectId
+      ? () => workspaceApi.downloadExportZip(site.slug, cloudProjectId, site.slug)
+      : active && isWorkspaceAvailable()
+        ? () => workspaceApi.downloadExportZip(site.slug)
+        : null,
   };
 }
 
@@ -167,7 +170,13 @@ export default function SitesPage() {
     return () => clearInterval(t);
   }, [settling]);
 
-  const cards = cloudMode ? cloud.projects.map((p) => cloudCard(p, cloud.activeProjectId)) : sites.map((site) => localCard(site, s));
+  const activeProj = cloudMode ? cloud.activeProject : null;
+  const otherProjects = cloudMode ? cloud.projects.filter((p) => p.id !== activeProj?.id) : [];
+  const cards = cloudMode
+    ? activeProj && loaded && sites.length > 0
+      ? [...sites.map((site) => localCard(site, s, activeProj.id)), ...otherProjects.map((p) => cloudCard(p, cloud.activeProjectId))]
+      : cloud.projects.map((p) => cloudCard(p, cloud.activeProjectId))
+    : sites.map((site) => localCard(site, s));
   const waiting = !cloudMode && !loaded;
   const n = cards.length;
 

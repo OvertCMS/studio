@@ -1,14 +1,18 @@
 /**
- * New site (OvertCMS Cloud only): a name, an optional address slug and a starter, then
- * `POST /v1/studio/projects` (lib/cloud.ts). The new site appears on All sites while Cloud sets it
- * up, and opens from there once it is running.
+ * New site (OvertCMS Cloud only):
+ * - When the account already has a running Project (Core engine), creates an isolated site directly
+ *   inside that Core via `POST /v1/studio/projects/{projectId}/sites` (instant, no new container).
+ * - When the account has 0 Projects yet (or chooses "New project"), creates a new Core project via
+ *   `POST /v1/studio/projects`.
  */
 import { useState } from "react";
-import { createCloudProject, useCloud } from "../lib/cloud";
+import { createCloudProject, createCloudSite, useCloud } from "../lib/cloud";
 import { store } from "../lib/store";
 import { navigate } from "../router";
 import { Button, FieldShell, Modal } from "../ui/controls";
 import { Select } from "../ui/Select";
+import { switchCloudProject } from "./cloudSession";
+import { switchSite } from "./site";
 
 type Starter = "blank" | "editorial-blog" | "docs-hub" | "company-marketing";
 
@@ -18,6 +22,8 @@ const STARTERS: { value: Starter; label: string }[] = [
   { value: "docs-hub", label: "Docs hub" },
   { value: "company-marketing", label: "Company marketing" },
 ];
+
+const NEW_PROJECT_TARGET = "__new_project__";
 
 /** The rule OvertCMS Cloud checks a project's slug against. */
 export const SLUG_RULE = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
@@ -42,14 +48,24 @@ function baseDomain(projects: readonly { slug: string; primaryDomain: string }[]
 
 export function NewSiteDialog({ onClose }: { onClose: () => void }) {
   const cloud = useCloud();
+  const runningProjects = cloud.projects.filter((p) => p.status === "running");
+  const defaultTarget = cloud.activeProjectId && runningProjects.some((p) => p.id === cloud.activeProjectId) ? cloud.activeProjectId : (runningProjects[0]?.id ?? NEW_PROJECT_TARGET);
+  const [targetProjectId, setTargetProjectId] = useState<string>(defaultTarget);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [starter, setStarter] = useState<Starter>("blank");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const base = baseDomain(cloud.projects);
+
+  const creatingNewProject = targetProjectId === NEW_PROJECT_TARGET || runningProjects.length === 0;
+  const base = creatingNewProject ? baseDomain(cloud.projects) : null;
   const slugError = slug && !SLUG_RULE.test(slug) ? "3 to 48 lower-case letters, digits or hyphens, starting and ending with a letter or digit." : undefined;
   const ready = name.trim().length > 0 && !slugError && !busy;
+
+  const projectOptions = [
+    ...runningProjects.map((p) => ({ value: p.id, label: `${p.name} (${p.primaryDomain})` })),
+    { value: NEW_PROJECT_TARGET, label: "New project (separate Core)" },
+  ];
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,10 +73,34 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      const { project } = await createCloudProject({ name: name.trim(), slug: slug || undefined, starterBlueprint: starter === "blank" ? undefined : starter });
-      store.toast(`Setting up ${project.name || name.trim()}…`, "success");
-      onClose();
-      navigate("/sites");
+      if (creatingNewProject) {
+        const { project } = await createCloudProject({
+          name: name.trim(),
+          slug: slug || undefined,
+          starterBlueprint: starter === "blank" ? undefined : starter,
+        });
+        store.toast(`Setting up ${project.name || name.trim()}…`, "success");
+        onClose();
+        navigate("/sites");
+      } else {
+        const targetProj = runningProjects.find((p) => p.id === targetProjectId) ?? runningProjects[0]!;
+        const { site } = await createCloudSite(targetProj.id, {
+          name: name.trim(),
+          slug: slug || undefined,
+          starterBlueprint: starter === "blank" ? undefined : starter,
+        });
+        store.toast(`Created ${site.name || name.trim()}`, "success");
+        onClose();
+        if (cloud.activeProjectId !== targetProj.id) {
+          await switchCloudProject(targetProj);
+        } else {
+          await store.loadSites().catch(() => undefined);
+        }
+        if (site.slug) {
+          await switchSite(site.slug);
+          navigate("/");
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "The site could not be created.");
       setBusy(false);
@@ -84,10 +124,15 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <form id="new-site" className="fields new-site" onSubmit={(e) => void submit(e)} noValidate>
+        {runningProjects.length > 0 && (
+          <FieldShell label="Project" htmlFor="new-site-project" help="Sites inside the same project share one Core engine and Admin UI, each with its own content models and code.">
+            <Select id="new-site-project" value={targetProjectId} options={projectOptions} onChange={setTargetProjectId} data-new-site-project="" />
+          </FieldShell>
+        )}
         <FieldShell label="Name" htmlFor="new-site-name">
           <input id="new-site-name" className="input" value={name} maxLength={120} autoFocus autoComplete="off" onChange={(e) => setName(e.target.value)} data-new-site-name="" />
         </FieldShell>
-        <FieldShell label="Address" htmlFor="new-site-slug" aside="Optional" error={slugError}>
+        <FieldShell label={creatingNewProject ? "Address" : "Slug"} htmlFor="new-site-slug" aside="Optional" error={slugError}>
           <div className="input-group">
             <input
               id="new-site-slug"

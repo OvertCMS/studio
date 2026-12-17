@@ -4,9 +4,10 @@
  * in this browser (or one an old address named), else Core's default site.
  */
 import { useEffect } from "react";
-import { isCloudMode, useCloud } from "../lib/cloud";
+import { activeCloudProject, isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
+import { resetWorkspacePreview, setWorkspacePreviewUrl, workspaceApi } from "../lib/workspace";
 
 const KEY = "studio:site";
 
@@ -77,6 +78,16 @@ export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready"
 }
 
 /** Switches the active site. False when the site open now has changes that could not be saved. */
-export function switchSite(slug: string): Promise<boolean> {
-  return store.openSite(slug);
+export async function switchSite(slug: string): Promise<boolean> {
+  const ok = await store.openSite(slug);
+  if (ok && isCloudMode() && activeCloudProject()?.status === "running") {
+    resetWorkspacePreview();
+    void workspaceApi
+      .status()
+      .then((st) => {
+        if (st.hasPreview && st.previewUrl) setWorkspacePreviewUrl(st.previewUrl);
+      })
+      .catch(() => undefined);
+  }
+  return ok;
 }

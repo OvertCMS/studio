@@ -35,6 +35,7 @@ export interface CloudProject {
   liveSiteUrl?: string;
   clientUrl?: string;
   canvasUrl?: string;
+  maxSitesPerProject?: number;
   retention: CloudRetention;
   /** When the site last changed (its last deploy, else the project's last update). */
   updatedAt?: string;
@@ -372,7 +373,7 @@ export interface CreateCloudSiteInput {
   starterBlueprint?: string;
 }
 
-/** Creates a new managed static site directly from Studio's Home Page and refreshes the project list. */
+/** Creates a new managed Core project (and its initial site) from Studio and refreshes the project list. */
 export async function createCloudProject(input: CreateCloudSiteInput): Promise<{ project: CloudProject; job?: unknown }> {
   const res = await cloudJson<{ project: CloudProject; job?: unknown }>("/v1/studio/projects", {
     method: "POST",
@@ -381,6 +382,21 @@ export async function createCloudProject(input: CreateCloudSiteInput): Promise<{
   });
   await loadCloudProjects().catch(() => undefined);
   return res;
+}
+
+/** Creates an additional isolated site inside an existing running Core project (instant, no new container). */
+export async function createCloudSite(
+  projectId: string,
+  input: { name: string; slug?: string; baseUrl?: string; starterBlueprint?: string },
+): Promise<{ site: { id: string; slug: string; name: string }; workspace?: unknown }> {
+  return cloudJson<{ site: { id: string; slug: string; name: string }; workspace?: unknown }>(
+    `/v1/studio/projects/${encodeURIComponent(projectId)}/sites`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
 }
 
 // --- Project Domains & Routing (Studio Site Settings › Domains) ---
