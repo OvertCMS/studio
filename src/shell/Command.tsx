@@ -4,6 +4,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { listThreads } from "../ai/threads";
+import { activeCloudProject, isCloudMode } from "../lib/cloud";
 import { siteRoutes } from "../lib/routes";
 import { SHORTCUTS } from "../lib/shortcuts";
 import { store, useStore, type View } from "../lib/store";
@@ -32,27 +33,32 @@ function commands(): Command[] {
     s.setUi({ commandOpen: false });
     fn();
   };
-  out.push({ id: "new-chat", label: "New chat", hint: "⌘N", icon: "plus", group: "Actions", run: go(() => navigate("/")) });
-  if (s.ready && s.pending.length) out.push({ id: "publish", label: `Publish ${s.pending.length} ${s.pending.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(() => s.setUi({ publishOpen: true })) });
-  if (s.slug)
-    for (const t of listThreads(s.slug).slice(0, 30)) out.push({ id: `chat:${t.id}`, label: t.title, icon: "sparkle", group: "Chats", run: go(() => navigate(`/chat/${encodeURIComponent(t.id)}`)) });
-  // A page of the site, on the canvas: beside the open chat, else beside a new one.
-  if (s.ready) {
-    const open = (view: View) => () => {
-      s.setUi({ view, preview: true });
-      if (!/^\/(chat\/[^/]+)?$/.test(location.pathname)) navigate("/");
-    };
-    siteRoutes(s)
-      .slice(0, 60)
-      .forEach((r, i) => out.push({ id: `page:${r.key}`, label: r.label, hint: r.path, icon: r.group === "Pages" ? "pages" : "file", group: "Open on the canvas", run: go(open(r.view)), more: i >= 5 }));
-  }
-  for (const site of s.sites) {
-    if (site.slug === s.slug) continue;
-    out.push({ id: `site:${site.slug}`, label: `Switch to ${site.name || site.slug}`, hint: site.slug, icon: "globe", group: "Sites", run: go(() => void switchSite(site.slug)) });
+  const noCloudSite = isCloudMode() && !activeCloudProject();
+  if (!noCloudSite) {
+    out.push({ id: "new-chat", label: "New chat", hint: "⌘N", icon: "plus", group: "Actions", run: go(() => navigate("/")) });
+    if (s.ready && s.pending.length) out.push({ id: "publish", label: `Publish ${s.pending.length} ${s.pending.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(() => s.setUi({ publishOpen: true })) });
+    if (s.slug)
+      for (const t of listThreads(s.slug).slice(0, 30)) out.push({ id: `chat:${t.id}`, label: t.title, icon: "sparkle", group: "Chats", run: go(() => navigate(`/chat/${encodeURIComponent(t.id)}`)) });
+    // A page of the site, on the canvas: beside the open chat, else beside a new one.
+    if (s.ready) {
+      const open = (view: View) => () => {
+        s.setUi({ view, preview: true });
+        if (!/^\/(chat\/[^/]+)?$/.test(location.pathname)) navigate("/");
+      };
+      siteRoutes(s)
+        .slice(0, 60)
+        .forEach((r, i) => out.push({ id: `page:${r.key}`, label: r.label, hint: r.path, icon: r.group === "Pages" ? "pages" : "file", group: "Open on the canvas", run: go(open(r.view)), more: i >= 5 }));
+    }
+    for (const site of s.sites) {
+      if (site.slug === s.slug) continue;
+      out.push({ id: `site:${site.slug}`, label: `Switch to ${site.name || site.slug}`, hint: site.slug, icon: "globe", group: "Sites", run: go(() => void switchSite(site.slug)) });
+    }
   }
   out.push({ id: "sites", label: "All sites", icon: "grid", group: "Go to", run: go(() => navigate("/sites")) });
-  out.push({ id: "media", label: "Media", icon: "media", group: "Go to", run: go(() => navigate("/media")) });
-  for (const sec of [...siteSettingsFor(s.user), ...aiSettingsFor(s.user), ...globalSettingsFor(s.user)]) out.push({ id: `settings:${sec.id}`, label: sec.label, hint: "Settings", icon: sec.icon, group: "Settings", run: go(() => navigate(`/settings/${sec.id}`)) });
+  if (!noCloudSite) {
+    out.push({ id: "media", label: "Media", icon: "media", group: "Go to", run: go(() => navigate("/media")) });
+    for (const sec of [...siteSettingsFor(s.user), ...aiSettingsFor(s.user), ...globalSettingsFor(s.user)]) out.push({ id: `settings:${sec.id}`, label: sec.label, hint: "Settings", icon: sec.icon, group: "Settings", run: go(() => navigate(`/settings/${sec.id}`)) });
+  }
   out.push({ id: "theme:light", label: "Light theme", icon: "sun", group: "Look", run: go(() => setUiTheme("light")) });
   out.push({ id: "theme:dark", label: "Dark theme", icon: "moon", group: "Look", run: go(() => setUiTheme("dark")) });
   out.push({ id: "theme:system", label: "System theme", icon: "monitor", group: "Look", run: go(() => setUiTheme("system")) });

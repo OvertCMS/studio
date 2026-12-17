@@ -10,6 +10,7 @@
  *   handler (`shell/StepUpModal.tsx`) for one and retries once. Cancelling rejects the request
  *   with an `ApiError` whose `cancelled` is true.
  */
+import { isCloudMode } from "./cloud";
 import { endpoint, methodOf, type EndpointName, type EndpointParams } from "./endpoints";
 import type {
   AdminEntry,
@@ -190,6 +191,9 @@ const isRaw = (body: unknown) => (typeof FormData !== "undefined" && body instan
 
 /** Sends a request, refreshing the session and asking for a fresh second step when Core needs one. */
 async function send(path: string, options: Options): Promise<Response> {
+  if (isCloudMode() && !transport?.corePrefix) {
+    throw new ApiError("Create or open a site first.", 400, "no_active_project");
+  }
   const { method = "GET", body, headers = {}, noRefresh, noStepUp } = options;
   const raw = body !== undefined && isRaw(body);
   const go = async () => {
@@ -232,7 +236,15 @@ async function send(path: string, options: Options): Promise<Response> {
 export async function api<T>(path: string, options: Options = {}): Promise<T> {
   const res = await send(path, options);
   if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
+  const ct = res.headers.get("Content-Type") ?? "";
+  if (ct && !/\bjson\b/i.test(ct)) {
+    throw new ApiError("OvertCMS returned an unexpected response.", res.status || 502, "invalid_response");
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError("OvertCMS returned an unexpected response.", res.status || 502, "invalid_response");
+  }
 }
 
 interface CallOptions extends Omit<Options, "method"> {

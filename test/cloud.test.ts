@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KEYS_KEY, configuredProviders, getKey, hasKey, hydrateCloudProviders, keyHintOf, resetCloudProviders, saveKey } from "../src/ai/keys";
 import { listThreads, loadThread, newThread, resetCloudThreads, saveThread, syncCloudThreads } from "../src/ai/threads";
-import { configureApiTransport, content, mediaSrc } from "../src/lib/api";
+import { ApiError, configureApiTransport, content, mediaSrc, sites } from "../src/lib/api";
 import { configureCloud, isCloudMode, setActiveCloudProject } from "../src/lib/cloud";
+import { store } from "../src/lib/store";
 
 class MemoryStorage implements Storage {
   private m = new Map<string, string>();
@@ -136,5 +137,18 @@ describe("OvertCMS Cloud mode", () => {
       `https://api.overtcms.com/v1/studio/projects/proj_1/threads/${encodeURIComponent(created.id)}`,
       expect.objectContaining({ method: "PUT" }),
     );
+  });
+
+  it("never calls relative /admin-api/v1 routes when Cloud mode has no active project", async () => {
+    configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
+    setActiveCloudProject(null);
+    configureApiTransport(null);
+
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    expect(await store.loadSites()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expect(sites.list()).rejects.toBeInstanceOf(ApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

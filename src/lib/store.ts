@@ -22,7 +22,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { ApiError, currentSite, delivery, forgetAssetUrls, rememberAssetUrls, setSite, siteApi, sites as sitesApi, type StudioConfig } from "./api";
-import { isCloudMode, mintCloudWsTicket } from "./cloud";
+import { activeCloudProject, isCloudMode, mintCloudWsTicket } from "./cloud";
 import { buildSiteModel, postTypeOf, type CanvasManifest, type SiteModel } from "./model";
 import { clone, diffPatch, isObject, looseEqual, merge3 } from "./patch";
 import { allows, can, canEditEntry, type Action, type Capability } from "./permissions";
@@ -272,6 +272,7 @@ export class Store {
 
   /** Every site of this Core (for Home, Sites and the site switcher). */
   async loadSites(): Promise<SiteInfo[]> {
+    if (isCloudMode() && !activeCloudProject()) return [];
     const list = await sitesApi.list();
     this.sites = list.sites ?? [];
     this.defaultSite = list.defaultSiteSlug ?? this.sites[0]?.slug ?? null;

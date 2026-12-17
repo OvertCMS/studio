@@ -10,7 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { offerDemo } from "./ai/keys";
 import { syncCloudThreads } from "./ai/threads";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
-import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudProjects, onCloudSignedOut, pickInitialCloudProject, refreshCloudSession } from "./lib/cloud";
+import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, onCloudSignedOut, pickInitialCloudProject, refreshCloudSession, useCloud } from "./lib/cloud";
 import { onKeyDown } from "./lib/shortcuts";
 import { store, useStore } from "./lib/store";
 import { applyTheme, asThemePair } from "./lib/theme";
@@ -129,6 +129,8 @@ function useLanding(loaded: boolean, siteCount: number) {
 
 function Shell() {
   const route = useRoute();
+  const cloud = useCloud();
+  const noCloudProject = isCloudMode() && !cloud.activeProject;
   useSiteAccent();
   const { sites, loaded } = useActiveSite();
   useLanding(loaded, sites.length);
@@ -165,30 +167,38 @@ function Shell() {
     return () => window.removeEventListener("keydown", keys);
   }, [toggle, narrow, drawer]);
 
+  useEffect(() => {
+    if (noCloudProject && route.name !== "sites") navigate("/sites", { replace: true });
+  }, [noCloudProject, route.name]);
+
   let page: React.ReactNode;
-  switch (route.name) {
-    // One element for both, so sending the first message keeps the canvas as it is.
-    case "home":
-      page = <WorkspaceView />;
-      break;
-    case "chat":
-      page = <WorkspaceView threadId={route.threadId} />;
-      break;
-    case "sites":
-      page = <SitesPage />;
-      break;
-    case "media":
-      page = <MediaPage />;
-      break;
-    // A page like any other: Back leaves it (or goes to the tab before).
-    case "settings":
-      page = <SettingsPage tab={route.tab} />;
-      break;
-    case "redirect":
-      page = <Redirect to={route.to} site={route.site} />;
-      break;
-    default:
-      page = <NotFound />;
+  if (noCloudProject) {
+    page = <SitesPage />;
+  } else {
+    switch (route.name) {
+      // One element for both, so sending the first message keeps the canvas as it is.
+      case "home":
+        page = <WorkspaceView />;
+        break;
+      case "chat":
+        page = <WorkspaceView threadId={route.threadId} />;
+        break;
+      case "sites":
+        page = <SitesPage />;
+        break;
+      case "media":
+        page = <MediaPage />;
+        break;
+      // A page like any other: Back leaves it (or goes to the tab before).
+      case "settings":
+        page = <SettingsPage tab={route.tab} />;
+        break;
+      case "redirect":
+        page = <Redirect to={route.to} site={route.site} />;
+        break;
+      default:
+        page = <NotFound />;
+    }
   }
   return (
     <div className={cx("app", hidden && "sidebar-hidden", narrow && "narrow")} data-route={route.name}>
@@ -200,9 +210,11 @@ function Shell() {
             <button type="button" className="icon-btn" data-tip="Show sidebar" data-tip-kbd="⌘\" aria-label="Show sidebar" onClick={toggle} data-show-sidebar="">
               <Icon name="sidebar" size={16} />
             </button>
-            <a href="/" className="icon-btn" data-tip="New chat" data-tip-kbd="⌘N" aria-label="New chat" onClick={follow} data-float-new-chat="">
-              <Icon name="write" size={16} />
-            </a>
+            {!noCloudProject && (
+              <a href="/" className="icon-btn" data-tip="New chat" data-tip-kbd="⌘N" aria-label="New chat" onClick={follow} data-float-new-chat="">
+                <Icon name="write" size={16} />
+              </a>
+            )}
           </div>
         )}
         <Suspense fallback={<Spinner />}>{page}</Suspense>
@@ -283,7 +295,11 @@ export function App() {
         }
       }
       try {
-        const [projects] = await Promise.all([loadCloudProjects(), hydrateCloudAccount()]);
+        const [projects] = await Promise.all([
+          loadCloudProjects(),
+          hydrateCloudAccount(),
+          cloudState().user ? Promise.resolve(cloudState().user) : loadCloudMe().catch(() => null),
+        ]);
         const chosen = pickInitialCloudProject(projects);
         if (!chosen || chosen.status !== "running") {
           // Existing Cloud users with 0 Studio sites yet (or only a provisioning site) land straight on

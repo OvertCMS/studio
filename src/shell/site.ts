@@ -4,6 +4,7 @@
  * in this browser (or one an old address named), else Core's default site.
  */
 import { useEffect } from "react";
+import { isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
 
@@ -14,13 +15,16 @@ let loading: Promise<unknown> | null = null;
 /** Every site of this Core (loaded once; again after a failure). */
 export function useSites() {
   const s = useStore();
+  const cloud = useCloud();
+  const activeProjectId = cloud.activeProjectId;
   useEffect(() => {
+    if (isCloudMode() && !activeProjectId) return;
     if (store.sitesLoaded || loading) return;
     loading = store
       .loadSites()
       .catch((err: unknown) => store.toast(err instanceof Error ? err.message : String(err), "error"))
       .finally(() => (loading = null));
-  }, []);
+  }, [activeProjectId]);
   return { sites: s.sites, loaded: s.sitesLoaded, defaultSite: s.defaultSite };
 }
 

@@ -27,8 +27,8 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
   const cur = sites.find((x) => x.slug === s.slug);
   const state = cur ? siteState(cur, s) : null;
   const runningProjects = isCloudMode() ? cloud.projects.filter((p) => p.status === "running") : [];
-  const labelName = cur?.name || cur?.slug || cloud.activeProject?.name || (s.slug ?? "…");
-  const labelLetter = cur ? mark(cur) : cloud.activeProject ? cloud.activeProject.name.slice(0, 1).toUpperCase() : "";
+  const labelName = cur?.name || cur?.slug || cloud.activeProject?.name || (isCloudMode() ? "All sites" : (s.slug ?? "…"));
+  const labelLetter = cur ? mark(cur) : cloud.activeProject ? cloud.activeProject.name.slice(0, 1).toUpperCase() : isCloudMode() ? "O" : "";
   return (
     <>
       <button type="button" className="site-switcher" aria-haspopup="dialog" aria-expanded={Boolean(at)} aria-label={`Site: ${cur?.name || cur?.slug || "none"}. Switch site`} onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} data-site-switcher={s.slug ?? ""}>
@@ -89,36 +89,40 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
               <div className="menu-sep" />
             </>
           )}
-          <p className="menu-label">Sites</p>
-          <div className="menu-scroll">
-            {sites.map((site) => {
-              const st = siteState(site, s);
-              return (
-                <button
-                  key={site.slug}
-                  type="button"
-                  className={cx("menu-item site-row", site.slug === s.slug && "on")}
-                  aria-current={site.slug === s.slug ? "true" : undefined}
-                  onClick={() => {
-                    setAt(null);
-                    onPicked();
-                    if (site.slug !== s.slug) void switchSite(site.slug);
-                  }}
-                  data-pick-site={site.slug}
-                >
-                  <span className="site-mark" aria-hidden="true">
-                    {mark(site)}
-                  </span>
-                  <span className="site-row-name">{site.name || site.slug}</span>
-                  <span className="site-row-host">{site.baseUrl ? site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : site.slug}</span>
-                  <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
-                  <span className="site-row-check" aria-hidden="true">
-                    {site.slug === s.slug && <Icon name="check" size={16} />}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          {sites.length > 0 && (
+            <>
+              <p className="menu-label">Sites</p>
+              <div className="menu-scroll">
+                {sites.map((site) => {
+                  const st = siteState(site, s);
+                  return (
+                    <button
+                      key={site.slug}
+                      type="button"
+                      className={cx("menu-item site-row", site.slug === s.slug && "on")}
+                      aria-current={site.slug === s.slug ? "true" : undefined}
+                      onClick={() => {
+                        setAt(null);
+                        onPicked();
+                        if (site.slug !== s.slug) void switchSite(site.slug);
+                      }}
+                      data-pick-site={site.slug}
+                    >
+                      <span className="site-mark" aria-hidden="true">
+                        {mark(site)}
+                      </span>
+                      <span className="site-row-name">{site.name || site.slug}</span>
+                      <span className="site-row-host">{site.baseUrl ? site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : site.slug}</span>
+                      <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
+                      <span className="site-row-check" aria-hidden="true">
+                        {site.slug === s.slug && <Icon name="check" size={16} />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
           {isCloudMode() && (
             <>
               <div className="menu-sep" />
@@ -304,6 +308,8 @@ function Threads({ site, current }: { site: string | null; current: string | nul
 
 export function Sidebar({ route, sites, open, onClose, onCollapse }: { route: Route; sites: SiteInfo[]; open: boolean; onClose: () => void; onCollapse: () => void }) {
   const s = useStore();
+  const cloud = useCloud();
+  const noCloudSite = isCloudMode() && !cloud.activeProject;
   useSyncExternalStore(subscribeKeys, keysVersion);
   const noAi = !activeConfig();
   return (
@@ -315,23 +321,32 @@ export function Sidebar({ route, sites, open, onClose, onCollapse }: { route: Ro
         <SiteSwitcher sites={sites} onPicked={onClose} />
       </div>
       <div className="sidebar-nav">
-        <a href="/" className="nav-row new-chat" onClick={follow} aria-current={route.name === "home" ? "page" : undefined} data-new-chat="">
-          <Icon name="plus" size={16} />
-          <span>New chat</span>
-          <kbd>⌘N</kbd>
-        </a>
-        <a href="/media" className={cx("nav-row", route.name === "media" && "on")} aria-current={route.name === "media" ? "page" : undefined} onClick={follow} data-nav="media">
-          <Icon name="media" size={16} />
-          <span>Media</span>
-        </a>
-        <a href="/settings" className={cx("nav-row", route.name === "settings" && "on")} aria-current={route.name === "settings" ? "page" : undefined} onClick={follow} data-nav="settings">
-          <Icon name="settings" size={16} />
-          <span>Settings</span>
-          {noAi && <span className="nav-dot" data-tip="No AI model connected" data-settings-dot="" />}
-          {noAi && <span className="sr-only">(no AI model connected)</span>}
-        </a>
+        {noCloudSite ? (
+          <a href="/sites" className={cx("nav-row", route.name === "sites" && "on")} aria-current={route.name === "sites" ? "page" : undefined} onClick={follow} data-nav="sites">
+            <Icon name="grid" size={16} />
+            <span>All sites</span>
+          </a>
+        ) : (
+          <>
+            <a href="/" className="nav-row new-chat" onClick={follow} aria-current={route.name === "home" ? "page" : undefined} data-new-chat="">
+              <Icon name="plus" size={16} />
+              <span>New chat</span>
+              <kbd>⌘N</kbd>
+            </a>
+            <a href="/media" className={cx("nav-row", route.name === "media" && "on")} aria-current={route.name === "media" ? "page" : undefined} onClick={follow} data-nav="media">
+              <Icon name="media" size={16} />
+              <span>Media</span>
+            </a>
+            <a href="/settings" className={cx("nav-row", route.name === "settings" && "on")} aria-current={route.name === "settings" ? "page" : undefined} onClick={follow} data-nav="settings">
+              <Icon name="settings" size={16} />
+              <span>Settings</span>
+              {noAi && <span className="nav-dot" data-tip="No AI model connected" data-settings-dot="" />}
+              {noAi && <span className="sr-only">(no AI model connected)</span>}
+            </a>
+          </>
+        )}
       </div>
-      <Threads site={s.slug} current={route.name === "chat" ? route.threadId : null} />
+      {!noCloudSite && <Threads site={s.slug} current={route.name === "chat" ? route.threadId : null} />}
       <div className="sidebar-foot">
         <AccountMenu />
       </div>

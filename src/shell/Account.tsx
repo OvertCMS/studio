@@ -57,7 +57,7 @@ export function AccountMenu() {
   const cloud = useCloud();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [theme, setTheme] = useState<UiTheme>(uiTheme);
-  const user = s.user;
+  const user = s.user ?? (isCloudMode() && cloud.user ? { displayName: cloud.user.name, email: cloud.user.email, role: undefined, avatarAssetId: undefined } : null);
   const name = displayName(user);
   const role = roleName(user?.role);
   const close = () => setAnchor(null);
@@ -78,19 +78,21 @@ export function AccountMenu() {
               {user.email}
             </div>
           )}
-          <button
-            type="button"
-            className="menu-item"
-            onClick={() => {
-              close();
-              navigate("/settings");
-            }}
-            data-account-settings=""
-          >
-            <Icon name="settings" size={16} />
-            <span>Settings</span>
-            <kbd>⌘,</kbd>
-          </button>
+          {!(isCloudMode() && !cloud.activeProject) && (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                close();
+                navigate("/settings");
+              }}
+              data-account-settings=""
+            >
+              <Icon name="settings" size={16} />
+              <span>Settings</span>
+              <kbd>⌘,</kbd>
+            </button>
+          )}
           {/* Appearance in the row itself: System, Light and Dark side by side; the menu stays open to show the change. */}
           <div className="menu-item menu-appearance" data-appearance="">
             <Icon name={THEMES.find((t) => t.value === theme)!.icon} size={16} />
