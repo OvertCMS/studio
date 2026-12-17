@@ -1,0 +1,858 @@
+/**
+ * The conversation and the split it lives in. Prose is 13.5px on 19.4, at most 670px wide; the
+ * person's messages are quiet bubbles, the assistant's unboxed. Tool calls read the way Claude
+ * Code's do: each run of them is one muted line, the step at work while it runs ("Updating Home ·
+ * Hero…", with a shimmer), then a summary of what it did and the words it changed ("Listed 5
+ * pages, read Home, updated Home +4 −1 ›"). Open, the run's steps are rows of a quiet card, and a
+ * row opens to its input, output and "Show Home on the canvas". Approval cards and errors always
+ * stay in view. A turn that changed entries ends with an "Edited 2 pages" card and View changes.
+ * The header has the chat's title, Undo changes (a quiet text button) and a ⋯ menu: Rename (the
+ * title becomes a field), Pin and Delete chat, as the sidebar's row menu has them.
+ *
+ * The split: the conversation (about 42%) beside the canvas, with a divider that drags,
+ * answers the arrow keys and remembers where it was; below 900px a Chat | Browser switch.
+ */
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { pageOf } from "../../lib/routes";
+import { store, useStore, type Store } from "../../lib/store";
+import { ImportPreview } from "../../pages/ImportPreview";
+import { Confirm, OneTimeSecret } from "../../pages/settings/kit";
+import { follow, navigate } from "../../router";
+import { CodeViewer } from "../../ui/CodeViewer";
+import { Badge, Button, Empty, Popover, Segmented, cx } from "../../ui/controls";
+import { Icon } from "../../ui/Icon";
+import { activeConfig } from "../keys";
+import { rememberChat, takeAttachments, takePending } from "../pending";
+import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
+import { deleteThread, ensureCloudThreadLoaded, isCloudThreadLoading, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
+import { activeLabel, editedTitle, stepLabel, summarize, wordsOf, type Words } from "../steps";
+import type { Approval, ArtifactTab, Attachment, TranscriptItem } from "../types";
+import { Composer, withAttachment } from "./Composer";
+import { Markdown } from "./Markdown";
+import { PreviewBrowser } from "./PreviewBrowser";
+import { useRuntime } from "./useRuntime";
+import { quickIntents, startChat } from "./WorkspaceView";
+import "../../styles/browser.css";
+
+const KeySetupModal = lazy(() => import("./KeySetupModal").then((m) => ({ default: m.KeySetupModal })));
+
+type ToolItem = Extract<TranscriptItem, { kind: "tool" }>;
+
+// Approval cards ------------------------------------------------------------------------------------
+
+function ApprovalCard({ approval, tab, onApprove, onDecline }: { approval: Approval; tab?: ArtifactTab; onApprove: () => void; onDecline: () => void }) {
+  return (
+    <div className={cx("approval", approval.danger && "danger")} role="group" aria-label={approval.title} data-approval="">
+      <p className="approval-title">
+        <Icon name={approval.danger ? "warning" : "shield"} size={14} />
+        <span>{approval.title}</span>
+      </p>
+      {approval.rows.length > 0 && (
+        <ul className="approval-rows">
+          {approval.rows.map((r, i) => (
+            <li key={i} data-approval-row={r.mono ?? r.label}>
+              <div className="approval-row-head">
+                <strong>{r.label}</strong>
+                {r.mono && <span className="mono muted">{r.mono}</span>}
+                {r.detail && <span className="muted">{r.detail}</span>}
+                {r.tone && r.tone !== "danger" && <Badge tone={r.tone === "new" ? "draft" : r.tone === "deleted" ? "danger" : "changed"}>{r.tone === "new" ? "New" : r.tone === "deleted" ? "Deleted" : "Changed"}</Badge>}
+              </div>
+              {r.changes && r.changes.length > 0 && (
+                <table className="approval-diff">
+                  <tbody>
+                    {r.changes.map((c, j) => (
+                      <tr key={j}>
+                        <th scope="row">{c.label}</th>
+                        <td className="diff-before">{c.before}</td>
+                        <td className="diff-after">{c.after}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {tab?.kind === "import" && (
+        <div className="approval-import" data-approval-import="">
+          <ImportPreview result={{ summary: tab.summary, valid: tab.valid }} file={`${tab.lines} ${tab.lines === 1 ? "line" : "lines"}`} />
+        </div>
+      )}
+      {approval.facts && (
+        <dl className="approval-facts">
+          {approval.facts.map(([k, v]) => (
+            <div key={k}>
+              <dt>{k}</dt>
+              <dd>{v}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <div className="approval-actions">
+        <Button kind="ghost" onClick={onDecline} data-decline="">
+          Cancel
+        </Button>
+        <Button kind={approval.danger ? "danger" : "primary"} onClick={onApprove} data-approve="">
+          {approval.action}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// Steps ---------------------------------------------------------------------------------------------
+
+/** The page a finished step showed or changed (by name, its address on hover), its changes, or its file. Schema stays out of sight. */
+const routePath = (s: Store, tab: ArtifactTab) => (tab.kind === "preview" ? pageOf(s, tab.view).path : undefined);
+
+function showOf(s: Store, tab: ArtifactTab | undefined): { text: string; title: string; page: boolean } | null {
+  if (!tab) return null;
+  switch (tab.kind) {
+    case "preview": {
+      const p = pageOf(s, tab.view);
+      return { text: `Show ${p.name} on the canvas`, title: p.path ? `Show ${p.name} (${p.path}) on the canvas` : `Show ${p.name} on the canvas`, page: true };
+    }
+    case "diff":
+      return { text: "Show the changes", title: "Show the changes", page: false };
+    case "visibility":
+      return { text: `Show ${tab.artifact}`, title: `Show ${tab.artifact} in Files`, page: false };
+    default:
+      return null;
+  }
+}
+
+/** "+4 −1": words added in green, removed in red; a zero side is left out. */
+function Counts({ words }: { words: Words }) {
+  if (!words.added && !words.removed) return null;
+  return (
+    <span className="diff-counts" data-word-counts={`+${words.added} -${words.removed}`}>
+      {words.added > 0 && <span className="diff-add">+{words.added}</span>}
+      {words.removed > 0 && <span className="diff-del">−{words.removed}</span>}
+    </span>
+  );
+}
+
+/** A step opened: what it was given and what it returned, and where to see it. */
+function StepDetail({ item, rt, onPill }: { item: ToolItem; rt: ChatRuntime; onPill: (id: string) => void }) {
+  const s = useStore();
+  const tab = item.tab ? rt.thread.tabs.find((t) => t.id === item.tab) : undefined;
+  const show = item.status === "done" && s.ready && s.slug === rt.thread.site ? showOf(s, tab) : null;
+  return (
+    <div className="step-detail" data-step-detail="">
+      <CodeViewer label="Input" text={JSON.stringify(item.input, null, 2)} maxHeight={200} wrap />
+      {item.output !== undefined && <CodeViewer label={item.status === "done" ? "Output" : "Error"} text={item.output} maxHeight={240} wrap />}
+      {show && tab && (
+        <button type="button" className="step-show" onClick={() => onPill(tab.id)} data-tip={show.title} data-tool-pill={tab.id} data-pill-path={show.page ? routePath(s, tab) : undefined}>
+          {show.text}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** What a step worked on, for the open run's row: a file of the site's code, or a fetched address. */
+export function stepWhere(item: Pick<ToolItem, "input">): string | null {
+  const input = (item.input ?? {}) as Record<string, unknown>;
+  if (typeof input.path === "string" && input.path.trim()) return input.path.trim().replace(/^\.?\//, "");
+  if (typeof input.url === "string" && /^https?:\/\//i.test(input.url)) return input.url.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+  return null;
+}
+
+/** One step in an open run: its receipt, cut by a fade, what it worked on (muted), and a chevron that opens its detail. */
+function StepRow({ item, rt, onPill }: { item: ToolItem; rt: ChatRuntime; onPill: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const where = stepWhere(item);
+  return (
+    <div className={cx("step", item.status, open && "open")} data-tool={item.name} data-tool-status={item.status}>
+      <button type="button" className="step-row" onClick={() => setOpen(!open)} aria-expanded={open} data-tool-toggle="">
+        <span className="step-text">{stepLabel(item)}</span>
+        {where && (
+          <span className="step-where mono" data-tip={where} data-tip-overflow="" data-step-where="">
+            {where}
+          </span>
+        )}
+        <Icon name={open ? "chevron-down" : "chevron-right"} size={14} className="step-chev" />
+      </button>
+      {open && <StepDetail item={item} rt={rt} onPill={onPill} />}
+    </div>
+  );
+}
+
+const active = (i: ToolItem) => i.status === "running" || i.status === "awaiting";
+
+/**
+ * A run of consecutive tool calls as one muted line: the step at work while it runs (closed, with
+ * a shimmer), then the summary of its receipts and the words it changed ("Read Home, updated Home
+ * +4 −1 ›"). Open, the steps are rows of a quiet card; one step alone opens straight to its detail.
+ * Approval cards and one-time secrets stay under the line, always in view; a failed run opens.
+ */
+function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: ChatRuntime; onPill: (id: string) => void; working?: boolean }) {
+  const [manual, setManual] = useState<boolean | null>(null);
+  const running = items.some(active);
+  // Between two steps of the run (the model choosing the next), the line goes on shimmering.
+  const busy = running || working;
+  const failed = items.some((i) => i.status === "error");
+  const open = manual ?? (!running && failed);
+  const one = items.length === 1 ? items[0]! : null;
+  const label = (running && activeLabel(items)) || summarize(items);
+  const words = wordsOf(items.filter((i) => i.status === "done"));
+  const waiting = items.filter((i) => i.status === "awaiting" && i.approval);
+  const secrets = items.flatMap((i) => {
+    const secret = rt.secrets.get(i.id);
+    return secret ? [{ id: i.id, ...secret }] : [];
+  });
+  const oneAttrs = one ? { "data-tool": one.name, "data-tool-status": one.status } : {};
+  return (
+    <div className={cx("steps", open && "open", busy && "running", one && "one", one?.status === "error" && "error")} data-tool-group={items.length} data-tool-group-state={running ? "running" : working ? "working" : "done"} {...oneAttrs}>
+      <button type="button" className="steps-line" aria-expanded={open} onClick={() => setManual(!open)} data-tool-group-toggle="" {...(one ? { "data-tool-toggle": "" } : {})}>
+        <span className={cx("steps-text", busy && "shimmer")}>{label}</span>
+        {!busy && <Counts words={words} />}
+        <Icon name={open ? "chevron-down" : "chevron-right"} size={14} className="steps-chev" />
+      </button>
+      {waiting.map((i) => {
+        const tab = i.tab ? rt.thread.tabs.find((t) => t.id === i.tab) : undefined;
+        return <ApprovalCard key={i.id} approval={i.approval!} tab={tab} onApprove={() => rt.approve(i.id)} onDecline={() => rt.decline(i.id)} />;
+      })}
+      {secrets.map((x) => (
+        <OneTimeSecret key={x.id} label={x.label} value={x.value} />
+      ))}
+      {one ? (
+        open && <StepDetail item={one} rt={rt} onPill={onPill} />
+      ) : (
+        <div className="steps-card" hidden={!open} data-steps-card="">
+          {items.map((i) => (
+            <StepRow key={i.id} item={i} rt={rt} onPill={onPill} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** At the end of a turn that changed entries: each one with its words, and View changes. Gone once undone. */
+function EditedCard({ item, onChanges }: { item: Extract<TranscriptItem, { kind: "edits" }>; onChanges: (ids: string[]) => void }) {
+  if (item.undone) return null;
+  const title = editedTitle(item.entries);
+  return (
+    <section className="edited" aria-label={title} data-edited-card={item.entries.length}>
+      <p className="edited-head">{title}</p>
+      <ul className="edited-rows">
+        {item.entries.map((e) => (
+          <li key={e.id} className="edited-row" data-edited-entry={e.label}>
+            <Icon name={e.page ? "pages" : "file"} size={14} />
+            <span className="edited-label">{e.label}</span>
+            <Counts words={e} />
+          </li>
+        ))}
+      </ul>
+      <button type="button" className="edited-foot" onClick={() => onChanges(item.entries.map((e) => e.id))} data-view-changes="">
+        <span className="edited-view">View changes</span>
+        <Counts words={wordsOf(item.entries.map((e) => ({ words: e })))} />
+      </button>
+    </section>
+  );
+}
+
+// The transcript --------------------------------------------------------------------------------------
+
+type Row = { kind: "line"; item: TranscriptItem } | { kind: "group"; items: ToolItem[] };
+
+/** The transcript as turns (each starts with the person's message), with each run of tool calls (one or more) grouped. */
+export function turnsOf(items: TranscriptItem[]): Row[][] {
+  const turns: Row[][] = [];
+  let turn: Row[] = [];
+  let run: ToolItem[] = [];
+  const flush = () => {
+    if (run.length) turn.push({ kind: "group", items: run });
+    run = [];
+  };
+  for (const it of items) {
+    if (it.kind === "tool") {
+      run.push(it);
+      continue;
+    }
+    flush();
+    if (it.kind === "user" && turn.length) {
+      turns.push(turn);
+      turn = [];
+    }
+    turn.push({ kind: "line", item: it });
+  }
+  flush();
+  if (turn.length) turns.push(turn);
+  return turns;
+}
+
+/** Under a turn's last reply, shown on hover or focus: Copy, and for the latest turn when it ended. */
+function ReplyActions({ text, at }: { text: string; at?: number }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard?.writeText(text).then(
+      () => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1400);
+      },
+      () => undefined,
+    );
+  };
+  return (
+    <div className={cx("msg-actions", at !== undefined && "latest")} data-reply-actions="">
+      <button type="button" className="msg-action" onClick={copy} aria-label={copied ? "Copied" : "Copy reply"} data-tip={copied ? "Copied" : "Copy"} data-copy-reply="">
+        <Icon name={copied ? "check" : "copy"} size={14} />
+      </button>
+      {at !== undefined && (
+        <time className="msg-time" dateTime={new Date(at).toISOString()}>
+          {new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}
+        </time>
+      )}
+    </div>
+  );
+}
+
+function Line({ item, rt, onPill, onChanges }: { item: TranscriptItem; rt: ChatRuntime; onPill: (id: string) => void; onChanges: (ids: string[]) => void }) {
+  switch (item.kind) {
+    case "user":
+      return (
+        <div className="msg msg-user" data-msg="user">
+          {item.context && (
+            <div className="msg-context">
+              {item.context.map((c) => (
+                <span key={c} className="ctx-chip">
+                  <Icon name="file" size={11} />
+                  <span>{c}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <p>{item.text}</p>
+        </div>
+      );
+    case "assistant":
+      return (
+        <div className="msg msg-assistant" data-msg="assistant">
+          <Markdown text={item.text} />
+        </div>
+      );
+    case "tool":
+      return <Steps items={[item]} rt={rt} onPill={onPill} />;
+    case "edits":
+      return <EditedCard item={item} onChanges={onChanges} />;
+    case "notice":
+      return (
+        <p className={cx("msg-notice", item.tone === "error" && "error")} data-notice={item.tone ?? "info"}>
+          {item.text}
+        </p>
+      );
+  }
+}
+
+// The conversation ------------------------------------------------------------------------------------
+
+function Transcript({ rt, onPill }: { rt: ChatRuntime; onPill: (id: string) => void }) {
+  const items = rt.thread.items;
+  const turns = useMemo(() => turnsOf(items), [items]);
+  const running = rt.status === "running";
+  const lastTurn = turns.at(-1);
+  const hasRunningTool = items.some((i) => i.kind === "tool" && active(i));
+  const lastRow = lastTurn?.at(-1);
+  const streamingAssistant = lastRow?.kind === "line" && lastRow.item.kind === "assistant";
+  // Between two tool calls the run's own line keeps working (Steps `working`); "Thinking…" is for
+  // a turn with nothing to show yet, in the place the first step or the answer then takes.
+  const betweenSteps = running && !hasRunningTool && lastRow?.kind === "group";
+  const thinking = running && !hasRunningTool && !streamingAssistant && !betweenSteps;
+  // View changes: the browser's Changes, for the entries the turn changed.
+  const onChanges = (ids: string[]) => {
+    rt.openTab({ id: "diff", kind: "diff", title: "Changes", entryIds: ids });
+    onPill("diff");
+  };
+  return (
+    <div className="chat-lines" aria-live="polite">
+      {turns.map((turn, t) => {
+        const latest = t === turns.length - 1;
+        // The reply's actions come at the turn's end, once it has ended.
+        const reply = latest && running ? undefined : turn.findLast((row): row is { kind: "line"; item: Extract<TranscriptItem, { kind: "assistant" }> } => row.kind === "line" && row.item.kind === "assistant");
+        const turnKey = turn[0]?.kind === "line" ? turn[0].item.id : turn[0]?.items[0]?.id ?? String(t);
+        return (
+          <div key={turnKey} className="turn">
+            {turn.map((row) => (row.kind === "group" ? <Steps key={row.items[0]!.id} items={row.items} rt={rt} onPill={onPill} working={latest && betweenSteps && row === lastRow} /> : <Line key={row.item.id} item={row.item} rt={rt} onPill={onPill} onChanges={onChanges} />))}
+            {latest && thinking && (
+              <p className="chat-thinking" role="status" data-thinking="">
+                <span className="shimmer">Thinking…</span>
+              </p>
+            )}
+            {reply && <ReplyActions text={reply.item.text} at={latest ? rt.thread.updatedAt : undefined} />}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Before the first message (the preview opened on a new chat): the greeting and the starts. */
+function Welcome({ onIntent }: { onIntent: (text: string) => void }) {
+  const s = useStore();
+  const intents = useMemo(() => quickIntents(s.ready ? s.schema : null), [s.ready, s.schema]);
+  return (
+    <div className="chat-welcome">
+      <h1 className="home-greet small">{s.site?.name ? `What should we make for ${s.site.name}?` : "What should we make?"}</h1>
+      <div className={cx("intents", intents.length > 0 && "shown")} aria-label="Suggestions">
+        {intents.map((i) => (
+          <button key={i} type="button" className="intent" onClick={() => onIntent(i)} data-intent={i}>
+            {i}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The chat's title, and its ⋯ menu: Rename (in place), Pin, Delete chat. */
+function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
+  const threads = useThreads(site);
+  const meta = rt ? threads.find((t) => t.id === rt.thread.id) : undefined;
+  const title = meta?.title ?? rt?.thread.title ?? "New chat";
+  const [menu, setMenu] = useState<DOMRect | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(title);
+  const [doomed, setDoomed] = useState(false);
+  const more = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (editing) input.current?.select();
+  }, [editing]);
+  const save = () => {
+    setEditing(false);
+    if (rt && name.trim()) renameThread(rt.thread.id, name);
+  };
+  return (
+    <>
+      {editing ? (
+        <input
+          ref={input}
+          className="chat-title-input"
+          value={name}
+          aria-label="Chat name"
+          maxLength={120}
+          onChange={(e) => setName(e.target.value)}
+          onBlur={save}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              save();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setEditing(false);
+            }
+          }}
+          data-chat-rename-input=""
+        />
+      ) : (
+        <h1 className="chat-title" data-tip={title} data-tip-overflow="" data-chat-title="">
+          {meta?.pinned && <Icon name="pin" size={12} className="chat-pin" />}
+          {title}
+        </h1>
+      )}
+      {rt && meta && (
+        <button ref={more} type="button" className="icon-btn chat-more" aria-label="More for this chat" aria-haspopup="menu" aria-expanded={Boolean(menu)} data-tip="More" onClick={(e) => setMenu(e.currentTarget.getBoundingClientRect())} data-chat-menu="">
+          <Icon name="more" size={16} />
+        </button>
+      )}
+      {menu && rt && meta && (
+        <Popover
+          anchor={{ x: menu.left, y: menu.top, w: menu.width, h: menu.height }}
+          onClose={() => {
+            setMenu(null);
+            more.current?.focus();
+          }}
+          placement="bottom-end"
+          className="menu"
+          width={180}
+          label="Chat"
+        >
+          <div role="menu" aria-label="Chat">
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              autoFocus
+              onClick={() => {
+                setMenu(null);
+                setName(title);
+                setEditing(true);
+              }}
+              data-chat-rename=""
+            >
+              <Icon name="pen" size={16} />
+              <span>Rename</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              onClick={() => {
+                setMenu(null);
+                pinThread(rt.thread.id, !meta.pinned);
+              }}
+              data-chat-pin={meta.pinned ? "on" : "off"}
+            >
+              <Icon name="pin" size={16} />
+              <span>{meta.pinned ? "Unpin" : "Pin"}</span>
+            </button>
+            <div className="menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item danger"
+              onClick={() => {
+                setMenu(null);
+                setDoomed(true);
+              }}
+              data-chat-delete=""
+            >
+              <Icon name="trash" size={16} />
+              <span>Delete chat</span>
+            </button>
+          </div>
+        </Popover>
+      )}
+      {doomed && rt && (
+        <Confirm
+          title={`Delete “${title}”?`}
+          action="Delete"
+          onClose={() => setDoomed(false)}
+          onConfirm={() => {
+            deleteThread(rt.thread.id);
+            setDoomed(false);
+            navigate("/");
+          }}
+        >
+          The chat is removed from this browser. Changes it made to the site stay.
+        </Confirm>
+      )}
+    </>
+  );
+}
+
+function ChatPane({
+  rt,
+  site,
+  attachments,
+  onAttachments,
+  textareaRef,
+  onPill,
+  ask,
+}: {
+  rt: ChatRuntime | null;
+  site: string;
+  attachments: Attachment[];
+  onAttachments: (fn: (list: Attachment[]) => Attachment[]) => void;
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  onPill: (id: string) => void;
+  /** Words the canvas puts in the composer (its "Translate" button), to read and send. */
+  ask?: { text: string; n: number } | null;
+}) {
+  const s = useStore();
+  const [text, setText] = useState("");
+  useEffect(() => {
+    if (!ask) return;
+    setText(ask.text);
+    textareaRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ask?.n]);
+  const [keyModal, setKeyModal] = useState<string | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const running = rt?.status === "running";
+  const version = rt?.getVersion() ?? 0;
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [version]);
+  const send = (prompt = text) => {
+    if (!prompt.trim() || running) return;
+    if (!activeConfig()) {
+      setKeyModal(prompt);
+      return;
+    }
+    setText("");
+    const a = attachments;
+    onAttachments(() => []);
+    stick.current = true;
+    if (rt) void rt.send(prompt, a);
+    else startChat(site, prompt, a);
+  };
+  return (
+    <section className="chat-pane" aria-label="Chat" data-chat-pane="">
+      <header className="chat-head">
+        <ChatTitle rt={rt} site={site} />
+        <span className="chat-head-fill" />
+        {rt ? (
+          <Button size="sm" kind="ghost" disabled={!rt.canUndo} onClick={() => void rt.undoLastTurn()} data-tip="Undo every change of the last AI turn" data-undo-turn="">
+            Undo changes
+          </Button>
+        ) : (
+          <Button size="sm" kind="ghost" icon="x" onClick={() => s.setUi({ preview: false })} aria-label="Close the preview" data-tip="Close the preview" data-close-preview="" />
+        )}
+      </header>
+      <div
+        className="chat-scroll"
+        ref={list}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+      >
+        {rt && rt.thread.items.length > 0 ? (
+          <Transcript rt={rt} onPill={onPill} />
+        ) : (
+          <Welcome
+            onIntent={(i) => {
+              setText(i);
+              textareaRef.current?.focus();
+            }}
+          />
+        )}
+      </div>
+      <div className="chat-compose">
+        <Composer
+          site={site}
+          value={text}
+          onChange={setText}
+          onSend={() => send()}
+          onStop={() => rt?.stop()}
+          running={running}
+          autoFocus
+          textareaRef={textareaRef}
+          attachments={attachments}
+          onAttachments={onAttachments}
+          onConnect={() => setKeyModal("")}
+          placeholder={rt?.thread.items.length ? "Reply…" : undefined}
+        />
+      </div>
+      {keyModal !== null && (
+        <Suspense fallback={null}>
+          <KeySetupModal
+            onClose={() => setKeyModal(null)}
+            onSaved={() => {
+              const prompt = keyModal;
+              setKeyModal(null);
+              if (prompt) send(prompt);
+            }}
+          />
+        </Suspense>
+      )}
+    </section>
+  );
+}
+
+// The split ---------------------------------------------------------------------------------------------
+
+const SPLIT_KEY = "overtcms.studio.ai.split";
+/** The chat's share at first: on a wide window the browser gets most of it, as in Claude. */
+const defaultRatio = () => (typeof window !== "undefined" && window.innerWidth >= 1280 ? 36 : 42);
+const clampRatio = (v: number) => Math.min(72, Math.max(28, Math.round(v)));
+const readSplit = () => {
+  try {
+    const v = Number(localStorage.getItem(SPLIT_KEY));
+    return v >= 28 && v <= 72 ? v : defaultRatio();
+  } catch {
+    return defaultRatio();
+  }
+};
+const saveSplit = (v: number) => {
+  try {
+    localStorage.setItem(SPLIT_KEY, String(v));
+  } catch {
+    // Not remembered.
+  }
+};
+
+function useNarrow(width = 900) {
+  const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.innerWidth < width);
+  useEffect(() => {
+    const on = () => setNarrow(window.innerWidth < width);
+    window.addEventListener("resize", on);
+    return () => window.removeEventListener("resize", on);
+  }, [width]);
+  return narrow;
+}
+
+/** The thread the address names; a prompt sent from a new chat runs in it once. */
+function useThread(threadId: string | null) {
+  const tv = useSyncExternalStore(subscribeThreads, threadsVersion);
+  useEffect(() => {
+    if (threadId && !loadThread(threadId)) ensureCloudThreadLoaded(threadId);
+  }, [threadId]);
+  const thread = useMemo(() => (threadId ? loadThread(threadId) : null), [threadId, tv]);
+  const loading = isCloudThreadLoading(threadId);
+  useEffect(() => {
+    if (!threadId || !thread) return;
+    rememberChat(thread.site, threadId);
+    const pending = takePending(threadId);
+    if (pending) void runtimeFor(thread).send(pending.text, pending.attachments);
+  }, [threadId, thread]);
+  return { thread, loading };
+}
+
+/** `/chat/:threadId`, or `/` with the preview open (no thread until the first message). */
+export function ChatSplit({ threadId }: { threadId: string | null }) {
+  const s = useStore();
+  const { thread, loading } = useThread(threadId);
+  const rt = thread ? runtimeFor(thread) : null;
+  // The same split before and after the first message, so the preview never reloads.
+  useRuntime(rt);
+  if (threadId && !thread && loading)
+    return (
+      <div className="loading" role="status" aria-label="Loading chat">
+        <span className="spinner" />
+      </div>
+    );
+  if (threadId && !thread)
+    return (
+      <div className="page-center">
+        <Empty
+          icon="sparkle"
+          title="Chat not found"
+          action={
+            <a className="btn btn-primary btn-md" href="/" onClick={follow}>
+              New chat
+            </a>
+          }
+        />
+      </div>
+    );
+  const site = thread?.site ?? s.slug;
+  if (!site) return null;
+  return <SplitView rt={rt} site={site} />;
+}
+
+function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
+  const s = useStore();
+  const [ratio, setRatio] = useState(readSplit);
+  const [view, setView] = useState<"chat" | "browser">("chat");
+  // Expand: the browser takes the whole width, the chat steps aside (the button again, or Esc).
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    const off = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".popover, .modal, [data-point-hint]")) setExpanded(false);
+    };
+    window.addEventListener("keydown", off);
+    return () => window.removeEventListener("keydown", off);
+  }, [expanded]);
+  // Media's "Use in chat" may have handed this composer a file.
+  const [attachments, setAttachments] = useState<Attachment[]>(() => takeAttachments(site));
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const narrow = useNarrow();
+  const box = useRef<HTMLDivElement>(null);
+  // The thread's site is the active one, so draft writes, the preview and the sidebar agree.
+  useEffect(() => {
+    if (s.slug !== site || (!s.ready && !s.loadError)) void store.openSite(site);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [site]);
+  // A chat that last looked at a page opens on it.
+  useEffect(() => {
+    const tab = rt?.thread.tabs.find((t) => t.id === rt.thread.activeTab);
+    if (tab?.kind === "preview" && s.ready && s.slug === site) s.setUi({ view: tab.view });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rt?.thread.id, s.ready && s.slug === site]);
+
+  const onDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const el = box.current;
+    if (!el) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const r = el.getBoundingClientRect();
+    let last = ratio;
+    const move = (ev: PointerEvent) => {
+      last = clampRatio(((ev.clientX - r.left) / r.width) * 100);
+      setRatio(last);
+    };
+    const up = (ev: PointerEvent) => {
+      move(ev);
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      saveSplit(last);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  const onKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const next = e.key === "ArrowLeft" ? ratio - 2 : e.key === "ArrowRight" ? ratio + 2 : e.key === "Home" ? 28 : e.key === "End" ? 72 : e.key === "Enter" ? defaultRatio() : null;
+    if (next === null) return;
+    e.preventDefault();
+    const v = clampRatio(next);
+    setRatio(v);
+    saveSplit(v);
+  };
+  // A pill in the chat shows its page on the canvas (and, in a narrow window, the canvas itself).
+  const onPill = (id: string) => {
+    rt?.focusTab(id);
+    if (narrow) setView("browser");
+  };
+  // Point to ask: the picked part of the page joins the prompt's context, and the prompt takes the focus.
+  const onPoint = (a: Attachment) => {
+    setAttachments((list) => withAttachment(list, a));
+    setExpanded(false);
+    if (narrow) setView("chat");
+    // After the chip renders (and, when narrow, the chat shows again); the click left focus in the page.
+    setTimeout(() => {
+      window.focus();
+      prompt.current?.focus();
+    }, 0);
+  };
+  // The browser's "Translate": its words go into the composer, the same way, for the person to send.
+  const [ask, setAsk] = useState<{ text: string; n: number } | null>(null);
+  const onAsk = (text: string) => {
+    setAsk((a) => ({ text, n: (a?.n ?? 0) + 1 }));
+    setExpanded(false);
+    if (narrow) setView("chat");
+  };
+  const drafts = s.ready && s.slug === site ? s.pending.length : 0;
+  return (
+    <div
+      className={cx("workspace-split", narrow && "narrow", narrow && `show-${view}`, !narrow && expanded && "expanded")}
+      ref={box}
+      style={narrow || expanded ? undefined : { gridTemplateColumns: `minmax(340px, ${ratio}fr) 1px minmax(420px, ${100 - ratio}fr)` }}
+      data-chat={rt?.thread.id ?? ""}
+      data-chat-status={rt?.status ?? "idle"}
+    >
+      {narrow && (
+        <div className="split-switch">
+          <Segmented<"chat" | "browser">
+            value={view}
+            onChange={setView}
+            label="Show"
+            options={[
+              { value: "chat", label: "Chat" },
+              { value: "browser", label: drafts ? `Canvas · ${drafts}` : "Canvas" },
+            ]}
+          />
+        </div>
+      )}
+      <ChatPane rt={rt} site={site} attachments={attachments} onAttachments={setAttachments} textareaRef={prompt} onPill={onPill} ask={ask} />
+      {!narrow && (
+        <div
+          className="split-handle"
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize the chat and the preview"
+          aria-valuemin={28}
+          aria-valuemax={72}
+          aria-valuenow={ratio}
+          onPointerDown={onDrag}
+          onKeyDown={onKey}
+          onDoubleClick={() => {
+            setRatio(defaultRatio());
+            saveSplit(defaultRatio());
+          }}
+          data-split-handle=""
+        />
+      )}
+      <PreviewBrowser rt={rt} site={site} onPoint={onPoint} onAsk={onAsk} expanded={!narrow && expanded} onExpand={narrow ? undefined : () => setExpanded((x) => !x)} />
+    </div>
+  );
+}

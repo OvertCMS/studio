@@ -1,0 +1,735 @@
+/**
+ * Local dev/preview Workspace API + Hardened Static Preview Server middleware for Vite.
+ *
+ * Mirrors the exact REST contract and static-site security confinement of `overt-cms-managed-api`:
+ * - Writes strictly confined to static site files under `src/` and `public/` (config files immutable)
+ * - Strict extension allowlist & file/workspace size quotas
+ * - Pre-write static source scanner blocking Node system imports, shell execution, and SSR escapes
+ * - Scrubbed minimal environment for `astro build` (never leaks host `process.env` secrets)
+ * - Single-flight build lock, 45s timeout, and post-build static-only output verifier
+ * - SSRF-safe `web_fetch` blocking private/loopback/link-local/metadata IPs & redirects
+ */
+import { execFile, execFileSync } from "node:child_process";
+import dns from "node:dns/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import net from "node:net";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
+import { deflateRawSync } from "node:zlib";
+import type { Plugin } from "vite";
+
+const IGNORED_DIRS = new Set([".git", "node_modules", ".astro", "dist", ".preview-dist", ".next"]);
+const MAX_FILE_BYTES = 256 * 1024;
+const MAX_WORKSPACE_FILES = 300;
+const MAX_WORKSPACE_BYTES = 10 * 1024 * 1024;
+const MAX_OUTPUT_FILES = 500;
+const MAX_OUTPUT_BYTES = 25 * 1024 * 1024;
+const BUILD_TIMEOUT_MS = 45_000;
+const MAX_SEARCH_HITS = 80;
+const MAX_READ_LINES = 600;
+const MAX_WEB_FETCH_CHARS = 16_000;
+
+const ALLOWED_SRC_EXT = new Set([".astro", ".css", ".scss", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".json", ".md", ".mdx", ".svg", ".txt", ".html"]);
+const ALLOWED_PUBLIC_EXT = new Set([".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".txt", ".xml", ".json", ".webmanifest", ".css", ".js"]);
+const ALLOWED_OUTPUT_EXT = new Set([".html", ".css", ".js", ".mjs", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"]);
+const SCANNED_CODE_EXT = new Set([".astro", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mdx", ".html"]);
+
+const FORBIDDEN_SOURCE_RULES: Array<{ name: string; re: RegExp }> = [
+  { name: "node system module", re: /(?:from\s+["']|import\s*\(\s*["']|require\s*\(\s*["'])\s*(?:node:)?(?:child_process|fs|fs\/promises|net|dgram|tls|dns|http|https|http2|os|vm|worker_threads|cluster|inspector|module|v8|process|perf_hooks|async_hooks|readline|repl|tty|zlib|crypto)["']/i },
+  { name: "dynamic require", re: /\brequire\s*\(/ },
+  { name: "shell execution", re: /\b(?:execSync|execFileSync|spawnSync|execFile|child_process)\b/ },
+  { name: "process internals", re: /\bprocess\s*\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b/ },
+  { name: "global process escape", re: /\b(?:globalThis|global|window)\s*\[\s*["']process["']\s*\]|\bglobalThis\s*\.\s*process\b/ },
+  { name: "non-node runtime", re: /\b(?:Deno|Bun)\s*\./ },
+  { name: "dynamic code eval", re: /\b(?:eval\s*\(|new\s+Function\s*\()/ },
+  { name: "astro ssr prerender disable", re: /\bexport\s+const\s+prerender\s*=\s*false\b/i },
+];
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".wav": "audio/wav",
+  ".pdf": "application/pdf",
+  ".webmanifest": "application/manifest+json",
+};
+
+function json(res: ServerResponse, status: number, body: unknown) {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.end(JSON.stringify(body));
+}
+
+function apiErr(res: ServerResponse, status: number, code: string, message: string) {
+  json(res, status, { error: { code, message } });
+}
+
+async function readBody(req: IncomingMessage, maxBytes = 512 * 1024): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error("Request body too large");
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function safePath(root: string, rel: string): { full: string; clean: string } | { error: string; status: number } {
+  const trimmed = (rel ?? "").trim();
+  if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.includes("\0")) {
+    return { error: "File path must be a relative path inside the workspace.", status: 400 };
+  }
+  const clean = normalize(trimmed).replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!clean || clean === "." || clean === ".." || clean.startsWith("../")) {
+    return { error: "File path cannot escape workspace.", status: 403 };
+  }
+  for (const seg of clean.split("/")) {
+    if (IGNORED_DIRS.has(seg) || seg.startsWith(".")) {
+      return { error: `Path "${clean}" is managed or hidden and cannot be accessed.`, status: 403 };
+    }
+  }
+  const full = resolve(root, clean);
+  const check = relative(root, full);
+  if (!check || check === ".." || check.startsWith(`..${sep}`)) {
+    return { error: "File path cannot escape workspace.", status: 403 };
+  }
+  if (existsSync(full) && lstatSync(full).isSymbolicLink()) {
+    return { error: "Symlinks cannot be read or modified.", status: 403 };
+  }
+  return { full, clean };
+}
+
+function validateWritablePath(clean: string): string | null {
+  const ext = extname(clean).toLowerCase();
+  if (clean.startsWith("src/")) {
+    return ALLOWED_SRC_EXT.has(ext) ? null : `Extension "${ext}" is not permitted in src/ for static sites.`;
+  }
+  if (clean.startsWith("public/")) {
+    return ALLOWED_PUBLIC_EXT.has(ext) ? null : `Extension "${ext}" is not permitted in public/ for static sites.`;
+  }
+  return `File "${clean}" is locked; Studio can only modify static site files inside src/ and public/.`;
+}
+
+function validateSourceCode(clean: string, content: string): string | null {
+  const ext = extname(clean).toLowerCase();
+  if (!SCANNED_CODE_EXT.has(ext)) return null;
+  for (const rule of FORBIDDEN_SOURCE_RULES) {
+    if (rule.re.test(content)) {
+      return `Blocked ${rule.name} in ${clean}: Studio workspaces are confined to static websites only.`;
+    }
+  }
+  return null;
+}
+
+function checkQuota(root: string, targetPath: string, incomingBytes: number): string | null {
+  const files = walkFiles(root);
+  let total = 0;
+  let exists = false;
+  for (const f of files) {
+    if (f.path === targetPath) {
+      exists = true;
+      continue;
+    }
+    total += f.bytes;
+  }
+  if (files.length + (exists ? 0 : 1) > MAX_WORKSPACE_FILES) return `Workspace exceeds maximum of ${MAX_WORKSPACE_FILES} files.`;
+  if (total + incomingBytes > MAX_WORKSPACE_BYTES) return "Workspace exceeds 10 MiB total source limit.";
+  return null;
+}
+
+function verifyStaticOutput(distDir: string): string | null {
+  let count = 0;
+  let bytes = 0;
+  const stack = [distDir];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    for (const ent of readdirSync(cur, { withFileTypes: true })) {
+      const full = join(cur, ent.name);
+      if (ent.isSymbolicLink()) return "Build output contains a disallowed symlink.";
+      const rel = relative(distDir, full).replace(/\\/g, "/");
+      if (ent.isDirectory()) {
+        if (rel === "server" || rel.startsWith("server/")) return "Server-side build output is not allowed; only static sites are permitted.";
+        stack.push(full);
+      } else if (ent.isFile()) {
+        count++;
+        if (count > MAX_OUTPUT_FILES) return `Build output exceeds ${MAX_OUTPUT_FILES} static files.`;
+        bytes += statSync(full).size;
+        if (bytes > MAX_OUTPUT_BYTES) return "Build output exceeds 25 MiB static site limit.";
+        const ext = extname(rel).toLowerCase();
+        if (rel === "_headers" || rel === "_redirects" || rel === ".assetsignore" || rel === "_overtcms-redirects.conf") continue;
+        if (!ALLOWED_OUTPUT_EXT.has(ext)) return `Build output contains non-static file "${rel}".`;
+      }
+    }
+  }
+  return null;
+}
+
+const SCRUBBED_PATH = `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`;
+
+function git(root: string, args: string[]): string {
+  try {
+    return execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: SCRUBBED_PATH,
+        HOME: "/tmp",
+        GIT_AUTHOR_NAME: "OvertCMS Studio",
+        GIT_AUTHOR_EMAIL: "studio@overtcms.com",
+        GIT_COMMITTER_NAME: "OvertCMS Studio",
+        GIT_COMMITTER_EMAIL: "studio@overtcms.com",
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function ensureGit(root: string) {
+  if (existsSync(join(root, ".git"))) return;
+  git(root, ["init", "-q"]);
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-q", "-m", "studio: initial workspace", "--allow-empty"]);
+}
+
+function commitChange(root: string, message: string): { prevCommit: string; commit: string } {
+  ensureGit(root);
+  const prevCommit = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-q", "-m", message]);
+  const commit = git(root, ["rev-parse", "HEAD"]);
+  return { prevCommit, commit };
+}
+
+function walkFiles(root: string, dir = root): { path: string; bytes: number }[] {
+  const out: { path: string; bytes: number }[] = [];
+  if (!existsSync(dir)) return out;
+  const stack = [dir];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    for (const ent of readdirSync(cur, { withFileTypes: true })) {
+      if (ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
+      const full = join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (!IGNORED_DIRS.has(ent.name)) stack.push(full);
+      } else if (ent.isFile()) {
+        const rel = relative(root, full).replace(/\\/g, "/");
+        out.push({ path: rel, bytes: statSync(full).size });
+      }
+    }
+  }
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildWorkspaceZip(root: string, folderName: string): Buffer {
+  const entries = walkFiles(root);
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const raw = readFileSync(join(root, e.path));
+    const compressed = deflateRawSync(raw);
+    const nameBuf = Buffer.from(`${folderName}/${e.path}`, "utf8");
+    const crc = crc32(raw);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(8, 8); // Deflate
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    locals.push(local, compressed);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+
+    offset += local.length + compressed.length;
+  }
+  const centralSize = centrals.reduce((n, b) => n + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...locals, ...centrals, eocd]);
+}
+
+function isPrivateIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const [a = 0, b = 0] = ip.split(".").map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    return low === "::1" || low === "::" || low.startsWith("fc") || low.startsWith("fd") || low.startsWith("fe80:");
+  }
+  return true;
+}
+
+async function safeWebFetch(rawUrl: string) {
+  let u: URL;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return { status: 400, error: "Invalid URL." };
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    return { status: 400, error: "Only http(s) URLs are allowed." };
+  }
+  const addrs = await dns.lookup(u.hostname, { all: true }).catch(() => []);
+  if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
+    return { status: 403, error: "Blocked non-public target address." };
+  }
+  const res = await fetch(u.toString(), {
+    redirect: "manual",
+    headers: {
+      "User-Agent": "OvertCMS-Studio/1.0 (+https://overtcms.com)",
+      Accept: "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9",
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (res.status >= 300 && res.status < 400) {
+    return { status: 403, error: "Redirects are blocked for safety; fetch the final URL directly." };
+  }
+  const raw = (await res.text()).slice(0, 1024 * 1024);
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  let title = "";
+  let description = "";
+  let text = raw;
+  if (ct.includes("html") || /<html\b/i.test(raw.slice(0, 512))) {
+    const tm = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
+    if (tm) title = tm[1]!.replace(/<[^>]+>/g, "").trim();
+    const dm = /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i.exec(raw);
+    if (dm) description = dm[1]!.trim();
+    text = raw
+      .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+      .replace(/<\/?(p|div|section|article|main|header|footer|h[1-6]|li|tr|br|hr|blockquote|pre)[^>]*>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+  const truncated = text.length > MAX_WEB_FETCH_CHARS;
+  return {
+    status: 200,
+    data: {
+      url: u.toString(),
+      status: res.status,
+      contentType: res.headers.get("content-type") ?? "",
+      title,
+      description,
+      text: truncated ? text.slice(0, MAX_WEB_FETCH_CHARS) : text,
+      truncated,
+    },
+  };
+}
+
+export function workspacePlugin(env: Record<string, string>): Plugin {
+  const workspaceDir = (env.STUDIO_WORKSPACE_DIR || "").trim();
+  const coreUrl = (env.OVERTCMS_API_URL || "http://127.0.0.1:8080").replace(/\/+$/, "");
+  const previewPort = Number(env.STUDIO_PREVIEW_PORT || 0);
+  const externalPreviewUrl = (env.STUDIO_PREVIEW_URL || "").trim().replace(/\/+$/, "");
+  let currentDist = workspaceDir ? join(workspaceDir, ".preview-dist") : "";
+  const previewUrl = externalPreviewUrl || (previewPort ? `http://localhost:${previewPort}` : "");
+  let buildCounter = 0;
+  let previewServerStarted = false;
+  let activeBuild: Promise<{ ok: boolean; mode: string; previewUrl: string; durationMs: number; output: string; error?: string }> | null = null;
+
+  const ensurePreviewServer = () => {
+    if (!workspaceDir || !previewPort || previewServerStarted) return;
+    previewServerStarted = true;
+    const srv = createServer((req, res) => {
+      const dist = currentDist;
+      if (!dist || !existsSync(join(dist, "index.html"))) {
+        res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        return res.end("Building preview…");
+      }
+      const rawPath = decodeURIComponent((req.url || "/").split("?")[0] || "/");
+      const clean = normalize(rawPath).replace(/^(\.\.[/\\])+/, "");
+      const tries = clean.endsWith("/") ? [join(clean, "index.html")] : [clean, `${clean}.html`, join(clean, "index.html")];
+      let file: string | null = null;
+      for (const t of tries) {
+        const cand = resolve(dist, t.replace(/^\/+/, ""));
+        if (cand.startsWith(dist) && existsSync(cand) && !lstatSync(cand).isSymbolicLink() && statSync(cand).isFile()) {
+          file = cand;
+          break;
+        }
+      }
+      let status = 200;
+      if (!file) {
+        const nf = join(dist, "404.html");
+        if (existsSync(nf) && !lstatSync(nf).isSymbolicLink()) {
+          file = nf;
+          status = 404;
+        } else {
+          res.writeHead(404);
+          return res.end("Not found");
+        }
+      }
+      const ext = extname(file).toLowerCase();
+      if (!ALLOWED_OUTPUT_EXT.has(ext)) {
+        res.writeHead(403);
+        return res.end("Disallowed asset type");
+      }
+      const ct = MIME[ext] || "application/octet-stream";
+      res.writeHead(status, {
+        "Content-Type": ct,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups; default-src 'self' 'unsafe-inline' data: blob: http: https:; connect-src 'none'; form-action 'none'; base-uri 'none'",
+      });
+      res.end(readFileSync(file));
+    });
+    srv.on("error", () => {
+      // Port already serving externally.
+    });
+    srv.listen(previewPort, "127.0.0.1");
+  };
+
+  const runAstroBuild = async (mode: string) => {
+    if (activeBuild) return activeBuild;
+    activeBuild = (async () => {
+      const start = Date.now();
+      const outDir = join(workspaceDir, ".preview-dist-next");
+      rmSync(outDir, { recursive: true, force: true });
+      const astroBin = join(workspaceDir, "node_modules", ".bin", "astro");
+      return new Promise<{ ok: boolean; mode: string; previewUrl: string; durationMs: number; output: string; error?: string }>((resolveBuild) => {
+        // Strictly scrubbed environment: NEVER pass host process.env secrets to Astro builds.
+        const cleanEnv: NodeJS.ProcessEnv = {
+          PATH: SCRUBBED_PATH,
+          HOME: "/tmp",
+          NODE_ENV: "production",
+          ASTRO_TELEMETRY_DISABLED: "1",
+          OVERTCMS_URL: coreUrl,
+        };
+        execFile(
+          astroBin,
+          ["build", "--outDir", outDir],
+          { cwd: workspaceDir, env: cleanEnv, timeout: BUILD_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
+          (err, stdout, stderr) => {
+            const combined = `${stdout}\n${stderr}`.trim().slice(-8000);
+            const durationMs = Date.now() - start;
+            if (err || !existsSync(join(outDir, "index.html"))) {
+              rmSync(outDir, { recursive: true, force: true });
+              return resolveBuild({ ok: false, mode, previewUrl, durationMs, output: combined, error: err?.message || "Build failed" });
+            }
+            const outputErr = verifyStaticOutput(outDir);
+            if (outputErr) {
+              rmSync(outDir, { recursive: true, force: true });
+              return resolveBuild({ ok: false, mode, previewUrl, durationMs, output: outputErr, error: outputErr });
+            }
+            const finalDir = join(workspaceDir, ".preview-dist");
+            const prevDir = join(workspaceDir, `.preview-dist-old-${++buildCounter}`);
+            if (existsSync(finalDir)) {
+              try {
+                rmSync(prevDir, { recursive: true, force: true });
+                execFileSync("mv", [finalDir, prevDir]);
+              } catch {
+                rmSync(finalDir, { recursive: true, force: true });
+              }
+            }
+            execFileSync("mv", [outDir, finalDir]);
+            currentDist = finalDir;
+            setTimeout(() => rmSync(prevDir, { recursive: true, force: true }), 5_000);
+            return resolveBuild({ ok: true, mode, previewUrl, durationMs, output: combined });
+          },
+        );
+      });
+    })().finally(() => {
+      activeBuild = null;
+    });
+    return activeBuild;
+  };
+
+  const handler = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+    const rawUrl = req.url || "";
+    if (!rawUrl.startsWith("/workspace-api/v1/")) return next();
+    const parsed = new URL(rawUrl, "http://127.0.0.1");
+    const path = parsed.pathname.slice("/workspace-api/v1".length);
+
+    if (req.method === "POST" && path === "/web-fetch") {
+      try {
+        const body = JSON.parse(await readBody(req)) as { url?: string };
+        if (!body.url) return apiErr(res, 400, "invalid_url", "url is required");
+        const fetched = await safeWebFetch(body.url);
+        if ("error" in fetched) return apiErr(res, fetched.status, "web_fetch_error", fetched.error ?? "Could not fetch URL.");
+        return json(res, 200, fetched.data);
+      } catch (e) {
+        return apiErr(res, 502, "fetch_failed", e instanceof Error ? e.message : "Could not fetch URL");
+      }
+    }
+
+    if (!workspaceDir) {
+      return apiErr(res, 404, "workspace_unavailable", "No local workspace directory configured (set STUDIO_WORKSPACE_DIR).");
+    }
+
+    const root = resolve(workspaceDir);
+    ensureGit(root);
+
+    try {
+      if (req.method === "GET" && path === "/status") {
+        const initialized = existsSync(join(root, "package.json"));
+        const hasPreview = existsSync(join(root, ".preview-dist", "index.html")) || Boolean(externalPreviewUrl);
+        return json(res, 200, {
+          initialized,
+          hasPreview,
+          previewUrl,
+          headCommit: git(root, ["rev-parse", "HEAD"]),
+          fileCount: initialized ? walkFiles(root).length : 0,
+        });
+      }
+
+      if (req.method === "GET" && path === "/files") {
+        const dirParam = parsed.searchParams.get("dir")?.trim() || "";
+        let start = root;
+        if (dirParam) {
+          const sp = safePath(root, dirParam);
+          if ("error" in sp) return apiErr(res, sp.status, "invalid_path", sp.error);
+          start = sp.full;
+        }
+        return json(res, 200, { files: walkFiles(root, start) });
+      }
+
+      if (req.method === "GET" && path === "/file") {
+        const sp = safePath(root, parsed.searchParams.get("path") || "");
+        if ("error" in sp) return apiErr(res, sp.status, "invalid_path", sp.error);
+        if (!existsSync(sp.full)) return apiErr(res, 404, "file_not_found", `File "${sp.clean}" does not exist.`);
+        const raw = readFileSync(sp.full, "utf8");
+        const lines = raw.split("\n");
+        const total = lines.length;
+        const startLine = Math.max(1, Number(parsed.searchParams.get("startLine")) || 1);
+        const requestedEnd = Number(parsed.searchParams.get("endLine")) || total;
+        const endLine = Math.min(total, Math.max(startLine, Math.min(requestedEnd, startLine + MAX_READ_LINES - 1)));
+        const numbered = lines
+          .slice(startLine - 1, endLine)
+          .map((l, i) => `${startLine + i}: ${l}`)
+          .join("\n");
+        return json(res, 200, { path: sp.clean, content: numbered, startLine, endLine, totalLines: total });
+      }
+
+      if (req.method === "PUT" && path === "/file") {
+        const body = JSON.parse(await readBody(req)) as { path?: string; content?: string };
+        const sp = safePath(root, body.path || "");
+        if ("error" in sp) return apiErr(res, sp.status, "invalid_path", sp.error);
+        const writeErr = validateWritablePath(sp.clean);
+        if (writeErr) return apiErr(res, 403, "immutable_or_forbidden", writeErr);
+        const content = String(body.content ?? "");
+        const byteLen = Buffer.byteLength(content);
+        if (byteLen > MAX_FILE_BYTES) return apiErr(res, 413, "file_too_large", "File exceeds 256 KiB limit.");
+        const codeErr = validateSourceCode(sp.clean, content);
+        if (codeErr) return apiErr(res, 403, "unsafe_code_blocked", codeErr);
+        const quotaErr = checkQuota(root, sp.clean, byteLen);
+        if (quotaErr) return apiErr(res, 413, "quota_exceeded", quotaErr);
+        mkdirSync(dirname(sp.full), { recursive: true });
+        writeFileSync(sp.full, content, "utf8");
+        const { prevCommit, commit } = commitChange(root, `studio: write ${sp.clean}`);
+        return json(res, 200, { path: sp.clean, bytes: byteLen, commit, prevCommit });
+      }
+
+      if (req.method === "PATCH" && path === "/file") {
+        const body = JSON.parse(await readBody(req)) as { path?: string; target?: string; replacement?: string; replaceAll?: boolean };
+        const sp = safePath(root, body.path || "");
+        if ("error" in sp) return apiErr(res, sp.status, "invalid_path", sp.error);
+        const writeErr = validateWritablePath(sp.clean);
+        if (writeErr) return apiErr(res, 403, "immutable_or_forbidden", writeErr);
+        if (!existsSync(sp.full)) return apiErr(res, 404, "file_not_found", `File "${sp.clean}" does not exist.`);
+        const target = String(body.target ?? "");
+        if (!target) return apiErr(res, 400, "invalid_target", "target is required");
+        const src = readFileSync(sp.full, "utf8");
+        const parts = src.split(target);
+        const count = parts.length - 1;
+        if (count === 0) return apiErr(res, 400, "target_not_found", `Target text not found in ${sp.clean}.`);
+        if (count > 1 && !body.replaceAll) {
+          return apiErr(res, 400, "target_ambiguous", `Target matched ${count} places in ${sp.clean}; include more surrounding context or pass replaceAll: true.`);
+        }
+        const replacement = String(body.replacement ?? "");
+        const updated = body.replaceAll ? parts.join(replacement) : src.replace(target, replacement);
+        const byteLen = Buffer.byteLength(updated);
+        if (byteLen > MAX_FILE_BYTES) return apiErr(res, 413, "file_too_large", "Resulting file exceeds 256 KiB limit.");
+        const codeErr = validateSourceCode(sp.clean, updated);
+        if (codeErr) return apiErr(res, 403, "unsafe_code_blocked", codeErr);
+        const quotaErr = checkQuota(root, sp.clean, byteLen);
+        if (quotaErr) return apiErr(res, 413, "quota_exceeded", quotaErr);
+        writeFileSync(sp.full, updated, "utf8");
+        const { prevCommit, commit } = commitChange(root, `studio: edit ${sp.clean}`);
+        return json(res, 200, { path: sp.clean, bytes: byteLen, replacements: body.replaceAll ? count : 1, commit, prevCommit });
+      }
+
+      if (req.method === "DELETE" && path === "/file") {
+        const sp = safePath(root, parsed.searchParams.get("path") || "");
+        if ("error" in sp) return apiErr(res, sp.status, "invalid_path", sp.error);
+        const writeErr = validateWritablePath(sp.clean);
+        if (writeErr) return apiErr(res, 403, "immutable_or_forbidden", writeErr);
+        if (!existsSync(sp.full)) return apiErr(res, 404, "file_not_found", `File "${sp.clean}" does not exist.`);
+        unlinkSync(sp.full);
+        const { prevCommit, commit } = commitChange(root, `studio: delete ${sp.clean}`);
+        return json(res, 200, { path: sp.clean, commit, prevCommit });
+      }
+
+      if (req.method === "POST" && path === "/search") {
+        const body = JSON.parse(await readBody(req)) as { query?: string; dir?: string };
+        const q = (body.query ?? "").trim();
+        if (!q) return apiErr(res, 400, "invalid_query", "query is required");
+        let start = root;
+        if (body.dir?.trim()) {
+          const sp = safePath(root, body.dir);
+          if ("error" in sp) return apiErr(res, sp.status, "invalid_path", sp.error);
+          start = sp.full;
+        }
+        let re: RegExp | null = null;
+        try {
+          re = new RegExp(q, "i");
+        } catch {
+          re = null;
+        }
+        const qLow = q.toLowerCase();
+        const hits: { path: string; line: number; snippet: string }[] = [];
+        for (const f of walkFiles(root, start)) {
+          if (f.bytes > MAX_FILE_BYTES) continue;
+          const buf = readFileSync(join(root, f.path));
+          if (buf.includes(0)) continue;
+          const lines = buf.toString("utf8").split("\n");
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i]!;
+            if (re ? re.test(line) : line.toLowerCase().includes(qLow)) {
+              const snippet = line.trim();
+              hits.push({ path: f.path, line: i + 1, snippet: snippet.length > 180 ? `${snippet.slice(0, 180)}…` : snippet });
+              if (hits.length >= MAX_SEARCH_HITS) return json(res, 200, { hits });
+            }
+          }
+        }
+        return json(res, 200, { hits });
+      }
+
+      if (req.method === "POST" && path === "/revert") {
+        const body = JSON.parse(await readBody(req)) as { commit?: string };
+        const sha = (body.commit ?? "").trim();
+        if (!/^[0-9a-fA-F]{7,40}$/.test(sha)) return apiErr(res, 400, "invalid_commit", "valid commit SHA required");
+        git(root, ["checkout", sha, "--", "src"]);
+        git(root, ["checkout", sha, "--", "public"]);
+        git(root, ["clean", "-fd", "src"]);
+        if (existsSync(join(root, "public"))) git(root, ["clean", "-fd", "public"]);
+        commitChange(root, `studio: revert to ${sha.slice(0, 7)}`);
+        return json(res, 200, { initialized: true, hasPreview: existsSync(join(root, ".preview-dist", "index.html")), previewUrl, headCommit: git(root, ["rev-parse", "HEAD"]) });
+      }
+
+      if (req.method === "GET" && path === "/export") {
+        const slug = basename(root).replace(/[^a-zA-Z0-9_-]/g, "") || "site";
+        const archive = buildWorkspaceZip(root, slug);
+        res.writeHead(200, {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="${slug}-site.zip"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Length": String(archive.length),
+        });
+        return res.end(archive);
+      }
+
+      if (req.method === "POST" && path === "/build") {
+        const raw = await readBody(req).catch(() => "{}");
+        const body = raw.trim() ? (JSON.parse(raw) as { mode?: string }) : {};
+        const result = await runAstroBuild(body.mode === "publish" ? "publish" : "preview");
+        return json(res, 200, result);
+      }
+
+      return apiErr(res, 404, "not_found", "Unknown workspace route");
+    } catch (e) {
+      return apiErr(res, 500, "workspace_error", e instanceof Error ? e.message : "Workspace operation failed");
+    }
+  };
+
+  return {
+    name: "studio:workspace",
+    configureServer(server) {
+      ensurePreviewServer();
+      server.middlewares.use((req, res, next) => void handler(req, res, next));
+    },
+    configurePreviewServer(server) {
+      ensurePreviewServer();
+      server.middlewares.use((req, res, next) => void handler(req, res, next));
+    },
+  };
+}

@@ -1,0 +1,333 @@
+/**
+ * The account button at the foot of the sidebar (a coloured initial, the name and the role) and
+ * its menu, as Claude Code's: the email, Settings, Appearance (System, Light, Dark), Keyboard
+ * shortcuts, Help & docs, then Sign out. Password, two-step sign-in, security keys and signing out
+ * everywhere live in Settings › Account.
+ */
+import { useEffect, useState } from "react";
+import { auth, ApiError, type WebAuthnCredential } from "../lib/api";
+import { isCloudMode, logoutCloud, useCloud } from "../lib/cloud";
+import { ROLES } from "../lib/permissions";
+import { store, useStore } from "../lib/store";
+import { fromB64, toB64, webauthnSupported } from "../lib/webauthn";
+import { navigate } from "../router";
+import { Avatar } from "../ui/Avatar";
+import { Button, FieldShell, Popover, cx } from "../ui/controls";
+import { Icon } from "../ui/Icon";
+import { clearCloudRuntime } from "./cloudSession";
+import { setUiTheme, uiTheme, type UiTheme } from "./uiTheme";
+
+export const DOCS_URL = "https://docs.overtcms.com";
+
+export async function signOut() {
+  await store.flush().catch(() => undefined);
+  if (isCloudMode()) {
+    await logoutCloud().catch(() => undefined);
+    clearCloudRuntime();
+  } else {
+    await auth.logout().catch(() => undefined);
+  }
+  window.location.reload();
+}
+
+/** Ends every session of this account (every device), then this one. */
+export async function signOutEverywhere() {
+  await store.flush().catch(() => undefined);
+  try {
+    await auth.logoutAll();
+  } catch (err) {
+    if (err instanceof ApiError && err.cancelled) return;
+  }
+  window.location.reload();
+}
+
+export const roleName = (role: string | undefined) => ROLES.find((r) => r.value === role)?.label ?? (role ? role[0]!.toUpperCase() + role.slice(1) : "");
+
+/** The name Studio shows for the signed-in account. */
+export const displayName = (user: { displayName?: string; email?: string } | null | undefined) => user?.displayName || user?.email?.split("@")[0] || "Account";
+
+const THEMES: { value: UiTheme; label: string; icon: string }[] = [
+  { value: "system", label: "System", icon: "monitor" },
+  { value: "light", label: "Light", icon: "sun" },
+  { value: "dark", label: "Dark", icon: "moon" },
+];
+
+export function AccountMenu() {
+  const s = useStore();
+  const cloud = useCloud();
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const [theme, setTheme] = useState<UiTheme>(uiTheme);
+  const user = s.user;
+  const name = displayName(user);
+  const role = roleName(user?.role);
+  const close = () => setAnchor(null);
+  return (
+    <>
+      <button type="button" className="account-bar" aria-label={`Account: ${name}${role ? `, ${role}` : ""}`} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(e) => setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect())} data-account>
+        <Avatar name={name} assetId={user?.avatarAssetId} />
+        <span className="account-name">
+          {name}
+          {role && <span className="account-role"> · {role}</span>}
+        </span>
+        <Icon name="chevron-down" size={14} className="account-more" />
+      </button>
+      {anchor && (
+        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} placement="top-start" className="menu account-menu" width={250} label="Account">
+          {user?.email && (
+            <div className="menu-email" data-tip={user.email} data-tip-overflow="">
+              {user.email}
+            </div>
+          )}
+          <button
+            type="button"
+            className="menu-item"
+            onClick={() => {
+              close();
+              navigate("/settings");
+            }}
+            data-account-settings=""
+          >
+            <Icon name="settings" size={16} />
+            <span>Settings</span>
+            <kbd>⌘,</kbd>
+          </button>
+          {/* Appearance in the row itself: System, Light and Dark side by side; the menu stays open to show the change. */}
+          <div className="menu-item menu-appearance" data-appearance="">
+            <Icon name={THEMES.find((t) => t.value === theme)!.icon} size={16} />
+            <span id="appearance-label">Appearance</span>
+            <div className="appearance-seg" role="radiogroup" aria-labelledby="appearance-label" data-appearance-menu="">
+              {THEMES.map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={theme === t.value}
+                  aria-label={t.label}
+                  data-tip={t.label}
+                  className={cx(theme === t.value && "on")}
+                  onClick={() => {
+                    setTheme(t.value);
+                    setUiTheme(t.value);
+                    s.emit();
+                  }}
+                  data-theme-pick={t.value}
+                >
+                  <Icon name={t.icon} size={14} />
+                </button>
+              ))}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="menu-item"
+            onClick={() => {
+              s.setUi({ helpOpen: true });
+              close();
+            }}
+          >
+            <Icon name="keyboard" size={16} />
+            <span>Keyboard shortcuts</span>
+            <kbd>?</kbd>
+          </button>
+          <a className="menu-item" href={DOCS_URL} target="_blank" rel="noreferrer" onClick={close} data-help-docs="">
+            <Icon name="help" size={16} />
+            <span>Help &amp; docs</span>
+            <Icon name="external" size={14} className="menu-chevron" />
+          </a>
+          {isCloudMode() && cloud.activeProject?.adminUrl && /^https?:\/\//i.test(cloud.activeProject.adminUrl) && (
+            <a className="menu-item" href={cloud.activeProject.adminUrl} target="_blank" rel="noreferrer" onClick={close} data-open-default-admin="">
+              <Icon name="globe" size={16} />
+              <span>Open Default Admin</span>
+              <Icon name="external" size={14} className="menu-chevron" />
+            </a>
+          )}
+          {isCloudMode() && (
+            <a className="menu-item" href={cloud.appUrl} target="_blank" rel="noreferrer" onClick={close} data-open-cloud="">
+              <Icon name="layers" size={16} />
+              <span>OvertCMS Cloud</span>
+              <Icon name="external" size={14} className="menu-chevron" />
+            </a>
+          )}
+          <div className="menu-sep" />
+          <button type="button" className="menu-item" onClick={() => void signOut()} data-sign-out>
+            <Icon name="logout" size={16} />
+            <span>Sign out</span>
+          </button>
+        </Popover>
+      )}
+    </>
+  );
+}
+
+/** Current password, then the new one twice. Settings › Account. */
+export function ChangePasswordForm({ onDone, onCancel }: { onDone: () => void; onCancel?: () => void }) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (next !== again) {
+      setError("The new passwords are not the same.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await auth.changePassword({ currentPassword: current, newPassword: next });
+      store.toast("Password changed.", "success");
+      setCurrent("");
+      setNext("");
+      setAgain("");
+      onDone();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not change the password.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form className={cx("form", busy && "busy")} onSubmit={submit} data-change-password>
+      <FieldShell label="Current password" htmlFor="pw-current">
+        <input id="pw-current" className="input" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required />
+      </FieldShell>
+      <FieldShell label="New password" htmlFor="pw-new" help="At least 12 characters.">
+        <input id="pw-new" className="input" type="password" autoComplete="new-password" value={next} minLength={12} onChange={(e) => setNext(e.target.value)} required />
+      </FieldShell>
+      <FieldShell label="New password again" htmlFor="pw-again">
+        <input id="pw-again" className="input" type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} required />
+      </FieldShell>
+      {error && <p className="form-error">{error}</p>}
+      <div className="form-actions">
+        {onCancel && (
+          <Button kind="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
+        <Button kind="primary" type="submit" disabled={busy}>
+          {busy ? "Saving…" : "Change password"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+const why = (err: unknown, fallback: string) => (err instanceof Error && err.message ? err.message : fallback);
+/** The account's security keys, a way to add one and to remove each. Settings › Account. */
+export function SecurityKeysBody({ onDone }: { onDone?: () => void }) {
+  const s = useStore();
+  const [keys, setKeys] = useState<WebAuthnCredential[] | null>(null);
+  const [label, setLabel] = useState("Security key");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const supported = webauthnSupported();
+  const load = () =>
+    auth.keys().then(
+      (r) => setKeys(r.credentials ?? []),
+      (err: unknown) => setError(why(err, "Could not read your security keys.")),
+    );
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const guarded = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      if (err instanceof ApiError && err.cancelled) return;
+      if (err instanceof DOMException && err.name === "NotAllowedError") setError("The security key did not answer, or the request was cancelled.");
+      else setError(why(err, "That did not work."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = () =>
+    guarded(async () => {
+      const user = s.user;
+      if (!user) throw new Error("Sign in again first.");
+      const begin = await auth.keyBegin();
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          challenge: fromB64(begin.challenge),
+          rp: { name: s.site?.name ?? "OvertCMS", ...(begin.rpId ? { id: begin.rpId } : {}) },
+          user: { id: new TextEncoder().encode(user.id), name: user.email, displayName: user.displayName || user.email },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          authenticatorSelection: { userVerification: "preferred", residentKey: "discouraged" },
+          excludeCredentials: (keys ?? []).map((k) => ({ type: "public-key" as const, id: fromB64(k.credentialId) })),
+          attestation: "none",
+          timeout: 60000,
+        },
+      })) as PublicKeyCredential | null;
+      if (!cred) throw new Error("No security key answered.");
+      const r = cred.response as AuthenticatorAttestationResponse;
+      const spki = r.getPublicKey();
+      if (!spki) throw new Error("This key did not share a public key Core can use (it needs ES256).");
+      await auth.keyFinish({
+        label: label.trim() || "Security key",
+        credentialId: toB64(cred.rawId),
+        clientDataJson: toB64(r.clientDataJSON),
+        authenticatorData: toB64(r.getAuthenticatorData()),
+        publicKeySpki: toB64(spki),
+      });
+      s.toast("Security key added. Use it at the second sign-in step.", "success");
+      setLabel("Security key");
+      await load();
+    });
+
+  const remove = (k: WebAuthnCredential) =>
+    guarded(async () => {
+      await auth.keyDelete(k.id);
+      s.toast(`${k.label || "Security key"} removed.`, "success");
+      await load();
+    });
+
+  return (
+    <div className="form" data-keys>
+      {keys === null && !error ? (
+        <p className="muted">Loading…</p>
+      ) : keys && keys.length > 0 ? (
+        <ul className="key-list">
+          {keys.map((k) => (
+            <li key={k.id} data-key-row>
+              <Icon name="lock" size={16} />
+              <span>
+                <strong>{k.label || "Security key"}</strong>
+                <small className="muted">
+                  Added {new Date(k.createdAt).toLocaleDateString()}
+                  {k.lastUsedAt ? ` · last used ${new Date(k.lastUsedAt).toLocaleDateString()}` : ""}
+                </small>
+              </span>
+              <Button kind="ghost" size="sm" icon="trash" data-tip="Remove" aria-label={`Remove ${k.label || "security key"}`} disabled={busy} onClick={() => void remove(k)} />
+            </li>
+          ))}
+        </ul>
+      ) : (
+        keys && <p className="muted">No security keys</p>
+      )}
+      {supported ? (
+        <>
+          <FieldShell label="Name" htmlFor="key-label">
+            <input id="key-label" className="input" value={label} maxLength={60} placeholder="YubiKey" onChange={(e) => setLabel(e.target.value)} />
+          </FieldShell>
+          {error && <p className="form-error">{error}</p>}
+          <div className="form-actions">
+            {onDone && (
+              <Button kind="ghost" onClick={onDone}>
+                Done
+              </Button>
+            )}
+            <Button kind="primary" icon="plus" disabled={busy} onClick={() => void add()} data-add-key>
+              {busy ? "Waiting for the key…" : "Add a security key"}
+            </Button>
+          </div>
+        </>
+      ) : (
+        <p className="muted">Not supported in this browser</p>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,72 @@
+/**
+ * Keyboard shortcuts: ⌘K finds anything, ⌘N (or ⇧⌘O, where the browser keeps ⌘N for itself)
+ * starts a new chat, ⌘\ shows or hides the sidebar, ⌘, opens Settings, ⌘P publishes, ? shows the shortcuts, and Esc
+ * closes the slide-over sidebar. Text fields keep their own keys.
+ */
+import { navigate } from "../router";
+import { store } from "./store";
+
+function typing(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return el.isContentEditable || el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+}
+
+export const SHORTCUTS: { keys: string; what: string }[] = [
+  { keys: "⌘K", what: "Find a chat, a site, a setting" },
+  { keys: "⌘N / ⇧⌘O", what: "New chat" },
+  { keys: "⌘\\", what: "Show or hide the sidebar" },
+  { keys: "⌘,", what: "Settings" },
+  { keys: "⌘P", what: "Publish" },
+  { keys: "Enter / ⇧Enter", what: "Send / new line" },
+  { keys: "?", what: "Show these shortcuts" },
+  { keys: "Esc", what: "Close" },
+];
+
+export interface ShortcutContext {
+  toggleSidebar: () => void;
+  closeSidebar: () => void;
+  /** The slide-over sidebar is open (narrow windows). */
+  sidebarOpen: boolean;
+}
+
+export function onKeyDown(e: KeyboardEvent, ctx: ShortcutContext) {
+  const mod = e.metaKey || e.ctrlKey;
+  const key = e.key.toLowerCase();
+  if (e.defaultPrevented) return;
+  if (mod && key === "k" && !e.shiftKey) {
+    e.preventDefault();
+    store.setUi({ commandOpen: !store.ui.commandOpen });
+    return;
+  }
+  if (mod && ((key === "n" && !e.shiftKey && !e.altKey) || (key === "o" && e.shiftKey))) {
+    e.preventDefault();
+    navigate("/");
+    // The new chat's composer takes the focus (it may render a moment later).
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-prompt]")?.focus());
+    return;
+  }
+  if (mod && (e.key === "\\" || e.code === "Backslash")) {
+    e.preventDefault();
+    ctx.toggleSidebar();
+    return;
+  }
+  if (mod && e.key === "," && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    // Settings is a page: ⌘, opens it (Back leaves it, as any page).
+    if (!/^\/settings(\/|$)/.test(location.pathname)) navigate("/settings");
+    return;
+  }
+  if (mod && key === "p" && !e.shiftKey) {
+    e.preventDefault();
+    // Before the site has loaded the dialog opens at once and shows that it is loading.
+    store.setUi({ publishOpen: true });
+    return;
+  }
+  if (e.key === "?" && !typing(e.target) && !mod) {
+    e.preventDefault();
+    store.setUi({ helpOpen: !store.ui.helpOpen });
+    return;
+  }
+  if (e.key === "Escape" && ctx.sidebarOpen && !document.querySelector(".popover, .modal")) ctx.closeSidebar();
+}

@@ -1,0 +1,207 @@
+/*
+ * Settings › AI models › Skills: the skills added in this browser (ai/ui/SkillsSettings.tsx).
+ * Every class here starts with "uskill-" and is defined only here.
+ */
+
+.uskill-intro {
+  margin: 2px 0 6px;
+}
+
+.uskill-name {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.uskill-id {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A long description (a library skill's can run to a paragraph) shows two lines; View shows it all. */
+.uskill-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.uskill-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.uskill-empty {
+  padding: 12px 0 4px;
+}
+
+/* The add dialog ---------------------------------------------------------------------------- */
+
+.uskill-dialog {
+  display: grid;
+  gap: 12px;
+}
+
+.uskill-link-form {
+  display: flex;
+  gap: 8px;
+}
+
+.uskill-url {
+  flex: 1;
+}
+
+.uskill-hint {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  line-height: 1.45;
+}
+
+.uskill-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+
+/* A limit that lifts on its own: said quietly, not as an error. */
+.uskill-quiet {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-field);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 1.45;
+}
+
+.uskill-list {
+  display: grid;
+  max-height: 420px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--row-line);
+  list-style: none;
+}
+
+.uskill-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--row-line);
+}
+
+.uskill-item-text {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+
+.uskill-item-name {
+  color: var(--ink);
+  font-size: var(--fs-ui);
+}
+
+.uskill-item-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 1.4;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.uskill-drop {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 28px 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-pop);
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  text-align: center;
+  transition:
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+.uskill-drop p {
+  margin: 0;
+}
+
+.uskill-drop.over {
+  border-color: var(--border-focus);
+  background: var(--accent-soft);
+}
+
+textarea.uskill-paste {
+  min-height: 220px;
+  font-size: var(--fs-small);
+}
+
+/* Preview and view -------------------------------------------------------------------------- */
+
+.uskill-preview,
+.uskill-view {
+  display: grid;
+  gap: 12px;
+}
+
+.uskill-facts {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 8px 12px;
+  margin: 0;
+  font-size: var(--fs-ui);
+}
+
+.uskill-facts dt {
+  color: var(--ink-secondary);
+}
+
+.uskill-facts dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--ink);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.uskill-note {
+  color: var(--ink-secondary);
+}
+
+.uskill-link {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+}
+
+.uskill-saved {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 1.45;
+}
+
+.uskill-saved svg {
+  flex: none;
+  margin-top: 2px;
+}

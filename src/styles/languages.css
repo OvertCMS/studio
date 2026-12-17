@@ -1,0 +1,60 @@
+/*
+ * Languages in the canvas and the change lists: the language switch in the address row,
+ * the quiet "No French version yet" state over the page, and the small language tag on rows of
+ * another language (shell/LocaleTag.tsx). Only on sites with several languages. Every class here
+ * starts with "plang-" or is "locale-tag", and is defined only here.
+ */
+
+.plang-switch {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  margin-right: 2px;
+}
+
+/* Over the page: the canvas stays connected underneath, so switching back is instant. */
+.plang-missing {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px;
+  background: var(--bg-stage);
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  text-align: center;
+}
+
+.plang-missing-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+
+.plang-missing-text {
+  max-width: 340px;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.plang-missing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.locale-tag {
+  margin-left: 6px;
+  color: var(--ink-muted);
+  font-size: var(--fs-badge);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  vertical-align: 1px;
+}

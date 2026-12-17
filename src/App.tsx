@@ -1,0 +1,421 @@
+/**
+ * Studio: setup or sign-in first, then the app at the address the browser asked for (src/router.ts):
+ * the sidebar (shell/Sidebar.tsx) beside one place: All sites (`/sites`, where Studio lands when
+ * there is more than one site to choose from), the workspace (a new chat at `/`, a chat beside
+ * the site's live canvas at `/chat/:id`), Media or Settings. Places other than the new chat load when first opened. Step-up
+ * confirmations (StepUpModal), ⌘K, the shortcuts sheet, the Publish dialog and toasts sit above
+ * everything.
+ */
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { offerDemo } from "./ai/keys";
+import { syncCloudThreads } from "./ai/threads";
+import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
+import { cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudProjects, onCloudSignedOut, pickInitialCloudProject, refreshCloudSession } from "./lib/cloud";
+import { onKeyDown } from "./lib/shortcuts";
+import { store, useStore } from "./lib/store";
+import { applyTheme, asThemePair } from "./lib/theme";
+import type { User } from "./lib/types";
+import { follow, navigate, useRoute } from "./router";
+import { AcceptInvite, CloudNoProjects, CloudSignIn, EnrollTotp, ForgotPassword, ResetPassword, Setup, SignIn, Unreachable } from "./shell/Auth";
+import { bindCloudProjectTransport, clearCloudRuntime, hydrateCloudAccount } from "./shell/cloudSession";
+import { CommandPalette, HelpSheet } from "./shell/Command";
+import { PublishDialog } from "./shell/Publish";
+import { Sidebar } from "./shell/Sidebar";
+import { preferSite, useActiveSite } from "./shell/site";
+import { StepUpModal } from "./shell/StepUpModal";
+import { Toasts } from "./shell/Toasts";
+import { Empty, cx } from "./ui/controls";
+import { Icon } from "./ui/Icon";
+import { Tooltips } from "./ui/Tooltip";
+
+const WorkspaceView = lazy(() => import("./ai/ui/WorkspaceView"));
+const SitesPage = lazy(() => import("./pages/SitesPage"));
+const MediaPage = lazy(() => import("./pages/MediaPage"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+
+type Phase =
+  | { kind: "boot" }
+  | { kind: "cloud-signin" }
+  | { kind: "cloud-empty" }
+  | { kind: "signin" }
+  | { kind: "forgot" }
+  | { kind: "reset"; token: string }
+  | { kind: "invite"; token: string }
+  | { kind: "setup"; token: boolean }
+  | { kind: "enroll" }
+  | { kind: "ready" }
+  | { kind: "error"; message: string };
+
+/** The active site's accent (STUDIO_THEME, else its canvas manifest's) on Studio's own surfaces. */
+function useSiteAccent() {
+  const s = useStore();
+  useEffect(() => {
+    applyTheme(asThemePair(s.config.theme) ?? asThemePair(s.manifest.theme) ?? null);
+  }, [s.config.theme, s.manifest.theme]);
+}
+
+const Spinner = () => (
+  <div className="loading" role="status" aria-label="Loading">
+    <span className="spinner" />
+  </div>
+);
+
+function NotFound() {
+  return (
+    <div className="page-center">
+      <Empty
+        icon="search"
+        title="Page not found"
+        action={
+          <a className="btn btn-primary btn-md" href="/" onClick={follow}>
+            New chat
+          </a>
+        }
+      >
+        Studio has nothing at <code className="mono">{location.pathname}</code>. Start a chat, or open a page of the site from ⌘K.
+      </Empty>
+    </div>
+  );
+}
+
+/** An address of an earlier version: its site becomes the active one, then on to `/`. */
+function Redirect({ to, site }: { to: string; site?: string }) {
+  useEffect(() => {
+    if (site) preferSite(site);
+    navigate(to, { replace: true });
+  }, [to, site]);
+  return <Spinner />;
+}
+
+const COLLAPSED_KEY = "studio:sidebar";
+const readCollapsed = () => {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) === "hidden";
+  } catch {
+    return false;
+  }
+};
+
+/** Below 900px the sidebar slides over the page instead of sitting beside it. */
+function useNarrow() {
+  const query = "(max-width: 899px)";
+  const [narrow, setNarrow] = useState(() => typeof matchMedia === "function" && matchMedia(query).matches);
+  useEffect(() => {
+    const mq = matchMedia(query);
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
+
+/** The address Studio was opened at, before sign-in or a project's binding changed it. */
+const ARRIVAL = typeof location !== "undefined" ? location.pathname + location.search : "/";
+
+/**
+ * Opened at plain `/` with more than one site to choose from (Cloud projects, or this Core's sites),
+ * Studio lands on All sites first. With one site, `/` is that site's new chat, as before.
+ */
+function useLanding(loaded: boolean, siteCount: number) {
+  const done = useRef(false);
+  useEffect(() => {
+    if (done.current || !loaded) return;
+    done.current = true;
+    const choices = isCloudMode() ? cloudState().projects.length : siteCount;
+    if (ARRIVAL === "/" && location.pathname === "/" && choices > 1) navigate("/sites", { replace: true });
+  }, [loaded, siteCount]);
+}
+
+function Shell() {
+  const route = useRoute();
+  useSiteAccent();
+  const { sites, loaded } = useActiveSite();
+  useLanding(loaded, sites.length);
+  const narrow = useNarrow();
+  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [drawer, setDrawer] = useState(false);
+  const hidden = narrow ? !drawer : collapsed;
+  const toggle = useCallback(() => {
+    if (narrow) {
+      setDrawer((d) => !d);
+      return;
+    }
+    setCollapsed((c) => {
+      try {
+        localStorage.setItem(COLLAPSED_KEY, c ? "shown" : "hidden");
+      } catch {
+        // Not remembered.
+      }
+      return !c;
+    });
+  }, [narrow]);
+  // The slide-over closes on its own when the place changes.
+  const path = route.name === "chat" ? `chat:${route.threadId}` : route.name;
+  useEffect(() => setDrawer(false), [path]);
+  // The preview opened on a new chat closes when the new chat is left (a later new chat starts calm).
+  const was = useRef(route.name);
+  useEffect(() => {
+    if (was.current === "home" && route.name !== "home" && store.ui.preview) store.setUi({ preview: false });
+    was.current = route.name;
+  }, [route.name]);
+  useEffect(() => {
+    const keys = (e: KeyboardEvent) => onKeyDown(e, { toggleSidebar: toggle, closeSidebar: () => setDrawer(false), sidebarOpen: narrow && drawer });
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  }, [toggle, narrow, drawer]);
+
+  let page: React.ReactNode;
+  switch (route.name) {
+    // One element for both, so sending the first message keeps the canvas as it is.
+    case "home":
+      page = <WorkspaceView />;
+      break;
+    case "chat":
+      page = <WorkspaceView threadId={route.threadId} />;
+      break;
+    case "sites":
+      page = <SitesPage />;
+      break;
+    case "media":
+      page = <MediaPage />;
+      break;
+    // A page like any other: Back leaves it (or goes to the tab before).
+    case "settings":
+      page = <SettingsPage tab={route.tab} />;
+      break;
+    case "redirect":
+      page = <Redirect to={route.to} site={route.site} />;
+      break;
+    default:
+      page = <NotFound />;
+  }
+  return (
+    <div className={cx("app", hidden && "sidebar-hidden", narrow && "narrow")} data-route={route.name}>
+      <Sidebar route={route} sites={sites} open={!hidden} onClose={() => setDrawer(false)} onCollapse={toggle} />
+      {narrow && drawer && <div className="scrim" onClick={() => setDrawer(false)} aria-hidden="true" />}
+      <main className="app-main">
+        {hidden && (
+          <div className="float-actions">
+            <button type="button" className="icon-btn" data-tip="Show sidebar" data-tip-kbd="⌘\" aria-label="Show sidebar" onClick={toggle} data-show-sidebar="">
+              <Icon name="sidebar" size={16} />
+            </button>
+            <a href="/" className="icon-btn" data-tip="New chat" data-tip-kbd="⌘N" aria-label="New chat" onClick={follow} data-float-new-chat="">
+              <Icon name="write" size={16} />
+            </a>
+          </div>
+        )}
+        <Suspense fallback={<Spinner />}>{page}</Suspense>
+      </main>
+      <CommandPalette />
+      <HelpSheet />
+      <PublishDialog />
+      <Toasts />
+      <Tooltips />
+    </div>
+  );
+}
+
+/** The page the address asks for before signing in (an invitation, a password reset...). */
+function initialPhase(): Phase | null {
+  const q = new URLSearchParams(location.search);
+  const token = q.get("token") ?? "";
+  if (location.pathname === "/accept-invite" && token) return { kind: "invite", token };
+  if (location.pathname === "/reset-password" && token) return { kind: "reset", token };
+  if (location.pathname === "/forgot-password") return { kind: "forgot" };
+  return null;
+}
+
+const AUTH_PATHS = ["/accept-invite", "/reset-password", "/forgot-password"];
+
+/** Leaves an auth page's address (and its token) once it has done its job; other addresses stay. */
+function leaveAuthPage() {
+  if (AUTH_PATHS.includes(location.pathname)) navigate("/", { replace: true });
+}
+
+export function App() {
+  const [phase, setPhase] = useState<Phase>({ kind: "boot" });
+  const s = useStore();
+  // The site's name on the sign-in screens: the one last edited in this browser (not a secret).
+  const [siteName] = useState(() => {
+    try {
+      return localStorage.getItem("studio:site-name") || "Studio";
+    } catch {
+      return "Studio";
+    }
+  });
+  const [status, setStatus] = useState<AuthStatus | null>(null);
+
+  const enter = useCallback(async (user?: User, res?: AuthResult) => {
+    leaveAuthPage();
+    if (res?.mfaEnrollmentRequired) {
+      setPhase({ kind: "enroll" });
+      return;
+    }
+    // Sign-in answers carry the user without its two-step state; /auth/me has it.
+    store.user =
+      user && user.mfaEnabled !== undefined
+        ? user
+        : await auth.me().then(
+            (r) => r.user,
+            (err: unknown) => {
+              if (user) return user;
+              throw err;
+            },
+          );
+    store.emit();
+    setPhase({ kind: "ready" });
+  }, []);
+
+  const boot = useCallback(async () => {
+    setPhase({ kind: "boot" });
+    store.config = await loadConfig();
+    configureCloud(store.config.cloudApiUrl, store.config.cloudAppUrl);
+    if (store.config.demo) offerDemo();
+    store.emit();
+
+    if (isCloudMode()) {
+      if (!cloudAccessToken()) {
+        const ok = await refreshCloudSession();
+        if (!ok) {
+          setPhase({ kind: "cloud-signin" });
+          return;
+        }
+      }
+      try {
+        const [projects] = await Promise.all([loadCloudProjects(), hydrateCloudAccount()]);
+        const chosen = pickInitialCloudProject(projects);
+        if (!chosen || chosen.status !== "running") {
+          setPhase({ kind: "cloud-empty" });
+          return;
+        }
+        bindCloudProjectTransport(chosen);
+        void syncCloudThreads(chosen.id);
+        const me = await auth.me();
+        await enter(me.user);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setPhase({ kind: "cloud-signin" });
+        } else {
+          setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS Cloud is not reachable." });
+        }
+      }
+      return;
+    }
+
+    let st: AuthStatus;
+    try {
+      st = await auth.status();
+      setStatus(st);
+    } catch (err) {
+      setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS is not reachable." });
+      return;
+    }
+    if (st.setupRequired) {
+      setPhase({ kind: "setup", token: st.setupTokenRequired !== false });
+      return;
+    }
+    const pre = initialPhase();
+    if (pre && pre.kind !== "forgot") {
+      setPhase(pre);
+      return;
+    }
+    try {
+      const me = await auth.me();
+      await enter(me.user);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "mfa_enrollment_required") setPhase({ kind: "enroll" });
+      else if (err instanceof ApiError && (err.status === 401 || err.status === 403)) setPhase(pre ?? { kind: "signin" });
+      else setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS is not reachable." });
+    }
+  }, [enter]);
+
+  useEffect(() => {
+    void boot();
+    const offCore = onSignedOut(() => {
+      store.ready = false;
+      setPhase({ kind: isCloudMode() ? "cloud-signin" : "signin" });
+    });
+    const offCloud = onCloudSignedOut(() => {
+      clearCloudRuntime();
+      store.ready = false;
+      setPhase({ kind: "cloud-signin" });
+    });
+    return () => {
+      offCore();
+      offCloud();
+    };
+  }, [boot]);
+
+  // Remember the site's name for the next sign-in screen; a Core that wants two-step sign-in first.
+  useEffect(() => {
+    if (!s.site?.name) return;
+    try {
+      localStorage.setItem("studio:site-name", s.site.name);
+    } catch {
+      // No storage: the sign-in screen says "Studio".
+    }
+  }, [s.site?.name]);
+  useEffect(() => {
+    if (phase.kind === "ready" && s.loadError && /enrol|2fa|mfa/i.test(s.loadError)) setPhase({ kind: "enroll" });
+  }, [phase.kind, s.loadError]);
+
+  let body: React.ReactNode;
+  switch (phase.kind) {
+    case "boot":
+      body = <Spinner />;
+      break;
+    case "cloud-signin":
+      body = <CloudSignIn onDone={() => void boot()} />;
+      break;
+    case "cloud-empty":
+      body = <CloudNoProjects onRetry={() => void boot()} onSignedOut={() => setPhase({ kind: "cloud-signin" })} />;
+      break;
+    case "signin":
+      body = <SignIn siteName={siteName} status={status} onDone={(user, res) => void enter(user, res)} onForgot={() => setPhase({ kind: "forgot" })} />;
+      break;
+    case "forgot":
+      body = (
+        <ForgotPassword
+          siteName={siteName}
+          onBack={() => {
+            leaveAuthPage();
+            setPhase({ kind: "signin" });
+          }}
+        />
+      );
+      break;
+    case "reset":
+      body = (
+        <ResetPassword
+          siteName={siteName}
+          token={phase.token}
+          onDone={() => {
+            leaveAuthPage();
+            setPhase({ kind: "signin" });
+          }}
+        />
+      );
+      break;
+    case "invite":
+      body = <AcceptInvite siteName={siteName} token={phase.token} onDone={(user, res) => void enter(user, res)} />;
+      break;
+    case "setup":
+      body = <Setup siteName={siteName} tokenRequired={phase.token} onDone={(user) => void enter(user)} />;
+      break;
+    case "enroll":
+      body = <EnrollTotp siteName={siteName} onDone={() => void enter()} />;
+      break;
+    case "error":
+      body = <Unreachable message={phase.message} onRetry={() => void boot()} />;
+      break;
+    case "ready":
+      body = <Shell />;
+      break;
+  }
+  return (
+    <>
+      {body}
+      {phase.kind === "ready" && <StepUpModal />}
+    </>
+  );
+}

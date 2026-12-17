@@ -1,0 +1,569 @@
+{
+  "source": "GET /admin-api/v1/openapi.json from OvertCMS Core built from current source",
+  "coreVersion": "1.0.0",
+  "checked": "2026-12-14: Core source (internal/plane/admin/*.go and internal/plane/entryapi) registers 110 admin routes; openapi.json lists all of them, plus GET /healthz and GET /readyz. Nothing had to be added by hand.",
+  "note": "Regenerate from a running Core with: node scripts/core-routes.mjs http://127.0.0.1:8080 . A route the source registers but openapi.json omits goes under handAdded as { method, path, comment }.",
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/audit-logs",
+      "operationId": "adminListAuditLogs"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/audit-logs/export",
+      "operationId": "adminExportAuditLogs"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/change-password",
+      "operationId": "adminChangePassword"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/dismiss-password-prompt",
+      "operationId": "adminDismissPasswordPrompt"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/forgot-password",
+      "operationId": "adminForgotPassword"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/login",
+      "operationId": "adminLogin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/logout",
+      "operationId": "adminLogout"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/logout-all",
+      "operationId": "adminLogoutAll"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/auth/managed-sso",
+      "operationId": "adminManagedSSOLogin"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/auth/me",
+      "operationId": "adminMe"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/mfa/step-up",
+      "operationId": "adminStepUpMFA"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/mfa/totp/confirm",
+      "operationId": "adminTOTPConfirm"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/mfa/totp/enroll",
+      "operationId": "adminTOTPEnroll"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/mfa/verify",
+      "operationId": "adminVerifyMFA"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/auth/oidc/callback",
+      "operationId": "adminOIDCCallback"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/auth/oidc/login",
+      "operationId": "adminOIDCLogin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/refresh",
+      "operationId": "adminRefresh"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/reset-password",
+      "operationId": "adminResetPassword"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/setup",
+      "operationId": "adminSetup"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/auth/status",
+      "operationId": "adminAuthStatus"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/auth/webauthn/credentials",
+      "operationId": "adminListWebAuthnCredentials"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/auth/webauthn/credentials/{id}",
+      "operationId": "adminDeleteWebAuthnCredential"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/webauthn/login/begin",
+      "operationId": "adminWebAuthnLoginBegin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/webauthn/register/begin",
+      "operationId": "adminWebAuthnRegisterBegin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/auth/webauthn/register/finish",
+      "operationId": "adminWebAuthnRegisterFinish"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/invitations",
+      "operationId": "adminListInvitations"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/invitations",
+      "operationId": "adminCreateInvitation"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/invitations/{id}",
+      "operationId": "adminRevokeInvitation"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/invitations/accept",
+      "operationId": "adminAcceptInvitation"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/openapi.json",
+      "operationId": "adminOpenAPI"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/organization",
+      "operationId": "adminGetOrganization"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/organization",
+      "operationId": "adminUpdateOrganization"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites",
+      "operationId": "adminListSites"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}",
+      "operationId": "adminGetSite"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}",
+      "operationId": "adminUpdateSite"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/agent-writes/pause",
+      "operationId": "adminPauseAgentWrites"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/agent-writes/resume",
+      "operationId": "adminResumeAgentWrites"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/api-keys",
+      "operationId": "adminListAPIKeys"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/api-keys",
+      "operationId": "adminCreateAPIKey"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/api-keys/{id}",
+      "operationId": "adminRevokeAPIKey"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/batch",
+      "operationId": "adminBatchEntries"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries",
+      "operationId": "adminListEntries"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries",
+      "operationId": "adminCreateEntry"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/archive",
+      "operationId": "adminArchiveEntry"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/collab",
+      "operationId": "adminEntryCollabSocket"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/collab-token",
+      "operationId": "adminCreateEntryCollabToken"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/presence",
+      "operationId": "adminEntryPresence"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/preview-token",
+      "operationId": "adminCreatePreviewToken"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/publish",
+      "operationId": "adminPublishEntry"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/restore",
+      "operationId": "adminRestoreEntry"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/schedule",
+      "operationId": "adminScheduleEntry"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/unpublish",
+      "operationId": "adminUnpublishEntry"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/versions",
+      "operationId": "adminListEntryVersions"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/versions/{from}/diff/{to}",
+      "operationId": "adminDiffEntryVersions"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{id}/versions/{version}/restore",
+      "operationId": "adminRestoreEntryVersion"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{idOrSlug}",
+      "operationId": "adminTrashEntry"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{idOrSlug}",
+      "operationId": "adminGetEntry"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/entries/{idOrSlug}",
+      "operationId": "adminUpdateEntry"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/collections/{postType}/fields/{fieldKey}/options",
+      "operationId": "adminSearchReferenceOptions"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/components",
+      "operationId": "adminListComponents"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/components",
+      "operationId": "adminCreateComponent"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/components/{componentSlug}",
+      "operationId": "adminDeleteComponent"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/components/{componentSlug}",
+      "operationId": "adminGetComponent"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/components/{componentSlug}",
+      "operationId": "adminUpdateComponent"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/export",
+      "operationId": "adminExportSite"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/import",
+      "operationId": "adminImportSite"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/media",
+      "operationId": "adminListMedia"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/media",
+      "operationId": "adminUploadMedia"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/media/{id}",
+      "operationId": "adminDeleteMedia"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/media/{id}",
+      "operationId": "adminGetMedia"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/media/{id}",
+      "operationId": "adminUpdateMedia"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/media/{id}/complete",
+      "operationId": "adminCompleteUpload"
+    },
+    {
+      "method": "PUT",
+      "path": "/admin-api/v1/sites/{siteSlug}/media/{id}/upload",
+      "operationId": "adminPutMediaBytes"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/media/upload-intent",
+      "operationId": "adminCreateUploadIntent"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/operations/{idempotencyKey}",
+      "operationId": "adminGetOperation"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/post-types",
+      "operationId": "adminListPostTypes"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/post-types",
+      "operationId": "adminCreatePostType"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/post-types/{postTypeSlug}",
+      "operationId": "adminDeletePostType"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/post-types/{postTypeSlug}",
+      "operationId": "adminGetPostType"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/post-types/{postTypeSlug}",
+      "operationId": "adminUpdatePostType"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/post-types/{postTypeSlug}/schema-versions",
+      "operationId": "adminListSchemaVersions"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/redirects",
+      "operationId": "adminListRedirects"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/redirects",
+      "operationId": "adminCreateRedirect"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/redirects/{id}",
+      "operationId": "adminDeleteRedirect"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/schema",
+      "operationId": "adminGetSiteSchema"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/singletons/{slug}",
+      "operationId": "adminGetSingleton"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/singletons/{slug}",
+      "operationId": "adminUpdateSingleton"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/singletons/{slug}/collab",
+      "operationId": "adminSingletonCollabSocket"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/singletons/{slug}/collab-token",
+      "operationId": "adminCreateSingletonCollabToken"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/singletons/{slug}/presence",
+      "operationId": "adminSingletonPresence"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/visibility",
+      "operationId": "adminGetVisibility"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/visibility",
+      "operationId": "adminUpdateVisibility"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/visibility/preview/{artifact}",
+      "operationId": "adminPreviewVisibilityArtifact"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks",
+      "operationId": "adminListWebhooks"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks",
+      "operationId": "adminCreateWebhook"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}",
+      "operationId": "adminDeleteWebhook"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}",
+      "operationId": "adminGetWebhook"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}",
+      "operationId": "adminUpdateWebhook"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}/deliveries",
+      "operationId": "adminListWebhookDeliveries"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}/deliveries/{deliveryId}/replay",
+      "operationId": "adminReplayWebhookDelivery"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}/test",
+      "operationId": "adminTestWebhook"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/system/runtime",
+      "operationId": "adminRuntime"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/system/smtp/verify",
+      "operationId": "adminVerifySMTP"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/users",
+      "operationId": "adminListUsers"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/users/{id}",
+      "operationId": "adminGetUser"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/users/{id}/profile",
+      "operationId": "adminUpdateUserProfile"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/users/{id}/reset-mfa",
+      "operationId": "adminResetUserMFA"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/users/{id}/revoke-sessions",
+      "operationId": "adminRevokeUserSessions"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/users/{id}/role",
+      "operationId": "adminUpdateUserRole"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/users/{id}/send-password-reset",
+      "operationId": "adminSendPasswordReset"
+    },
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "operationId": "adminHealthz"
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "operationId": "adminReadyz"
+    }
+  ],
+  "handAdded": []
+}

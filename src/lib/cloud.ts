@@ -1,0 +1,561 @@
+/**
+ * OvertCMS Cloud control-plane client for hosted Studio (`https://studio.overtcms.com`).
+ *
+ * Activated when `VITE_MANAGED_API_URL` (or `/studio-config.json`'s `cloudApiUrl`) is configured.
+ * When unset (local dev, self-hosted tests), `isCloudMode()` is false and Studio talks directly
+ * to a local Core proxy with zero Cloud dependencies.
+ */
+import { useSyncExternalStore } from "react";
+import type { ProviderId } from "../ai/types";
+
+export interface CloudUser {
+  id: string;
+  email: string;
+  name?: string;
+}
+
+export interface CloudRetention {
+  planTier: string;
+  retentionDays: number;
+  maxThreads: number;
+}
+
+export interface CloudProject {
+  id: string;
+  orgId: string;
+  orgName: string;
+  planTier: string;
+  name: string;
+  slug: string;
+  status: string;
+  primaryDomain: string;
+  primaryDomainTarget?: string;
+  adminUrl: string;
+  deliveryUrl: string;
+  liveSiteUrl?: string;
+  clientUrl?: string;
+  canvasUrl?: string;
+  retention: CloudRetention;
+  /** When the site last changed (its last deploy, else the project's last update). */
+  updatedAt?: string;
+}
+
+export interface CloudCustomDomain {
+  id: string;
+  projectId: string;
+  orgId: string;
+  hostname: string;
+  status: string;
+  target: string;
+  targetClientId?: string;
+  verificationToken: string;
+  txtRecordName: string;
+  cnameTarget: string;
+  verifiedAt?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CloudDomainDNSRecord {
+  type: string;
+  name: string;
+  host?: string;
+  value: string;
+  ttl?: number;
+  required?: boolean;
+  note?: string;
+}
+
+export interface CloudDomainDNSSetup {
+  hostname: string;
+  provider?: string;
+  providerLabel?: string;
+  providerUrl?: string;
+  autoConfigUrl?: string;
+  /** May be absent: the records then come from the domain itself (its CNAME target and TXT token). */
+  records?: CloudDomainDNSRecord[];
+  instructions?: string[];
+  domainId?: string;
+  apexDomain?: string;
+  subhost?: string;
+  nameservers?: string[];
+  /** The provider takes Domain Connect: `domainConnectUrl` sets the records up in one click. */
+  domainConnectSupported?: boolean;
+  domainConnectUrl?: string;
+}
+
+export interface CloudProjectClientSummary {
+  id: string;
+  name: string;
+  status: string;
+  publicUrl?: string;
+}
+
+export interface CloudProjectDomainsOverview {
+  projectId: string;
+  primaryDomain: string;
+  primaryDomainTarget: string;
+  primaryDomainTargetClientId?: string;
+  adminUrl: string;
+  deliveryUrl: string;
+  liveSiteUrl: string;
+  customDomainsAllowed: boolean;
+  maxCustomDomains: number;
+  clients: CloudProjectClientSummary[];
+  domains: CloudCustomDomain[];
+}
+
+export interface CloudProviderSummary {
+  provider: ProviderId;
+  configured: boolean;
+  keyHint?: string;
+  model?: string;
+  baseUrl?: string;
+  keyless?: boolean;
+  updatedAt?: string;
+}
+
+export interface CloudProvidersView {
+  activeProvider: string;
+  schemaTier: string;
+  providers: CloudProviderSummary[];
+  customSkills: unknown;
+}
+
+export interface CloudThreadMetaDTO {
+  id: string;
+  orgId: string;
+  projectId: string;
+  userId: string;
+  site: string;
+  title: string;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface CloudState {
+  apiUrl: string;
+  appUrl: string;
+  accessToken: string | null;
+  user: CloudUser | null;
+  projects: CloudProject[];
+  activeProjectId: string | null;
+}
+
+const envApiUrl = typeof import.meta !== "undefined" && import.meta.env?.VITE_MANAGED_API_URL ? String(import.meta.env.VITE_MANAGED_API_URL).trim().replace(/\/+$/, "") : "";
+const envAppUrl = typeof import.meta !== "undefined" && import.meta.env?.VITE_MANAGED_APP_URL ? String(import.meta.env.VITE_MANAGED_APP_URL).trim().replace(/\/+$/, "") : "https://app.overtcms.com";
+
+const PROJECT_STORAGE_KEY = "studio:cloud-project";
+
+let state: CloudState = {
+  apiUrl: envApiUrl,
+  appUrl: envAppUrl || "https://app.overtcms.com",
+  accessToken: null,
+  user: null,
+  projects: [],
+  activeProjectId: null,
+};
+
+let version = 0;
+const listeners = new Set<() => void>();
+const signedOutListeners = new Set<() => void>();
+let refreshing: Promise<boolean> | null = null;
+
+function emit() {
+  version++;
+  for (const fn of listeners) fn();
+}
+
+export function subscribeCloud(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function onCloudSignedOut(fn: () => void): () => void {
+  signedOutListeners.add(fn);
+  return () => signedOutListeners.delete(fn);
+}
+
+export function configureCloud(apiUrl?: string, appUrl?: string) {
+  const nextApi = (apiUrl ?? envApiUrl).trim().replace(/\/+$/, "");
+  const nextApp = (appUrl ?? envAppUrl ?? "https://app.overtcms.com").trim().replace(/\/+$/, "");
+  if (nextApi !== state.apiUrl || nextApp !== state.appUrl) {
+    state = { ...state, apiUrl: nextApi, appUrl: nextApp || "https://app.overtcms.com" };
+    emit();
+  }
+}
+
+export function isCloudMode(): boolean {
+  return Boolean(state.apiUrl);
+}
+
+export function cloudState(): CloudState {
+  return state;
+}
+
+export function activeCloudProject(): CloudProject | null {
+  if (!state.activeProjectId) return null;
+  return state.projects.find((p) => p.id === state.activeProjectId) ?? null;
+}
+
+export function useCloud(): CloudState & { activeProject: CloudProject | null } {
+  useSyncExternalStore(subscribeCloud, () => version);
+  return { ...state, activeProject: activeCloudProject() };
+}
+
+export function cloudAccessToken(): string | null {
+  return state.accessToken;
+}
+
+export class CloudApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+async function parseError(res: Response): Promise<CloudApiError> {
+  try {
+    const j = (await res.json()) as { error?: { code?: string; message?: string } };
+    return new CloudApiError(j.error?.message || `Request failed (${res.status})`, res.status, j.error?.code);
+  } catch {
+    return new CloudApiError(`Request failed (${res.status})`, res.status);
+  }
+}
+
+/** Refreshes the Cloud access token using the same-site HttpOnly `om_refresh` cookie. */
+export async function refreshCloudSession(): Promise<boolean> {
+  if (!state.apiUrl) return false;
+  refreshing ??= (async () => {
+    try {
+      const res = await fetch(`${state.apiUrl}/v1/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: "{}",
+      });
+      if (!res.ok) {
+        state = { ...state, accessToken: null, user: null };
+        emit();
+        return false;
+      }
+      const data = (await res.json()) as { accessToken?: string; user?: CloudUser };
+      if (!data.accessToken) return false;
+      state = { ...state, accessToken: data.accessToken, user: data.user ?? state.user };
+      emit();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
+}
+
+export async function loginCloud(email: string, password: string): Promise<CloudUser> {
+  const res = await fetch(`${state.apiUrl}/v1/auth/login`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ email: email.trim(), password }),
+  });
+  if (!res.ok) throw await parseError(res);
+  const data = (await res.json()) as { accessToken: string; user: CloudUser };
+  state = { ...state, accessToken: data.accessToken, user: data.user };
+  emit();
+  return data.user;
+}
+
+export async function logoutCloud(): Promise<void> {
+  if (state.apiUrl) {
+    await fetch(`${state.apiUrl}/v1/auth/logout`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        Accept: "application/json",
+        ...(state.accessToken ? { Authorization: `Bearer ${state.accessToken}` } : {}),
+      },
+    }).catch(() => undefined);
+  }
+  state = { ...state, accessToken: null, user: null, projects: [], activeProjectId: null };
+  emit();
+}
+
+export async function cloudRequest(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+  const make = () => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("Accept")) headers.set("Accept", "application/json");
+    if (state.accessToken) headers.set("Authorization", `Bearer ${state.accessToken}`);
+    return fetch(`${state.apiUrl}${path}`, { ...init, credentials: "include", headers });
+  };
+  let res = await make();
+  if (res.status === 401 && retry) {
+    if (await refreshCloudSession()) {
+      res = await make();
+    } else {
+      for (const fn of signedOutListeners) fn();
+    }
+  }
+  return res;
+}
+
+export async function cloudJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await cloudRequest(path, init);
+  if (!res.ok) throw await parseError(res);
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+export async function loadCloudMe(): Promise<CloudUser> {
+  const res = await cloudJson<{ user: CloudUser }>("/v1/auth/me");
+  state = { ...state, user: res.user };
+  emit();
+  return res.user;
+}
+
+export async function loadCloudProjects(): Promise<CloudProject[]> {
+  const res = await cloudJson<{ projects: CloudProject[] }>("/v1/studio/projects");
+  const projects = res.projects ?? [];
+  state = { ...state, projects };
+  emit();
+  return projects;
+}
+
+export interface CreateCloudSiteInput {
+  name: string;
+  slug?: string;
+  region?: string;
+  orgId?: string;
+  starterBlueprint?: string;
+}
+
+/** Creates a new managed static site directly from Studio's Home Page and refreshes the project list. */
+export async function createCloudProject(input: CreateCloudSiteInput): Promise<{ project: CloudProject; job?: unknown }> {
+  const res = await cloudJson<{ project: CloudProject; job?: unknown }>("/v1/studio/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  await loadCloudProjects().catch(() => undefined);
+  return res;
+}
+
+// --- Project Domains & Routing (Studio Site Settings › Domains) ---
+
+export function loadProjectDomains(projectId: string): Promise<CloudProjectDomainsOverview> {
+  return cloudJson<CloudProjectDomainsOverview>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains`);
+}
+
+export async function addProjectDomain(projectId: string, input: { hostname: string; target?: string; targetClientId?: string }): Promise<CloudCustomDomain> {
+  const res = await cloudJson<{ domain: CloudCustomDomain }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return res.domain;
+}
+
+export async function updatePrimaryDomainRouting(projectId: string, input: { target: string; targetClientId?: string }): Promise<CloudProjectDomainsOverview> {
+  const overview = await cloudJson<CloudProjectDomainsOverview>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/primary`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  void loadCloudProjects().catch(() => undefined);
+  return overview;
+}
+
+export async function updateCustomDomainRouting(projectId: string, domainId: string, input: { target: string; targetClientId?: string }): Promise<CloudCustomDomain> {
+  const res = await cloudJson<{ domain: CloudCustomDomain }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  void loadCloudProjects().catch(() => undefined);
+  return res.domain;
+}
+
+export async function getProjectDomainDNSSetup(projectId: string, domainId: string): Promise<CloudDomainDNSSetup> {
+  const res = await cloudJson<{ dnsSetup: CloudDomainDNSSetup }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}/dns-setup`);
+  return res.dnsSetup;
+}
+
+export async function verifyProjectDomain(projectId: string, domainId: string): Promise<CloudCustomDomain> {
+  const res = await cloudJson<{ domain: CloudCustomDomain }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  void loadCloudProjects().catch(() => undefined);
+  return res.domain;
+}
+
+export async function deleteProjectDomain(projectId: string, domainId: string): Promise<void> {
+  await cloudJson<{ deleted: boolean }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}`, {
+    method: "DELETE",
+  });
+  void loadCloudProjects().catch(() => undefined);
+}
+
+export function pickInitialCloudProject(projects: CloudProject[]): CloudProject | null {
+  const running = projects.filter((p) => p.status === "running");
+  const pool = running.length ? running : projects;
+  if (!pool.length) return null;
+  const fromQuery = typeof location !== "undefined" ? new URLSearchParams(location.search).get("project")?.trim() : "";
+  if (fromQuery) {
+    const found = pool.find((p) => p.id === fromQuery || p.slug === fromQuery);
+    if (found) return found;
+  }
+  try {
+    const saved = localStorage.getItem(PROJECT_STORAGE_KEY);
+    if (saved) {
+      const found = pool.find((p) => p.id === saved);
+      if (found) return found;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return pool[0] ?? null;
+}
+
+export function setActiveCloudProject(projectId: string | null) {
+  state = { ...state, activeProjectId: projectId };
+  if (projectId) {
+    try {
+      localStorage.setItem(PROJECT_STORAGE_KEY, projectId);
+    } catch {
+      // Ignore storage errors.
+    }
+    if (typeof window !== "undefined" && typeof history !== "undefined") {
+      const u = new URL(window.location.href);
+      if (u.searchParams.get("project") !== projectId) {
+        u.searchParams.set("project", projectId);
+        history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+      }
+    }
+  }
+  emit();
+}
+
+export function cloudCorePrefix(projectId = state.activeProjectId): string {
+  if (!state.apiUrl || !projectId) return "";
+  return `${state.apiUrl}/v1/studio/projects/${encodeURIComponent(projectId)}/core`;
+}
+
+export async function mintCloudWsTicket(projectId = state.activeProjectId): Promise<string | null> {
+  if (!state.apiUrl || !projectId) return null;
+  try {
+    const res = await cloudJson<{ wsTicket: string }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/ws-ticket`, { method: "POST" });
+    return res.wsTicket || null;
+  } catch {
+    return null;
+  }
+}
+
+// --- Cloud Persisted Threads ---
+
+export async function cloudListThreads(projectId: string, site: string): Promise<{ threads: CloudThreadMetaDTO[]; retention: CloudRetention }> {
+  const qs = site ? `?site=${encodeURIComponent(site)}` : "";
+  return cloudJson<{ threads: CloudThreadMetaDTO[]; retention: CloudRetention }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/threads${qs}`);
+}
+
+export async function cloudGetThread<T>(projectId: string, threadId: string): Promise<{ thread: CloudThreadMetaDTO; payload: T }> {
+  return cloudJson<{ thread: CloudThreadMetaDTO; payload: T }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`);
+}
+
+export async function cloudSaveThread(projectId: string, threadId: string, input: { site: string; title: string; pinned: boolean; payload: unknown }): Promise<void> {
+  await cloudJson(`/v1/studio/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function cloudPatchThread(projectId: string, threadId: string, patch: { title?: string; pinned?: boolean }): Promise<void> {
+  await cloudJson(`/v1/studio/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function cloudDeleteThread(projectId: string, threadId: string): Promise<void> {
+  await cloudJson(`/v1/studio/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`, {
+    method: "DELETE",
+  });
+}
+
+// --- Cloud Encrypted BYOK Providers & Synced Prefs ---
+
+export async function cloudGetProviders(): Promise<CloudProvidersView> {
+  return cloudJson<CloudProvidersView>("/v1/studio/providers");
+}
+
+export async function cloudSaveProvider(
+  provider: ProviderId,
+  input: { apiKey?: string; model?: string; baseUrl?: string; keyless?: boolean },
+): Promise<CloudProviderSummary> {
+  const res = await cloudJson<{ provider: CloudProviderSummary }>(`/v1/studio/providers/${encodeURIComponent(provider)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return res.provider;
+}
+
+export async function cloudDeleteProvider(provider: ProviderId): Promise<void> {
+  await cloudJson(`/v1/studio/providers/${encodeURIComponent(provider)}`, { method: "DELETE" });
+}
+
+export async function cloudWipeProviders(): Promise<void> {
+  await cloudJson("/v1/studio/providers", { method: "DELETE" });
+}
+
+export async function cloudUpdatePrefs(input: { activeProvider?: string; schemaTier?: string; customSkills?: unknown }): Promise<CloudProvidersView> {
+  return cloudJson<CloudProvidersView>("/v1/studio/prefs", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+// --- Cloud Server-Side AI Proxy ---
+
+export async function cloudStreamAI(
+  payload: { provider: ProviderId; model?: string; body: unknown; baseUrl?: string; apiKey?: string; keyless?: boolean },
+  signal?: AbortSignal,
+): Promise<Response> {
+  return cloudRequest(
+    "/v1/studio/ai/stream",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    true,
+  );
+}
+
+export async function cloudListModelsAI(
+  payload: { provider: ProviderId; baseUrl?: string; apiKey?: string; keyless?: boolean },
+  signal?: AbortSignal,
+): Promise<Response> {
+  return cloudRequest(
+    "/v1/studio/ai/models",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    true,
+  );
+}

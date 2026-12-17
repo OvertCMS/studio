@@ -1,0 +1,1224 @@
+/*
+ * The workspace split and the canvas: chat at the left, the site at the right. Two rows
+ * of chrome on the canvas colour, a hairline under each: tabs (Browser | Changes | Files), Open
+ * live and Publish; then Back, Forward, Reload, the address and the page's own switches. On
+ * Desktop the page fills the pane edge to edge; on Mobile a 390px frame sits on the stage. Neutral
+ * greys; the site's accent only on Publish and the outline Point to ask draws.
+ */
+
+/* ------------------------------------------------------------------ The split */
+
+.workspace-split {
+  display: grid;
+  grid-template-columns: minmax(340px, 42fr) 1px minmax(420px, 58fr);
+  height: 100%;
+  min-height: 0;
+}
+.workspace-split > .chat-pane {
+  animation: fade 220ms var(--ease) both;
+}
+.workspace-split > .browser {
+  animation: browser-in 360ms var(--ease) both;
+}
+@keyframes browser-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+.split-handle {
+  position: relative;
+  z-index: 2;
+  background: var(--border);
+  cursor: col-resize;
+  touch-action: none;
+  transition: background var(--dur) var(--ease);
+}
+.split-handle::after {
+  content: "";
+  position: absolute;
+  inset: 0 -4px;
+}
+.split-handle:hover,
+.split-handle:active,
+.split-handle:focus-visible {
+  background: var(--border-focus);
+}
+.split-handle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus);
+}
+/* Expanded: the browser alone, the whole width; the chat and the handle step aside. */
+.workspace-split.expanded {
+  grid-template-columns: minmax(0, 1fr);
+}
+.workspace-split.expanded > .chat-pane,
+.workspace-split.expanded > .split-handle {
+  display: none;
+}
+.workspace-split.narrow {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.workspace-split.narrow.show-chat > .browser,
+.workspace-split.narrow.show-browser > .chat-pane {
+  display: none;
+}
+.split-switch {
+  display: flex;
+  justify-content: center;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.app .workspace-split.narrow .chat-head {
+  padding-left: 16px;
+}
+
+/* ------------------------------------------------------------------ The browser */
+
+.browser {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-canvas);
+  container-type: inline-size;
+}
+.browser .fill {
+  flex: 1;
+}
+/* Row one: 40px, level with the chat's head. */
+.browser-tabs {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  height: var(--header);
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-canvas);
+}
+/* Row two: the address row. */
+.browser-chrome {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  height: 35px;
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-canvas);
+}
+.chrome-nav,
+.chrome-tools {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 1px;
+}
+.chrome-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.chrome-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.chrome-btn.on {
+  background: var(--bg-tab);
+  color: var(--ink);
+}
+.chrome-btn:disabled {
+  opacity: 0.35;
+}
+.chrome-seg {
+  display: inline-flex;
+  gap: 1px;
+}
+
+/* The address: the whole width (#222, radius 8, 26px), the domain muted and the path in ink,
+   centred; opens the Route Switcher. Open live ↗ sits inside it at the right end, as Claude's. */
+.address-field {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: var(--r-field);
+  background: var(--bg-address);
+  transition: border-color var(--dur) var(--ease);
+}
+.address-field:hover,
+.address-field.open {
+  border-color: var(--border);
+}
+.address {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
+  border-radius: var(--r-field);
+  font-size: var(--fs-prose);
+}
+.address-field.with-open .address {
+  padding: 0 30px;
+}
+.address-open {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  border-radius: 5px;
+  color: var(--ink-secondary);
+  transform: translateY(-50%);
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.address-open:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+/* The domain gives way first: it shortens before the path does. */
+.address-host {
+  flex-shrink: 1000;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.address-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.address .draft-dot {
+  margin-left: 8px;
+}
+
+/* Browser | Changes (N) | Files: tabs, 29px, radius 8; the one in front on a grey fill. */
+.view-switch {
+  display: inline-flex;
+  flex-shrink: 1;
+  gap: 2px;
+  min-width: 0;
+}
+.view-switch button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  height: 29px;
+  padding: 0 11px 0 9px;
+  border-radius: var(--r-field);
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.view-switch button:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.view-switch button.on {
+  background: var(--bg-tab);
+  color: var(--ink);
+}
+/* The canvases: the main one (never closed), then the ones opened from links or +, each with ×. */
+.canvas-tabs {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.canvas-tabs::-webkit-scrollbar {
+  display: none;
+}
+.canvas-tab {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  border-radius: var(--r-field);
+  transition: background var(--dur) var(--ease);
+}
+.canvas-tab:hover {
+  background: var(--bg-hover);
+}
+.canvas-tab.on {
+  background: var(--bg-tab);
+}
+.view-switch .canvas-tab > button[role="tab"] {
+  gap: 6px;
+  padding: 0 2px 0 9px;
+  background: none;
+}
+.tab-title {
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.view-switch .tab-close {
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--r-row);
+  color: var(--ink-muted);
+  opacity: 0;
+}
+.canvas-tab:hover .tab-close,
+.canvas-tab.on .tab-close,
+.view-switch .tab-close:focus-visible {
+  opacity: 1;
+}
+.view-switch .tab-close:hover {
+  background: var(--bg-btn);
+  color: var(--ink);
+}
+.new-canvas {
+  margin-left: 2px;
+}
+/* Changes, at the right beside Publish: an icon like Expand, with a dot while anything is unpublished. */
+.changes-btn {
+  position: relative;
+}
+.changes-dot {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  box-shadow: 0 0 0 2px var(--bg-canvas);
+}
+.changes-btn:hover .changes-dot {
+  box-shadow: 0 0 0 2px var(--bg-hover);
+}
+.changes-btn.on .changes-dot {
+  box-shadow: 0 0 0 2px var(--bg-tab);
+}
+/* Every canvas stays loaded under the one in front, as a browser keeps its tabs. */
+.browser-page {
+  position: relative;
+}
+.page-tab {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.page-tab.behind {
+  visibility: hidden;
+}
+.route-hint {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 6px 13px 7px;
+  border-top: 1px solid var(--border);
+  color: var(--ink-muted);
+  font-size: var(--fs-label);
+}
+.route-hint kbd {
+  padding: 0 1px;
+  color: var(--ink-secondary);
+  font-family: inherit;
+}
+.link-menu-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.view-switch .count {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-badge);
+  background: var(--bg-btn);
+  color: var(--ink);
+  font-size: var(--fs-badge);
+  line-height: 16px;
+  text-align: center;
+}
+
+/* Who else has the page open: overlapping 20px avatars. */
+.presence {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 4px;
+}
+.presence .avatar {
+  box-shadow: 0 0 0 2px var(--bg-canvas);
+}
+.presence .avatar + .avatar {
+  margin-left: -5px;
+}
+
+/* ⋯: the zoom row (−, the % that resets, +), the site's theme, Copy link, Open live, Reload. */
+.menu-zoom {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 30px;
+  padding: 0 4px 0 8px;
+  font-size: var(--fs-ui);
+}
+.menu-zoom > span {
+  flex: 1;
+}
+.zoom-btn,
+.zoom-pct {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  border-radius: var(--r-row);
+  color: var(--ink);
+  transition: background var(--dur) var(--ease);
+}
+.zoom-btn {
+  width: 24px;
+}
+.zoom-pct {
+  min-width: 46px;
+  padding: 0 4px;
+  color: var(--ink-menu);
+  font-size: var(--fs-small);
+}
+.zoom-btn:hover:not(:disabled),
+.zoom-pct:hover {
+  background: var(--bg-hover);
+}
+.zoom-btn:disabled {
+  opacity: 0.35;
+}
+
+/* Publish · N on the site's accent, or a quiet Live with a green dot. */
+.publish-pill {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  margin-left: 4px;
+  padding: 0 10px;
+  border-radius: var(--r-row);
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: var(--fs-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: opacity var(--dur) var(--ease);
+}
+.publish-pill:hover {
+  opacity: 0.88;
+}
+.live-pill {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  margin-left: 4px;
+  padding: 0 8px 0 6px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  white-space: nowrap;
+}
+.live-pill .spinner {
+  width: 12px;
+  height: 12px;
+}
+
+/* ------------------------------------------------------------------ The route switcher */
+
+/* Under the address bar and as wide as it: a search field, the site's pages by kind, a quiet hint. */
+.route-switcher {
+  display: flex;
+  flex-direction: column;
+  max-height: min(480px, 64vh);
+  padding: 0;
+  border-color: var(--border-elevated);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+}
+.route-filter {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 9px;
+  height: 40px;
+  padding: 0 12px 0 13px;
+  border-bottom: 1px solid var(--border);
+}
+.route-filter-icon {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+.route-filter input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  outline: none;
+}
+.route-filter input::placeholder {
+  color: var(--ink-muted);
+}
+.route-list {
+  padding: 4px 6px 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.route-list .menu-label {
+  padding: 8px 8px 3px;
+  color: var(--ink-muted);
+  font-size: var(--fs-label);
+  font-weight: 500;
+}
+.route-list > :first-child .menu-label {
+  padding-top: 5px;
+}
+/* A row: the title at the left, its path muted at the right; each gives way with an ellipsis. */
+.menu-item.route-item {
+  gap: 16px;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+.route-item .route-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-item .route-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-item.on .route-path {
+  color: var(--ink-secondary-on-active);
+}
+.route-item .draft-dot {
+  flex: none;
+  margin-left: -8px;
+}
+.route-item .route-here {
+  flex-shrink: 0;
+  margin-left: -6px;
+  color: var(--ink-secondary);
+}
+.route-empty {
+  padding: 14px 8px;
+  color: var(--ink-muted);
+  font-size: var(--fs-ui);
+  text-align: center;
+}
+
+/* ------------------------------------------------------------------ The page */
+
+.browser-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-stage);
+}
+.browser-page {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+/* Changes and Files lie over the page; the page stays loaded underneath. */
+.browser-page.behind {
+  visibility: hidden;
+}
+.point-hint {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 5px 6px 5px 12px;
+  border: 1px solid var(--border-menu);
+  border-radius: var(--r-field);
+  background: var(--bg-elevated);
+  color: var(--ink);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+  box-shadow: var(--shadow-pop);
+  transform: translateX(-50%);
+  pointer-events: none;
+  animation: fade 200ms var(--ease) both;
+}
+.point-hint kbd {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-btn);
+  color: var(--ink);
+  font-size: var(--fs-label);
+}
+
+/* The site's own canvas (Canvas Protocol v1): edge to edge on Desktop. */
+.canvas {
+  position: relative;
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+.canvas.pointing {
+  cursor: crosshair;
+}
+.stage {
+  position: relative;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.canvas-frame {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  border: 0;
+  background: transparent;
+  transform-origin: 0 0;
+}
+.canvas-wait {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+}
+.overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.ov-box {
+  position: absolute;
+  border-radius: 4px;
+}
+/* Point to ask: the site's accent outlines what is under the pointer. */
+.ov-hover {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.ov-tag {
+  position: absolute;
+  top: -20px;
+  left: -1px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px 5px 5px 0;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: var(--fs-label);
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+/* Mobile: a 390px frame, centred on the stage. */
+.device-mobile .canvas {
+  padding: 24px;
+}
+.device-mobile .stage {
+  border-radius: 20px;
+  box-shadow:
+    0 0 0 1px var(--border-strong),
+    var(--shadow-lg);
+}
+
+/* ------------------------------------------------------------------ Without a canvas */
+
+/* The page's content and media, read-only, in the site's colours and fonts; edge to edge too. */
+.fallback-frame {
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+}
+.fallback-scroll {
+  width: 100%;
+  overflow: auto;
+  container-type: inline-size;
+}
+.device-mobile .fallback-frame {
+  padding: 24px;
+}
+.device-mobile .fallback-scroll {
+  max-width: 390px;
+  border-radius: 20px;
+  box-shadow:
+    0 0 0 1px var(--border-strong),
+    var(--shadow-lg);
+}
+.sp-preview {
+  min-height: 100%;
+  background: var(--site-bg);
+  color: var(--site-text);
+  font-family: var(--site-font);
+  font-size: 16px;
+  line-height: 1.6;
+}
+.sp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 40px;
+  border-bottom: 1px solid var(--site-line);
+}
+.sp-name {
+  font-family: var(--site-heading-font);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.sp-bar nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+}
+.sp-bar nav button,
+.sp-link {
+  color: var(--site-muted);
+  font-size: 14px;
+}
+.sp-bar nav button:hover,
+.sp-link:hover {
+  color: var(--site-text);
+}
+.sp-link {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sp-main {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 24px 40px 72px;
+}
+.sp-section {
+  display: grid;
+  gap: 16px;
+  padding: 40px 0;
+}
+.sp-section + .sp-section {
+  border-top: 1px solid var(--site-line);
+}
+.sp-section.lead {
+  padding-top: 48px;
+}
+.sp-kicker {
+  margin: 0;
+  color: var(--site-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.sp-heading {
+  max-width: 760px;
+  margin: 0;
+  font-family: var(--site-heading-font);
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+h1.sp-heading {
+  font-size: 44px;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+}
+.sp-text {
+  display: grid;
+  gap: 12px;
+  max-width: 660px;
+  color: var(--site-muted);
+  font-size: 17px;
+}
+.sp-text p,
+.sp-item p,
+.sp-md > * {
+  margin: 0;
+}
+.sp-preview .sp-md > * + * {
+  margin-top: 12px;
+}
+.sp-md a {
+  color: var(--site-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sp-images {
+  display: grid;
+  gap: 12px;
+}
+.sp-images.grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.sp-images img,
+.sp-item img {
+  display: block;
+  width: 100%;
+  max-height: 440px;
+  object-fit: cover;
+  border-radius: 12px;
+  background: var(--site-line);
+}
+.sp-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 16px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.sp-item {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding: 20px;
+  border: 1px solid var(--site-line);
+  border-radius: 14px;
+  background: var(--site-surface);
+  color: var(--site-muted);
+  font-size: 15px;
+}
+.sp-item strong {
+  color: var(--site-text);
+  font-weight: 600;
+}
+.sp-item img {
+  max-height: 180px;
+}
+.sp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 8px;
+}
+.sp-button {
+  height: 42px;
+  padding: 0 20px;
+  border: 1px solid var(--site-accent);
+  border-radius: 9999px;
+  background: var(--site-accent);
+  color: var(--site-accent-fg);
+  font-size: 15px;
+  font-weight: 500;
+}
+.sp-button.quiet {
+  border-color: var(--site-line);
+  background: transparent;
+  color: var(--site-text);
+}
+.sp-empty {
+  padding: 64px 0;
+  color: var(--site-muted);
+  text-align: center;
+}
+@container (max-width: 640px) {
+  .sp-bar {
+    padding: 16px 20px;
+  }
+  .sp-bar nav {
+    display: none;
+  }
+  .sp-main {
+    padding: 8px 20px 48px;
+  }
+  .sp-section {
+    padding: 28px 0;
+  }
+  .sp-section.lead {
+    padding-top: 32px;
+  }
+  h1.sp-heading {
+    font-size: 32px;
+  }
+  .sp-heading {
+    font-size: 24px;
+  }
+  .sp-text {
+    font-size: 16px;
+  }
+  .sp-images.grid,
+  .sp-items {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ------------------------------------------------------------------ Changes and Files */
+
+/* On the canvas colour; green and red mark only what changed. */
+.browser-scroll {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: auto;
+  background: var(--bg-canvas);
+  animation: fade 160ms var(--ease) both;
+}
+.changes,
+.files {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 8px;
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 12px 20px 40px;
+}
+.changes-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  margin-bottom: 6px;
+}
+/* Drafts · History · Scheduled · Trash: quiet text sub-tabs, the open one on a faint chip. */
+.changes-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+.changes-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 260px;
+  padding: 0 9px;
+  overflow: hidden;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.changes-tabs button:hover {
+  color: var(--ink);
+}
+.changes-tabs button.on {
+  background: var(--bg-tab);
+  color: var(--ink);
+}
+.changes-tab-n {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+/* A quiet section head: 12px, muted; the words of the whole section on the right. */
+.chg-section {
+  display: grid;
+  min-width: 0;
+}
+.chg-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  font-weight: 400;
+}
+.chg-head .diff-counts {
+  margin-left: auto;
+}
+.changes-count {
+  color: var(--ink-secondary);
+}
+/* The rows: as the Edited card's, 32px, an icon, the name, the address muted, the counts at the right. */
+.chg-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.chg-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  border-radius: var(--r-row);
+  transition: background var(--dur) var(--ease);
+}
+.chg-row:hover,
+.chg-row:focus-within {
+  background: var(--bg-hover);
+}
+.chg-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--r-row);
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+.chg-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.chg-title {
+  flex-shrink: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chg-meta {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chg-meta .mono {
+  font-size: var(--fs-small);
+}
+.chg-fill {
+  flex: 1;
+}
+.chg-toggle .diff-counts {
+  flex-shrink: 0;
+  margin-left: 0;
+  font-size: var(--fs-secondary);
+}
+.chg-status {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  white-space: nowrap;
+}
+.chg-chev {
+  flex-shrink: 0;
+  width: 14px;
+  color: var(--ink-secondary);
+  transition: transform var(--dur) var(--ease);
+}
+.chg.open .chg-chev {
+  transform: rotate(90deg);
+}
+/* A row's actions (Show, Revert…) come in on hover and on focus, over the end of the row. */
+.chg-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  justify-content: flex-end;
+  gap: 2px;
+  width: 64px;
+  padding-right: 4px;
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.chg-row:hover .chg-actions,
+.chg-row:focus-within .chg-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .chg-actions {
+    opacity: 1;
+  }
+}
+.chg-body {
+  padding: 2px 0 12px 34px;
+}
+.chg-note {
+  margin: 0;
+  padding: 4px 10px 8px 34px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+}
+.chg-body .chg-note {
+  padding: 4px 0;
+}
+/* The unified diff: mono, a − / + gutter, faint red and green lines, the changed words marked inside. */
+.udiff {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding-right: 10px;
+}
+.udiff-hunk {
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--r-row);
+}
+.udiff-field {
+  padding: 0 0 4px;
+  overflow: hidden;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.udiff-line {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 20px;
+}
+.udiff-line.del {
+  background: color-mix(in srgb, var(--del) 9%, transparent);
+}
+.udiff-line.add {
+  background: color-mix(in srgb, var(--add) 9%, transparent);
+}
+.udiff-sign {
+  text-align: center;
+  user-select: none;
+}
+.udiff-line.del .udiff-sign {
+  color: var(--del);
+}
+.udiff-line.add .udiff-sign {
+  color: var(--add);
+}
+.udiff-text {
+  padding: 1px 10px 1px 2px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.udiff del,
+.udiff ins {
+  border-radius: 3px;
+  color: var(--ink);
+  text-decoration: none;
+}
+.udiff del {
+  background: color-mix(in srgb, var(--del) 26%, transparent);
+}
+.udiff ins {
+  background: color-mix(in srgb, var(--add) 26%, transparent);
+}
+.udiff del.all,
+.udiff ins.all {
+  background: none;
+}
+/* Empty lists stay quiet: a muted icon and a line, no disc. */
+.changes .empty {
+  padding: 48px 16px;
+}
+.changes .empty-icon {
+  width: auto;
+  height: auto;
+  margin-bottom: 4px;
+  background: none;
+  color: var(--ink-secondary);
+}
+.changes .empty-title {
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  font-weight: 400;
+}
+.files .artifact-preview {
+  padding: 0;
+}
+/* Beside the chat the chrome tightens a little, so the domain and the path both fit. */
+@container (max-width: 760px) {
+  .browser-chrome {
+    gap: 4px;
+  }
+  .address {
+    padding: 0 8px;
+    font-size: var(--fs-ui);
+  }
+  .view-switch button {
+    padding: 0 8px 0 6px;
+    gap: 5px;
+  }
+  .tab-title {
+    max-width: 84px;
+  }
+  .publish-pill {
+    padding: 0 9px;
+  }
+}
+/* On a phone only the path shows (the domain is always in the title). */
+@container (max-width: 480px) {
+  .address-host {
+    display: none;
+  }
+  .view-switch button svg {
+    display: none;
+  }
+}
+@container (max-width: 640px) {
+  .browser-tabs {
+    padding-left: 4px;
+  }
+  [data-browser-forward] {
+    display: none;
+  }
+  .changes,
+  .files {
+    padding: 8px 12px 32px;
+  }
+  .chg-meta {
+    display: none;
+  }
+  .chg-body {
+    padding-left: 10px;
+  }
+}

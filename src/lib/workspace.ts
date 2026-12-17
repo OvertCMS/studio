@@ -1,0 +1,267 @@
+/**
+ * Unified client for Studio's managed Astro client workspace & SSRF-safe web_fetch.
+ *
+ * Works identically in:
+ * - OvertCMS Cloud mode (`https://api.overtcms.com/v1/studio/projects/{id}/workspace/*` & `/v1/studio/web/fetch`)
+ * - Local dev/preview mode (`/workspace-api/v1/*` served by `scripts/workspace-middleware.ts`)
+ */
+import { useSyncExternalStore } from "react";
+import { activeCloudProject, cloudJson, cloudRequest, isCloudMode } from "./cloud";
+import { store } from "./store";
+
+export interface WorkspaceFileEntry {
+  path: string;
+  bytes: number;
+}
+
+export interface WorkspaceReadResult {
+  path: string;
+  content: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+}
+
+export interface WorkspaceSearchHit {
+  path: string;
+  line: number;
+  snippet: string;
+}
+
+export interface WorkspaceWriteResult {
+  path: string;
+  bytes: number;
+  replacements?: number;
+  commit?: string;
+  prevCommit?: string;
+}
+
+export interface WorkspaceBuildResult {
+  ok: boolean;
+  mode: string;
+  previewUrl?: string;
+  durationMs: number;
+  output?: string;
+  error?: string;
+}
+
+export interface WorkspaceStatus {
+  initialized: boolean;
+  hasPreview: boolean;
+  previewUrl?: string;
+  headCommit?: string;
+  fileCount: number;
+}
+
+export interface WebFetchResult {
+  url: string;
+  status: number;
+  contentType: string;
+  title: string;
+  description: string;
+  text: string;
+  truncated: boolean;
+}
+
+export interface WorkspacePreviewState {
+  revision: number;
+  building: boolean;
+  previewUrl: string | null;
+  lastBuildMs: number | null;
+  lastError: string | null;
+}
+
+let previewState: WorkspacePreviewState = {
+  revision: 0,
+  building: false,
+  previewUrl: null,
+  lastBuildMs: null,
+  lastError: null,
+};
+
+const listeners = new Set<() => void>();
+function emit() {
+  for (const fn of listeners) fn();
+}
+
+export function subscribeWorkspace(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function useWorkspacePreview(): WorkspacePreviewState {
+  return useSyncExternalStore(subscribeWorkspace, () => previewState);
+}
+
+export function workspacePreviewState(): WorkspacePreviewState {
+  return previewState;
+}
+
+export function setWorkspacePreviewUrl(url: string | null) {
+  const clean = url ? url.trim().replace(/\/+$/, "") : null;
+  if (clean === previewState.previewUrl) return;
+  previewState = { ...previewState, previewUrl: clean };
+  emit();
+}
+
+export function resetWorkspacePreview() {
+  previewState = {
+    revision: 0,
+    building: false,
+    previewUrl: null,
+    lastBuildMs: null,
+    lastError: null,
+  };
+  emit();
+}
+
+export function bumpWorkspacePreview(url?: string | null) {
+  const nextUrl = url !== undefined ? (url ? url.trim().replace(/\/+$/, "") : null) : previewState.previewUrl;
+  previewState = { ...previewState, revision: previewState.revision + 1, previewUrl: nextUrl };
+  emit();
+}
+
+export function isWorkspaceAvailable(): boolean {
+  if (isCloudMode()) return Boolean(activeCloudProject());
+  return store.config.workspaceEnabled === true;
+}
+
+async function localJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`/workspace-api/v1${path}`, {
+    ...init,
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      ...(init.body ? { "Content-Type": "application/json" } : {}),
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+  if (!res.ok) {
+    let msg = `Workspace request failed (${res.status}).`;
+    try {
+      const j = (await res.json()) as { error?: { message?: string } };
+      if (j.error?.message) msg = j.error.message;
+    } catch {
+      // Ignore parse errors.
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+async function wsRequest<T>(subpath: string, init: RequestInit = {}): Promise<T> {
+  if (isCloudMode()) {
+    const project = activeCloudProject();
+    if (!project) throw new Error("No active Cloud project selected.");
+    return cloudJson<T>(`/v1/studio/projects/${encodeURIComponent(project.id)}/workspace${subpath}`, {
+      ...init,
+      headers: {
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    });
+  }
+  return localJson<T>(subpath, init);
+}
+
+export const workspaceApi = {
+  status: () => wsRequest<WorkspaceStatus>("/status"),
+  init: () => wsRequest<WorkspaceStatus>("/init", { method: "POST" }),
+  listFiles: (dir?: string) => wsRequest<{ files: WorkspaceFileEntry[] }>(`/files${dir ? `?dir=${encodeURIComponent(dir)}` : ""}`).then((r) => r.files ?? []),
+  readFile: (path: string, startLine?: number, endLine?: number) => {
+    const q = new URLSearchParams({ path });
+    if (startLine) q.set("startLine", String(startLine));
+    if (endLine) q.set("endLine", String(endLine));
+    return wsRequest<WorkspaceReadResult>(`/file?${q.toString()}`);
+  },
+  writeFile: (path: string, content: string) =>
+    wsRequest<WorkspaceWriteResult>("/file", {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    }),
+  editFile: (path: string, target: string, replacement: string, replaceAll = false) =>
+    wsRequest<WorkspaceWriteResult>("/file", {
+      method: "PATCH",
+      body: JSON.stringify({ path, target, replacement, replaceAll }),
+    }),
+  deleteFile: (path: string) =>
+    wsRequest<WorkspaceWriteResult>(`/file?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    }),
+  search: (query: string, dir?: string) =>
+    wsRequest<{ hits: WorkspaceSearchHit[] }>("/search", {
+      method: "POST",
+      body: JSON.stringify({ query, ...(dir ? { dir } : {}) }),
+    }).then((r) => r.hits ?? []),
+  revert: (commit: string) =>
+    wsRequest<WorkspaceStatus>("/revert", {
+      method: "POST",
+      body: JSON.stringify({ commit }),
+    }),
+  async build(mode: "preview" | "publish" = "preview"): Promise<WorkspaceBuildResult> {
+    previewState = { ...previewState, building: true, lastError: null };
+    emit();
+    try {
+      const res = await wsRequest<WorkspaceBuildResult>("/build", {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      previewState = {
+        revision: res.ok ? previewState.revision + 1 : previewState.revision,
+        building: false,
+        previewUrl: res.previewUrl ? res.previewUrl.replace(/\/+$/, "") : previewState.previewUrl,
+        lastBuildMs: res.durationMs,
+        lastError: res.ok ? null : res.output || res.error || "Build failed",
+      };
+      emit();
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      previewState = { ...previewState, building: false, lastError: msg };
+      emit();
+      throw err;
+    }
+  },
+  webFetch: (url: string) => {
+    if (isCloudMode()) {
+      return cloudJson<WebFetchResult>("/v1/studio/web/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+    }
+    return localJson<WebFetchResult>("/web-fetch", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+  },
+  /** Downloads the full static Astro site source code as a clean `.zip` archive (zero lock-in). */
+  /** Downloads the site's code as a .zip: the active Cloud project's, or another one's by id. */
+  async downloadExportZip(fallbackSlug = "site", projectId?: string): Promise<string> {
+    const res = isCloudMode()
+      ? (() => {
+          const id = projectId ?? activeCloudProject()?.id;
+          if (!id) throw new Error("No active Cloud project selected.");
+          return cloudRequest(`/v1/studio/projects/${encodeURIComponent(id)}/workspace/export`, {
+            method: "GET",
+            headers: { Accept: "application/zip" },
+          });
+        })()
+      : fetch("/workspace-api/v1/export", { credentials: "same-origin", headers: { Accept: "application/zip" } });
+    const response = await res;
+    if (!response.ok) throw new Error(`Could not export site code (${response.status}).`);
+    const cd = response.headers.get("Content-Disposition") ?? "";
+    const match = /filename="([^"]+)"/.exec(cd);
+    const filename = match?.[1] || `${fallbackSlug}-site.zip`;
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return filename;
+  },
+};

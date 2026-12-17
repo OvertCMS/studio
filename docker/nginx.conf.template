@@ -1,0 +1,93 @@
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    client_max_body_size 64m;
+
+    # Resolve Core at request time, so Studio starts even before Core's host name exists.
+    resolver 127.0.0.11 1.1.1.1 valid=30s ipv6=off;
+    set $overtcms_api "${OVERTCMS_API_URL}";
+
+    # Keep the browser's Host and Origin so Core's cookie session and CSRF checks see Studio.
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Studio is never framed by other sites; it frames the site's canvas page itself. Scripts come
+    # from Studio only. The browser may call Studio, any https origin (the AI providers), this
+    # machine over http (a site on localhost, a local model server such as Ollama) and the
+    # space-separated origins in STUDIO_CONNECT_SRC (another plain-http origin, such as a LAN server).
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Content-Security-Policy "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:* ${STUDIO_CONNECT_SRC}" always;
+
+    location ^~ /admin-api/ {
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+        proxy_pass $overtcms_api;
+    }
+
+    location ^~ /agent/ {
+        proxy_pass $overtcms_api;
+    }
+
+    location ^~ /delivery/ {
+        proxy_pass $overtcms_api;
+    }
+
+    location = /mcp {
+        proxy_pass $overtcms_api;
+    }
+
+    location ^~ /oauth/ {
+        proxy_pass $overtcms_api;
+    }
+
+    location ^~ /.well-known/ {
+        proxy_pass $overtcms_api;
+    }
+
+    location = /healthz {
+        proxy_pass $overtcms_api;
+    }
+
+    location = /readyz {
+        proxy_pass $overtcms_api;
+    }
+
+    # Written from the environment at start (docker/40-studio-config.sh).
+    location = /studio-config.json {
+        alias /tmp/overtcms-studio/studio-config.json;
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    location = /index.html {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Content-Security-Policy "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:* ${STUDIO_CONNECT_SRC}" always;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

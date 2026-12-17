@@ -1,0 +1,1108 @@
+/*
+ * The conversation: the new chat (greeting, composer, starts), the composer, messages, tool rows
+ * and approval cards, and the AI key setup. Neutral greys throughout; the site's accent only on
+ * Send. Prose is 13.5px on 19.4px, at most 670px wide; the composer at most 706px. The split and
+ * the canvas beside it are in browser.css.
+ */
+
+/* ------------------------------------------------------------------ A new chat */
+
+/* The greeting and the composer, a little above the middle of the page. */
+.home {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 100%;
+  padding: 48px 32px 14vh;
+}
+.home-actions {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+}
+.home-actions .btn {
+  color: var(--ink-secondary);
+}
+.home-hero {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  width: 100%;
+  max-width: 706px;
+  margin: 0 auto;
+  animation: rise 360ms var(--ease) both;
+}
+.home-greet {
+  margin: 0 0 6px;
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  text-align: center;
+}
+.home-greet.small {
+  margin-bottom: 0;
+  font-size: 18px;
+}
+/* The starts keep their row while the schema loads, then fade in all at once. */
+.intents {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: flex-start;
+  gap: 6px;
+  min-height: 26px;
+  opacity: 0;
+  transition: opacity 240ms var(--ease);
+}
+.intents.shown {
+  opacity: 1;
+}
+.intent {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-field);
+  background: var(--bg-chip);
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.intent:hover {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* ------------------------------------------------------------------ The composer */
+
+/* One raised card (radius 12, a 1px edge), then a quiet line under it: the site, the model. */
+.composer-wrap {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.composer {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  padding: 14px 8px 8px 14px;
+  border: 1px solid var(--border-elevated);
+  border-radius: var(--r-pop);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-composer);
+  transition:
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+.composer:focus-within,
+.composer.dragging {
+  border-color: var(--border-focus);
+}
+.composer-input {
+  display: block;
+  width: 100%;
+  min-height: 28px;
+  max-height: 200px;
+  padding: 0 6px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+  outline: none;
+  resize: none;
+}
+.composer-input:focus-visible {
+  outline: none;
+}
+.composer-input::placeholder {
+  color: var(--ink-muted);
+}
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-left: -6px;
+}
+.composer-left,
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.composer-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.composer-icon:hover,
+.composer-icon[aria-expanded="true"] {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+/* Send: 28px, radius 7, a ↵ on the site's accent. Stop: the same shape, grey. */
+.send-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  /* Only the opacity eases: the accent arrives with the site and is never mid-way. */
+  transition: opacity var(--dur) var(--ease);
+}
+.send-btn:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.send-btn:disabled {
+  opacity: 0.45;
+}
+.send-btn.stop {
+  background: var(--bg-btn);
+  color: var(--ink);
+}
+/* Under the card: the site on the left, the model on the right; 12px, quiet icons. */
+.composer-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 22px;
+  padding: 0 4px 0 8px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.composer-foot-fill {
+  flex: 1;
+}
+.composer-site {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.composer-site span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-site svg {
+  flex-shrink: 0;
+}
+/* The model: quiet, the name in ink. */
+.ghost-pill {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 240px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-badge);
+  color: var(--ink);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease);
+}
+.ghost-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ghost-pill svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.ghost-pill:hover,
+.ghost-pill[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+.composer-chips,
+.msg-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.composer-chips {
+  margin: -4px 0 6px -4px;
+}
+/* What is attached: a 20px chip, or for an image an 89 × 59 thumbnail. */
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  height: 20px;
+  padding: 0 2px 0 6px;
+  border-radius: var(--r-badge);
+  background: var(--bg-btn);
+  color: var(--ink);
+  font-size: var(--fs-small);
+}
+.ctx-chip > span:not(.spinner, .sr-only) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-chip > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary-on-active);
+}
+.ctx-chip button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--ink-secondary-on-active);
+}
+.ctx-chip button:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.ctx-chip.uploading {
+  padding-right: 6px;
+}
+.ctx-chip .spinner {
+  width: 10px;
+  height: 10px;
+}
+.ctx-thumb {
+  position: relative;
+  width: 89px;
+  height: 59px;
+  padding: 0;
+  overflow: hidden;
+  border-radius: var(--r-field);
+  background: var(--bg-btn);
+}
+.ctx-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.ctx-thumb button {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgb(0 0 0 / 0.55);
+  color: #fff;
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.ctx-thumb:hover button,
+.ctx-thumb button:focus-visible {
+  opacity: 1;
+}
+.ctx-thumb button:hover {
+  background: rgb(0 0 0 / 0.75);
+  color: #fff;
+}
+.composer-drop {
+  position: absolute;
+  inset: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1.5px dashed var(--border-focus);
+  border-radius: var(--r-field);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  color: var(--ink);
+  font-weight: 500;
+  pointer-events: none;
+}
+.attach-pop {
+  display: flex;
+  flex-direction: column;
+  max-height: min(440px, 70vh);
+}
+.attach-search {
+  padding: 3px 3px 6px;
+}
+.attach-list {
+  overflow: auto;
+}
+
+/* ------------------------------------------------------------------ The conversation */
+
+.chat-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-canvas);
+  container-type: inline-size;
+}
+/* 40px, a hairline below; it lines up with the browser's first row across the split. */
+.chat-head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  height: var(--header);
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+.chat-head .btn {
+  color: var(--ink-secondary);
+}
+.chat-head .btn:hover:not(:disabled) {
+  color: var(--ink);
+}
+.chat-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-ui);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-pin {
+  margin-right: 5px;
+  color: var(--ink-secondary);
+  vertical-align: -1px;
+}
+/* ⋯ right after the title, then the room, then Undo changes at the end. */
+.chat-more {
+  width: 26px;
+  height: 26px;
+  color: var(--ink-secondary);
+}
+.chat-head-fill {
+  flex: 1;
+}
+.chat-title-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  margin: 0 8px 0 -7px;
+  padding: 0 6px;
+  border: 1px solid var(--border-focus);
+  border-radius: var(--r-row);
+  background: var(--bg-input);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-ui);
+}
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+/* Prose at most 670px wide; about 39px from a message to its reply, more between turns. */
+.chat-lines {
+  display: grid;
+  gap: 44px;
+  max-width: 718px;
+  margin: 0 auto;
+  padding: 24px 24px 16px;
+}
+/* Inside a turn: 40px from the person's message, 16px between prose and a run's line, 20px from
+   an open run's card (or to the Edited card). */
+.turn {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.turn > .msg-user {
+  margin-bottom: 24px;
+}
+.turn > .steps.open + * {
+  margin-top: 4px;
+}
+.turn > .msg-user:last-child {
+  margin-bottom: 0;
+}
+.chat-welcome {
+  display: grid;
+  align-content: center;
+  gap: 14px;
+  min-height: 100%;
+  padding: 32px 24px;
+}
+/* "Thinking…": the steps line's type and height, in the place the first step or the answer then
+   takes, so the one becomes the other with nothing moving. It fades in after a beat: a quick
+   answer never flashes it. */
+.chat-thinking {
+  min-height: var(--lh-prose);
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+  animation: fade 240ms var(--ease) 160ms both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-thinking {
+    animation: none;
+  }
+}
+.chat-compose {
+  flex-shrink: 0;
+  padding: 4px 24px 8px;
+}
+.chat-compose .composer-wrap {
+  max-width: 706px;
+  margin: 0 auto;
+}
+
+/* Messages. */
+.msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.msg-user {
+  justify-self: end;
+  display: grid;
+  gap: 6px;
+  max-width: 82%;
+  padding: 11px 14px;
+  border-radius: var(--r-bubble);
+  background: var(--bg-bubble);
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+  white-space: pre-wrap;
+}
+.msg-user p {
+  margin: 0;
+}
+.msg-assistant {
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+}
+.ai-md > * {
+  margin: 0;
+}
+.ai-md > * + * {
+  margin-top: 10px;
+}
+.ai-md h1,
+.ai-md h2,
+.ai-md h3,
+.ai-md h4,
+.ai-md h5,
+.ai-md h6 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.ai-md ul,
+.ai-md ol {
+  padding-left: 22px;
+}
+.ai-md li + li {
+  margin-top: 4px;
+}
+.ai-md blockquote {
+  margin-left: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+.ai-md code {
+  padding: 1px 4px;
+  border-radius: var(--r-code);
+  background: var(--bg-code);
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.ai-md pre {
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: var(--r-field);
+  background: var(--bg-subtle);
+}
+.ai-md pre code {
+  padding: 0;
+  background: none;
+}
+.ai-md a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--border-focus);
+  text-underline-offset: 3px;
+}
+.ai-md a:hover {
+  text-decoration-color: var(--ink);
+}
+.ai-md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+/* Under a turn's last reply: Copy and, for the latest turn, its time; quiet until hovered. */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  margin: -8px 0 0 -5px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+/* Under an earlier turn they show on hover and take no room: the next message stays about 52px away. */
+.msg-actions:not(.latest) {
+  margin-bottom: -24px;
+}
+.msg-actions.latest,
+.turn:hover > .msg-actions,
+.msg-actions:focus-within {
+  opacity: 1;
+}
+@media (hover: none) {
+  .msg-actions {
+    opacity: 1;
+  }
+}
+.msg-action {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+}
+.msg-action:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.msg-time {
+  color: var(--ink-secondary);
+  font-size: var(--fs-meta);
+}
+.msg-notice {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  text-align: center;
+}
+.msg-notice.error {
+  color: var(--danger);
+}
+
+/* ------------------------------------------------------------------ Steps */
+
+/* A run of tool calls is one muted line in the prose's size, a chevron after it: the step at work
+   (with a shimmer) while it runs, then the summary and the words it changed. The whole line is the
+   button; hovered, it goes to ink. */
+.steps {
+  display: grid;
+  min-width: 0;
+}
+.steps-line {
+  justify-self: start;
+  max-width: 100%;
+  min-height: var(--lh-prose);
+  color: var(--ink-secondary);
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+  text-align: left;
+  transition: color var(--dur) var(--ease);
+}
+.steps-line:hover,
+.steps-line:focus-visible {
+  color: var(--ink);
+}
+.steps.one.error .steps-line {
+  color: var(--danger-text);
+}
+.steps-text {
+  overflow-wrap: anywhere;
+}
+.steps-chev {
+  margin-left: 6px;
+  vertical-align: -2px;
+}
+/* "+4 −1": 8px after the words, 8px apart. */
+.diff-counts {
+  display: inline-flex;
+  gap: 8px;
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.diff-add {
+  color: var(--diff-add);
+}
+.diff-del {
+  color: var(--diff-del);
+}
+/* While it works, the words shimmer (a gradient that moves across them); still when motion is reduced. */
+.shimmer {
+  /* The colour stays the muted ink (what it reads as, and what a contrast check sees); only the fill moves. */
+  color: var(--ink-secondary);
+  background: linear-gradient(90deg, var(--ink-secondary) 0 35%, var(--ink) 50%, var(--ink-secondary) 65% 100%) 0 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shimmer {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+}
+/* Open: the steps as rows of a card with a hairline border, 10px under the line. */
+.steps-card {
+  margin-top: 10px;
+  overflow: hidden;
+  border: 1px solid var(--steps-line);
+  border-radius: 10px;
+}
+.steps-card[hidden] {
+  display: none;
+}
+.step + .step {
+  border-top: 1px solid var(--steps-line);
+}
+.step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 33px;
+  padding: 0 12px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-prose);
+  text-align: left;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.step-row:hover,
+.step-row:focus-visible {
+  background: var(--steps-hover);
+  color: var(--ink);
+}
+.step.error .step-row {
+  color: var(--danger-text);
+}
+/* One line, cut by a fade rather than an ellipsis. */
+.step-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+}
+/* What the step worked on (a file of the site's code, an address): for developers, so muted and
+   only in the open run, never on the closed line. */
+.step-where {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-chev {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.step-detail {
+  display: grid;
+  gap: 8px;
+  padding: 2px 12px 12px;
+}
+.steps.one .step-detail {
+  margin-top: 10px;
+  padding: 0;
+}
+.step-show {
+  justify-self: start;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 3px;
+  transition:
+    color var(--dur) var(--ease),
+    text-decoration-color var(--dur) var(--ease);
+}
+.step-show:hover {
+  color: var(--ink);
+  text-decoration-color: currentColor;
+}
+.steps > .approval,
+.steps > .secret {
+  margin-top: 10px;
+}
+
+/* At the end of a turn that changed entries: "Edited 2 pages", each with its words, View changes. */
+.edited {
+  margin-top: 4px;
+  border: 1px solid var(--steps-line);
+  border-radius: 10px;
+  font-size: var(--fs-prose);
+}
+.edited-head {
+  display: flex;
+  align-items: center;
+  height: 35px;
+  margin: 0;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--steps-line);
+}
+.edited-rows {
+  margin: 0;
+  padding: 6px 0 0;
+  list-style: none;
+}
+.edited-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 26px;
+  padding: 0 16px;
+}
+.edited-row > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.edited-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.edited-foot {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 4px 16px 12px;
+  color: var(--ink);
+  text-align: left;
+}
+.edited-foot .diff-counts {
+  margin-left: 8px;
+}
+.edited-foot:hover .edited-view {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ------------------------------------------------------------------ Approval cards */
+
+/* Built from the call's real arguments; only a click approves it. */
+.approval {
+  display: grid;
+  gap: 10px;
+  margin: 4px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pop);
+  background: var(--bg-bubble);
+}
+.approval.danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+.approval-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+.approval-title svg {
+  color: var(--ink-secondary);
+}
+.approval.danger .approval-title svg {
+  color: var(--danger);
+}
+.approval-rows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+.approval-rows > li {
+  display: grid;
+  gap: 4px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+.approval-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.approval-row-head strong {
+  font-weight: 500;
+}
+.approval-row-head .mono {
+  font-size: var(--fs-small);
+}
+.approval-diff {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-secondary);
+  table-layout: fixed;
+}
+.approval-diff th,
+.approval-diff td {
+  padding: 2px 8px 2px 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  vertical-align: top;
+  white-space: nowrap;
+}
+.approval-diff th {
+  width: 28%;
+  color: var(--ink-secondary);
+  font-weight: 400;
+}
+.approval-diff .diff-before {
+  color: var(--ink-secondary);
+  text-decoration: line-through;
+  text-decoration-color: var(--border-focus);
+}
+.approval-import {
+  padding: 10px 12px;
+  border-radius: var(--r-field);
+  background: var(--bg-chip);
+}
+.approval-facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+.approval-facts div {
+  display: flex;
+  gap: 8px;
+}
+.approval-facts dt {
+  min-width: 72px;
+  color: var(--ink-secondary);
+}
+.approval-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* A narrow chat: what changes reads top to bottom, in full. */
+@container (max-width: 520px) {
+  .approval-diff,
+  .approval-diff tbody,
+  .approval-diff tr,
+  .approval-diff th,
+  .approval-diff td {
+    display: block;
+    width: auto;
+    padding: 0;
+    white-space: normal;
+  }
+  .approval-diff tr + tr {
+    margin-top: 6px;
+  }
+  .approval-diff th {
+    font-size: var(--fs-label);
+  }
+}
+
+/* ------------------------------------------------------------------ Keys and settings */
+
+.ai-modal {
+  display: grid;
+  gap: 4px;
+}
+.ai-modal-intro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ink-secondary);
+}
+.ai-demo-note {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 0;
+  color: var(--ink-secondary);
+}
+.ai-form {
+  display: grid;
+}
+.ai-form-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+}
+.ai-test {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.ai-test.ok {
+  color: color-mix(in srgb, var(--ok) 65%, var(--ink));
+}
+.ai-test.error {
+  color: var(--danger);
+}
+.ai-test svg {
+  flex-shrink: 0;
+}
+.ai-session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--fs-secondary);
+}
+.ai-providers {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ai-provider {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ai-provider:last-child {
+  border-bottom: 0;
+}
+/* Columns line up across providers: dot, name, key, model, status, actions. */
+.ai-provider-row {
+  display: grid;
+  grid-template-columns: 6px minmax(120px, 200px) 88px minmax(0, 1fr) 64px auto;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 44px;
+  padding: 6px 0;
+}
+.ai-provider-row strong {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-provider-key,
+.ai-provider-model {
+  overflow: hidden;
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-provider-key {
+  min-width: 0;
+}
+.ai-provider-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.ai-provider .ai-form {
+  padding: 0 0 16px 18px;
+}
+.ai-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+.ai-dot.on {
+  background: var(--ok);
+}
+/* A setting: the label at the left, its control at the right, hairlines between. */
+.ai-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ai-setting-row:last-child {
+  border-bottom: 0;
+}
+.ai-setting-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-ui);
+}
+
+/* ------------------------------------------------------------------ Narrow windows */
+
+@media (max-width: 900px) {
+  .home {
+    padding: 56px 16px 12vh;
+  }
+  .home-greet {
+    font-size: 20px;
+  }
+  .chat-lines {
+    gap: 36px;
+    padding: 20px 16px 12px;
+  }
+  .chat-compose {
+    padding: 4px 12px 8px;
+  }
+  .ai-provider-row {
+    grid-template-columns: 6px minmax(0, 1fr) 72px 56px auto;
+  }
+  .ai-provider-model {
+    display: none;
+  }
+}

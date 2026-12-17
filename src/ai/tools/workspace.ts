@@ -1,0 +1,287 @@
+/**
+ * Agentic Code Workspace, Build Verification & Web Fetch tools.
+ *
+ * Gives the Studio AI agent full control over the managed Astro client codebase (list, read,
+ * search, write, edit, delete, build & verify preview, plus Git-backed undo on every file edit)
+ * alongside SSRF-safe `web_fetch` so the agent can design, edit, and debug entire static websites
+ * seamlessly with OvertCMS Core.
+ */
+import { allows } from "../../lib/permissions";
+import { isWorkspaceAvailable, workspaceApi } from "../../lib/workspace";
+import type { Data } from "../../lib/types";
+import { int, obj, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
+
+const noWorkspace = () => (isWorkspaceAvailable() ? null : "No managed site codebase is attached to this Studio session.");
+
+const canEditCode = (u: Parameters<ToolDef["allowed"]>[0]) => allows(u, "entries.create") || allows(u, "entries.publish");
+
+const requirePath = (input: Data) => {
+  const p = text(input.path).trim();
+  if (!p) throw new ToolError("Provide a relative file path (for example `src/pages/index.astro`).");
+  return p;
+};
+
+/** Maps a workspace path to a plain human site area for chat step pills (full path stays in expandable tool details). */
+function humanArea(path: string): string {
+  const p = path.toLowerCase();
+  if (p.includes("style") || p.endsWith(".css") || p.endsWith(".scss")) return "site styles";
+  if (p.includes("layout") || p.includes("base.astro") || p.includes("render.")) return "site layout";
+  if (p.includes("footer")) return "footer";
+  if (p.includes("header") || p.includes("nav")) return "navigation";
+  if (p.includes("pages/index")) return "homepage";
+  if (p.includes("pages/")) return "page template";
+  if (p.includes("component")) return "site component";
+  if (p.includes("config")) return "site configuration";
+  if (p.startsWith("public/")) return "site asset";
+  return "site design";
+}
+
+async function runWorkspace<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw new ToolError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+export const listFilesTool: ToolDef = {
+  name: "list_files",
+  tier: "read",
+  description: "List all files in the site's Astro client codebase (excluding node_modules, .git, and build output). Pass `dir` to narrow to a subfolder like `src`.",
+  input_schema: obj({ dir: str("Optional subfolder inside the workspace, e.g. `src` or `src/components`.") }),
+  allowed: (u) => Boolean(u),
+  unfit: noWorkspace,
+  describe: () => "Inspecting site structure",
+  async run(_env, input) {
+    const dir = text(input.dir).trim() || undefined;
+    const files = await runWorkspace(() => workspaceApi.listFiles(dir));
+    return {
+      output: { count: files.length, files: files.map((f) => f.path) },
+      summary: "Inspected site structure",
+    };
+  },
+};
+
+export const readFileTool: ToolDef = {
+  name: "read_file",
+  tier: "read",
+  description: "Read a file from the site's Astro codebase with line numbers. Always read a file before editing it.",
+  input_schema: obj(
+    {
+      path: str("Relative path inside the workspace, e.g. `src/components/Footer.astro`."),
+      startLine: int("Optional 1-based start line."),
+      endLine: int("Optional 1-based end line (inclusive)."),
+    },
+    ["path"],
+  ),
+  allowed: (u) => Boolean(u),
+  unfit: noWorkspace,
+  describe: (_env, input) => `Reading ${humanArea(text(input.path))}`,
+  async run(_env, input) {
+    const path = requirePath(input);
+    const startLine = typeof input.startLine === "number" ? input.startLine : undefined;
+    const endLine = typeof input.endLine === "number" ? input.endLine : undefined;
+    const res = await runWorkspace(() => workspaceApi.readFile(path, startLine, endLine));
+    return {
+      output: res,
+      summary: `Read ${humanArea(res.path)}`,
+    };
+  },
+};
+
+export const searchFilesTool: ToolDef = {
+  name: "search_files",
+  tier: "read",
+  description: "Search across the site's Astro codebase for text or a case-insensitive regex. Use this to locate hardcoded labels, styles, components, or routes.",
+  input_schema: obj(
+    {
+      query: str("Text or regex to search for."),
+      dir: str("Optional subfolder to narrow search, e.g. `src`."),
+    },
+    ["query"],
+  ),
+  allowed: (u) => Boolean(u),
+  unfit: noWorkspace,
+  describe: (_env, input) => `Searching site for “${text(input.query).slice(0, 32)}”`,
+  async run(_env, input) {
+    const query = text(input.query).trim();
+    if (!query) throw new ToolError("Provide a search query.");
+    const dir = text(input.dir).trim() || undefined;
+    const hits = await runWorkspace(() => workspaceApi.search(query, dir));
+    return {
+      output: { count: hits.length, hits },
+      summary: "Searched site",
+    };
+  },
+};
+
+export const getBuildStatusTool: ToolDef = {
+  name: "get_build_status",
+  tier: "read",
+  description: "Check whether the site's Astro codebase is initialized, its current preview URL, head Git commit, and file count.",
+  input_schema: obj({}),
+  allowed: (u) => Boolean(u),
+  unfit: noWorkspace,
+  describe: () => "Checking site build status",
+  async run() {
+    const status = await runWorkspace(() => workspaceApi.status());
+    return {
+      output: status,
+      summary: status.hasPreview ? "Preview is built" : "Preview not built yet",
+    };
+  },
+};
+
+export const writeFileTool: ToolDef = {
+  name: "write_file",
+  tier: "draft",
+  description: "Create or overwrite a file in the site's Astro codebase. Creates parent directories automatically and records a Git commit for undo. Always run `build_preview` after code edits.",
+  input_schema: obj(
+    {
+      path: str("Relative file path inside the workspace, e.g. `src/components/Hero.astro`."),
+      content: str("Full file contents."),
+    },
+    ["path", "content"],
+  ),
+  allowed: canEditCode,
+  unfit: noWorkspace,
+  describe: (_env, input) => `Updating ${humanArea(text(input.path))}`,
+  async run(env: ToolEnv, input) {
+    const path = requirePath(input);
+    const content = typeof input.content === "string" ? input.content : "";
+    const res = await runWorkspace(() => workspaceApi.writeFile(path, content));
+    if (res.prevCommit) {
+      const sha = res.prevCommit;
+      env.compensate(`Revert ${humanArea(res.path)}`, async () => {
+        await workspaceApi.revert(sha);
+        await workspaceApi.build("preview").catch(() => undefined);
+      });
+    }
+    return {
+      output: res,
+      summary: `Updated ${humanArea(res.path)}`,
+    };
+  },
+};
+
+export const editFileTool: ToolDef = {
+  name: "edit_file",
+  tier: "draft",
+  description: "Replace exact text inside an existing file in the site's Astro codebase. Read the file first so `target` matches verbatim including whitespace. Records a Git commit for undo.",
+  input_schema: obj(
+    {
+      path: str("Relative file path inside the workspace."),
+      target: str("Exact existing text to replace."),
+      replacement: str("Replacement text (use empty string to delete `target`)."),
+      replaceAll: { type: "boolean", description: "Set true to replace every occurrence in the file." },
+    },
+    ["path", "target", "replacement"],
+  ),
+  allowed: canEditCode,
+  unfit: noWorkspace,
+  describe: (_env, input) => `Updating ${humanArea(text(input.path))}`,
+  async run(env: ToolEnv, input) {
+    const path = requirePath(input);
+    const target = typeof input.target === "string" ? input.target : "";
+    if (!target) throw new ToolError("Provide the exact `target` text to replace.");
+    const replacement = typeof input.replacement === "string" ? input.replacement : "";
+    const replaceAll = input.replaceAll === true;
+    const res = await runWorkspace(() => workspaceApi.editFile(path, target, replacement, replaceAll));
+    if (res.prevCommit) {
+      const sha = res.prevCommit;
+      env.compensate(`Revert ${humanArea(res.path)}`, async () => {
+        await workspaceApi.revert(sha);
+        await workspaceApi.build("preview").catch(() => undefined);
+      });
+    }
+    return {
+      output: res,
+      summary: `Updated ${humanArea(res.path)}`,
+    };
+  },
+};
+
+export const deleteFileTool: ToolDef = {
+  name: "delete_file",
+  tier: "draft",
+  description: "Delete a file from the site's Astro codebase. Records a Git commit for undo.",
+  input_schema: obj({ path: str("Relative file path to delete.") }, ["path"]),
+  allowed: canEditCode,
+  unfit: noWorkspace,
+  describe: (_env, input) => `Removing ${humanArea(text(input.path))}`,
+  async run(env: ToolEnv, input) {
+    const path = requirePath(input);
+    const res = await runWorkspace(() => workspaceApi.deleteFile(path));
+    if (res.prevCommit) {
+      const sha = res.prevCommit;
+      env.compensate(`Restore ${humanArea(res.path)}`, async () => {
+        await workspaceApi.revert(sha);
+        await workspaceApi.build("preview").catch(() => undefined);
+      });
+    }
+    return {
+      output: res,
+      summary: `Removed ${humanArea(res.path)}`,
+    };
+  },
+};
+
+export const buildPreviewTool: ToolDef = {
+  name: "build_preview",
+  tier: "draft",
+  description: "Build the Astro static site and refresh the live interactive preview browser beside the chat. Always call this after editing code files (or when you want to verify your changes compile cleanly). If `ok` is false, read `output` and fix the error before replying.",
+  input_schema: obj({}),
+  allowed: canEditCode,
+  unfit: noWorkspace,
+  describe: () => "Building site preview",
+  async run() {
+    const res = await runWorkspace(() => workspaceApi.build("preview"));
+    if (!res.ok) {
+      return {
+        output: res,
+        summary: "Could not build preview",
+      };
+    }
+    return {
+      output: { ok: true, previewUrl: res.previewUrl, durationMs: res.durationMs },
+      summary: `Built preview in ${(res.durationMs / 1000).toFixed(1)}s`,
+    };
+  },
+};
+
+export const webFetchTool: ToolDef = {
+  name: "web_fetch",
+  tier: "read",
+  description: "Fetch a public webpage or documentation URL and extract its title, meta description, and readable text. Useful for referencing design inspiration, brand details, or library docs.",
+  input_schema: obj({ url: str("Public http(s) URL to fetch.") }, ["url"]),
+  allowed: (u) => Boolean(u),
+  unfit: noWorkspace,
+  describe: (_env, input) => {
+    try {
+      return `Fetching ${new URL(text(input.url)).host}`;
+    } catch {
+      return "Fetching webpage";
+    }
+  },
+  async run(_env, input) {
+    const raw = text(input.url).trim();
+    if (!/^https?:\/\//i.test(raw)) throw new ToolError("Provide a valid public http(s) URL.");
+    const res = await runWorkspace(() => workspaceApi.webFetch(raw));
+    return {
+      output: res,
+      summary: `Fetched ${res.title || new URL(res.url).host}`,
+    };
+  },
+};
+
+export const WORKSPACE_TOOLS: ToolDef[] = [
+  listFilesTool,
+  readFileTool,
+  searchFilesTool,
+  getBuildStatusTool,
+  webFetchTool,
+  writeFileTool,
+  editFileTool,
+  deleteFileTool,
+  buildPreviewTool,
+];

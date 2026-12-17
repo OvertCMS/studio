@@ -1,0 +1,221 @@
+/**
+ * All sites (`/sites`): Studio's home before a site's workspace. Every site this account can open,
+ * as calm cards: OvertCMS Cloud's projects in Cloud mode, this Core's sites otherwise. A card shows
+ * the site's mark, name, address, state and when it last changed; a click opens its workspace, and
+ * a quiet ⋯ menu opens the live site or downloads its code. New site (Cloud only) asks for a name
+ * and a starter (shell/NewSite.tsx); a site Cloud is still setting up shows so until it runs.
+ */
+import { useEffect, useState } from "react";
+import { isCloudMode, loadCloudProjects, useCloud, type CloudProject } from "../lib/cloud";
+import { store, useStore } from "../lib/store";
+import type { SiteInfo } from "../lib/types";
+import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
+import { navigate } from "../router";
+import { switchCloudProject } from "../shell/cloudSession";
+import { NewSiteDialog } from "../shell/NewSite";
+import { mark, siteState, switchSite, useSites } from "../shell/site";
+import { Button, Empty, MenuButton, cx, type MenuItem } from "../ui/controls";
+import { Loading } from "./settings/kit";
+import "../styles/pages.css";
+
+interface Card {
+  key: string;
+  name: string;
+  letter: string;
+  /** The live address without its scheme, or what stands in for it. */
+  host: string;
+  liveUrl: string | null;
+  tone: "live" | "draft" | "none";
+  state: string;
+  updatedAt?: string;
+  active: boolean;
+  /** Null while the site cannot be opened (Cloud is setting it up, or it is stopped). */
+  open: (() => void) | null;
+  exportCode: (() => Promise<string>) | null;
+}
+
+const bare = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+
+/** "Updated 5 min ago", "Updated yesterday", "Updated Dec 3". */
+export function updatedText(iso: string | undefined, now = Date.now()): string | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  const min = Math.max(0, Math.round((now - t) / 60000));
+  if (min < 1) return "Updated just now";
+  if (min < 60) return `Updated ${min} min ago`;
+  const h = Math.round(min / 60);
+  if (h < 24) return `Updated ${h} h ago`;
+  const d = new Date(t);
+  const today = new Date(now);
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Updated yesterday";
+  return `Updated ${d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(d.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) })}`;
+}
+
+const CLOUD_STATE: Record<string, { tone: Card["tone"]; text: string }> = {
+  provisioning: { tone: "draft", text: "Setting up…" },
+  upgrading: { tone: "draft", text: "Updating…" },
+  stopped: { tone: "none", text: "Stopped" },
+  suspended: { tone: "none", text: "Suspended" },
+  failed: { tone: "none", text: "Could not start" },
+};
+
+function exported(run: () => Promise<string>) {
+  void run()
+    .then((name) => store.toast(`Exported ${name}`, "success"))
+    .catch((err: unknown) => store.toast(err instanceof Error ? err.message : "Export failed.", "error"));
+}
+
+export function cloudCard(p: CloudProject, activeId: string | null): Card {
+  // Cloud's live address first: a verified custom domain once it serves the site.
+  const liveUrl = p.liveSiteUrl || p.clientUrl || (p.primaryDomain ? `https://${p.primaryDomain}` : null);
+  const running = p.status === "running";
+  const st = running ? { tone: liveUrl ? ("live" as const) : ("none" as const), text: liveUrl ? "Live" : "Not published anywhere" } : (CLOUD_STATE[p.status] ?? { tone: "none" as const, text: p.status });
+  const active = p.id === activeId;
+  return {
+    key: p.id,
+    name: p.name || p.slug,
+    letter: (p.name || p.slug).slice(0, 1).toUpperCase(),
+    host: liveUrl ? bare(liveUrl) : p.slug,
+    liveUrl: running ? liveUrl : null,
+    tone: st.tone,
+    state: st.text,
+    updatedAt: p.updatedAt,
+    active,
+    open: running ? () => (active ? navigate("/") : void switchCloudProject(p)) : null,
+    exportCode: running ? () => workspaceApi.downloadExportZip(p.slug, p.id) : null,
+  };
+}
+
+function localCard(site: SiteInfo, s: ReturnType<typeof useStore>): Card {
+  const st = siteState(site, s);
+  const active = site.slug === s.slug;
+  return {
+    key: site.slug,
+    name: site.name || site.slug,
+    letter: mark(site),
+    host: site.baseUrl ? bare(site.baseUrl) : site.slug,
+    liveUrl: site.baseUrl || null,
+    tone: st.tone,
+    state: st.text,
+    updatedAt: site.updatedAt,
+    active,
+    open: () => {
+      if (active) return navigate("/");
+      void switchSite(site.slug).then((ok) => ok && navigate("/"));
+    },
+    // This Studio's workspace is the open site's code.
+    exportCode: active && isWorkspaceAvailable() ? () => workspaceApi.downloadExportZip(site.slug) : null,
+  };
+}
+
+function SiteCard({ c }: { c: Card }) {
+  const updated = updatedText(c.updatedAt);
+  const items: MenuItem[] = [];
+  if (c.liveUrl) items.push({ label: "Open live", icon: "external", onSelect: () => window.open(c.liveUrl!, "_blank", "noopener,noreferrer") });
+  if (c.exportCode) items.push({ label: "Export site code (.zip)", icon: "download", onSelect: () => exported(c.exportCode!) });
+  return (
+    <li className={cx("site-card", c.active && "on", !c.open && "off")} data-site-card={c.key}>
+      <button type="button" className="site-card-open" onClick={c.open ?? undefined} disabled={!c.open} aria-current={c.active ? "true" : undefined} data-open-site={c.key}>
+        <span className="site-mark site-card-mark" aria-hidden="true">
+          {c.letter}
+        </span>
+        <span className="site-card-name" data-tip={c.name} data-tip-overflow="">
+          {c.name}
+        </span>
+        <span className="site-card-host" data-tip={c.host} data-tip-overflow="">
+          {c.host}
+        </span>
+        <span className="site-card-foot">
+          <span className={cx("status-dot", `status-${c.tone}`)} aria-hidden="true" />
+          <span data-site-card-state={c.tone}>{c.state}</span>
+          {updated && (
+            <>
+              <span aria-hidden="true">·</span>
+              <time dateTime={c.updatedAt} data-tip={new Date(c.updatedAt!).toLocaleString()}>
+                {updated}
+              </time>
+            </>
+          )}
+        </span>
+      </button>
+      {items.length > 0 && (
+        <span className="site-card-more" data-site-more={c.key}>
+          <MenuButton items={items} title={`More for ${c.name}`} kind="quiet" />
+        </span>
+      )}
+    </li>
+  );
+}
+
+export default function SitesPage() {
+  const cloudMode = isCloudMode();
+  const cloud = useCloud();
+  const s = useStore();
+  const { sites, loaded } = useSites();
+  const [creating, setCreating] = useState(false);
+
+  // Cloud: the list afresh on arrival, then every few seconds while a site is being set up.
+  const settling = cloudMode && cloud.projects.some((p) => p.status === "provisioning" || p.status === "upgrading");
+  useEffect(() => {
+    if (cloudMode) void loadCloudProjects().catch(() => undefined);
+  }, [cloudMode]);
+  useEffect(() => {
+    if (!settling) return;
+    const t = setInterval(() => void loadCloudProjects().catch(() => undefined), 5000);
+    return () => clearInterval(t);
+  }, [settling]);
+
+  const cards = cloudMode ? cloud.projects.map((p) => cloudCard(p, cloud.activeProjectId)) : sites.map((site) => localCard(site, s));
+  const waiting = !cloudMode && !loaded;
+  const n = cards.length;
+
+  return (
+    <div className="sites-page" data-page="sites">
+      <header className="page-bar">
+        <h1>All sites</h1>
+        {!waiting && <span className="page-bar-meta num">{n === 1 ? "1 site" : `${n} sites`}</span>}
+        <span className="page-bar-fill" />
+        {cloudMode && (
+          <Button kind="outline" size="sm" icon="plus" onClick={() => setCreating(true)} data-new-site="">
+            New site
+          </Button>
+        )}
+      </header>
+      <div className="sites-body">
+        {waiting ? (
+          <Loading />
+        ) : n === 0 ? (
+          <div className="page-center">
+            <Empty
+              icon="grid"
+              title="No sites yet"
+              action={
+                cloudMode ? (
+                  <Button kind="primary" icon="plus" onClick={() => setCreating(true)}>
+                    New site
+                  </Button>
+                ) : undefined
+              }
+            >
+              {cloudMode ? "Create a site to start building it with the assistant." : "This OvertCMS has no sites yet."}
+            </Empty>
+          </div>
+        ) : (
+          <ul className="site-grid" aria-label="Sites">
+            {cards.map((c) => (
+              <SiteCard key={c.key} c={c} />
+            ))}
+          </ul>
+        )}
+        {!cloudMode && !waiting && (
+          <p className="sites-note" data-sites-note="">
+            Creating sites is available in OvertCMS Cloud.
+          </p>
+        )}
+      </div>
+      {creating && <NewSiteDialog onClose={() => setCreating(false)} />}
+    </div>
+  );
+}

@@ -1,0 +1,2038 @@
+/*
+ * The app frame: the sidebar beside one page, the controls every page shares (buttons, inputs,
+ * popovers, dialogs, toasts) and the sign-in screens. Tokens are in tokens.css; the chat in
+ * chat.css; Media and Settings in pages.css.
+ */
+
+/* ------------------------------------------------------------------ frame */
+
+/* The sidebar (220px) and the page. Hidden with ⌘\; below 900px it slides over the page. */
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar) minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.app.sidebar-hidden,
+.app.narrow {
+  grid-template-columns: minmax(0, 1fr);
+}
+.app.sidebar-hidden:not(.narrow) .sidebar {
+  display: none;
+}
+.app-main {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+.app.narrow .sidebar {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 70;
+  width: min(260px, 86vw);
+  box-shadow: var(--shadow-lg);
+  transform: translateX(-100%);
+  visibility: hidden;
+  transition:
+    transform 200ms var(--ease),
+    visibility 0s linear 200ms;
+}
+.app.narrow .sidebar.open {
+  transform: none;
+  visibility: visible;
+  transition: transform 200ms var(--ease);
+}
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  background: var(--backdrop);
+  animation: fade var(--dur) var(--ease);
+}
+
+/* With the sidebar away: show it again, or start a chat, from the page's top left corner. */
+.float-actions {
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  z-index: 20;
+  display: flex;
+  gap: 2px;
+}
+/* Page heads make room for them. */
+.app.sidebar-hidden .page-bar,
+.app.sidebar-hidden .chat-head,
+.app.narrow .page-bar,
+.app.narrow .chat-head {
+  padding-left: 76px;
+}
+
+.page-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: 32px;
+}
+.loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  color: var(--ink-secondary);
+}
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--border-strong);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* A page's head: 40px, its name, a fact or two, its actions at the right, a hairline below. */
+.page-bar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--header);
+  padding: 4px 12px 4px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-canvas);
+}
+.page-bar h1 {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+.page-bar-meta {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.page-bar-fill {
+  flex: 1;
+}
+
+/* ------------------------------------------------------------------ sidebar */
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* The top row: hide the sidebar, then the site. */
+/* 40px with a hairline below, like the chat's and the canvas's heads: one line across the window. */
+.sidebar-head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  height: var(--header);
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Square icon buttons: the sidebar toggle, the floating actions. */
+.icon-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  text-decoration: none;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.icon-btn:active {
+  background: var(--bg-active);
+}
+
+.site-switcher {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--row);
+  padding: 0 6px;
+  border-radius: var(--r-row);
+  text-align: left;
+  transition: background var(--dur) var(--ease);
+}
+.site-switcher:hover,
+.site-switcher[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+.site-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--ink);
+  color: var(--bg-canvas);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+.site-mark.sm {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  font-size: 10px;
+}
+.site-switcher-name {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.site-switcher-chev {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--ink-muted);
+}
+
+/* Live (green), drafts waiting (amber), no address yet (grey). */
+.status-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+}
+.status-dot.status-live {
+  background: var(--ok);
+}
+.status-dot.status-draft {
+  background: var(--amber);
+}
+
+/* A site in the switcher's menu: one 30px row of mark, name, host (muted), state and a check. */
+.menu-item.site-row {
+  gap: 8px;
+  min-height: 30px;
+}
+.menu-item.site-row > .site-row-name {
+  flex: 0 1 auto;
+}
+.menu-item.site-row > .site-row-host {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink-menu);
+  font-size: var(--fs-small);
+}
+.menu-item.site-row > .site-mark,
+.menu-item.site-row > .site-row-check,
+.menu-item > .status-dot {
+  flex: none;
+}
+.site-row-check {
+  display: inline-flex;
+  width: 16px;
+}
+
+/* New chat, Media, Settings: 30px rows, 16px icons. */
+.sidebar-nav {
+  display: grid;
+  flex-shrink: 0;
+  gap: 1px;
+  padding: 8px 8px 8px;
+}
+.nav-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--row);
+  padding: 0 8px;
+  border-radius: var(--r-row);
+  color: var(--ink);
+  text-decoration: none;
+  transition: background var(--dur) var(--ease);
+}
+.nav-row svg {
+  flex-shrink: 0;
+  color: var(--ink);
+}
+.nav-row:hover {
+  background: var(--bg-hover);
+}
+.nav-row.on {
+  background: var(--bg-active);
+}
+/* The shortcut shows on hover (and keyboard focus) only, as Claude's rows. */
+.nav-row kbd {
+  margin-left: auto;
+  color: var(--ink-secondary);
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.nav-row:hover kbd,
+.nav-row:focus-visible kbd {
+  opacity: 1;
+}
+/* Settings wants something: no AI model connected yet. */
+.nav-dot {
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--amber);
+}
+
+/* The chats, newest first, in groups by day: a muted label with a chevron, then 30px rows. */
+.threads {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 8px 12px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.thread-group + .thread-group {
+  margin-top: 16px;
+}
+.thread-group-label {
+  font-size: var(--fs-label);
+  font-weight: 400;
+}
+.thread-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+}
+.thread-group-toggle:hover {
+  color: var(--ink);
+}
+.thread-group-toggle svg {
+  transition: transform var(--dur) var(--ease);
+}
+.thread-group-toggle[aria-expanded="false"] svg {
+  transform: rotate(-90deg);
+}
+.thread-group ul {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.thread {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--r-row);
+  transition: background var(--dur) var(--ease);
+}
+.thread:hover,
+.thread.menu-open {
+  background: var(--bg-hover);
+}
+.thread.on {
+  background: var(--bg-active);
+}
+.thread-link {
+  flex: 1;
+  min-width: 0;
+  height: var(--row);
+  padding: 0 8px;
+  overflow: hidden;
+  color: var(--ink);
+  line-height: var(--row);
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-link:focus-visible {
+  outline-offset: -2px;
+  border-radius: var(--r-row);
+}
+/* ⋯ at the end of the row: always on the open chat, on hover elsewhere. */
+.thread-more {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--ink-secondary);
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.thread.on .thread-more,
+.thread:hover .thread-more,
+.thread.menu-open .thread-more,
+.thread-more:focus-visible {
+  opacity: 1;
+}
+.thread.on .thread-more {
+  color: var(--ink-secondary-on-active);
+}
+.thread.on .thread-link,
+.thread:hover .thread-link,
+.thread.menu-open .thread-link,
+.thread:focus-within .thread-link {
+  padding-right: 30px;
+}
+.thread-more:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.thread-rename {
+  width: 100%;
+  height: var(--row);
+  padding: 0 8px;
+  border: 1px solid var(--border-focus);
+  border-radius: var(--r-row);
+  background: var(--bg-input);
+  outline: none;
+}
+.threads-empty {
+  padding: 4px 8px;
+  color: var(--ink-secondary);
+}
+
+/* The account: a 20px coloured initial, the name · the role, a chevron. The highlight is only as
+   wide as the button, and its focus ring shows for the keyboard only. */
+.sidebar-foot {
+  display: grid;
+  flex-shrink: 0;
+  justify-items: start;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.account-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 8px 0 6px;
+  border-radius: var(--r-row);
+  text-align: left;
+  transition: background var(--dur) var(--ease);
+}
+.account-bar:hover,
+.account-bar[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+.account-bar:focus {
+  outline: none;
+}
+.account-bar:focus-visible {
+  outline: 1px solid var(--border-focus);
+  outline-offset: 0;
+}
+/* One white initial on a colour from the name (ui/Avatar.tsx sets the size and the colour). */
+.avatar {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--bg-btn);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  object-fit: cover;
+  user-select: none;
+}
+.account-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-role {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.account-more {
+  flex-shrink: 0;
+  margin-left: 14px;
+  color: var(--ink-secondary);
+}
+/* The account menu: the email, muted, over the rows. */
+.menu-email {
+  padding: 4px 8px 5px;
+  overflow: hidden;
+  color: var(--ink-menu);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu-item > .menu-chevron {
+  margin-left: auto;
+  color: var(--ink-menu);
+}
+/* Appearance, in its row of the account menu: System, Light and Dark as three small icons. */
+.menu-item.menu-appearance {
+  cursor: default;
+}
+.menu-item.menu-appearance:hover {
+  background: none;
+}
+.appearance-seg {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  margin: -1px -4px -1px auto;
+  padding: 2px;
+  border-radius: var(--r-row);
+  background: var(--bg-seg);
+}
+.appearance-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 20px;
+  border-radius: 5px;
+  color: var(--ink-secondary);
+}
+.appearance-seg button svg {
+  color: currentColor;
+}
+.appearance-seg button:hover {
+  color: var(--ink);
+}
+.appearance-seg button.on {
+  background: var(--bg-seg-on);
+  color: var(--ink);
+  box-shadow: var(--seg-shadow);
+}
+
+/* A site's own icon (its manifest's SVG), sized like Studio's. */
+.site-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.site-icon svg {
+  display: block;
+}
+
+/* ------------------------------------------------------------------ help behind "?" */
+
+/* Hover or focus shows it, Esc hides it, and it stays while the pointer is on it. */
+.helptip {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9999px;
+  color: var(--ink-secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  transition:
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+.helptip:hover,
+.helptip.on {
+  border-color: var(--ink-secondary);
+  color: var(--ink);
+}
+.helptip-text {
+  position: fixed;
+  z-index: 200;
+  width: max-content;
+  max-width: 260px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-menu);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  font-size: var(--fs-small);
+  font-weight: 400;
+  line-height: 1.45;
+  box-shadow: var(--shadow-pop);
+  animation: fade var(--dur) var(--ease);
+}
+.helptip-text.above {
+  transform: translateY(-100%);
+}
+
+/* ------------------------------------------------------------------ buttons */
+
+/* 26px, radius 6. Secondary is a grey fill; primary is ink, and the site's accent where it acts
+   (Publish, Upload, a dialog's confirm). */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-md);
+  padding: 0 10px;
+  border-radius: var(--r-row);
+  font-size: var(--fs-secondary);
+  font-weight: 400;
+  white-space: nowrap;
+  text-decoration: none;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease);
+}
+.btn-sm {
+  height: var(--control-sm);
+  padding: 0 8px;
+  font-size: var(--fs-small);
+}
+.btn-lg {
+  height: var(--control-lg);
+  padding: 0 14px;
+  font-size: var(--fs-ui);
+}
+.btn-icon {
+  width: var(--control-md);
+  padding: 0;
+}
+.btn-sm.btn-icon {
+  width: var(--control-sm);
+}
+.btn-lg.btn-icon {
+  width: var(--control-lg);
+}
+.btn-primary {
+  background: var(--ink);
+  color: var(--bg-canvas);
+  font-weight: 500;
+}
+.modal-foot .btn-primary,
+.btn-primary[data-upload],
+.btn-primary[data-confirm-publish] {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.btn-primary:disabled {
+  opacity: 0.35;
+}
+.btn-ghost {
+  color: var(--ink);
+}
+.btn-ghost:hover:not(:disabled),
+.btn-quiet:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.btn-quiet {
+  color: var(--ink-secondary);
+}
+.btn-quiet:disabled,
+.btn-ghost:disabled,
+.btn-outline:disabled,
+.btn-danger:disabled {
+  opacity: 0.4;
+}
+.btn-outline,
+.modal-foot .btn-ghost {
+  background: var(--bg-btn);
+  color: var(--ink);
+}
+.btn-outline:hover:not(:disabled),
+.modal-foot .btn-ghost:hover:not(:disabled) {
+  background: var(--bg-btn-hover);
+}
+.btn-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+}
+.link-btn {
+  color: var(--ink);
+  font-size: inherit;
+  font-weight: 500;
+  text-decoration: none;
+}
+.link-btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------ inputs */
+
+/* Borderless fields on a quiet fill, 26px, radius 8. */
+.input {
+  display: block;
+  width: 100%;
+  min-height: var(--control-md);
+  padding: 4px 8px;
+  border: 1px solid var(--input-line);
+  border-radius: var(--r-field);
+  background: var(--bg-input);
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  line-height: 16px;
+  outline: none;
+  transition:
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+.input::placeholder {
+  color: var(--ink-muted);
+}
+.input:hover:not(:focus, :disabled) {
+  border-color: var(--input-line-hover);
+}
+.input:focus,
+.input-group:focus-within,
+.tags:focus-within,
+.search:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+.input:disabled {
+  opacity: 0.6;
+}
+.input-sm {
+  min-height: var(--control-sm);
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-size: var(--fs-small);
+}
+.textarea,
+textarea.input {
+  resize: vertical;
+  min-height: 52px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  line-height: 1.45;
+}
+/* A search field: the icon, the input and a clear button in one box. */
+.search {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: var(--control-md);
+  padding: 0 8px;
+  border: 1px solid var(--input-line);
+  border-radius: var(--r-field);
+  background: var(--bg-input);
+  color: var(--ink-muted);
+  transition:
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+}
+.search input::placeholder {
+  color: var(--ink-muted);
+}
+.search-clear {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 4px;
+  color: var(--ink-secondary);
+}
+.search-clear:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.input-number {
+  width: 120px;
+}
+.input-group {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--input-line);
+  border-radius: var(--r-field);
+  background: var(--bg-input);
+  transition:
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+.input-group .input {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding-left: 2px;
+}
+/* With nothing before it (a suffix only), the input keeps its own left padding. */
+.input-group > .input:first-child {
+  padding-left: 8px;
+}
+.input-prefix {
+  display: flex;
+  align-items: center;
+  padding-left: 8px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.input-suffix {
+  display: flex;
+  align-items: center;
+  padding-right: 9px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+/* Blue when on, with a white knob. */
+.switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 36px;
+  height: 20px;
+  border-radius: 9999px;
+  background: var(--switch-off);
+  transition: background var(--dur) var(--ease);
+}
+.switch.on {
+  background: var(--blue);
+}
+.switch:disabled {
+  opacity: 0.5;
+}
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--knob);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  transition: transform var(--dur) var(--ease);
+}
+.switch.on .switch-knob {
+  transform: translateX(16px);
+}
+
+.segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-field);
+  background: var(--bg-seg);
+}
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+  white-space: nowrap;
+}
+.segmented button:hover {
+  color: var(--ink);
+}
+.segmented button.on {
+  background: var(--bg-seg-on);
+  color: var(--ink);
+  box-shadow: var(--seg-shadow);
+}
+.segmented-sm button {
+  height: 20px;
+  padding: 0 8px;
+  font-size: var(--fs-small);
+}
+
+.check-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.check-line input,
+.publish-row input[type="checkbox"],
+.uploads progress {
+  accent-color: var(--blue);
+}
+
+/* A list of short values (paths, locales): chips, and a box to type the next one in. */
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--input-line);
+  border-radius: var(--r-field);
+  background: var(--bg-input);
+}
+.tags-input {
+  flex: 1;
+  min-width: 100px;
+  padding: 1px 4px;
+  border: 0;
+  outline: none;
+  background: transparent;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  height: 20px;
+  padding: 0 2px 0 7px;
+  border-radius: var(--r-badge);
+  background: var(--bg-btn);
+  color: var(--ink);
+  font-size: var(--fs-small);
+}
+.chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--ink-secondary);
+}
+.chip-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+/* ------------------------------------------------------------------ fields */
+
+.field {
+  display: grid;
+  gap: 5px;
+  padding: 7px 0;
+}
+.field-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 18px;
+}
+.field-head > .field-aside,
+.field-head > .switch {
+  margin-left: auto;
+}
+.field-label {
+  color: var(--ink);
+  font-size: var(--fs-secondary);
+}
+.field-aside {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.field-error {
+  color: var(--danger);
+  font-size: var(--fs-small);
+}
+.field.has-error .input {
+  border-color: var(--danger);
+}
+:where(.fset) {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.fset:disabled {
+  opacity: 0.8;
+}
+/* Fields side by side where they fit: full width, or half with .w-half. */
+.fields {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+}
+.fields > * {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.fields > .w-half {
+  flex: 1 1 calc(50% - 6px);
+}
+.fields > .w-third {
+  flex: 1 1 calc(33% - 8px);
+  min-width: 120px;
+}
+.warn-text {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+  color: color-mix(in srgb, var(--amber) 55%, var(--ink));
+}
+
+/* ------------------------------------------------------------------ popovers, menus, dialogs */
+
+/* Raised: radius 12, a 1px edge, a short soft shadow. */
+/* Over dialogs (90) too: a Select's list opens from inside the Publish dialog. */
+.popover {
+  position: fixed;
+  z-index: 92;
+  min-width: 180px;
+  border: 1px solid var(--border-menu);
+  border-radius: var(--r-pop);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+  animation: pop var(--dur) var(--ease);
+}
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.menu {
+  padding: 5px;
+}
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: var(--r-row);
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  text-align: left;
+  text-decoration: none;
+}
+.menu-item span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu-item svg {
+  flex-shrink: 0;
+  color: var(--ink);
+}
+.menu-item kbd {
+  margin-left: auto;
+  color: var(--ink-menu);
+}
+/* Muted words after the label ("Fills the pane", "running"), and a check column on the right. */
+.menu-item > .menu-meta {
+  flex: 0 1 auto;
+  color: var(--ink-menu);
+  font-size: var(--fs-small);
+}
+.menu-item > .menu-check {
+  display: inline-flex;
+  flex: none;
+  width: 16px;
+  margin-left: auto;
+}
+.menu-item > .menu-meta + .menu-check {
+  margin-left: 4px;
+}
+.menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+/* A menu opened by a pointer holds the focus itself, with no ring; arrows and Tab reach the rows. */
+.menu-body:focus {
+  outline: none;
+}
+.menu-item.on {
+  background: var(--bg-active-menu);
+}
+.menu-item.on kbd {
+  color: var(--ink-secondary-on-active);
+}
+.menu-item.danger,
+.menu-item.danger svg {
+  color: var(--danger);
+}
+.menu-item:disabled {
+  opacity: 0.4;
+}
+.menu-sep {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--menu-sep);
+}
+/* Pickers (the model menu, ⌘K; the route switcher in browser.css): 30px rows. */
+.picker .menu-item,
+.command-list .menu-item {
+  min-height: 30px;
+}
+.menu-label {
+  padding: 5px 8px 3px;
+  color: var(--ink-menu);
+  font-size: var(--fs-label);
+}
+.menu-scroll {
+  max-height: 280px;
+  overflow: auto;
+}
+
+/* ------------------------------------------------------------------ Select, Combobox (ui/Select.tsx) */
+
+/* The button. "field": boxed like an input. "inline": muted text and a chevron, boxed on hover
+   only (Settings rows, as Claude's "Select ⌄"). */
+.select-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  line-height: 16px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: default;
+}
+.select-trigger > .select-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.select-trigger > svg {
+  flex-shrink: 0;
+}
+.select-trigger > .select-chevron {
+  color: var(--ink-muted);
+}
+.select-trigger > .select-meta {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+}
+.select-trigger.empty > .select-value {
+  color: var(--ink-muted);
+}
+.select-trigger:disabled {
+  opacity: 0.6;
+}
+.select-field {
+  width: 100%;
+  min-height: var(--control-md);
+  padding: 4px 8px;
+  border: 1px solid var(--input-line);
+  border-radius: var(--r-field);
+  background: var(--bg-input);
+  transition:
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+.select-field:hover:not(:disabled, [aria-expanded="true"]) {
+  border-color: var(--input-line-hover);
+}
+.select-field:focus-visible,
+.select-field[aria-expanded="true"] {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--ring);
+  outline: none;
+}
+.select-inline {
+  min-height: var(--control-sm);
+  padding: 3px 6px 3px 8px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.select-inline:hover:not(:disabled),
+.select-inline[aria-expanded="true"] {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.select-inline > .select-chevron {
+  color: currentColor;
+}
+.select-inline.empty > .select-value {
+  color: inherit;
+}
+.select-sm {
+  min-height: var(--control-sm);
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-size: var(--fs-small);
+}
+
+/* The list: Studio's menu rows at 30px, the active one lit, a check on the chosen one. */
+.select-menu {
+  display: flex;
+  flex-direction: column;
+  max-width: min(420px, calc(100vw - 16px));
+}
+.select-list {
+  position: relative;
+  max-height: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 4px 0;
+}
+.select-search + .select-list {
+  max-height: 272px;
+}
+.select-option {
+  cursor: default;
+  user-select: none;
+}
+.select-list .select-option:hover {
+  background: none;
+}
+.select-list .select-option.active {
+  background: var(--bg-hover);
+}
+.select-option[aria-disabled="true"] {
+  opacity: 0.4;
+}
+.select-list > [role="group"] + [role="group"] {
+  margin-top: 4px;
+}
+.select-search {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  margin: -5px -5px 5px;
+  padding: 0 13px;
+  border-bottom: 1px solid var(--menu-sep);
+  color: var(--ink-menu);
+}
+.select-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+}
+.select-search input::placeholder {
+  color: var(--ink-muted);
+}
+.select-empty {
+  padding: 6px 8px;
+  color: var(--ink-menu);
+  font-size: var(--fs-ui);
+}
+
+/* Combobox: a text field with a chevron that shows every suggestion. */
+.combo {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+.combo-input {
+  padding-right: 28px;
+}
+.combo-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 4px;
+  color: var(--ink-muted);
+  transform: translateY(-50%);
+}
+.combo-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+/* ------------------------------------------------------------------ date pickers (ui/DatePicker.tsx) */
+
+.date-trigger {
+  width: auto;
+  min-width: 180px;
+}
+.date-trigger > svg {
+  color: var(--ink-secondary);
+}
+.date-panel {
+  padding: 10px;
+}
+.cal {
+  width: 252px;
+}
+.cal-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 6px;
+  padding-left: 4px;
+}
+.cal-title {
+  flex: 1;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+.cal-today,
+.cal-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.cal-today {
+  padding: 0 8px;
+}
+.cal-nav {
+  width: 26px;
+}
+.cal-today:hover:not(:disabled),
+.cal-nav:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.cal-today:disabled,
+.cal-nav:disabled {
+  opacity: 0.4;
+}
+.cal-grid {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.cal-grid th {
+  height: 24px;
+  color: var(--ink-muted);
+  font-size: var(--fs-label);
+  font-weight: 400;
+  text-align: center;
+}
+.cal-grid td {
+  padding: 1px;
+  text-align: center;
+}
+.cal-day {
+  width: 32px;
+  height: 30px;
+  border-radius: var(--r-row);
+  color: var(--ink);
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+}
+.cal-day:hover:not(:disabled, .chosen) {
+  background: var(--bg-hover);
+}
+.cal-day.outside {
+  color: var(--ink-muted);
+}
+.cal-day.today {
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.cal-day.chosen {
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: none;
+}
+.cal-day:disabled {
+  color: var(--ink-muted);
+  opacity: 0.45;
+}
+.cal-day:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -1px;
+}
+.cal-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px -10px -10px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--menu-sep);
+}
+.cal-foot > .select-trigger {
+  width: auto;
+  min-width: 96px;
+}
+.cal-foot-label {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.cal-zone {
+  flex: 1;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+}
+
+/* ------------------------------------------------------------------ languages (ui/LanguageSelect.tsx) */
+
+.lang-field {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  width: 100%;
+}
+.lang-list {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.lang-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 2px 0;
+  border-bottom: 1px solid var(--row-line);
+}
+.lang-name {
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  white-space: nowrap;
+}
+.lang-meta {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lang-remove {
+  display: inline-flex;
+  padding: 5px;
+  border-radius: var(--r-row);
+  color: var(--ink-muted);
+}
+.lang-remove:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.lang-add {
+  margin-left: -8px;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12vh 24px 24px;
+  background: var(--backdrop);
+  animation: fade var(--dur) var(--ease);
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+/* A 40px head (title 14/500, ×, a hairline), the body, a footer: secondary, then the action. */
+.modal {
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  max-height: 76vh;
+  border: 1px solid var(--border-menu);
+  border-radius: var(--r-pop);
+  background: var(--bg-modal);
+  box-shadow: var(--shadow-lg);
+  animation: pop var(--dur) var(--ease);
+}
+.modal-head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--header);
+  padding: 0 7px 0 16px;
+  border-bottom: 1px solid var(--border-modal);
+}
+.modal-head h2 {
+  font-size: 14px;
+  font-weight: 500;
+}
+.modal-body {
+  padding: 14px 16px 16px;
+  overflow: auto;
+}
+.modal-foot {
+  display: flex;
+  flex-shrink: 0;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* ⌘K and the shortcut sheet. */
+.command {
+  display: grid;
+  gap: 8px;
+}
+.command-input {
+  height: 32px;
+  font-size: var(--fs-prose);
+}
+.command-list {
+  max-height: 52vh;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.shortcuts {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+.shortcuts div {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 12px;
+}
+.shortcuts dd {
+  margin: 0;
+}
+.shortcuts kbd {
+  padding: 1px 5px;
+  border-radius: var(--r-badge);
+  background: var(--bg-btn);
+  color: var(--ink);
+}
+
+/* ------------------------------------------------------------------ the publish dialog */
+
+.publish-list {
+  display: grid;
+  gap: 1px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.publish-row {
+  padding: 2px 8px;
+  border-radius: var(--r-row);
+}
+.publish-row:nth-child(odd) {
+  background: var(--bg-chip);
+}
+.publish-row.unchosen {
+  color: var(--ink-secondary);
+}
+.publish-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+}
+.publish-row.failed .publish-line {
+  flex-wrap: wrap;
+}
+.publish-row .badge {
+  justify-content: center;
+  width: 60px;
+}
+.publish-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.publish-name small {
+  margin-left: 4px;
+  color: var(--ink-secondary);
+}
+.publish-msg {
+  color: var(--danger);
+  font-size: var(--fs-small);
+}
+.publish-select,
+.publish-when,
+.publish-redirects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0;
+}
+.publish-redirects {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-field);
+  background: var(--bg-chip);
+}
+/* When, Take down at, Note: one line each, the label in a column. */
+.publish-options {
+  display: grid;
+  gap: 2px;
+  margin: 12px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.publish-opt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 34px;
+}
+.publish-opt-label {
+  width: 116px;
+  color: var(--ink-secondary);
+}
+.publish-opt > .input {
+  flex: 1;
+  width: auto;
+  min-width: 160px;
+}
+.publish-opt .publish-when {
+  margin: 0;
+}
+.publish-opt > .check-line:first-child {
+  width: 116px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+/* A choice that does not apply: muted words (still readable), the control dimmed by the browser. */
+.check-line.disabled {
+  color: var(--ink-muted);
+  cursor: default;
+}
+.publish-select {
+  margin: 4px 0 0;
+}
+.modal-foot-note {
+  flex: 1;
+  align-self: center;
+  min-width: 0;
+}
+/* After a publish: the site rebuilding, then live. */
+.build-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--r-field);
+  background: var(--bg-chip);
+  color: var(--ink-secondary);
+}
+.build-status[data-build="live"] {
+  color: var(--ink);
+}
+.live-dot,
+.draft-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.draft-dot {
+  background: var(--amber);
+}
+.publish-done {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.done-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: color-mix(in srgb, var(--ok) 65%, var(--ink));
+}
+.done-mark.warn {
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: color-mix(in srgb, var(--amber) 55%, var(--ink));
+}
+
+/* ------------------------------------------------------------------ badges, empty states */
+
+/* 16px, radius 5, 10.5px. Badge text is its colour moved towards the ink, so it reads (4.5:1) on
+   its tint in either theme. */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--r-badge);
+  background: var(--bg-btn);
+  color: var(--ink-secondary-on-active);
+  font-size: var(--fs-badge);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.badge-draft {
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: color-mix(in srgb, var(--amber) 60%, var(--ink));
+}
+.badge-live {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: color-mix(in srgb, var(--ok) 60%, var(--ink));
+}
+.badge-changed,
+.badge-info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.badge-danger {
+  background: var(--danger-soft);
+  color: color-mix(in srgb, var(--danger) 80%, var(--ink));
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 28px 16px;
+  text-align: center;
+}
+.empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin-bottom: 6px;
+  border-radius: 9999px;
+  background: var(--bg-btn);
+  color: var(--ink-secondary-on-active);
+}
+.empty-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+.empty-text {
+  max-width: 280px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-secondary);
+}
+.empty .btn {
+  margin-top: 8px;
+}
+.empty-text code {
+  color: var(--ink);
+  font-size: var(--fs-small);
+  word-break: break-all;
+}
+
+/* ------------------------------------------------------------------ toasts */
+
+.toasts {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  z-index: 95;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 560px;
+  min-height: 34px;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--border-menu);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  font-size: var(--fs-secondary);
+  box-shadow: var(--shadow-pop);
+  pointer-events: auto;
+  animation: rise var(--dur) var(--ease);
+}
+.toast:not(:has(button, a)) {
+  padding-right: 12px;
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+.toast-error {
+  border-color: transparent;
+  background: #b42318;
+  color: #fff;
+}
+.toast button,
+.toast a {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-row);
+  background: var(--bg-btn);
+  color: inherit;
+  font-weight: 500;
+  line-height: 24px;
+  text-decoration: none;
+}
+.toast-error button,
+.toast-error a {
+  background: rgb(255 255 255 / 0.18);
+}
+
+/* ------------------------------------------------------------------ sign in */
+
+.auth {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: 48px 24px;
+  background: var(--bg-canvas);
+}
+.auth-card {
+  width: 100%;
+  max-width: 340px;
+}
+.auth-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 20px;
+  border-radius: var(--r-pop);
+  background: var(--bg-btn);
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 600;
+}
+.auth-title {
+  font-size: 22px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+.auth-lead {
+  margin: 6px 0 24px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-prose);
+}
+.auth-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 16px;
+  margin-top: 8px;
+  font-size: var(--fs-small);
+}
+.auth-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+.form {
+  display: grid;
+  gap: 2px;
+}
+.form.busy {
+  opacity: 0.7;
+}
+.form .field {
+  padding: 6px 0;
+}
+.form .input {
+  min-height: 32px;
+  font-size: var(--fs-prose);
+}
+.form-error {
+  margin: 6px 0;
+  padding: 7px 10px;
+  border-radius: var(--r-field);
+  background: var(--danger-soft);
+  color: color-mix(in srgb, var(--danger) 80%, var(--ink));
+  font-size: var(--fs-small);
+}
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.auth-submit {
+  width: 100%;
+  height: 32px;
+  margin-top: 14px;
+  font-size: var(--fs-ui);
+}
+/* A copy icon beside a value (setup keys, IDs, addresses). */
+.copy-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+}
+.copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+/* Authenticator setup: the QR code on its white tile, then the key to type instead. */
+.totp-setup {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 0 0 10px;
+}
+.qr {
+  flex-shrink: 0;
+  border-radius: var(--r-field);
+  box-shadow: 0 0 0 1px var(--border);
+}
+.totp-key {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.totp-key-label {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.totp-key-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+.totp-key-row code {
+  min-width: 0;
+  padding-top: 3px;
+  color: var(--ink);
+  font-size: var(--fs-small);
+  line-height: 18px;
+  word-break: break-all;
+}
+.totp-open {
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+}
+.totp-open:hover {
+  color: var(--ink);
+  text-decoration-color: currentColor;
+}
+.totp-wait {
+  margin: 0 0 10px;
+}
+/* Narrow: the code above the key. */
+@media (max-width: 420px) {
+  .totp-setup {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+.recovery-codes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+.recovery-codes code {
+  display: block;
+  padding: 5px 8px;
+  border-radius: var(--r-row);
+  background: var(--bg-code);
+  font-size: var(--fs-small);
+  text-align: center;
+}
+.key-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.key-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.key-list li > span {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.publish-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 64px;
+}
