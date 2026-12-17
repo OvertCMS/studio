@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SLUG_RULE, slugFromName } from "../src/shell/NewSite";
-import { cloudCard, updatedText } from "../src/pages/SitesPage";
-import type { CloudProject } from "../src/lib/cloud";
+import { cloudCard, cloudSiteCard, updatedText } from "../src/pages/SitesPage";
+import { pickInitialCloudStudioSite, type CloudProject, type CloudStudioSite } from "../src/lib/cloud";
 
 describe("New site", () => {
   it("makes the slug Cloud would make from a name", () => {
@@ -38,5 +38,39 @@ describe("All sites", () => {
     };
     expect(cloudCard(p, null)).toMatchObject({ host: "field-notes.overtcms.app", liveUrl: "https://field-notes.overtcms.app" });
     expect(cloudCard({ ...p, liveSiteUrl: "https://www.example.com" }, null)).toMatchObject({ host: "www.example.com", liveUrl: "https://www.example.com" });
+  });
+
+  it("keeps pure headless projects hidden from Studio initial selection and builds pure Studio site cards", () => {
+    const headlessProject: CloudProject = {
+      id: "p_docs", orgId: "o1", orgName: "Org", planTier: "free", name: "Docs Headless", slug: "overcms", status: "running",
+      primaryDomain: "overcms.overtcms.app", adminUrl: "https://overcms.overtcms.app/admin", deliveryUrl: "https://overcms.overtcms.app/delivery/v1",
+      retention: { planTier: "free", retentionDays: 30, maxThreads: 25 },
+    };
+    // 0 Studio sites returned even though a headless project is running -> Studio lands on /sites (null)
+    expect(pickInitialCloudStudioSite([], [headlessProject])).toBeNull();
+
+    const studioSite: CloudStudioSite = {
+      key: "p_docs:marketing",
+      projectId: "p_docs",
+      projectName: "Docs Headless",
+      projectSlug: "overcms",
+      siteSlug: "marketing",
+      name: "Marketing Site",
+      status: "running",
+      primaryDomain: "overcms.overtcms.app",
+      adminUrl: "https://overcms.overtcms.app/admin",
+      deliveryUrl: "https://overcms.overtcms.app/delivery/v1",
+      liveSiteUrl: "https://marketing-overcms.overtcms.app",
+      retention: { planTier: "free", retentionDays: 30, maxThreads: 25 },
+    };
+    const picked = pickInitialCloudStudioSite([studioSite], [headlessProject]);
+    expect(picked?.project.id).toBe("p_docs");
+    expect(picked?.siteSlug).toBe("marketing");
+    expect(cloudSiteCard(studioSite, "p_docs", "marketing")).toMatchObject({
+      key: "p_docs:marketing",
+      name: "Marketing Site",
+      host: "marketing-overcms.overtcms.app",
+      active: true,
+    });
   });
 });

@@ -10,16 +10,20 @@ import {
   cloudAccessToken,
   cloudCorePrefix,
   cloudGetProviders,
+  cloudState,
   isCloudMode,
+  projectFromStudioSite,
   refreshCloudSession,
   setActiveCloudProject,
   subscribeCloud,
   type CloudProject,
+  type CloudStudioSite,
 } from "../lib/cloud";
 import { hydrateCloudCustomSkills } from "../lib/customSkills";
 import { store } from "../lib/store";
 import { resetWorkspacePreview, setWorkspacePreviewUrl, workspaceApi, workspacePreviewState } from "../lib/workspace";
 import { navigate } from "../router";
+import { preferSite, switchSite } from "./site";
 
 /** Hydrates synced BYOK provider metadata, prefs, and custom skills from OvertCMS Cloud. */
 export async function hydrateCloudAccount(): Promise<void> {
@@ -98,14 +102,15 @@ export function bindCloudProjectTransport(project: CloudProject): void {
   }
 }
 
-/** Switches the active Cloud project while preserving unsaved-draft safety. */
-export async function switchCloudProject(project: CloudProject): Promise<boolean> {
+/** Switches the active Cloud project (and optional site slug) while preserving unsaved-draft safety. */
+export async function switchCloudProject(project: CloudProject, siteSlug?: string): Promise<boolean> {
   if (!isCloudMode()) return false;
   if (project.status !== "running") {
     store.toast(`${project.name} is still setting up. It will open as soon as it is live.`, "info");
     return false;
   }
   if (!(await store.resetProject())) return false;
+  if (siteSlug) preferSite(siteSlug);
   resetCloudThreads();
   bindCloudProjectTransport(project);
   navigate("/", { replace: true });
@@ -118,8 +123,32 @@ export async function switchCloudProject(project: CloudProject): Promise<boolean
     return false;
   }
   await store.loadSites().catch((err: unknown) => store.toast(err instanceof Error ? err.message : String(err), "error"));
+  if (siteSlug && store.slug !== siteSlug) {
+    await switchSite(siteSlug).catch(() => undefined);
+  }
   void syncCloudThreads(project.id);
   return true;
+}
+
+/** Opens a Cloud Studio site from All sites or the sidebar switcher (handles same-project and cross-project switches). */
+export async function openCloudStudioSite(site: CloudStudioSite): Promise<boolean> {
+  if (!isCloudMode()) return false;
+  if (site.status !== "running") {
+    store.toast(`${site.name} is still setting up. It will open as soon as it is live.`, "info");
+    return false;
+  }
+  const st = cloudState();
+  if (st.activeProjectId === site.projectId) {
+    if (store.slug === site.siteSlug) {
+      navigate("/");
+      return true;
+    }
+    const ok = await switchSite(site.siteSlug);
+    if (ok) navigate("/");
+    return ok;
+  }
+  const proj = projectFromStudioSite(site, st.projects);
+  return switchCloudProject(proj, site.siteSlug);
 }
 
 export function clearCloudRuntime(): void {

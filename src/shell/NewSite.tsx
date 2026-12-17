@@ -92,13 +92,13 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
         store.toast(`Created ${site.name || name.trim()}`, "success");
         onClose();
         if (cloud.activeProjectId !== targetProj.id) {
-          await switchCloudProject(targetProj);
+          await switchCloudProject(targetProj, site.slug);
         } else {
           await store.loadSites().catch(() => undefined);
-        }
-        if (site.slug) {
-          await switchSite(site.slug);
-          navigate("/");
+          if (site.slug) {
+            await switchSite(site.slug);
+            navigate("/");
+          }
         }
       }
     } catch (err) {
@@ -124,8 +124,8 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <form id="new-site" className="fields new-site" onSubmit={(e) => void submit(e)} noValidate>
-        {runningProjects.length > 0 && (
-          <FieldShell label="Project" htmlFor="new-site-project" help="Sites inside the same project share one Core engine and Admin UI, each with its own content models and code.">
+        {runningProjects.length > 1 && (
+          <FieldShell label="Project" htmlFor="new-site-project" help="Choose which CMS engine hosts this site, or start a separate one.">
             <Select id="new-site-project" value={targetProjectId} options={projectOptions} onChange={setTargetProjectId} data-new-site-project="" />
           </FieldShell>
         )}

@@ -10,7 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { offerDemo } from "./ai/keys";
 import { syncCloudThreads } from "./ai/threads";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
-import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, onCloudSignedOut, pickInitialCloudProject, refreshCloudSession, useCloud } from "./lib/cloud";
+import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, loadCloudStudioSites, onCloudSignedOut, pickInitialCloudStudioSite, refreshCloudSession, useCloud, type CloudStudioSite } from "./lib/cloud";
 import { onKeyDown } from "./lib/shortcuts";
 import { store, useStore } from "./lib/store";
 import { applyTheme, asThemePair } from "./lib/theme";
@@ -122,7 +122,7 @@ function useLanding(loaded: boolean, siteCount: number) {
   useEffect(() => {
     if (done.current || !loaded) return;
     done.current = true;
-    const choices = isCloudMode() ? cloudState().projects.length : siteCount;
+    const choices = isCloudMode() ? cloudState().studioSites.length : siteCount;
     if (ARRIVAL === "/" && location.pathname === "/" && choices > 1) navigate("/sites", { replace: true });
   }, [loaded, siteCount]);
 }
@@ -295,21 +295,23 @@ export function App() {
         }
       }
       try {
-        const [projects] = await Promise.all([
+        const [projects, studioSites] = await Promise.all([
           loadCloudProjects(),
+          loadCloudStudioSites().catch(() => [] as CloudStudioSite[]),
           hydrateCloudAccount(),
           cloudState().user ? Promise.resolve(cloudState().user) : loadCloudMe().catch(() => null),
         ]);
-        const chosen = pickInitialCloudProject(projects);
-        if (!chosen || chosen.status !== "running") {
-          // Existing Cloud users with 0 Studio sites yet (or only a provisioning site) land straight on
-          // All sites (`/sites`) with the "New site" creation button instead of a dead-end wall.
+        const picked = pickInitialCloudStudioSite(studioSites, projects);
+        if (!picked || picked.project.status !== "running") {
+          // Cloud users with 0 Studio sites yet (including headless-only accounts) land straight on
+          // All sites (`/sites`) with the "New site" creation button instead of opening a headless project.
           navigate("/sites", { replace: true });
           setPhase({ kind: "ready" });
           return;
         }
-        bindCloudProjectTransport(chosen);
-        void syncCloudThreads(chosen.id);
+        preferSite(picked.siteSlug);
+        bindCloudProjectTransport(picked.project);
+        void syncCloudThreads(picked.project.id);
         const me = await auth.me();
         await enter(me.user);
       } catch (err) {

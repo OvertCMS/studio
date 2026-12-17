@@ -6,12 +6,12 @@
  * and a starter (shell/NewSite.tsx); a site Cloud is still setting up shows so until it runs.
  */
 import { useEffect, useState } from "react";
-import { isCloudMode, loadCloudProjects, useCloud, type CloudProject } from "../lib/cloud";
+import { isCloudMode, loadCloudProjects, loadCloudStudioSites, useCloud, type CloudProject, type CloudStudioSite } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import { navigate } from "../router";
-import { switchCloudProject } from "../shell/cloudSession";
+import { openCloudStudioSite, switchCloudProject } from "../shell/cloudSession";
 import { NewSiteDialog } from "../shell/NewSite";
 import { mark, siteState, switchSite, useSites } from "../shell/site";
 import { Button, Empty, MenuButton, cx, type MenuItem } from "../ui/controls";
@@ -65,6 +65,28 @@ function exported(run: () => Promise<string>) {
   void run()
     .then((name) => store.toast(`Exported ${name}`, "success"))
     .catch((err: unknown) => store.toast(err instanceof Error ? err.message : "Export failed.", "error"));
+}
+
+export function cloudSiteCard(site: CloudStudioSite, activeProjectId: string | null, activeSiteSlug: string | null): Card {
+  const liveUrl = site.liveSiteUrl || (site.primaryDomain ? `https://${site.primaryDomain}` : null);
+  const running = site.status === "running";
+  const st = running
+    ? { tone: liveUrl ? ("live" as const) : ("none" as const), text: liveUrl ? "Live" : "Not published anywhere" }
+    : (CLOUD_STATE[site.status] ?? { tone: "none" as const, text: site.status });
+  const active = site.projectId === activeProjectId && (activeSiteSlug ? site.siteSlug === activeSiteSlug : site.siteSlug === "default");
+  return {
+    key: site.key,
+    name: site.name || site.siteSlug,
+    letter: (site.name || site.siteSlug).slice(0, 1).toUpperCase(),
+    host: liveUrl ? bare(liveUrl) : site.siteSlug,
+    liveUrl: running ? liveUrl : null,
+    tone: st.tone,
+    state: st.text,
+    updatedAt: site.updatedAt,
+    active,
+    open: running ? () => void openCloudStudioSite(site) : null,
+    exportCode: running ? () => workspaceApi.downloadExportZip(site.siteSlug || site.projectSlug, site.projectId, site.siteSlug) : null,
+  };
 }
 
 export function cloudCard(p: CloudProject, activeId: string | null): Card {
@@ -159,23 +181,25 @@ export default function SitesPage() {
   const { sites, loaded } = useSites();
   const [creating, setCreating] = useState(false);
 
-  // Cloud: the list afresh on arrival, then every few seconds while a site is being set up.
-  const settling = cloudMode && cloud.projects.some((p) => p.status === "provisioning" || p.status === "upgrading");
+  // Cloud: load pure Studio sites on arrival, and poll while any Studio site is still setting up.
+  const settling = cloudMode && cloud.studioSites.some((site) => site.status === "provisioning" || site.status === "upgrading");
   useEffect(() => {
-    if (cloudMode) void loadCloudProjects().catch(() => undefined);
+    if (cloudMode) {
+      void loadCloudStudioSites().catch(() => undefined);
+      void loadCloudProjects().catch(() => undefined);
+    }
   }, [cloudMode]);
   useEffect(() => {
     if (!settling) return;
-    const t = setInterval(() => void loadCloudProjects().catch(() => undefined), 5000);
+    const t = setInterval(() => {
+      void loadCloudStudioSites().catch(() => undefined);
+      void loadCloudProjects().catch(() => undefined);
+    }, 5000);
     return () => clearInterval(t);
   }, [settling]);
 
-  const activeProj = cloudMode ? cloud.activeProject : null;
-  const otherProjects = cloudMode ? cloud.projects.filter((p) => p.id !== activeProj?.id) : [];
   const cards = cloudMode
-    ? activeProj && loaded && sites.length > 0
-      ? [...sites.map((site) => localCard(site, s, activeProj.id)), ...otherProjects.map((p) => cloudCard(p, cloud.activeProjectId))]
-      : cloud.projects.map((p) => cloudCard(p, cloud.activeProjectId))
+    ? cloud.studioSites.map((site) => cloudSiteCard(site, cloud.activeProjectId, s.slug))
     : sites.map((site) => localCard(site, s));
   const waiting = !cloudMode && !loaded;
   const n = cards.length;

@@ -41,6 +41,24 @@ export interface CloudProject {
   updatedAt?: string;
 }
 
+/** One Studio-mode site returned by `GET /v1/studio/sites` (pure headless sites are excluded). */
+export interface CloudStudioSite {
+  key: string;
+  projectId: string;
+  projectName: string;
+  projectSlug: string;
+  siteSlug: string;
+  name: string;
+  status: string;
+  primaryDomain: string;
+  adminUrl: string;
+  deliveryUrl: string;
+  liveSiteUrl?: string;
+  maxSitesPerProject?: number;
+  retention: CloudRetention;
+  updatedAt?: string;
+}
+
 export interface CloudCustomDomain {
   id: string;
   projectId: string;
@@ -143,6 +161,7 @@ export interface CloudState {
   accessToken: string | null;
   user: CloudUser | null;
   projects: CloudProject[];
+  studioSites: CloudStudioSite[];
   activeProjectId: string | null;
 }
 
@@ -157,6 +176,7 @@ let state: CloudState = {
   accessToken: null,
   user: null,
   projects: [],
+  studioSites: [],
   activeProjectId: null,
 };
 
@@ -321,7 +341,7 @@ export async function logoutCloud(): Promise<void> {
       },
     }).catch(() => undefined);
   }
-  state = { ...state, accessToken: null, user: null, projects: [], activeProjectId: null };
+  state = { ...state, accessToken: null, user: null, projects: [], studioSites: [], activeProjectId: null };
   emit();
 }
 
@@ -365,6 +385,14 @@ export async function loadCloudProjects(): Promise<CloudProject[]> {
   return projects;
 }
 
+export async function loadCloudStudioSites(): Promise<CloudStudioSite[]> {
+  const res = await cloudJson<{ sites: CloudStudioSite[] }>("/v1/studio/sites");
+  const studioSites = res.sites ?? [];
+  state = { ...state, studioSites };
+  emit();
+  return studioSites;
+}
+
 export interface CreateCloudSiteInput {
   name: string;
   slug?: string;
@@ -373,14 +401,14 @@ export interface CreateCloudSiteInput {
   starterBlueprint?: string;
 }
 
-/** Creates a new managed Core project (and its initial site) from Studio and refreshes the project list. */
+/** Creates a new managed Core project (and its initial site) from Studio and refreshes the lists. */
 export async function createCloudProject(input: CreateCloudSiteInput): Promise<{ project: CloudProject; job?: unknown }> {
   const res = await cloudJson<{ project: CloudProject; job?: unknown }>("/v1/studio/projects", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
-  await loadCloudProjects().catch(() => undefined);
+  await Promise.all([loadCloudProjects().catch(() => undefined), loadCloudStudioSites().catch(() => undefined)]);
   return res;
 }
 
@@ -389,7 +417,7 @@ export async function createCloudSite(
   projectId: string,
   input: { name: string; slug?: string; baseUrl?: string; starterBlueprint?: string },
 ): Promise<{ site: { id: string; slug: string; name: string }; workspace?: unknown }> {
-  return cloudJson<{ site: { id: string; slug: string; name: string }; workspace?: unknown }>(
+  const res = await cloudJson<{ site: { id: string; slug: string; name: string }; workspace?: unknown }>(
     `/v1/studio/projects/${encodeURIComponent(projectId)}/sites`,
     {
       method: "POST",
@@ -397,6 +425,8 @@ export async function createCloudSite(
       body: JSON.stringify(input),
     },
   );
+  await loadCloudStudioSites().catch(() => undefined);
+  return res;
 }
 
 // --- Project Domains & Routing (Studio Site Settings › Domains) ---
@@ -454,6 +484,77 @@ export async function deleteProjectDomain(projectId: string, domainId: string): 
     method: "DELETE",
   });
   void loadCloudProjects().catch(() => undefined);
+}
+
+export function projectFromStudioSite(site: CloudStudioSite, projects: readonly CloudProject[]): CloudProject {
+  const existing = projects.find((p) => p.id === site.projectId);
+  if (existing) return existing;
+  return {
+    id: site.projectId,
+    orgId: "",
+    orgName: "",
+    planTier: site.retention?.planTier ?? "free",
+    name: site.projectName || site.name,
+    slug: site.projectSlug || site.siteSlug,
+    status: site.status,
+    primaryDomain: site.primaryDomain,
+    adminUrl: site.adminUrl,
+    deliveryUrl: site.deliveryUrl,
+    liveSiteUrl: site.liveSiteUrl,
+    maxSitesPerProject: site.maxSitesPerProject,
+    retention: site.retention,
+    updatedAt: site.updatedAt,
+  };
+}
+
+/**
+ * Picks which Studio-mode site to open on boot:
+ * - Honors explicit `?project=<id|slug>&site=<slug>` deep links (e.g. from Cloud Dashboard).
+ * - Otherwise picks only from running Studio-mode sites (`GET /v1/studio/sites`) so pure headless
+ *   projects never auto-open in Studio.
+ */
+export function pickInitialCloudStudioSite(
+  studioSites: readonly CloudStudioSite[],
+  projects: readonly CloudProject[],
+): { project: CloudProject; siteSlug: string } | null {
+  const runningSites = studioSites.filter((s) => s.status === "running");
+  const qs = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
+  const fromProject = qs?.get("project")?.trim() || "";
+  const fromSite = qs?.get("site")?.trim() || "";
+
+  if (fromProject) {
+    const matchedSite =
+      runningSites.find(
+        (s) =>
+          (s.projectId === fromProject || s.projectSlug === fromProject) &&
+          (!fromSite || s.siteSlug === fromSite),
+      ) ?? runningSites.find((s) => s.projectId === fromProject || s.projectSlug === fromProject);
+    if (matchedSite) {
+      return { project: projectFromStudioSite(matchedSite, projects), siteSlug: fromSite || matchedSite.siteSlug };
+    }
+    const matchedProj = projects.find((p) => (p.id === fromProject || p.slug === fromProject) && p.status === "running");
+    if (matchedProj) {
+      return { project: matchedProj, siteSlug: fromSite || "default" };
+    }
+  }
+
+  if (!runningSites.length) return null;
+
+  try {
+    const savedProj = localStorage.getItem(PROJECT_STORAGE_KEY);
+    const savedSite = localStorage.getItem("studio:site");
+    if (savedProj) {
+      const exact = runningSites.find((s) => s.projectId === savedProj && (!savedSite || s.siteSlug === savedSite));
+      if (exact) return { project: projectFromStudioSite(exact, projects), siteSlug: exact.siteSlug };
+      const byProj = runningSites.find((s) => s.projectId === savedProj);
+      if (byProj) return { project: projectFromStudioSite(byProj, projects), siteSlug: byProj.siteSlug };
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+
+  const first = runningSites[0]!;
+  return { project: projectFromStudioSite(first, projects), siteSlug: first.siteSlug };
 }
 
 export function pickInitialCloudProject(projects: CloudProject[]): CloudProject | null {

@@ -15,7 +15,7 @@ import { follow, navigate, type Route } from "../router";
 import { Popover, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { AccountMenu } from "./Account";
-import { switchCloudProject } from "./cloudSession";
+import { openCloudStudioSite } from "./cloudSession";
 import { NewSiteDialog } from "./NewSite";
 import { mark, siteState, switchSite } from "./site";
 
@@ -26,9 +26,13 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
   const [creating, setCreating] = useState(false);
   const cur = sites.find((x) => x.slug === s.slug);
   const state = cur ? siteState(cur, s) : null;
-  const runningProjects = isCloudMode() ? cloud.projects.filter((p) => p.status === "running") : [];
-  const labelName = cur?.name || cur?.slug || cloud.activeProject?.name || (isCloudMode() ? "All sites" : (s.slug ?? "…"));
-  const labelLetter = cur ? mark(cur) : cloud.activeProject ? cloud.activeProject.name.slice(0, 1).toUpperCase() : isCloudMode() ? "O" : "";
+  const cloudMode = isCloudMode();
+  const runningStudioSites = cloudMode ? cloud.studioSites.filter((x) => x.status === "running") : [];
+  const activeCloudSite = cloudMode
+    ? runningStudioSites.find((x) => x.projectId === cloud.activeProjectId && (!s.slug || x.siteSlug === s.slug)) ?? null
+    : null;
+  const labelName = cur?.name || cur?.slug || activeCloudSite?.name || (cloudMode ? "All sites" : (s.slug ?? "…"));
+  const labelLetter = cur ? mark(cur) : activeCloudSite ? (activeCloudSite.name || activeCloudSite.siteSlug).slice(0, 1).toUpperCase() : cloudMode ? "O" : "";
   return (
     <>
       <button type="button" className="site-switcher" aria-haspopup="dialog" aria-expanded={Boolean(at)} aria-label={`Site: ${cur?.name || cur?.slug || "none"}. Switch site`} onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} data-site-switcher={s.slug ?? ""}>
@@ -54,74 +58,78 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
             <Icon name="grid" size={16} />
             <span>All sites</span>
           </a>
-          <div className="menu-sep" />
-          {runningProjects.length > 0 && (
-            <>
-              <p className="menu-label">Projects</p>
-              <div className="menu-scroll">
-                {runningProjects.map((proj) => {
-                  const active = proj.id === cloud.activeProjectId;
-                  return (
-                    <button
-                      key={proj.id}
-                      type="button"
-                      className={cx("menu-item site-row", active && "on")}
-                      aria-current={active ? "true" : undefined}
-                      onClick={() => {
-                        setAt(null);
-                        onPicked();
-                        if (!active) void switchCloudProject(proj);
-                      }}
-                      data-pick-project={proj.id}
-                    >
-                      <span className="site-mark" aria-hidden="true">
-                        {(proj.name || proj.slug).slice(0, 1).toUpperCase()}
-                      </span>
-                      <span className="site-row-name">{proj.name}</span>
-                      <span className="site-row-host">{proj.primaryDomain}</span>
-                      <span className="site-row-check" aria-hidden="true">
-                        {active && <Icon name="check" size={16} />}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="menu-sep" />
-            </>
-          )}
-          {sites.length > 0 && (
-            <>
-              <p className="menu-label">Sites</p>
-              <div className="menu-scroll">
-                {sites.map((site) => {
-                  const st = siteState(site, s);
-                  return (
-                    <button
-                      key={site.slug}
-                      type="button"
-                      className={cx("menu-item site-row", site.slug === s.slug && "on")}
-                      aria-current={site.slug === s.slug ? "true" : undefined}
-                      onClick={() => {
-                        setAt(null);
-                        onPicked();
-                        if (site.slug !== s.slug) void switchSite(site.slug);
-                      }}
-                      data-pick-site={site.slug}
-                    >
-                      <span className="site-mark" aria-hidden="true">
-                        {mark(site)}
-                      </span>
-                      <span className="site-row-name">{site.name || site.slug}</span>
-                      <span className="site-row-host">{site.baseUrl ? site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : site.slug}</span>
-                      <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
-                      <span className="site-row-check" aria-hidden="true">
-                        {site.slug === s.slug && <Icon name="check" size={16} />}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
+          {cloudMode ? (
+            runningStudioSites.length > 0 && (
+              <>
+                <div className="menu-sep" />
+                <p className="menu-label">Sites</p>
+                <div className="menu-scroll">
+                  {runningStudioSites.map((site) => {
+                    const active = site.projectId === cloud.activeProjectId && (s.slug ? site.siteSlug === s.slug : site.siteSlug === "default");
+                    const host = (site.liveSiteUrl || site.primaryDomain || site.siteSlug).replace(/^https?:\/\//, "").replace(/\/+$/, "");
+                    return (
+                      <button
+                        key={site.key}
+                        type="button"
+                        className={cx("menu-item site-row", active && "on")}
+                        aria-current={active ? "true" : undefined}
+                        onClick={() => {
+                          setAt(null);
+                          onPicked();
+                          void openCloudStudioSite(site);
+                        }}
+                        data-pick-site={site.siteSlug}
+                      >
+                        <span className="site-mark" aria-hidden="true">
+                          {(site.name || site.siteSlug).slice(0, 1).toUpperCase()}
+                        </span>
+                        <span className="site-row-name">{site.name || site.siteSlug}</span>
+                        <span className="site-row-host">{host}</span>
+                        <span className="site-row-check" aria-hidden="true">
+                          {active && <Icon name="check" size={16} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )
+          ) : (
+            sites.length > 0 && (
+              <>
+                <div className="menu-sep" />
+                <p className="menu-label">Sites</p>
+                <div className="menu-scroll">
+                  {sites.map((site) => {
+                    const st = siteState(site, s);
+                    return (
+                      <button
+                        key={site.slug}
+                        type="button"
+                        className={cx("menu-item site-row", site.slug === s.slug && "on")}
+                        aria-current={site.slug === s.slug ? "true" : undefined}
+                        onClick={() => {
+                          setAt(null);
+                          onPicked();
+                          if (site.slug !== s.slug) void switchSite(site.slug);
+                        }}
+                        data-pick-site={site.slug}
+                      >
+                        <span className="site-mark" aria-hidden="true">
+                          {mark(site)}
+                        </span>
+                        <span className="site-row-name">{site.name || site.slug}</span>
+                        <span className="site-row-host">{site.baseUrl ? site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : site.slug}</span>
+                        <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
+                        <span className="site-row-check" aria-hidden="true">
+                          {site.slug === s.slug && <Icon name="check" size={16} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )
           )}
           {isCloudMode() && (
             <>
