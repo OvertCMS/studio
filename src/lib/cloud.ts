@@ -41,6 +41,17 @@ export interface CloudProject {
   updatedAt?: string;
 }
 
+/** One Studio-compatible Astro static starter template returned by `GET /v1/studio/templates`. */
+export interface CloudStudioTemplate {
+  slug: string;
+  name: string;
+  summary: string;
+  category?: string;
+  framework?: string;
+  demoUrl?: string;
+  previewImageUrl?: string;
+}
+
 /** One Studio-mode site returned by `GET /v1/studio/sites` (pure headless sites are excluded). */
 export interface CloudStudioSite {
   key: string;
@@ -342,6 +353,8 @@ export async function logoutCloud(): Promise<void> {
     }).catch(() => undefined);
   }
   state = { ...state, accessToken: null, user: null, projects: [], studioSites: [], activeProjectId: null };
+  studioTemplatesCache = null;
+  studioTemplatesInflight = null;
   emit();
 }
 
@@ -391,6 +404,28 @@ export async function loadCloudStudioSites(): Promise<CloudStudioSite[]> {
   state = { ...state, studioSites };
   emit();
   return studioSites;
+}
+
+const STUDIO_TEMPLATES_TTL_MS = 5 * 60 * 1000;
+let studioTemplatesCache: { items: CloudStudioTemplate[]; fetchedAt: number } | null = null;
+let studioTemplatesInflight: Promise<CloudStudioTemplate[]> | null = null;
+
+/** Loads Studio-compatible Astro static templates dynamically from OvertCMS/templates via Managed API. */
+export async function loadStudioTemplates(): Promise<CloudStudioTemplate[]> {
+  if (!state.apiUrl) return [];
+  if (studioTemplatesCache && Date.now() - studioTemplatesCache.fetchedAt < STUDIO_TEMPLATES_TTL_MS) {
+    return studioTemplatesCache.items;
+  }
+  studioTemplatesInflight ??= cloudJson<{ templates?: CloudStudioTemplate[] }>("/v1/studio/templates")
+    .then((res) => {
+      const items = res.templates ?? [];
+      studioTemplatesCache = { items, fetchedAt: Date.now() };
+      return items;
+    })
+    .finally(() => {
+      studioTemplatesInflight = null;
+    });
+  return studioTemplatesInflight;
 }
 
 export interface CreateCloudSiteInput {

@@ -5,18 +5,16 @@
  * - When the account has 0 Projects yet (or chooses "New project"), creates a new Core project via
  *   `POST /v1/studio/projects`.
  */
-import { useState } from "react";
-import { createCloudProject, createCloudSite, useCloud } from "../lib/cloud";
+import { useEffect, useState } from "react";
+import { createCloudProject, createCloudSite, loadStudioTemplates, useCloud, type CloudStudioTemplate } from "../lib/cloud";
 import { store } from "../lib/store";
 import { navigate } from "../router";
 import { Button, FieldShell, Modal } from "../ui/controls";
-import { Select } from "../ui/Select";
+import { Select, type SelectOption } from "../ui/Select";
 import { switchCloudProject } from "./cloudSession";
 import { switchSite } from "./site";
 
-type Starter = "blank";
-
-const STARTERS: { value: Starter; label: string }[] = [{ value: "blank", label: "Blank" }];
+const BLANK_STARTER = "blank";
 
 const NEW_PROJECT_TARGET = "__new_project__";
 
@@ -48,9 +46,32 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
   const [targetProjectId, setTargetProjectId] = useState<string>(defaultTarget);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
-  const [starter, setStarter] = useState<Starter>("blank");
+  const [starter, setStarter] = useState<string>(BLANK_STARTER);
+  const [templates, setTemplates] = useState<CloudStudioTemplate[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    loadStudioTemplates()
+      .then((items) => {
+        if (alive) setTemplates(items);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const starterOptions: SelectOption<string>[] = [
+    { value: BLANK_STARTER, label: "Blank" },
+    ...templates.map((tpl) => ({
+      value: tpl.slug,
+      label: tpl.name,
+      meta: tpl.category || undefined,
+    })),
+  ];
+  const selectedTemplate = templates.find((tpl) => tpl.slug === starter) ?? null;
 
   const creatingNewProject = targetProjectId === NEW_PROJECT_TARGET || runningProjects.length === 0;
   const base = creatingNewProject ? baseDomain(cloud.projects) : null;
@@ -72,7 +93,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
         const { project } = await createCloudProject({
           name: name.trim(),
           slug: slug || undefined,
-          starterBlueprint: starter === "blank" ? undefined : starter,
+          starterBlueprint: starter === BLANK_STARTER ? undefined : starter,
         });
         store.toast(`Setting up ${project.name || name.trim()}…`, "success");
         onClose();
@@ -82,7 +103,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
         const { site } = await createCloudSite(targetProj.id, {
           name: name.trim(),
           slug: slug || undefined,
-          starterBlueprint: starter === "blank" ? undefined : starter,
+          starterBlueprint: starter === BLANK_STARTER ? undefined : starter,
         });
         store.toast(`Created ${site.name || name.trim()}`, "success");
         onClose();
@@ -143,8 +164,19 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
             {base && <span className="input-suffix mono">.{base}</span>}
           </div>
         </FieldShell>
-        <FieldShell label="Start from" htmlFor="new-site-starter">
-          <Select id="new-site-starter" value={starter} options={STARTERS} onChange={setStarter} data-new-site-starter="" />
+        <FieldShell
+          label="Start from"
+          htmlFor="new-site-starter"
+          help={selectedTemplate ? selectedTemplate.summary : "Start with an empty workspace or scaffold a ready-to-edit Astro template from OvertCMS/templates."}
+          aside={
+            selectedTemplate?.demoUrl ? (
+              <a className="link-btn" href={selectedTemplate.demoUrl} target="_blank" rel="noopener noreferrer">
+                Preview demo ↗
+              </a>
+            ) : undefined
+          }
+        >
+          <Select id="new-site-starter" value={starter} options={starterOptions} onChange={setStarter} data-new-site-starter="" />
         </FieldShell>
         {error && (
           <p className="field-error" role="alert">
