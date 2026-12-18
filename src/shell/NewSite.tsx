@@ -1,5 +1,8 @@
 /**
  * New site (OvertCMS Cloud only):
+ * - Step 1: name, optional slug/address, and "Start from" (`Blank` or `Start from template`).
+ *   Choosing `Blank` creates immediately; choosing `Start from template` advances with "Next"
+ *   to Step 2 (a 2-column grid of Studio-compatible templates from OvertCMS/templates).
  * - When the account already has a running Project (Core engine), creates an isolated site directly
  *   inside that Core via `POST /v1/studio/projects/{projectId}/sites` (instant, no new container).
  * - When the account has 0 Projects yet (or chooses "New project"), creates a new Core project via
@@ -9,12 +12,19 @@ import { useEffect, useState } from "react";
 import { createCloudProject, createCloudSite, loadStudioTemplates, useCloud, type CloudStudioTemplate } from "../lib/cloud";
 import { store } from "../lib/store";
 import { navigate } from "../router";
-import { Button, FieldShell, Modal } from "../ui/controls";
+import { Button, FieldShell, Modal, cx } from "../ui/controls";
+import { Icon } from "../ui/Icon";
 import { Select, type SelectOption } from "../ui/Select";
 import { switchCloudProject } from "./cloudSession";
 import { switchSite } from "./site";
 
-const BLANK_STARTER = "blank";
+type StartMode = "blank" | "template";
+type Step = "details" | "template";
+
+const START_MODE_OPTIONS: SelectOption<StartMode>[] = [
+  { value: "blank", label: "Blank" },
+  { value: "template", label: "Start from template" },
+];
 
 const NEW_PROJECT_TARGET = "__new_project__";
 
@@ -39,6 +49,19 @@ function baseDomain(projects: readonly { slug: string; primaryDomain: string }[]
   return null;
 }
 
+/** Whether a template's demoUrl is an externally hosted live preview (rather than an unhosted placeholder). */
+function hasExternalDemo(tpl: CloudStudioTemplate): boolean {
+  const url = tpl.demoUrl?.trim();
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.endsWith(".templates.overtcms.com") && tpl.inspiredBy && tpl.inspiredBy.length > 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function NewSiteDialog({ onClose }: { onClose: () => void }) {
   const cloud = useCloud();
   const runningProjects = cloud.projects.filter((p) => p.status === "running");
@@ -46,8 +69,11 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
   const [targetProjectId, setTargetProjectId] = useState<string>(defaultTarget);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
-  const [starter, setStarter] = useState<string>(BLANK_STARTER);
+  const [startMode, setStartMode] = useState<StartMode>("blank");
+  const [step, setStep] = useState<Step>("details");
   const [templates, setTemplates] = useState<CloudStudioTemplate[]>([]);
+  const [loadingTemplates, setLoadingTemplates] = useState(true);
+  const [selectedSlug, setSelectedSlug] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,37 +81,31 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     let alive = true;
     loadStudioTemplates()
       .then((items) => {
-        if (alive) setTemplates(items);
+        if (!alive) return;
+        setTemplates(items);
+        if (items.length > 0) setSelectedSlug((prev) => prev || items[0]!.slug);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (alive) setLoadingTemplates(false);
+      });
     return () => {
       alive = false;
     };
   }, []);
 
-  const starterOptions: SelectOption<string>[] = [
-    { value: BLANK_STARTER, label: "Blank" },
-    ...templates.map((tpl) => ({
-      value: tpl.slug,
-      label: tpl.name,
-      meta: tpl.category || undefined,
-    })),
-  ];
-  const selectedTemplate = templates.find((tpl) => tpl.slug === starter) ?? null;
-
   const creatingNewProject = targetProjectId === NEW_PROJECT_TARGET || runningProjects.length === 0;
   const base = creatingNewProject ? baseDomain(cloud.projects) : null;
   const slugError = slug && !SLUG_RULE.test(slug) ? "3 to 48 lower-case letters, digits or hyphens, starting and ending with a letter or digit." : undefined;
-  const ready = name.trim().length > 0 && !slugError && !busy;
+  const detailsReady = name.trim().length > 0 && !slugError && !busy;
+  const templateReady = detailsReady && selectedSlug.length > 0;
 
   const projectOptions = [
     ...runningProjects.map((p) => ({ value: p.id, label: `${p.name} (${p.primaryDomain})` })),
     { value: NEW_PROJECT_TARGET, label: "New project (separate Core)" },
   ];
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!ready) return;
+  const createNow = async (starterBlueprint: string | undefined) => {
     setBusy(true);
     setError(null);
     try {
@@ -93,7 +113,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
         const { project } = await createCloudProject({
           name: name.trim(),
           slug: slug || undefined,
-          starterBlueprint: starter === BLANK_STARTER ? undefined : starter,
+          starterBlueprint,
         });
         store.toast(`Setting up ${project.name || name.trim()}…`, "success");
         onClose();
@@ -103,7 +123,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
         const { site } = await createCloudSite(targetProj.id, {
           name: name.trim(),
           slug: slug || undefined,
-          starterBlueprint: starter === BLANK_STARTER ? undefined : starter,
+          starterBlueprint,
         });
         store.toast(`Created ${site.name || name.trim()}`, "success");
         onClose();
@@ -123,6 +143,105 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     }
   };
 
+  const handleDetailsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detailsReady) return;
+    if (startMode === "template") {
+      setError(null);
+      setStep("template");
+      return;
+    }
+    await createNow(undefined);
+  };
+
+  const handleTemplateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!templateReady) return;
+    await createNow(selectedSlug);
+  };
+
+  if (step === "template") {
+    return (
+      <Modal
+        title="Choose a template"
+        onClose={onClose}
+        width={600}
+        footer={
+          <>
+            <Button kind="ghost" onClick={() => setStep("details")} disabled={busy}>
+              Back
+            </Button>
+            <Button kind="primary" type="submit" form="new-site-template" disabled={!templateReady} data-create-site="">
+              {busy ? "Creating…" : "Create site"}
+            </Button>
+          </>
+        }
+      >
+        <form id="new-site-template" className="fields new-site" onSubmit={(e) => void handleTemplateSubmit(e)} noValidate>
+          {loadingTemplates ? (
+            <p className="template-empty">Loading templates…</p>
+          ) : templates.length === 0 ? (
+            <p className="template-empty">No templates could be loaded right now. Go back to start from a blank site.</p>
+          ) : (
+            <div className="template-grid" role="radiogroup" aria-label="Templates">
+              {templates.map((tpl) => {
+                const selected = selectedSlug === tpl.slug;
+                const credit = tpl.inspiredBy?.[0];
+                const showDemo = hasExternalDemo(tpl);
+                return (
+                  <div
+                    key={tpl.slug}
+                    role="radio"
+                    tabIndex={0}
+                    aria-checked={selected}
+                    className={cx("template-card", selected && "selected")}
+                    onClick={() => setSelectedSlug(tpl.slug)}
+                    onKeyDown={(e) => {
+                      if (e.key === " " || e.key === "Enter") {
+                        e.preventDefault();
+                        setSelectedSlug(tpl.slug);
+                      }
+                    }}
+                    data-template-card={tpl.slug}
+                  >
+                    <div className="template-card-head">
+                      <span className="template-card-title">{tpl.name}</span>
+                      {tpl.category && <span className="template-card-cat">{tpl.category}</span>}
+                      <span className="template-card-check" aria-hidden="true">
+                        <Icon name="check" size={12} />
+                      </span>
+                    </div>
+                    <p className="template-card-summary">{tpl.summary}</p>
+                    <div className="template-card-foot">
+                      <span className="template-card-by">By {tpl.authorName || "OvertCMS"}</span>
+                      <span className="template-card-links">
+                        {credit && (
+                          <a className="template-card-link" href={credit.url} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
+                            Inspired by {credit.name} ↗
+                          </a>
+                        )}
+                        {showDemo && tpl.demoUrl && (
+                          <a className="template-card-link" href={tpl.demoUrl} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
+                            Preview ↗
+                          </a>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {error && (
+            <p className="field-error" role="alert">
+              {error}
+            </p>
+          )}
+        </form>
+      </Modal>
+    );
+  }
+
   return (
     <Modal
       title="New site"
@@ -133,13 +252,13 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
           <Button kind="ghost" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button kind="primary" type="submit" form="new-site" disabled={!ready} data-create-site="">
-            {busy ? "Creating…" : "Create site"}
+          <Button kind="primary" type="submit" form="new-site" disabled={!detailsReady} data-create-site="">
+            {busy ? "Creating…" : startMode === "template" ? "Next" : "Create site"}
           </Button>
         </>
       }
     >
-      <form id="new-site" className="fields new-site" onSubmit={(e) => void submit(e)} noValidate>
+      <form id="new-site" className="fields new-site" onSubmit={(e) => void handleDetailsSubmit(e)} noValidate>
         {runningProjects.length > 1 && (
           <FieldShell label="Project" htmlFor="new-site-project" help="Choose which CMS engine hosts this site, or start a separate one.">
             <Select id="new-site-project" value={targetProjectId} options={projectOptions} onChange={setTargetProjectId} data-new-site-project="" />
@@ -164,19 +283,8 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
             {base && <span className="input-suffix mono">.{base}</span>}
           </div>
         </FieldShell>
-        <FieldShell
-          label="Start from"
-          htmlFor="new-site-starter"
-          help={selectedTemplate ? selectedTemplate.summary : "Start with an empty workspace or scaffold a ready-to-edit Astro template from OvertCMS/templates."}
-          aside={
-            selectedTemplate?.demoUrl ? (
-              <a className="link-btn" href={selectedTemplate.demoUrl} target="_blank" rel="noopener noreferrer">
-                Preview demo ↗
-              </a>
-            ) : undefined
-          }
-        >
-          <Select id="new-site-starter" value={starter} options={starterOptions} onChange={setStarter} data-new-site-starter="" />
+        <FieldShell label="Start from" htmlFor="new-site-starter">
+          <Select id="new-site-starter" value={startMode} options={START_MODE_OPTIONS} onChange={setStartMode} data-new-site-starter="" />
         </FieldShell>
         {error && (
           <p className="field-error" role="alert">

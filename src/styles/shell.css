@@ -1501,9 +1501,9 @@ textarea.input {
   inset: 0;
   z-index: 90;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  padding: 12vh 24px 24px;
+  padding: 24px;
   background: var(--backdrop);
   animation: fade var(--dur) var(--ease);
 }
@@ -1517,7 +1517,7 @@ textarea.input {
   display: flex;
   flex-direction: column;
   max-width: 100%;
-  max-height: 76vh;
+  max-height: calc(100vh - 48px);
   border: 1px solid var(--border-menu);
   border-radius: var(--r-pop);
   background: var(--bg-modal);
@@ -1549,6 +1549,136 @@ textarea.input {
   gap: 8px;
   padding: 10px 12px;
   border-top: 1px solid var(--border-subtle);
+}
+
+/* New site — step 2 template cards (2 per row, Studio monochrome profile). */
+.template-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 560px) {
+  .template-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.template-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+  background: var(--bg-subtle);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease);
+}
+.template-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+.template-card:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.template-card.selected {
+  border-color: var(--ink);
+  background: var(--bg-active);
+}
+.template-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.template-card-title {
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.template-card-cat {
+  font-size: var(--fs-small);
+  color: var(--ink-muted);
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+.template-card-check {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: transparent;
+  flex-shrink: 0;
+  transition:
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.template-card.selected .template-card-check {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--accent-fg);
+}
+.template-card-summary {
+  margin: 0;
+  font-size: var(--fs-secondary);
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.template-card-foot {
+  margin-top: auto;
+  padding-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-small);
+  color: var(--ink-muted);
+  min-width: 0;
+}
+.template-card-by {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.template-card-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.template-card-link {
+  color: var(--ink-secondary);
+  text-decoration: none;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.template-card-link:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.template-empty {
+  margin: 0;
+  padding: 20px 12px;
+  text-align: center;
+  font-size: var(--fs-secondary);
+  color: var(--ink-secondary);
 }
 
 /* ⌘K and the shortcut sheet. */

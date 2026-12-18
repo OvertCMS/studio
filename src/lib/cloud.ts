@@ -41,13 +41,23 @@ export interface CloudProject {
   updatedAt?: string;
 }
 
+/** Attribution for an inspiration reference on a template. */
+export interface CloudTemplateCredit {
+  name: string;
+  url: string;
+}
+
 /** One Studio-compatible Astro static starter template returned by `GET /v1/studio/templates`. */
 export interface CloudStudioTemplate {
   slug: string;
   name: string;
   summary: string;
   category?: string;
+  tags?: string[];
   framework?: string;
+  authorName?: string;
+  authorUrl?: string;
+  inspiredBy?: CloudTemplateCredit[];
   demoUrl?: string;
   previewImageUrl?: string;
 }
