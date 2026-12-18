@@ -10,6 +10,7 @@ import { sites as sitesApi } from "../lib/api";
 import { entryDiff } from "../lib/diff";
 import { publishedPathOf } from "../lib/routes";
 import { useStore, type Entry, type PublishItem, type PublishResult } from "../lib/store";
+import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import { Badge, Button, MenuButton, cx } from "../ui/controls";
 import { dateTimeLabel, inAnHourIn, localZone, parseInstant, validZone } from "../ui/dates";
 import { Icon } from "../ui/Icon";
@@ -176,7 +177,12 @@ export function usePublishQueue(active: boolean) {
         }
       }
       setResult(r);
-      if (r.failed.length === 0) s.toast("Published.", "success", s.site?.baseUrl ? { href: { label: "View site", url: s.site.baseUrl } } : {});
+      if (r.failed.length === 0) {
+        if (isWorkspaceAvailable()) {
+          void workspaceApi.build("publish").catch(() => undefined);
+        }
+        s.toast("Published.", "success", s.site?.baseUrl ? { href: { label: "View site", url: s.site.baseUrl } } : {});
+      }
     } finally {
       setBusy(false);
     }
@@ -197,6 +203,9 @@ export function usePublishQueue(active: boolean) {
         }
       }
       setResult({ published: [], deleted: [], failed, unpublished: done });
+      if (failed.length === 0 && done > 0 && isWorkspaceAvailable()) {
+        void workspaceApi.build("publish").catch(() => undefined);
+      }
     } finally {
       setBusy(false);
     }

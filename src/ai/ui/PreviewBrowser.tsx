@@ -21,7 +21,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { PHONE, ZOOMS, zoomStep, type LinkMenu } from "../../canvas/Canvas";
-import { activeCloudProject, isCloudMode } from "../../lib/cloud";
+import { activeCloudProject, cloudState, isCloudMode, useCloud } from "../../lib/cloud";
 import { mediaSrc } from "../../lib/api";
 import { variantsOf } from "../../lib/blocks";
 import { variantFields } from "../../lib/model";
@@ -30,7 +30,7 @@ import { localeOfView, pageOf, siteHref, siteRoutes, viewForPath, viewKey, type 
 import { store, useStore, type Store, type View } from "../../lib/store";
 import { asThemePair, parseColor, toHex } from "../../lib/theme";
 import type { Data, Field, VisibilityArtifact } from "../../lib/types";
-import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi } from "../../lib/workspace";
+import { isWorkspaceAvailable, setWorkspacePreviewStatus, useWorkspacePreview, workspaceApi, type WorkspacePreviewState } from "../../lib/workspace";
 import { ARTIFACTS, ArtifactPreview } from "../../pages/settings/Visibility";
 import { Button, Popover, cx } from "../../ui/controls";
 import { Avatar } from "../../ui/Avatar";
@@ -86,19 +86,31 @@ function pathOfView(s: Store, view: View | null): string {
   return (e && s.pathOf(e)) || "/";
 }
 
-function liveBaseOf(s: Store): string | null {
+function liveBaseOf(s: Store, wsPreview?: WorkspacePreviewState, expectedSiteKey?: string): string | null {
   if (isCloudMode()) {
+    if (wsPreview && expectedSiteKey && wsPreview.siteKey === expectedSiteKey && wsPreview.liveUrl && /^https?:\/\//i.test(wsPreview.liveUrl)) {
+      return wsPreview.liveUrl.replace(/\/+$/, "");
+    }
     const p = activeCloudProject();
-    if (p?.liveSiteUrl && /^https?:\/\//i.test(p.liveSiteUrl)) return p.liveSiteUrl.replace(/\/+$/, "");
-    if (p?.clientUrl && /^https?:\/\//i.test(p.clientUrl)) return p.clientUrl.replace(/\/+$/, "");
-    if (p?.primaryDomain) return `https://${p.primaryDomain}`;
+    const activeSlug = (s.slug || "default").trim();
+    if (p) {
+      const studioSite = cloudState().studioSites.find((x) => x.projectId === p.id && x.siteSlug === activeSlug);
+      if (studioSite?.liveSiteUrl && /^https?:\/\//i.test(studioSite.liveSiteUrl)) {
+        return studioSite.liveSiteUrl.replace(/\/+$/, "");
+      }
+      if (activeSlug === "default") {
+        if (p.liveSiteUrl && /^https?:\/\//i.test(p.liveSiteUrl)) return p.liveSiteUrl.replace(/\/+$/, "");
+        if (p.clientUrl && /^https?:\/\//i.test(p.clientUrl)) return p.clientUrl.replace(/\/+$/, "");
+      }
+    }
+    return null;
   }
   if (s.site?.baseUrl && /^https?:\/\//i.test(s.site.baseUrl)) return s.site.baseUrl.replace(/\/+$/, "");
   return null;
 }
 
-function hostOf(s: Store): string {
-  const base = liveBaseOf(s) ?? s.site?.baseUrl;
+function hostOf(s: Store, wsPreview?: WorkspacePreviewState, expectedSiteKey?: string): string {
+  const base = liveBaseOf(s, wsPreview, expectedSiteKey) ?? (!isCloudMode() ? s.site?.baseUrl : undefined);
   if (base) {
     try {
       return new URL(base).host;
@@ -948,7 +960,11 @@ function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: str
 
 export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = false, onExpand }: { rt: ChatRuntime | null; site: string; onPoint: (a: Attachment) => void; onAsk?: (text: string) => void; expanded?: boolean; onExpand?: () => void }) {
   const s = useStore();
+  const cloud = useCloud();
   const wsPreview = useWorkspacePreview();
+  const activeProjectId = isCloudMode() ? (cloud.activeProjectId ?? "") : "local";
+  const expectedSiteKey = `${activeProjectId}:${site}`;
+  const autoBuiltRef = useRef<Set<string>>(new Set());
   const [zoom, setZoomState] = useState(() => readZoom(site));
   useEffect(() => setZoomState(readZoom(site)), [site]);
   const setZoom = (z: number) => {
@@ -971,6 +987,35 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     setTabs([]);
     setActive(MAIN);
   }, [site]);
+
+  // Authoritative per-site static preview hydration: runs on initial boot, site switch, and project switch.
+  // Guarantees Canvas ALWAYS loads this site's built static preview (never the parent project's Admin UI).
+  useEffect(() => {
+    if (!ready || !isWorkspaceAvailable()) return;
+    if (isCloudMode() && activeCloudProject()?.status !== "running") return;
+    let alive = true;
+    void workspaceApi
+      .status()
+      .then((st) => {
+        if (!alive) return;
+        setWorkspacePreviewStatus(expectedSiteKey, {
+          previewUrl: st.hasPreview && st.previewUrl ? st.previewUrl : null,
+          liveUrl: st.liveUrl ?? null,
+          published: Boolean(st.published),
+        });
+        if (st.initialized && !st.hasPreview && !autoBuiltRef.current.has(expectedSiteKey)) {
+          autoBuiltRef.current.add(expectedSiteKey);
+          void workspaceApi.build("preview").catch(() => undefined);
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        setWorkspacePreviewStatus(expectedSiteKey, { previewUrl: null, liveUrl: null, published: false });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [ready, activeProjectId, site, expectedSiteKey]);
 
   const tab = tabs.find((t) => t.id === active) ?? null;
   const front = tab ? tab.id : MAIN;
@@ -1083,12 +1128,19 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     );
 
   const path = pathOfView(s, view);
-  const previewBase = wsPreview.previewUrl || s.config.previewUrl || (s.site?.baseUrl && /^https?:\/\//i.test(s.site.baseUrl) ? s.site.baseUrl.replace(/\/+$/, "") : null);
+  const matchesSite = wsPreview.siteKey === expectedSiteKey;
+  const previewBase = isCloudMode()
+    ? matchesSite
+      ? wsPreview.previewUrl || (wsPreview.published ? wsPreview.liveUrl : null)
+      : null
+    : wsPreview.previewUrl || s.config.previewUrl || (s.site?.baseUrl && /^https?:\/\//i.test(s.site.baseUrl) ? s.site.baseUrl.replace(/\/+$/, "") : null);
+  const waitingForStaticPreview = isCloudMode() && !previewBase && (wsPreview.building || !matchesSite);
   const live = Boolean(previewBase);
   const changes = s.pending.length;
   const dark = s.ui.canvasTheme === "dark";
-  const publicLiveBase = liveBaseOf(s);
+  const publicLiveBase = liveBaseOf(s, wsPreview, expectedSiteKey);
   const liveHref = publicLiveBase ? `${publicLiveBase}${path}` : previewBase ? `${previewBase}${path}` : null;
+  const displayHost = hostOf(s, wsPreview, expectedSiteKey);
   const canvases: CanvasTab[] = [{ id: MAIN, view: mainView, reload }, ...tabs];
   const onCanvas = mode === "browser";
 
@@ -1208,10 +1260,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             }}
             aria-haspopup="listbox"
             aria-expanded={Boolean(switcher)}
-            aria-label={`${hostOf(s)}${mode === "files" ? `/${file}` : path}: go to a page of the site`}
+            aria-label={`${displayHost}${mode === "files" ? `/${file}` : path}: go to a page of the site`}
             data-address={path}
           >
-            <span className="address-host">{hostOf(s)}</span>
+            <span className="address-host">{displayHost}</span>
             <span className="address-path">{mode === "files" ? `/${file}` : path}</span>
             {mode !== "files" && s.pending.some((p) => viewKey(view) === `${view.kind}:${p.entry.id}`) && <span className="draft-dot" data-tip="Unpublished changes" aria-label="Unpublished changes" />}
           </button>
@@ -1251,12 +1303,14 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       </div>
       <div className={cx("browser-stage", mobile && "device-mobile")} data-device-frame={mobile ? "mobile" : "desktop"} data-site-theme={dark ? "dark" : "light"}>
         <div className={cx("browser-page", !onCanvas && "behind")} aria-hidden={!onCanvas || undefined}>
-          {live && previewBase ? (
+          {waitingForStaticPreview ? (
+            <Loading />
+          ) : live && previewBase ? (
             // Direct interactive live preview of the real built static site (no canvas bridge required).
             canvases.map((t) => {
               const on = t.id === front;
               return (
-                <div key={t.id} className={cx("page-tab", !on && "behind")} aria-hidden={!on || undefined} inert={!on || undefined} data-canvas-page={t.id}>
+                <div key={`${site}:${t.id}`} className={cx("page-tab", !on && "behind")} aria-hidden={!on || undefined} inert={!on || undefined} data-canvas-page={t.id}>
                   <LiveSiteFrame
                     baseUrl={previewBase}
                     path={pathOfView(s, t.view)}

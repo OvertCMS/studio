@@ -21,7 +21,7 @@ import {
 } from "../lib/cloud";
 import { hydrateCloudCustomSkills } from "../lib/customSkills";
 import { store } from "../lib/store";
-import { resetWorkspacePreview, setWorkspacePreviewUrl, workspaceApi, workspacePreviewState } from "../lib/workspace";
+import { resetWorkspacePreview, setWorkspacePreviewUrl, workspacePreviewState } from "../lib/workspace";
 import { navigate } from "../router";
 import { preferSite, switchSite } from "./site";
 
@@ -47,10 +47,7 @@ const addressKey = (p: CloudProject) => [p.liveSiteUrl, p.clientUrl, p.primaryDo
 
 /**
  * Follows the active project's addresses when they move: a custom domain verified or removed, a
- * domain routed elsewhere (lib/cloud.ts reloads the projects after each). The canvas's fallback
- * preview moves to the new live address (a signed workspace preview stays), and the store's
- * listeners draw again: the Canvas's address bar and Open live, Publish's live link. All sites
- * and the account menu read the projects themselves (useCloud).
+ * domain routed elsewhere (lib/cloud.ts reloads the projects after each).
  */
 export function followLiveAddress(): void {
   const p = activeCloudProject();
@@ -67,7 +64,7 @@ export function followLiveAddress(): void {
   store.emit();
 }
 
-/** Points Studio's API transport and store at `project`, then syncs its preview URL and threads. */
+/** Points Studio's API transport and store at `project`. Per-site static preview is hydrated once the active site opens. */
 export function bindCloudProjectTransport(project: CloudProject): void {
   resetWorkspacePreview();
   setActiveCloudProject(project.id);
@@ -81,7 +78,7 @@ export function bindCloudProjectTransport(project: CloudProject): void {
     },
     refreshSession: refreshCloudSession,
   });
-  const liveFallback = project.liveSiteUrl || project.clientUrl || undefined;
+  const liveFallback = liveOf(project) ?? undefined;
   store.config = {
     ...store.config,
     previewUrl: liveFallback,
@@ -91,15 +88,6 @@ export function bindCloudProjectTransport(project: CloudProject): void {
   bound = { projectId: project.id, live: liveOf(project), key: addressKey(project) };
   unwatch ??= subscribeCloud(followLiveAddress);
   store.emit();
-  // Hydrate the short-lived signed preview ticket URL if a built workspace preview already exists.
-  if (project.status === "running") {
-    void workspaceApi
-      .status()
-      .then((st) => {
-        if (st.hasPreview && st.previewUrl) setWorkspacePreviewUrl(st.previewUrl);
-      })
-      .catch(() => undefined);
-  }
 }
 
 /** Switches the active Cloud project (and optional site slug) while preserving unsaved-draft safety. */

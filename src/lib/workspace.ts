@@ -41,6 +41,7 @@ export interface WorkspaceBuildResult {
   ok: boolean;
   mode: string;
   previewUrl?: string;
+  liveUrl?: string;
   durationMs: number;
   output?: string;
   error?: string;
@@ -50,6 +51,8 @@ export interface WorkspaceStatus {
   initialized: boolean;
   hasPreview: boolean;
   previewUrl?: string;
+  published?: boolean;
+  liveUrl?: string;
   headCommit?: string;
   fileCount: number;
 }
@@ -77,7 +80,10 @@ export interface WebFetchResult {
 export interface WorkspacePreviewState {
   revision: number;
   building: boolean;
+  siteKey: string | null;
   previewUrl: string | null;
+  liveUrl: string | null;
+  published: boolean;
   lastBuildMs: number | null;
   lastError: string | null;
 }
@@ -85,7 +91,10 @@ export interface WorkspacePreviewState {
 let previewState: WorkspacePreviewState = {
   revision: 0,
   building: false,
+  siteKey: null,
   previewUrl: null,
+  liveUrl: null,
+  published: false,
   lastBuildMs: null,
   lastError: null,
 };
@@ -115,11 +124,39 @@ export function setWorkspacePreviewUrl(url: string | null) {
   emit();
 }
 
+export function setWorkspacePreviewStatus(
+  siteKey: string,
+  status: { previewUrl?: string | null; liveUrl?: string | null; published?: boolean },
+) {
+  const cleanPreview = status.previewUrl ? status.previewUrl.trim().replace(/\/+$/, "") : null;
+  const cleanLive = status.liveUrl ? status.liveUrl.trim().replace(/\/+$/, "") : null;
+  const published = Boolean(status.published);
+  if (
+    previewState.siteKey === siteKey &&
+    previewState.previewUrl === cleanPreview &&
+    previewState.liveUrl === cleanLive &&
+    previewState.published === published
+  ) {
+    return;
+  }
+  previewState = {
+    ...previewState,
+    siteKey,
+    previewUrl: cleanPreview,
+    liveUrl: cleanLive,
+    published,
+  };
+  emit();
+}
+
 export function resetWorkspacePreview() {
   previewState = {
     revision: 0,
     building: false,
+    siteKey: null,
     previewUrl: null,
+    liveUrl: null,
+    published: false,
     lastBuildMs: null,
     lastError: null,
   };
@@ -216,7 +253,10 @@ export const workspaceApi = {
       body: JSON.stringify({ commit }),
     }),
   async build(mode: "preview" | "publish" = "preview"): Promise<WorkspaceBuildResult> {
-    previewState = { ...previewState, building: true, lastError: null };
+    const activeProjectId = isCloudMode() ? (activeCloudProject()?.id ?? "") : "local";
+    const activeSite = currentSite().trim() || "default";
+    const siteKey = `${activeProjectId}:${activeSite}`;
+    previewState = { ...previewState, building: true, siteKey, lastError: null };
     emit();
     try {
       const res = await wsRequest<WorkspaceBuildResult>("/build", {
@@ -226,7 +266,10 @@ export const workspaceApi = {
       previewState = {
         revision: res.ok ? previewState.revision + 1 : previewState.revision,
         building: false,
+        siteKey,
         previewUrl: res.previewUrl ? res.previewUrl.replace(/\/+$/, "") : previewState.previewUrl,
+        liveUrl: res.liveUrl ? res.liveUrl.replace(/\/+$/, "") : previewState.liveUrl,
+        published: mode === "publish" && res.ok ? true : previewState.published,
         lastBuildMs: res.durationMs,
         lastError: res.ok ? null : res.output || res.error || "Build failed",
       };

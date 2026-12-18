@@ -7,7 +7,7 @@ import { useEffect } from "react";
 import { activeCloudProject, isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
-import { resetWorkspacePreview, setWorkspacePreviewUrl, workspaceApi } from "../lib/workspace";
+import { resetWorkspacePreview } from "../lib/workspace";
 
 const KEY = "studio:site";
 
@@ -82,12 +82,6 @@ export async function switchSite(slug: string): Promise<boolean> {
   const ok = await store.openSite(slug);
   if (ok && isCloudMode() && activeCloudProject()?.status === "running") {
     resetWorkspacePreview();
-    void workspaceApi
-      .status()
-      .then((st) => {
-        if (st.hasPreview && st.previewUrl) setWorkspacePreviewUrl(st.previewUrl);
-      })
-      .catch(() => undefined);
   }
   return ok;
 }
