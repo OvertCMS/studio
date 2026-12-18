@@ -297,8 +297,10 @@
 /* New chat, Media, Settings: 30px rows, 16px icons. */
 .sidebar-nav {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   flex-shrink: 0;
   gap: 1px;
+  min-width: 0;
   padding: 8px 8px 8px;
 }
 .nav-row {
@@ -345,10 +347,15 @@
 /* The chats, newest first, in groups by day: a muted label with a chevron, then 30px rows. */
 .threads {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   padding: 4px 8px 12px;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   scrollbar-width: thin;
+}
+.thread-group {
+  min-width: 0;
 }
 .thread-group + .thread-group {
   margin-top: 16px;
@@ -377,7 +384,9 @@
 }
 .thread-group ul {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1px;
+  min-width: 0;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -386,6 +395,9 @@
   position: relative;
   display: flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   border-radius: var(--r-row);
   transition: background var(--dur) var(--ease);
 }
@@ -400,7 +412,7 @@
   flex: 1;
   min-width: 0;
   height: var(--row);
-  padding: 0 8px;
+  padding: 0 28px 0 8px;
   overflow: hidden;
   color: var(--ink);
   line-height: var(--row);

@@ -10,7 +10,7 @@ import { sites as sitesApi } from "../lib/api";
 import { entryDiff } from "../lib/diff";
 import { publishedPathOf } from "../lib/routes";
 import { useStore, type Entry, type PublishItem, type PublishResult } from "../lib/store";
-import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
+import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi } from "../lib/workspace";
 import { Badge, Button, MenuButton, cx } from "../ui/controls";
 import { dateTimeLabel, inAnHourIn, localZone, parseInstant, validZone } from "../ui/dates";
 import { Icon } from "../ui/Icon";
@@ -48,12 +48,15 @@ export function inADay(from?: string): string {
   return new Date(Math.ceil((base + 24 * 60 * 60 * 1000) / quarter) * quarter).toISOString();
 }
 
-export type QueueResult = PublishResult & { scheduled?: number; unpublished?: number; at?: string };
+export type QueueResult = PublishResult & { scheduled?: number; unpublished?: number; at?: string; codePublished?: boolean; codeError?: string };
 
 /** The queue's state: what is chosen, when, the redirects offered, and publishing it. */
 export function usePublishQueue(active: boolean) {
   const s = useStore();
+  const wsPreview = useWorkspacePreview();
   const items = s.pending;
+  const hasCodeChanges = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const [includeCode, setIncludeCode] = useState(true);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<QueueResult | null>(null);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
@@ -91,6 +94,7 @@ export function usePublishQueue(active: boolean) {
     if (!ready || seeded.current) return;
     seeded.current = true;
     setChosen(new Set(items.map((i) => i.entry.id)));
+    setIncludeCode(true);
     setRedirects(new Set(moved.map((m) => m.id)));
     setWhen("now");
     setAt(inAnHour(zone));
@@ -120,7 +124,12 @@ export function usePublishQueue(active: boolean) {
     else next.add(id);
     setChosen(next);
   };
-  const toggleAll = () => setChosen(all ? new Set() : new Set(items.map((i) => i.entry.id)));
+  const toggleCode = () => setIncludeCode((v) => !v);
+  const toggleAll = () => {
+    const next = all && (!hasCodeChanges || includeCode);
+    setChosen(next ? new Set() : new Set(items.map((i) => i.entry.id)));
+    if (hasCodeChanges) setIncludeCode(!next);
+  };
   const toggleRedirect = (id: string) => {
     const next = new Set(redirects);
     if (next.has(id)) next.delete(id);
@@ -165,23 +174,39 @@ export function usePublishQueue(active: boolean) {
         setResult({ published: [], deleted: [], failed: r.failed, scheduled: r.done.length, at: date.toISOString() });
         return;
       }
-      const r = await s.publish(all ? undefined : new Set(selected.map((i) => i.entry.id)), { unpublishAt: down, commitMessage: note });
-      // Redirects for moved addresses, once the new address is live.
-      const live = new Set(r.published.map((e) => e.id));
-      for (const m of moved) {
-        if (!redirects.has(m.id) || !live.has(m.id)) continue;
+      let r: QueueResult = { published: [], deleted: [], failed: [] };
+      if (selected.length > 0) {
+        r = await s.publish(all ? undefined : new Set(selected.map((i) => i.entry.id)), { unpublishAt: down, commitMessage: note });
+        // Redirects for moved addresses, once the new address is live.
+        const live = new Set(r.published.map((e) => e.id));
+        for (const m of moved) {
+          if (!redirects.has(m.id) || !live.has(m.id)) continue;
+          try {
+            await sitesApi.addRedirect({ fromPath: m.from, toPath: m.to, statusCode: 301 });
+          } catch (err) {
+            s.toast(`Redirect from ${m.from}: ${err instanceof Error ? err.message : "not created"}`, "error");
+          }
+        }
+      }
+      const shouldBuildLive = isWorkspaceAvailable() && r.failed.length === 0 && ((selected.length > 0) || (hasCodeChanges && includeCode));
+      if (shouldBuildLive) {
         try {
-          await sitesApi.addRedirect({ fromPath: m.from, toPath: m.to, statusCode: 301 });
+          const buildRes = await workspaceApi.build("publish");
+          if (buildRes.ok) {
+            r = { ...r, codePublished: hasCodeChanges && includeCode };
+          } else {
+            r = { ...r, codeError: buildRes.error || buildRes.output || "Could not build the live site." };
+          }
         } catch (err) {
-          s.toast(`Redirect from ${m.from}: ${err instanceof Error ? err.message : "not created"}`, "error");
+          r = { ...r, codeError: err instanceof Error ? err.message : "Could not build the live site." };
         }
       }
       setResult(r);
-      if (r.failed.length === 0) {
-        if (isWorkspaceAvailable()) {
-          void workspaceApi.build("publish").catch(() => undefined);
-        }
-        s.toast("Published.", "success", s.site?.baseUrl ? { href: { label: "View site", url: s.site.baseUrl } } : {});
+      if (r.failed.length === 0 && !r.codeError) {
+        const liveUrl = wsPreview.liveUrl || s.site?.baseUrl;
+        s.toast("Published.", "success", liveUrl ? { href: { label: "View site", url: liveUrl } } : {});
+      } else if (r.codeError) {
+        s.toast(r.codeError, "error");
       }
     } finally {
       setBusy(false);
@@ -211,7 +236,7 @@ export function usePublishQueue(active: boolean) {
     }
   };
 
-  return { items, selected, chosen, all, toggle, toggleAll, when: schedulable ? when : "now", setWhen, zone, at, setAt, until, setUntil, note, setNote, moved, redirects, toggleRedirect, problem, schedulable, laterable, unpublishable, busy, result, setResult, publish, unpublish };
+  return { items, selected, chosen, all, toggle, toggleAll, hasCodeChanges, includeCode, toggleCode, when: schedulable ? when : "now", setWhen, zone, at, setAt, until, setUntil, note, setNote, moved, redirects, toggleRedirect, problem, schedulable, laterable, unpublishable, busy, result, setResult, publish, unpublish };
 }
 export type Queue = ReturnType<typeof usePublishQueue>;
 
@@ -414,15 +439,21 @@ export function publishLabel(q: Queue): string {
 /** What publishing did. */
 export function QueueResultView({ result, onOpen }: { result: QueueResult; onOpen?: (e: Entry) => void }) {
   const s = useStore();
-  const ok = result.failed.length === 0;
+  const ok = result.failed.length === 0 && !result.codeError;
   const count = result.published.length + result.deleted.length;
   const building = s.canvas.capabilities.buildInfo;
   const text =
-    result.scheduled !== undefined
-      ? `${result.scheduled} ${result.scheduled === 1 ? "change goes" : "changes go"} live on ${dateTimeLabel(Date.parse(result.at!), siteZone(s.site?.timezone))}.`
-      : result.unpublished !== undefined
-        ? `${result.unpublished} ${result.unpublished === 1 ? "entry is" : "entries are"} off the site. Their drafts stay.`
-        : `${count} ${count === 1 ? "change is" : "changes are"} live in OvertCMS.${building ? "" : " The site shows them after its next build."}`;
+    result.codeError
+      ? `Site build failed: ${result.codeError}`
+      : result.scheduled !== undefined
+        ? `${result.scheduled} ${result.scheduled === 1 ? "change goes" : "changes go"} live on ${dateTimeLabel(Date.parse(result.at!), siteZone(s.site?.timezone))}.`
+        : result.unpublished !== undefined
+          ? `${result.unpublished} ${result.unpublished === 1 ? "entry is" : "entries are"} off the site. Their drafts stay.`
+          : count === 0 && result.codePublished
+            ? "Site design changes are live."
+            : result.codePublished
+              ? `${count} ${count === 1 ? "content change" : "content changes"} and your site design changes are live.`
+              : `${count} ${count === 1 ? "change is" : "changes are"} live in OvertCMS.${building ? "" : " The site shows them after its next build."}`;
   return (
     <>
       <div className="publish-done" data-publish-result={ok ? "ok" : "failed"}>

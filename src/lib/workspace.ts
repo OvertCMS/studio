@@ -27,6 +27,13 @@ export interface WorkspaceSearchHit {
   path: string;
   line: number;
   snippet: string;
+  context?: string;
+}
+
+export interface WorkspaceFileEdit {
+  target: string;
+  replacement: string;
+  replaceAll?: boolean;
 }
 
 export interface WorkspaceWriteResult {
@@ -42,6 +49,7 @@ export interface WorkspaceBuildResult {
   mode: string;
   previewUrl?: string;
   liveUrl?: string;
+  hasUnpublishedCode?: boolean;
   durationMs: number;
   output?: string;
   error?: string;
@@ -54,6 +62,8 @@ export interface WorkspaceStatus {
   published?: boolean;
   liveUrl?: string;
   headCommit?: string;
+  publishedCommit?: string;
+  hasUnpublishedCode?: boolean;
   fileCount: number;
 }
 
@@ -84,6 +94,8 @@ export interface WorkspacePreviewState {
   previewUrl: string | null;
   liveUrl: string | null;
   published: boolean;
+  hasUnpublishedCode: boolean;
+  files: string[];
   lastBuildMs: number | null;
   lastError: string | null;
 }
@@ -95,6 +107,8 @@ let previewState: WorkspacePreviewState = {
   previewUrl: null,
   liveUrl: null,
   published: false,
+  hasUnpublishedCode: false,
+  files: [],
   lastBuildMs: null,
   lastError: null,
 };
@@ -126,16 +140,20 @@ export function setWorkspacePreviewUrl(url: string | null) {
 
 export function setWorkspacePreviewStatus(
   siteKey: string,
-  status: { previewUrl?: string | null; liveUrl?: string | null; published?: boolean },
+  status: { previewUrl?: string | null; liveUrl?: string | null; published?: boolean; hasUnpublishedCode?: boolean; files?: string[] },
 ) {
   const cleanPreview = status.previewUrl ? status.previewUrl.trim().replace(/\/+$/, "") : null;
   const cleanLive = status.liveUrl ? status.liveUrl.trim().replace(/\/+$/, "") : null;
   const published = Boolean(status.published);
+  const hasUnpublishedCode = status.hasUnpublishedCode ?? (previewState.siteKey === siteKey ? previewState.hasUnpublishedCode : false);
+  const files = status.files ?? (previewState.siteKey === siteKey ? previewState.files : []);
   if (
     previewState.siteKey === siteKey &&
     previewState.previewUrl === cleanPreview &&
     previewState.liveUrl === cleanLive &&
-    previewState.published === published
+    previewState.published === published &&
+    previewState.hasUnpublishedCode === hasUnpublishedCode &&
+    previewState.files === files
   ) {
     return;
   }
@@ -145,7 +163,27 @@ export function setWorkspacePreviewStatus(
     previewUrl: cleanPreview,
     liveUrl: cleanLive,
     published,
+    hasUnpublishedCode,
+    files,
   };
+  emit();
+}
+
+export function setWorkspaceFiles(siteKey: string, files: string[]) {
+  if (previewState.siteKey && previewState.siteKey !== siteKey) return;
+  previewState = { ...previewState, siteKey, files };
+  emit();
+}
+
+export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: string }) {
+  let nextFiles = previewState.files;
+  if (changedPath?.add && !nextFiles.includes(changedPath.add)) {
+    nextFiles = [...nextFiles, changedPath.add].sort();
+  } else if (changedPath?.remove && nextFiles.includes(changedPath.remove)) {
+    nextFiles = nextFiles.filter((f) => f !== changedPath.remove);
+  }
+  if (previewState.hasUnpublishedCode && nextFiles === previewState.files) return;
+  previewState = { ...previewState, hasUnpublishedCode: true, files: nextFiles };
   emit();
 }
 
@@ -157,6 +195,8 @@ export function resetWorkspacePreview() {
     previewUrl: null,
     liveUrl: null,
     published: false,
+    hasUnpublishedCode: false,
+    files: [],
     lastBuildMs: null,
     lastError: null,
   };
@@ -221,7 +261,13 @@ async function wsRequest<T>(subpath: string, init: RequestInit = {}): Promise<T>
 export const workspaceApi = {
   status: () => wsRequest<WorkspaceStatus>("/status"),
   init: () => wsRequest<WorkspaceStatus>("/init", { method: "POST" }),
-  listFiles: (dir?: string) => wsRequest<{ files: WorkspaceFileEntry[] }>(`/files${dir ? `?dir=${encodeURIComponent(dir)}` : ""}`).then((r) => r.files ?? []),
+  listFiles: (dir?: string, pattern?: string) => {
+    const q = new URLSearchParams();
+    if (dir) q.set("dir", dir);
+    if (pattern) q.set("pattern", pattern);
+    const qs = q.toString();
+    return wsRequest<{ files: WorkspaceFileEntry[] }>(`/files${qs ? `?${qs}` : ""}`).then((r) => r.files ?? []);
+  },
   readFile: (path: string, startLine?: number, endLine?: number) => {
     const q = new URLSearchParams({ path });
     if (startLine) q.set("startLine", String(startLine));
@@ -232,25 +278,54 @@ export const workspaceApi = {
     wsRequest<WorkspaceWriteResult>("/file", {
       method: "PUT",
       body: JSON.stringify({ path, content }),
+    }).then((res) => {
+      markWorkspaceCodeDirty({ add: res.path });
+      return res;
     }),
   editFile: (path: string, target: string, replacement: string, replaceAll = false) =>
     wsRequest<WorkspaceWriteResult>("/file", {
       method: "PATCH",
       body: JSON.stringify({ path, target, replacement, replaceAll }),
+    }).then((res) => {
+      markWorkspaceCodeDirty();
+      return res;
+    }),
+  editFileBatch: (path: string, edits: WorkspaceFileEdit[]) =>
+    wsRequest<WorkspaceWriteResult>("/file", {
+      method: "PATCH",
+      body: JSON.stringify({ path, edits }),
+    }).then((res) => {
+      markWorkspaceCodeDirty();
+      return res;
     }),
   deleteFile: (path: string) =>
     wsRequest<WorkspaceWriteResult>(`/file?path=${encodeURIComponent(path)}`, {
       method: "DELETE",
+    }).then((res) => {
+      markWorkspaceCodeDirty({ remove: res.path });
+      return res;
     }),
-  search: (query: string, dir?: string) =>
+  search: (query: string, dir?: string, options?: { glob?: string; contextLines?: number }) =>
     wsRequest<{ hits: WorkspaceSearchHit[] }>("/search", {
       method: "POST",
-      body: JSON.stringify({ query, ...(dir ? { dir } : {}) }),
+      body: JSON.stringify({
+        query,
+        ...(dir ? { dir } : {}),
+        ...(options?.glob ? { glob: options.glob } : {}),
+        ...(options?.contextLines ? { contextLines: options.contextLines } : {}),
+      }),
     }).then((r) => r.hits ?? []),
   revert: (commit: string) =>
     wsRequest<WorkspaceStatus>("/revert", {
       method: "POST",
       body: JSON.stringify({ commit }),
+    }).then((st) => {
+      previewState = {
+        ...previewState,
+        hasUnpublishedCode: Boolean(st.hasUnpublishedCode),
+      };
+      emit();
+      return st;
     }),
   async build(mode: "preview" | "publish" = "preview"): Promise<WorkspaceBuildResult> {
     const activeProjectId = isCloudMode() ? (activeCloudProject()?.id ?? "") : "local";
@@ -264,12 +339,14 @@ export const workspaceApi = {
         body: JSON.stringify({ mode }),
       });
       previewState = {
+        ...previewState,
         revision: res.ok ? previewState.revision + 1 : previewState.revision,
         building: false,
         siteKey,
         previewUrl: res.previewUrl ? res.previewUrl.replace(/\/+$/, "") : previewState.previewUrl,
         liveUrl: res.liveUrl ? res.liveUrl.replace(/\/+$/, "") : previewState.liveUrl,
         published: mode === "publish" && res.ok ? true : previewState.published,
+        hasUnpublishedCode: mode === "publish" && res.ok ? false : (res.hasUnpublishedCode ?? previewState.hasUnpublishedCode),
         lastBuildMs: res.durationMs,
         lastError: res.ok ? null : res.output || res.error || "Build failed",
       };

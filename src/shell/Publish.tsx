@@ -6,12 +6,11 @@
  * follows the site's rebuild (the canvas reads /studio-build.json) from "Publishing…" to "Live".
  * The queue itself is pages/PublishQueue.tsx.
  */
-import { useEffect } from "react";
-import { activeCloudProject, isCloudMode } from "../lib/cloud";
+import { activeCloudProject, cloudState, isCloudMode } from "../lib/cloud";
 import { QueueList, QueueOptions, QueueResultView, publishLabel, usePublishQueue } from "../pages/PublishQueue";
 import { useStore } from "../lib/store";
-import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
-import { Button, Modal } from "../ui/controls";
+import { useWorkspacePreview } from "../lib/workspace";
+import { Badge, Button, Modal, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 
 /** Where the live site is after a publish: rebuilding, or live with the changes. */
@@ -35,22 +34,31 @@ function BuildStatus() {
 
 export function PublishDialog() {
   const s = useStore();
+  const wsPreview = useWorkspacePreview();
   const open = s.ui.publishOpen;
   const q = usePublishQueue(open);
-  useEffect(() => {
-    if (q.result && q.result.published.length + q.result.deleted.length > 0 && isWorkspaceAvailable()) {
-      void workspaceApi.build("publish").catch(() => undefined);
-    }
-  }, [q.result]);
   if (!open) return null;
   const close = () => {
     s.setUi({ publishOpen: false });
     q.setResult(null);
   };
-  const liveSiteHref = (isCloudMode() ? activeCloudProject()?.liveSiteUrl || activeCloudProject()?.clientUrl : null) || s.site?.baseUrl;
+  const liveSiteHref = (() => {
+    if (isCloudMode()) {
+      if (wsPreview.liveUrl && /^https?:\/\//i.test(wsPreview.liveUrl)) return wsPreview.liveUrl;
+      const p = activeCloudProject();
+      const activeSlug = (s.slug || "default").trim();
+      if (p) {
+        const siteRec = cloudState().studioSites.find((x) => x.projectId === p.id && x.siteSlug === activeSlug);
+        if (siteRec?.liveSiteUrl && /^https?:\/\//i.test(siteRec.liveSiteUrl)) return siteRec.liveSiteUrl;
+        if (activeSlug === "default") return p.liveSiteUrl || p.clientUrl || s.site?.baseUrl;
+      }
+      return s.site?.baseUrl;
+    }
+    return s.site?.baseUrl;
+  })();
 
   if (q.result) {
-    const ok = q.result.failed.length === 0;
+    const ok = q.result.failed.length === 0 && !q.result.codeError;
     return (
       <Modal
         title={ok ? "Published" : "Published with problems"}
@@ -69,7 +77,7 @@ export function PublishDialog() {
         }
       >
         <QueueResultView result={q.result} />
-        {q.result.published.length + q.result.deleted.length > 0 && <BuildStatus />}
+        {(q.result.published.length + q.result.deleted.length > 0 || q.result.codePublished) && <BuildStatus />}
       </Modal>
     );
   }
@@ -106,7 +114,10 @@ export function PublishDialog() {
     );
 
   const n = q.items.length;
+  const totalChanges = n + (q.hasCodeChanges ? 1 : 0);
+  const selectedTotal = q.selected.length + (q.hasCodeChanges && q.includeCode ? 1 : 0);
   const blocked = q.selected.filter((i) => q.problem(i)).length;
+  const canPublish = selectedTotal > 0;
   return (
     <Modal
       title="Publish changes"
@@ -114,35 +125,52 @@ export function PublishDialog() {
       width={600}
       footer={
         <>
-          <span className="modal-foot-note muted small">{n === 0 ? "Everything is live." : blocked ? `${blocked} ${blocked === 1 ? "needs" : "need"} a fix first` : `${q.selected.length} of ${n} ${n === 1 ? "change" : "changes"}`}</span>
+          <span className="modal-foot-note muted small">{totalChanges === 0 ? "Everything is live." : blocked ? `${blocked} ${blocked === 1 ? "needs" : "need"} a fix first` : `${selectedTotal} of ${totalChanges} ${totalChanges === 1 ? "change" : "changes"}`}</span>
           <Button kind="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button kind="primary" icon={q.when === "later" ? "calendar" : "upload"} onClick={() => void q.publish()} disabled={q.busy || q.selected.length === 0} data-confirm-publish>
+          <Button kind="primary" icon={q.when === "later" ? "calendar" : "upload"} onClick={() => void q.publish()} disabled={q.busy || !canPublish} data-confirm-publish>
             {q.when === "later" ? publishLabel(q) : q.busy ? "Publishing…" : "Publish live"}
           </Button>
         </>
       }
     >
-      {n === 0 ? (
+      {totalChanges === 0 ? (
         <p className="muted">Nothing is waiting to be published.</p>
       ) : (
         <>
-          <div className="publish-select">
-            <label className="check-line">
-              <input
-                type="checkbox"
-                checked={q.all}
-                ref={(el) => {
-                  if (el) el.indeterminate = !q.all && q.selected.length > 0;
-                }}
-                onChange={q.toggleAll}
-              />
-              <span>{q.all ? "All changes" : `${q.selected.length} chosen`}</span>
-            </label>
-          </div>
-          <QueueList q={q} diff />
-          <QueueOptions q={q} select={false} />
+          {q.hasCodeChanges && (
+            <ul className="publish-list" data-publish-code-list>
+              <li className={cx("publish-row", !q.includeCode && "unchosen")}>
+                <div className="publish-line">
+                  <input type="checkbox" checked={q.includeCode} onChange={q.toggleCode} aria-label="Publish site design changes" data-publish-code />
+                  <Badge tone="changed">Design</Badge>
+                  <span className="publish-name">
+                    Site design &amp; layout updates <small>Reviewed in Canvas preview</small>
+                  </span>
+                </div>
+              </li>
+            </ul>
+          )}
+          {n > 0 && (
+            <>
+              <div className="publish-select">
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    checked={q.all && (!q.hasCodeChanges || q.includeCode)}
+                    ref={(el) => {
+                      if (el) el.indeterminate = selectedTotal > 0 && selectedTotal < totalChanges;
+                    }}
+                    onChange={q.toggleAll}
+                  />
+                  <span>{selectedTotal === totalChanges ? "All changes" : `${selectedTotal} chosen`}</span>
+                </label>
+              </div>
+              <QueueList q={q} diff />
+              <QueueOptions q={q} select={false} />
+            </>
+          )}
         </>
       )}
     </Modal>

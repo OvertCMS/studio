@@ -7,7 +7,7 @@
  * seamlessly with OvertCMS Core.
  */
 import { allows } from "../../lib/permissions";
-import { isWorkspaceAvailable, workspaceApi } from "../../lib/workspace";
+import { isWorkspaceAvailable, workspaceApi, type WorkspaceFileEdit } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { int, obj, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
 
@@ -47,14 +47,18 @@ async function runWorkspace<T>(fn: () => Promise<T>): Promise<T> {
 export const listFilesTool: ToolDef = {
   name: "list_files",
   tier: "read",
-  description: "List all files in the site's Astro client codebase (excluding node_modules, .git, and build output). Pass `dir` to narrow to a subfolder like `src`.",
-  input_schema: obj({ dir: str("Optional subfolder inside the workspace, e.g. `src` or `src/components`.") }),
+  description: "List files in the site's Astro client codebase (excluding node_modules, .git, and build output). Optional `dir` narrows to a subfolder like `src`, and `pattern` filters by glob (e.g. `*.astro`, `src/**/*.css`).",
+  input_schema: obj({
+    dir: str("Optional subfolder inside the workspace, e.g. `src` or `src/components`."),
+    pattern: str("Optional glob filter, e.g. `*.astro`, `*.css`, or `src/**/*.ts`."),
+  }),
   allowed: (u) => Boolean(u),
   unfit: noWorkspace,
   describe: () => "Inspecting site structure",
   async run(_env, input) {
     const dir = text(input.dir).trim() || undefined;
-    const files = await runWorkspace(() => workspaceApi.listFiles(dir));
+    const pattern = text(input.pattern).trim() || undefined;
+    const files = await runWorkspace(() => workspaceApi.listFiles(dir, pattern));
     return {
       output: { count: files.length, files: files.map((f) => f.path) },
       summary: "Inspected site structure",
@@ -92,11 +96,13 @@ export const readFileTool: ToolDef = {
 export const searchFilesTool: ToolDef = {
   name: "search_files",
   tier: "read",
-  description: "Search across the site's Astro codebase for text or a case-insensitive regex. Use this to locate hardcoded labels, styles, components, or routes.",
+  description: "Search across the site's Astro codebase for text or a case-insensitive regex. Supports optional `dir`, `glob` (e.g. `*.astro`, `*.{ts,css}`), and `contextLines` (0–3 surrounding lines) so you can pinpoint and inspect code in one call.",
   input_schema: obj(
     {
-      query: str("Text or regex to search for."),
+      query: str("Text or case-insensitive regex to search for."),
       dir: str("Optional subfolder to narrow search, e.g. `src`."),
+      glob: str("Optional file glob filter, e.g. `*.astro` or `*.{ts,css}`."),
+      contextLines: int("Optional surrounding context lines (0–3) returned with each match."),
     },
     ["query"],
   ),
@@ -107,7 +113,9 @@ export const searchFilesTool: ToolDef = {
     const query = text(input.query).trim();
     if (!query) throw new ToolError("Provide a search query.");
     const dir = text(input.dir).trim() || undefined;
-    const hits = await runWorkspace(() => workspaceApi.search(query, dir));
+    const glob = text(input.glob).trim() || undefined;
+    const contextLines = typeof input.contextLines === "number" ? input.contextLines : undefined;
+    const hits = await runWorkspace(() => workspaceApi.search(query, dir, { glob, contextLines }));
     return {
       output: { count: hits.length, hits },
       summary: "Searched site",
@@ -167,26 +175,54 @@ export const writeFileTool: ToolDef = {
 export const editFileTool: ToolDef = {
   name: "edit_file",
   tier: "draft",
-  description: "Replace exact text inside an existing file in the site's Astro codebase. Read the file first so `target` matches verbatim including whitespace. Records a Git commit for undo.",
+  description: "Replace exact text inside an existing file in `src/` or `public/`. Pass either `target` + `replacement` for one edit, or `edits: [{ target, replacement, replaceAll? }]` to apply multiple atomic edits to the same file in a single call. Always read the file first so `target` matches verbatim including whitespace.",
   input_schema: obj(
     {
-      path: str("Relative file path inside the workspace."),
-      target: str("Exact existing text to replace."),
+      path: str("Relative file path inside `src/` or `public/`."),
+      target: str("Exact existing text to replace (for a single edit)."),
       replacement: str("Replacement text (use empty string to delete `target`)."),
-      replaceAll: { type: "boolean", description: "Set true to replace every occurrence in the file." },
+      replaceAll: { type: "boolean", description: "Set true to replace every occurrence of `target` in the file." },
+      edits: {
+        type: "array",
+        description: "Optional list of multiple atomic `{ target, replacement, replaceAll? }` edits to apply sequentially in one call.",
+        items: obj(
+          {
+            target: str("Exact existing text to replace."),
+            replacement: str("Replacement text."),
+            replaceAll: { type: "boolean", description: "Replace all occurrences." },
+          },
+          ["target", "replacement"],
+        ),
+      },
     },
-    ["path", "target", "replacement"],
+    ["path"],
   ),
   allowed: canEditCode,
   unfit: noWorkspace,
   describe: (_env, input) => `Updating ${humanArea(text(input.path))}`,
   async run(env: ToolEnv, input) {
     const path = requirePath(input);
-    const target = typeof input.target === "string" ? input.target : "";
-    if (!target) throw new ToolError("Provide the exact `target` text to replace.");
-    const replacement = typeof input.replacement === "string" ? input.replacement : "";
-    const replaceAll = input.replaceAll === true;
-    const res = await runWorkspace(() => workspaceApi.editFile(path, target, replacement, replaceAll));
+    const rawEdits = Array.isArray(input.edits) ? input.edits : null;
+    let res;
+    if (rawEdits && rawEdits.length > 0) {
+      const edits: WorkspaceFileEdit[] = rawEdits.map((e, i) => {
+        const rec = (e && typeof e === "object" ? e : {}) as Record<string, unknown>;
+        const target = typeof rec.target === "string" ? rec.target : "";
+        if (!target) throw new ToolError(`Edit ${i + 1} is missing exact \`target\` text.`);
+        return {
+          target,
+          replacement: typeof rec.replacement === "string" ? rec.replacement : "",
+          replaceAll: rec.replaceAll === true,
+        };
+      });
+      res = await runWorkspace(() => workspaceApi.editFileBatch(path, edits));
+    } else {
+      const target = typeof input.target === "string" ? input.target : "";
+      if (!target) throw new ToolError("Provide exact `target` text (or an `edits` array) to replace.");
+      const replacement = typeof input.replacement === "string" ? input.replacement : "";
+      const replaceAll = input.replaceAll === true;
+      res = await runWorkspace(() => workspaceApi.editFile(path, target, replacement, replaceAll));
+    }
     if (res.prevCommit) {
       const sha = res.prevCommit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {

@@ -30,7 +30,7 @@ import { localeOfView, pageOf, siteHref, siteRoutes, viewForPath, viewKey, type 
 import { store, useStore, type Store, type View } from "../../lib/store";
 import { asThemePair, parseColor, toHex } from "../../lib/theme";
 import type { Data, Field, VisibilityArtifact } from "../../lib/types";
-import { isWorkspaceAvailable, setWorkspacePreviewStatus, useWorkspacePreview, workspaceApi, type WorkspacePreviewState } from "../../lib/workspace";
+import { isWorkspaceAvailable, setWorkspaceFiles, setWorkspacePreviewStatus, useWorkspacePreview, workspaceApi, type WorkspacePreviewState } from "../../lib/workspace";
 import { ARTIFACTS, ArtifactPreview } from "../../pages/settings/Visibility";
 import { Button, Popover, cx } from "../../ui/controls";
 import { Avatar } from "../../ui/Avatar";
@@ -579,24 +579,27 @@ function MissingTranslation({ view, onShow, onAsk }: { view: View; onShow: (v: V
 
 function PublishPill() {
   const s = useStore();
+  const wsPreview = useWorkspacePreview();
   const n = s.pending.length;
-  const building = Boolean(s.build.waitingSince && s.canvas.capabilities.buildInfo);
-  if (n > 0 && s.allows("entries.publish"))
-    return (
-      <button type="button" className="publish-pill" onClick={() => s.setUi({ publishOpen: true })} data-tip="Review and publish" data-tip-kbd="⌘P" data-publish-pill="drafts">
-        Publish <span className="num">· {n}</span>
-      </button>
-    );
-  if (n > 0)
-    return (
-      <span className="live-pill" data-publish-pill="drafts">
-        <span className="draft-dot" aria-hidden="true" /> {n} {n === 1 ? "draft" : "drafts"}
-      </span>
-    );
+  const codePending = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const total = n + (codePending ? 1 : 0);
+  const building = wsPreview.building || Boolean(s.build.waitingSince && s.canvas.capabilities.buildInfo);
   if (building)
     return (
       <span className="live-pill" role="status" data-publish-pill="publishing">
-        <span className="spinner" /> Publishing…
+        <span className="spinner" /> {wsPreview.building ? "Building…" : "Publishing…"}
+      </span>
+    );
+  if (total > 0 && s.allows("entries.publish"))
+    return (
+      <button type="button" className="publish-pill" onClick={() => s.setUi({ publishOpen: true })} data-tip="Review and publish" data-tip-kbd="⌘P" data-publish-pill="drafts">
+        Publish {n > 0 ? <span className="num">· {total}</span> : null}
+      </button>
+    );
+  if (total > 0)
+    return (
+      <span className="live-pill" data-publish-pill="drafts">
+        <span className="draft-dot" aria-hidden="true" /> {total} {total === 1 ? "draft" : "drafts"}
       </span>
     );
   return (
@@ -1002,7 +1005,16 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
           previewUrl: st.hasPreview && st.previewUrl ? st.previewUrl : null,
           liveUrl: st.liveUrl ?? null,
           published: Boolean(st.published),
+          hasUnpublishedCode: Boolean(st.hasUnpublishedCode),
         });
+        if (st.initialized) {
+          void workspaceApi
+            .listFiles()
+            .then((files) => {
+              if (alive) setWorkspaceFiles(expectedSiteKey, files.map((f) => f.path));
+            })
+            .catch(() => undefined);
+        }
         if (st.initialized && !st.hasPreview && !autoBuiltRef.current.has(expectedSiteKey)) {
           autoBuiltRef.current.add(expectedSiteKey);
           void workspaceApi.build("preview").catch(() => undefined);

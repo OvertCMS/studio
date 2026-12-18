@@ -360,6 +360,53 @@ export function saveThread(t: Thread) {
   changed();
 }
 
+/** Cleans an AI-generated chat title to a short, plain, single-line label. */
+export function cleanAutoTitle(raw: string): string {
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? "";
+  let cleaned = firstLine
+    .replace(/^title\s*:\s*/i, "")
+    .replace(/^[\s"'“”‘’`*#\-–—•]+/, "")
+    .replace(/[\s"'“”‘’`*.!?:;]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length > 60) {
+    cleaned = cleaned.slice(0, 60).replace(/\s+\S*$/, "").trim() || cleaned.slice(0, 60).trim();
+  }
+  return cleaned;
+}
+
+/** Updates a thread's title automatically (only if the user has not manually renamed it). */
+export function autoTitleThread(id: string, title: string): boolean {
+  const name = cleanAutoTitle(title);
+  if (!name) return false;
+  if (isCloudMode()) {
+    const projectId = cloudProjectId ?? activeCloudProject()?.id;
+    const loaded = cloudThreads.get(id);
+    if (loaded?.renamed) return false;
+    const meta = cloudMetas.find((x) => x.id === id);
+    if (!meta && !loaded) return false;
+    if (meta?.title === name && loaded?.title === name) return false;
+    cloudMetas = cloudMetas.map((x) => (x.id === id ? { ...x, title: name } : x));
+    if (loaded) cloudThreads.set(id, { ...loaded, title: name });
+    changed();
+    if (projectId) void cloudPatchThread(projectId, id, { title: name }).catch(() => undefined);
+    return true;
+  }
+  const t = loadThread(id);
+  if (!t || t.renamed || name === t.title) return false;
+  writeSite(
+    t.site,
+    readSite(t.site).map((x) => (x.id === id ? { ...x, title: name } : x)),
+  );
+  changed();
+  return true;
+}
+
 /** Renames a thread (its title only: the order stays). */
 export function renameThread(id: string, title: string) {
   const name = title.replace(/\s+/g, " ").trim().slice(0, 120);

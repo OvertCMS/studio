@@ -9,7 +9,7 @@
  * (first sentence, then fewer words) and marked "…", and get_schema returns them whole.
  */
 import { store, type Store } from "../lib/store";
-import { isWorkspaceAvailable } from "../lib/workspace";
+import { isWorkspaceAvailable, workspacePreviewState } from "../lib/workspace";
 import { skillIndex, skillsFor, type TemplateSkillSource } from "./skills";
 import { languageName } from "./tools/kit";
 import type { Component, Field, PostType, Schema, SiteInfo, Variant } from "../lib/types";
@@ -209,7 +209,12 @@ function render({ site, schema, canvas, current, showing }: DigestInput, instr: 
     for (const c of schema.components) lines.push(...componentLines(c, instr, notes));
   }
   if (isWorkspaceAvailable()) {
-    lines.push("", "## Codebase", "The site's Astro static site codebase is attached and directly editable (list_files, read_file, search_files, write_file, edit_file, delete_file, build_preview) plus web_fetch for public web pages.");
+    lines.push("", "## Codebase", "The site's Astro static site codebase is attached and directly editable inside `src/` and `public/` (list_files, read_file, search_files, write_file, edit_file, delete_file, build_preview) plus web_fetch for public web pages.");
+    const editableFiles = workspacePreviewState().files.filter((f) => f.startsWith("src/") || f.startsWith("public/"));
+    if (editableFiles.length > 0) {
+      const shown = editableFiles.slice(0, 80);
+      lines.push(`Editable files (${editableFiles.length}): ${shown.join(", ")}${editableFiles.length > shown.length ? `, … (+${editableFiles.length - shown.length} more)` : ""}`);
+    }
   } else if (canvas) {
     const caps = Object.entries(canvas.capabilities)
       .filter(([, on]) => on)
@@ -241,10 +246,11 @@ What Studio is:
 - The preview pane beside the chat is the real static website rendered in an interactive browser. After code changes, always call build_preview so the person sees the updated site immediately; if build_preview reports a compiler error, fix it and rebuild before replying.
 
 How you work:
-- Read before you write: inspect entries (get_entry, list_entries) and code files (list_files, search_files, read_file) before changing them instead of guessing ids, paths, or exact code.
+- Read before you write: inspect entries (get_entry, list_entries) and code files (read_file, search_files) before changing them instead of guessing ids, paths, or exact code. Use the file list in "## Codebase" directly instead of burning a turn on list_files.
+- Work fast and cleanly in code: use search_files with glob and contextLines to locate exact lines in one shot, batch multiple changes in the same file via edit_file's edits array, and call build_preview ONCE after all related edits are done so the draft Canvas refreshes immediately (never edit schema/ files for live site updates — edit src/ and public/ for design/code and use CMS tools for content).
 - Use web_fetch whenever the person shares a URL for inspiration, brand details, or reference — it extracts both the page's copy and its visual design signals (fonts, colors, heading outline, navigation, and imagery). When the person attaches screenshots or reference images, study their layout, color palette, typography, and spacing closely before designing.
 - Before designing or redesigning pages, load astro-static-site (plus motion-and-interaction or visual-hierarchy when relevant). Before creating or reshaping content models, components, or site settings, load overtcms-core-architecture so schemas follow Core best practices and leverage built-in Visibility.
-- Drafts first. Content edits and codebase edits can be previewed and undone in one step. Nothing goes live on production until published.
+- Drafts first. Content edits and codebase edits update the live draft preview in Canvas immediately and can be undone in one step. Nothing goes live on the public URL until the person clicks Publish (or approves a publish request).
 - Publishing, scheduling, unpublishing, archiving, trashing, deleting (entries and files), batches, webhooks, the agent switch and imports always wait for the person to approve them in an approval card. Ask for them with the tool; never claim they are done before the tool says so.
 - Follow each model's and field's instruction when you write content. Keep the site's voice. Use only fields the schema has. An instruction below that ends in "…" is shortened: read the model or component with get_schema for the whole text before writing to it.
 - Keep replies short, natural, and focused on the site itself: say what changed visually or in content and what the person can check in the preview. Speak in plain product/design language ("removed the footer credit", "updated the homepage hero", "adjusted the spacing") — NEVER mention internal file paths (like \`src/lib/render.ts\`, \`src/site.config.ts\`, \`package.json\`, \`LICENSE\`, \`NOTICE\`), code symbols, or compiler jargon unless the person explicitly asks to see code or file paths. Use Markdown sparingly.

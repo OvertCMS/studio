@@ -17,7 +17,7 @@ import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import { digestOf, systemPrompt } from "./context";
 import { activeConfig, readSettings, redact } from "./keys";
 import { entryWords } from "./steps";
-import { saveThread } from "./threads";
+import { autoTitleThread, cleanAutoTitle, saveThread } from "./threads";
 import { streamReply } from "./providers";
 import { entrySubject, envFor, runTool, specsOf, subjectOf, toolNamed, toolsFor, type ToolEnv } from "./tools";
 import { ProviderError, type Approval, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type ProviderConfig, type StreamEvent, type Thread, type ToolResult, type TranscriptItem } from "./types";
@@ -52,6 +52,10 @@ export interface LoopDeps {
   hasStep: (id: string) => boolean;
   undoStep: (id: string) => boolean;
   save: (t: Thread) => void;
+  /** Optional background AI title generator called after the first turn completes. */
+  generateTitle?: (cfg: ProviderConfig, prompt: string, reply: string) => Promise<string | null>;
+  /** Persists an automatically generated thread title without marking it as manually renamed. */
+  applyAutoTitle?: (id: string, title: string) => boolean;
 }
 
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -252,8 +256,10 @@ export class ChatRuntime {
       return;
     }
     const prompt = text.trim();
+    const isFirstTurn = this.thread.messages.length === 0;
     this.push({ kind: "user", id: uid(), text: prompt, context: attachments.length ? attachments.map((a) => a.label) : undefined });
-    if (this.thread.messages.length === 0) this.thread.title = short(prompt, 48);
+    // Immediate fallback title while the first turn runs (replaced by an AI title once it finishes).
+    if (isFirstTurn) this.thread.title = short(prompt, 48);
     const context = attachments.length ? `\n\nAttached context: ${attachments.map((a) => `${a.kind} "${a.label}" (${a.path ? `entry id ${a.id}, at ${a.path}` : `id ${a.id}`})`).join("; ")}.` : "";
     const note = this.note ? `(${this.note})\n\n` : "";
     this.note = null;
@@ -292,6 +298,26 @@ export class ChatRuntime {
       this.approvals.clear();
       this.status = "idle";
       this.touch();
+      if (isFirstTurn && !signal.aborted && !this.thread.renamed && this.deps.generateTitle) {
+        const lastReply = [...this.thread.items].reverse().find((i): i is Extract<TranscriptItem, { kind: "assistant" }> => i.kind === "assistant" && Boolean(i.text.trim()))?.text ?? "";
+        if (lastReply) void this.retitlize(cfg, prompt, lastReply);
+      }
+    }
+  }
+
+  private async retitlize(cfg: ProviderConfig, prompt: string, replyText: string) {
+    if (!this.deps.generateTitle || this.thread.renamed) return;
+    try {
+      const raw = await this.deps.generateTitle(cfg, prompt, replyText);
+      const next = raw ? cleanAutoTitle(raw) : "";
+      if (!next || this.thread.renamed) return;
+      const applied = this.deps.applyAutoTitle ? this.deps.applyAutoTitle(this.thread.id, next) : true;
+      if (!applied) return;
+      this.thread = { ...this.thread, title: next };
+      if (!this.deps.applyAutoTitle) this.deps.save(this.thread);
+      this.emit();
+    } catch {
+      // Keep the first-message fallback title on any transient provider error.
     }
   }
 
@@ -432,6 +458,31 @@ function safeDescribe(fn: () => string, fallback: string): string {
 
 const live = new Map<string, ChatRuntime>();
 
+const TITLE_SYSTEM =
+  "Write a concise 3 to 6 word title summarizing this website editing chat. Return only the plain title — no quotes, no markdown, no prefixes, and no trailing period.";
+
+async function generateAiThreadTitle(cfg: ProviderConfig, prompt: string, reply: string): Promise<string | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12_000);
+  try {
+    const res = await streamReply(
+      cfg,
+      {
+        system: TITLE_SYSTEM,
+        messages: [{ role: "user", text: `User request: ${short(prompt, 320)}\nAssistant summary: ${short(reply, 320)}` }],
+        tools: [],
+      },
+      () => {},
+      ctrl.signal,
+    );
+    return res.text || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The real world: Studio's store and API, the saved provider settings, localStorage. */
 export function appDeps(): LoopDeps {
   return {
@@ -450,6 +501,8 @@ export function appDeps(): LoopDeps {
     hasStep: (id) => store.hasStep(id),
     undoStep: (id) => store.undoStep(id),
     save: saveThread,
+    generateTitle: generateAiThreadTitle,
+    applyAutoTitle: autoTitleThread,
   };
 }
 
