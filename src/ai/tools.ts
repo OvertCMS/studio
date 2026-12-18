@@ -1073,7 +1073,7 @@ const TOOLS: ToolDef[] = [
       if (moved.length) throw new ToolError(`${moved.map((x) => s.label(s.get(x.id) ?? ({ id: x.id } as Entry)) || x.id).join(", ")} changed after the approval card was shown, so nothing was published. Ask again to show the current changes.`);
       const r = await call(s.publish(new Set(sc.entries.map((x) => x.id)), { ...(sc.unpublishAt ? { unpublishAt: sc.unpublishAt } : {}), ...(sc.message ? { commitMessage: sc.message } : {}) }));
       if (isWorkspaceAvailable() && r.failed.length === 0) {
-        await workspaceApi.build("publish").catch(() => undefined);
+        await workspaceApi.build("publish", { forceRebuild: true }).catch(() => undefined);
       }
       const first = r.published.find((e) => viewOf(env, e));
       return {

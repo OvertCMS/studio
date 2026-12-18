@@ -895,7 +895,7 @@ function LiveSiteFrame({
   revision: number;
   device: number | "fill";
   zoom: number;
-  theme: "light" | "dark";
+  theme: "light" | "dark" | null;
   onPathChange?: (nextPath: string, docTitle: string) => void;
   onZoomKey?: (key: string) => void;
 }) {
@@ -908,10 +908,12 @@ function LiveSiteFrame({
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
   const scrollYRef = useRef<number>(0);
   const lastPathRef = useRef<string>(cleanPath);
+  const preferredThemeRef = useRef<"light" | "dark" | null>(theme);
   const onPathChangeRef = useRef(onPathChange);
   const onZoomKeyRef = useRef(onZoomKey);
   onPathChangeRef.current = onPathChange;
   onZoomKeyRef.current = onZoomKey;
+  if (theme !== null) preferredThemeRef.current = theme;
 
   const [pane, setPane] = useState({ w: 800, h: 600 });
   useLayoutEffect(() => {
@@ -941,17 +943,28 @@ function LiveSiteFrame({
     const p = pendingRef.current;
     if (p && p.slot === slot) {
       if (p.fallbackTimer) clearTimeout(p.fallbackTimer);
-      if (p.samePath && scrollYRef.current > 0) {
-        try {
-          frameRefs.current[slot]?.contentWindow?.postMessage({ type: "overtcms:preview:restore-scroll", scrollY: scrollYRef.current }, "*");
-        } catch {
-          // Ignore cross-origin postMessage errors.
+      try {
+        const win = frameRefs.current[slot]?.contentWindow;
+        if (preferredThemeRef.current) {
+          win?.postMessage({ type: "overtcms:preview:theme", theme: preferredThemeRef.current }, "*");
         }
+        if (p.samePath && scrollYRef.current > 0) {
+          win?.postMessage({ type: "overtcms:preview:restore-scroll", scrollY: scrollYRef.current }, "*");
+        }
+      } catch {
+        // Ignore cross-origin postMessage errors.
       }
       pendingRef.current = null;
       setFirstLoaded(true);
       setFront(slot);
     } else if (slot === frontRef.current) {
+      if (preferredThemeRef.current) {
+        try {
+          frameRefs.current[slot]?.contentWindow?.postMessage({ type: "overtcms:preview:theme", theme: preferredThemeRef.current }, "*");
+        } catch {
+          // Ignore cross-origin postMessage errors.
+        }
+      }
       setFirstLoaded(true);
     }
   };
@@ -992,6 +1005,8 @@ function LiveSiteFrame({
         }
       } else if (d.type === "overtcms:preview:scroll" && slot === frontRef.current && typeof d.scrollY === "number") {
         scrollYRef.current = d.scrollY;
+      } else if (d.type === "overtcms:preview:theme-state" && slot === frontRef.current && (d.theme === "dark" || d.theme === "light")) {
+        preferredThemeRef.current = d.theme;
       } else if (d.type === "overtcms:preview:key" && typeof d.key === "string") {
         onZoomKeyRef.current?.(d.key);
       }
@@ -1000,19 +1015,17 @@ function LiveSiteFrame({
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
-  // Push Canvas Light/Dark toggles cleanly into the active iframe without reloading.
-  const themeInitRef = useRef(true);
+  // Push explicit Canvas Light/Dark choices into the active iframe without reloading.
+  // Never overwrite the site's own theme when canvasTheme is null ("follow site/system default").
   useEffect(() => {
-    if (themeInitRef.current) {
-      themeInitRef.current = false;
-      return;
-    }
+    if (theme === null) return;
+    preferredThemeRef.current = theme;
     try {
-      frameRefs.current[front]?.contentWindow?.postMessage({ type: "overtcms:preview:theme", theme }, "*");
+      frameRefs.current[frontRef.current]?.contentWindow?.postMessage({ type: "overtcms:preview:theme", theme }, "*");
     } catch {
       // Ignore cross-origin postMessage errors.
     }
-  }, [theme, front]);
+  }, [theme]);
 
   const onSlotLoad = (slot: 0 | 1) => {
     const p = pendingRef.current;
@@ -1441,7 +1454,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                     revision={wsPreview.revision + t.reload}
                     device={mobile ? PHONE.w : "fill"}
                     zoom={zoom}
-                    theme={dark ? "dark" : "light"}
+                    theme={s.ui.canvasTheme}
                     onPathChange={(nextPath, docTitle) => {
                       if (!on) return;
                       if (docTitle) setLiveDocTitle(docTitle);

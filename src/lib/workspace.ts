@@ -47,6 +47,7 @@ export interface WorkspaceWriteResult {
 export interface WorkspaceBuildResult {
   ok: boolean;
   mode: string;
+  promoted?: boolean;
   previewUrl?: string;
   liveUrl?: string;
   hasUnpublishedCode?: boolean;
@@ -339,7 +340,7 @@ export const workspaceApi = {
       emit();
       return st;
     }),
-  async build(mode: "preview" | "publish" = "preview"): Promise<WorkspaceBuildResult> {
+  async build(mode: "preview" | "publish" = "preview", options?: { forceRebuild?: boolean }): Promise<WorkspaceBuildResult> {
     const activeProjectId = isCloudMode() ? (activeCloudProject()?.id ?? "") : "local";
     const activeSite = currentSite().trim() || "default";
     const siteKey = `${activeProjectId}:${activeSite}`;
@@ -348,14 +349,21 @@ export const workspaceApi = {
     try {
       const res = await wsRequest<WorkspaceBuildResult>("/build", {
         method: "POST",
-        body: JSON.stringify({ mode }),
+        body: JSON.stringify({ mode, ...(options?.forceRebuild ? { forceRebuild: true } : {}) }),
       });
+      // When instant-promoting an already-built draft preview to live, Canvas is already showing
+      // that exact build — keep revision and previewUrl untouched so the Canvas never reloads or flickers.
+      const keepCurrentFrame = Boolean(res.ok && res.promoted && previewState.previewUrl);
       previewState = {
         ...previewState,
-        revision: res.ok ? previewState.revision + 1 : previewState.revision,
+        revision: res.ok && !keepCurrentFrame ? previewState.revision + 1 : previewState.revision,
         building: false,
         siteKey,
-        previewUrl: res.previewUrl ? res.previewUrl.replace(/\/+$/, "") : previewState.previewUrl,
+        previewUrl: keepCurrentFrame
+          ? previewState.previewUrl
+          : res.previewUrl
+            ? res.previewUrl.replace(/\/+$/, "")
+            : previewState.previewUrl,
         liveUrl: res.liveUrl ? res.liveUrl.replace(/\/+$/, "") : previewState.liveUrl,
         published: mode === "publish" && res.ok ? true : previewState.published,
         hasUnpublishedCode: mode === "publish" && res.ok ? false : (res.hasUnpublishedCode ?? previewState.hasUnpublishedCode),

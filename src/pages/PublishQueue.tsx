@@ -191,7 +191,7 @@ export function usePublishQueue(active: boolean) {
       const shouldBuildLive = isWorkspaceAvailable() && r.failed.length === 0 && ((selected.length > 0) || (hasCodeChanges && includeCode));
       if (shouldBuildLive) {
         try {
-          const buildRes = await workspaceApi.build("publish");
+          const buildRes = await workspaceApi.build("publish", { forceRebuild: selected.length > 0 });
           if (buildRes.ok) {
             r = { ...r, codePublished: hasCodeChanges && includeCode };
           } else {
@@ -229,7 +229,7 @@ export function usePublishQueue(active: boolean) {
       }
       setResult({ published: [], deleted: [], failed, unpublished: done });
       if (failed.length === 0 && done > 0 && isWorkspaceAvailable()) {
-        void workspaceApi.build("publish").catch(() => undefined);
+        void workspaceApi.build("publish", { forceRebuild: true }).catch(() => undefined);
       }
     } finally {
       setBusy(false);
