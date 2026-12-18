@@ -39,6 +39,7 @@ export const AI_SETTINGS: readonly Surface[] = [
 export const WORKSPACE_SETTINGS: readonly Surface[] = [
   { id: "team", label: "Team & invitations", icon: "users", action: "people.read" },
   { id: "audit", label: "Audit & system", icon: "history", action: "audit.read", any: ["system.read"] },
+  { id: "trash", label: "Trash", icon: "trash", action: "site.update" },
   { id: "account", label: "Account", icon: "user", action: "org.read" },
 ];
 
@@ -82,6 +83,7 @@ export const SETTINGS_INDEX: Readonly<Record<string, readonly { section: string;
   site: [
     { section: "general", title: "Site", words: "name address url base time zone timezone language locale languages instruction voice" },
     { section: "facts", title: "Details", words: "schema version created updated" },
+    { section: "danger", title: "Move site to trash", words: "delete trash remove site offline" },
   ],
   domains: [
     { section: "default", title: "Site addresses", words: "domain overtcms.app address url live site admin cloud dashboard delivery api routing route" },
@@ -124,6 +126,9 @@ export const SETTINGS_INDEX: Readonly<Record<string, readonly { section: string;
     { section: "runtime", title: "Core", words: "system runtime version database storage" },
     { section: "smtp", title: "Email", words: "smtp email test mail" },
     { section: "auth", title: "Sign-in", words: "sso oidc sign-in single sign-on" },
+  ],
+  trash: [
+    { section: "trash", title: "Deleted sites", words: "trash deleted sites restore permanently delete recovery 30 days" },
   ],
   account: [
     { section: "profile", title: "Profile", words: "profile photo avatar name title bio time zone language author" },

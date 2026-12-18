@@ -19,6 +19,7 @@ import { AuditSettings } from "./settings/Audit";
 import { Loading } from "./settings/kit";
 import { SystemSettings } from "./settings/System";
 import { TeamSettings } from "./settings/Team";
+import { TrashSettings } from "./settings/Trash";
 import { SiteSettingsSection } from "./SiteSettingsPage";
 import "../styles/pages.css";
 
@@ -156,6 +157,7 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
                   {s.allows("system.read") && <SystemSettings />}
                 </div>
               )}
+              {current.id === "trash" && <TrashSettings />}
               {current.id === "account" && <AccountSettings />}
             </div>
           )}

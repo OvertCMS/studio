@@ -6,7 +6,9 @@
  */
 import { useState } from "react";
 import { sites as sitesApi } from "../lib/api";
+import { isCloudMode, trashCloudSite, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
+import { navigate } from "../router";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
@@ -26,6 +28,7 @@ import "../styles/pages.css";
 
 function General() {
   const s = useStore();
+  const cloud = useCloud();
   const site = s.site;
   const [name, setName] = useState(site?.name ?? "");
   const [baseUrl, setBaseUrl] = useState(site?.baseUrl ?? "");
@@ -35,6 +38,7 @@ function General() {
   const [instruction, setInstruction] = useState(site?.instruction ?? "");
   const [busy, setBusy] = useState(false);
   const [issues, setIssues] = useState<Record<string, string>>({});
+  const [confirmTrash, setConfirmTrash] = useState(false);
   if (!site) return <Loading />;
   const can = s.allows("site.update");
   const allLocales = locales.includes(defaultLocale) ? locales : [defaultLocale, ...locales];
@@ -133,6 +137,44 @@ function General() {
         />
       </Section>
       {isWorkspaceAvailable() && <SiteCode slug={site.slug} />}
+      {isCloudMode() && can && cloud.activeProject && site.slug !== "default" && (
+        <>
+          <Section
+            title="Move site to trash"
+            id="danger"
+            actions={
+              <Button size="sm" kind="danger" icon="trash" onClick={() => setConfirmTrash(true)} data-site-trash="">
+                Move to trash
+              </Button>
+            }
+          >
+            <p className="set-row-desc">
+              Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
+            </p>
+          </Section>
+          {confirmTrash && (
+            <Confirm
+              title={`Move ${site.name} to trash?`}
+              action="Move to trash"
+              onClose={() => setConfirmTrash(false)}
+              onConfirm={async () => {
+                try {
+                  await trashCloudSite(cloud.activeProject!.id, site.slug);
+                  await store.loadSites().catch(() => undefined);
+                  store.toast(`Moved ${site.name} to Trash.`, "success");
+                  setConfirmTrash(false);
+                  navigate("/sites");
+                } catch (err) {
+                  if (!cancelled(err)) store.toast(errorText(err), "error");
+                  setConfirmTrash(false);
+                }
+              }}
+            >
+              The live site and all API endpoints for <span className="mono">{site.slug}</span> will turn off immediately. You can restore it from Trash within 30 days.
+            </Confirm>
+          )}
+        </>
+      )}
     </>
   );
 }

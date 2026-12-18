@@ -157,7 +157,11 @@ export function cloudDashboardUrl(appUrl: string, orgId?: string, projectId?: st
 }
 
 /** Whether a live site is actually reachable at `liveSiteUrl` (rather than an undeployed default address). */
-export function hasLiveSiteDeployment(o: Pick<CloudProjectDomainsOverview, "clients" | "domains" | "liveSiteUrl" | "primaryDomain">, configuredSiteBaseUrl?: string): boolean {
+export function hasLiveSiteDeployment(
+  o: Pick<CloudProjectDomainsOverview, "clients" | "domains" | "liveSiteUrl" | "liveSitePublished" | "primaryDomain">,
+  configuredSiteBaseUrl?: string,
+): boolean {
+  if (o.liveSitePublished) return true;
   if (runningSite(o.clients ?? [])) return true;
   if ((o.domains ?? []).some((d) => (d.status === "active" || d.status === "verified") && routeOf(d.target) !== "admin")) return true;
   const customBase = configuredSiteBaseUrl?.trim().replace(/\/+$/, "");

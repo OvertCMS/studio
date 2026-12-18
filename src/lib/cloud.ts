@@ -140,10 +140,23 @@ export interface CloudProjectDomainsOverview {
   adminUrl: string;
   deliveryUrl: string;
   liveSiteUrl: string;
+  liveSitePublished?: boolean;
   customDomainsAllowed: boolean;
   maxCustomDomains: number;
   clients: CloudProjectClientSummary[];
   domains: CloudCustomDomain[];
+}
+
+export interface CloudTrashedSite {
+  key: string;
+  projectId: string;
+  projectName: string;
+  projectSlug: string;
+  siteSlug: string;
+  name: string;
+  deletedAt: string;
+  purgeAfter: string;
+  daysLeft: number;
 }
 
 export interface CloudProviderSummary {
@@ -472,6 +485,37 @@ export async function createCloudSite(
   );
   await loadCloudStudioSites().catch(() => undefined);
   return res;
+}
+
+// --- Per-Site Trash, Restore & Permanent Delete (30-day recovery window) ---
+
+export async function loadStudioTrash(): Promise<{ sites: CloudTrashedSite[]; retentionDays: number }> {
+  const res = await cloudJson<{ sites?: CloudTrashedSite[]; retentionDays?: number }>("/v1/studio/trash");
+  return { sites: res.sites ?? [], retentionDays: res.retentionDays ?? 30 };
+}
+
+export async function trashCloudSite(projectId: string, siteSlug: string): Promise<void> {
+  await cloudJson<{ trashed: boolean; siteSlug: string }>(
+    `/v1/studio/projects/${encodeURIComponent(projectId)}/sites/${encodeURIComponent(siteSlug)}`,
+    { method: "DELETE" },
+  );
+  await loadCloudStudioSites().catch(() => undefined);
+}
+
+export async function restoreCloudSite(projectId: string, siteSlug: string): Promise<CloudStudioSite> {
+  const res = await cloudJson<{ site: CloudStudioSite }>(
+    `/v1/studio/projects/${encodeURIComponent(projectId)}/sites/${encodeURIComponent(siteSlug)}/restore`,
+    { method: "POST" },
+  );
+  await loadCloudStudioSites().catch(() => undefined);
+  return res.site;
+}
+
+export async function purgeCloudSite(projectId: string, siteSlug: string): Promise<void> {
+  await cloudJson<{ purged: boolean; siteSlug: string }>(
+    `/v1/studio/projects/${encodeURIComponent(projectId)}/sites/${encodeURIComponent(siteSlug)}?permanent=true`,
+    { method: "DELETE" },
+  );
 }
 
 // --- Project Domains & Routing (Studio Site Settings › Domains) ---

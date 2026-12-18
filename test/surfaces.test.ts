@@ -13,8 +13,8 @@ describe("settings an account sees", () => {
   it("shows the owner every tab, in three groups", () => {
     expect(ids(siteSettingsFor(user("owner")))).toEqual(["site", "domains", "visibility", "redirects"]);
     expect(ids(aiSettingsFor(user("owner")))).toEqual(["ai", "connect"]);
-    expect(ids(globalSettingsFor(user("owner")))).toEqual(["team", "audit", "account"]);
-    expect(ids([...SITE_SETTINGS, ...AI_SETTINGS, ...WORKSPACE_SETTINGS])).toHaveLength(9);
+    expect(ids(globalSettingsFor(user("owner")))).toEqual(["team", "audit", "trash", "account"]);
+    expect(ids([...SITE_SETTINGS, ...AI_SETTINGS, ...WORKSPACE_SETTINGS])).toHaveLength(10);
   });
 
   it("lands tabs of earlier versions on a tab of these", () => {
@@ -29,7 +29,7 @@ describe("settings an account sees", () => {
   it("shows an admin everything too (the organization's own settings are gated inside)", () => {
     expect(ids(siteSettingsFor(user("admin")))).toEqual(ids([...SITE_SETTINGS]));
     expect(ids(aiSettingsFor(user("admin")))).toEqual(["ai", "connect"]);
-    expect(ids(globalSettingsFor(user("admin")))).toEqual(["team", "audit", "account"]);
+    expect(ids(globalSettingsFor(user("admin")))).toEqual(["team", "audit", "trash", "account"]);
     expect(allows(user("admin"), "org.update")).toBe(false);
     expect(allows(user("admin"), "people.owners")).toBe(false);
   });
