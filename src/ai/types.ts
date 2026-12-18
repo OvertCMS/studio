@@ -149,6 +149,9 @@ export type TranscriptItem =
       subject?: StepSubject;
       /** Words this step added to and removed from the entries it changed. */
       words?: { added: number; removed: number };
+      /** Millisecond timestamps for concise "Worked for Xs" run summaries. */
+      startedAt?: number;
+      endedAt?: number;
     }
   | { kind: "notice"; id: string; text: string; tone?: "error" | "info" }
   /** The end of a turn that changed entries: each one, with the words added and removed. Hidden once undone. */

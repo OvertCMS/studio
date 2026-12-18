@@ -661,8 +661,9 @@
   white-space: nowrap;
 }
 
-/* Mobile: a 390px frame, centred on the stage. */
+/* Mobile: a 390px frame, centred both ways on the stage. */
 .device-mobile .canvas {
+  align-items: center;
   padding: 24px;
 }
 .device-mobile .stage {

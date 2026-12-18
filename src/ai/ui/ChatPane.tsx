@@ -25,7 +25,7 @@ import { activeConfig } from "../keys";
 import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
 import { deleteThread, ensureCloudThreadLoaded, isCloudThreadLoading, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
-import { activeLabel, editedTitle, stepLabel, summarize, wordsOf, type Words } from "../steps";
+import { activeLabel, editedTitle, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
 import type { Approval, ArtifactTab, Attachment, TranscriptItem } from "../types";
 import { Composer, withAttachment } from "./Composer";
 import { Markdown } from "./Markdown";
@@ -195,7 +195,7 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
   const failed = items.some((i) => i.status === "error");
   const open = manual ?? (!running && failed);
   const one = items.length === 1 ? items[0]! : null;
-  const label = (running && activeLabel(items)) || summarize(items);
+  const label = busy ? (running && activeLabel(items)) || "Working…" : workedLabel(items);
   const words = wordsOf(items.filter((i) => i.status === "done"));
   const waiting = items.filter((i) => i.status === "awaiting" && i.approval);
   const secrets = items.flatMap((i) => {

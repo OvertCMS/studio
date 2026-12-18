@@ -64,6 +64,7 @@ export interface WorkspaceStatus {
   headCommit?: string;
   publishedCommit?: string;
   hasUnpublishedCode?: boolean;
+  changedFiles?: string[];
   fileCount: number;
 }
 
@@ -95,6 +96,7 @@ export interface WorkspacePreviewState {
   liveUrl: string | null;
   published: boolean;
   hasUnpublishedCode: boolean;
+  changedFiles: string[];
   files: string[];
   lastBuildMs: number | null;
   lastError: string | null;
@@ -108,6 +110,7 @@ let previewState: WorkspacePreviewState = {
   liveUrl: null,
   published: false,
   hasUnpublishedCode: false,
+  changedFiles: [],
   files: [],
   lastBuildMs: null,
   lastError: null,
@@ -140,12 +143,13 @@ export function setWorkspacePreviewUrl(url: string | null) {
 
 export function setWorkspacePreviewStatus(
   siteKey: string,
-  status: { previewUrl?: string | null; liveUrl?: string | null; published?: boolean; hasUnpublishedCode?: boolean; files?: string[] },
+  status: { previewUrl?: string | null; liveUrl?: string | null; published?: boolean; hasUnpublishedCode?: boolean; changedFiles?: string[]; files?: string[] },
 ) {
   const cleanPreview = status.previewUrl ? status.previewUrl.trim().replace(/\/+$/, "") : null;
   const cleanLive = status.liveUrl ? status.liveUrl.trim().replace(/\/+$/, "") : null;
   const published = Boolean(status.published);
   const hasUnpublishedCode = status.hasUnpublishedCode ?? (previewState.siteKey === siteKey ? previewState.hasUnpublishedCode : false);
+  const changedFiles = status.changedFiles ?? (previewState.siteKey === siteKey ? previewState.changedFiles : []);
   const files = status.files ?? (previewState.siteKey === siteKey ? previewState.files : []);
   if (
     previewState.siteKey === siteKey &&
@@ -153,6 +157,7 @@ export function setWorkspacePreviewStatus(
     previewState.liveUrl === cleanLive &&
     previewState.published === published &&
     previewState.hasUnpublishedCode === hasUnpublishedCode &&
+    previewState.changedFiles === changedFiles &&
     previewState.files === files
   ) {
     return;
@@ -164,6 +169,7 @@ export function setWorkspacePreviewStatus(
     liveUrl: cleanLive,
     published,
     hasUnpublishedCode,
+    changedFiles,
     files,
   };
   emit();
@@ -175,15 +181,20 @@ export function setWorkspaceFiles(siteKey: string, files: string[]) {
   emit();
 }
 
-export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: string }) {
+export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: string; edited?: string }) {
   let nextFiles = previewState.files;
   if (changedPath?.add && !nextFiles.includes(changedPath.add)) {
     nextFiles = [...nextFiles, changedPath.add].sort();
   } else if (changedPath?.remove && nextFiles.includes(changedPath.remove)) {
     nextFiles = nextFiles.filter((f) => f !== changedPath.remove);
   }
-  if (previewState.hasUnpublishedCode && nextFiles === previewState.files) return;
-  previewState = { ...previewState, hasUnpublishedCode: true, files: nextFiles };
+  const touched = changedPath?.edited ?? changedPath?.add ?? changedPath?.remove;
+  let nextChanged = previewState.changedFiles;
+  if (touched && !nextChanged.includes(touched)) {
+    nextChanged = [...nextChanged, touched].sort();
+  }
+  if (previewState.hasUnpublishedCode && nextFiles === previewState.files && nextChanged === previewState.changedFiles) return;
+  previewState = { ...previewState, hasUnpublishedCode: true, changedFiles: nextChanged, files: nextFiles };
   emit();
 }
 
@@ -196,6 +207,7 @@ export function resetWorkspacePreview() {
     liveUrl: null,
     published: false,
     hasUnpublishedCode: false,
+    changedFiles: [],
     files: [],
     lastBuildMs: null,
     lastError: null,
@@ -287,7 +299,7 @@ export const workspaceApi = {
       method: "PATCH",
       body: JSON.stringify({ path, target, replacement, replaceAll }),
     }).then((res) => {
-      markWorkspaceCodeDirty();
+      markWorkspaceCodeDirty({ edited: res.path });
       return res;
     }),
   editFileBatch: (path: string, edits: WorkspaceFileEdit[]) =>
@@ -295,7 +307,7 @@ export const workspaceApi = {
       method: "PATCH",
       body: JSON.stringify({ path, edits }),
     }).then((res) => {
-      markWorkspaceCodeDirty();
+      markWorkspaceCodeDirty({ edited: res.path });
       return res;
     }),
   deleteFile: (path: string) =>
@@ -347,6 +359,7 @@ export const workspaceApi = {
         liveUrl: res.liveUrl ? res.liveUrl.replace(/\/+$/, "") : previewState.liveUrl,
         published: mode === "publish" && res.ok ? true : previewState.published,
         hasUnpublishedCode: mode === "publish" && res.ok ? false : (res.hasUnpublishedCode ?? previewState.hasUnpublishedCode),
+        changedFiles: mode === "publish" && res.ok ? [] : previewState.changedFiles,
         lastBuildMs: res.durationMs,
         lastError: res.ok ? null : res.output || res.error || "Build failed",
       };

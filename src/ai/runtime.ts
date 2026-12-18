@@ -383,9 +383,10 @@ export class ChatRuntime {
     const def = toolNamed(c.name);
     const id = uid();
     const label = def ? safeDescribe(() => def.describe(env, c.input), c.name) : c.name;
-    this.push({ kind: "tool", id, name: c.name, tier: def?.tier ?? "read", status: "running", label, input: c.input });
+    const startedAt = Date.now();
+    this.push({ kind: "tool", id, name: c.name, tier: def?.tier ?? "read", status: "running", label, input: c.input, startedAt });
     if (c.invalid) {
-      this.patch(id, (i) => ({ ...i, status: "error", output: c.invalid }) as TranscriptItem);
+      this.patch(id, (i) => ({ ...i, status: "error", output: c.invalid, endedAt: Date.now() }) as TranscriptItem);
       return { id: c.id, name: c.name, content: `INVALID_JSON: ${c.invalid} Send the call again with valid JSON arguments.`, isError: true };
     }
     // The entries as they were before this call, to count the words it adds and removes.
@@ -429,11 +430,11 @@ export class ChatRuntime {
         }
         return added || removed ? { added, removed } : undefined;
       }, undefined);
-      this.patch(id, (i) => ({ ...i, status: "done", label: o.summary, output, tab: o.tab?.id, ...(subject ? { subject } : {}), ...(words ? { words } : {}) }) as TranscriptItem);
+      this.patch(id, (i) => ({ ...i, status: "done", label: o.summary, output, tab: o.tab?.id, endedAt: Date.now(), ...(subject ? { subject } : {}), ...(words ? { words } : {}) }) as TranscriptItem);
       return { id: c.id, name: c.name, content: asData(`tool:${c.name}`, o.output ?? null) };
     }
     const error = redact(outcome.error);
-    this.patch(id, (i) => ({ ...i, status: outcome.cancelled ? "cancelled" : "error", output: error }) as TranscriptItem);
+    this.patch(id, (i) => ({ ...i, status: outcome.cancelled ? "cancelled" : "error", output: error, endedAt: Date.now() }) as TranscriptItem);
     return { id: c.id, name: c.name, content: error, isError: true };
   }
 }

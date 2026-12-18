@@ -9,6 +9,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { entryDiff } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
 import { store, useStore, type Entry, type PublishItem, type View } from "../../lib/store";
+import { isWorkspaceAvailable, useWorkspacePreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { Button, Empty, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -329,7 +330,11 @@ function focusedIds(rt: ChatRuntime | null): string[] {
  */
 export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; onShow: (v: View) => void; entryId: string | null }) {
   const s = useStore();
+  const wsPreview = useWorkspacePreview();
   const items = s.pending;
+  const hasCodeChanges = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const totalDraftCount = items.length + (hasCodeChanges ? 1 : 0);
+  const [codeOpen, setCodeOpen] = useState(true);
   const [list, setList] = useState<ChangesList>("drafts");
   // Open: what View changes pointed at, or the only change there is.
   const [open, setOpen] = useState<Set<string>>(() => {
@@ -358,7 +363,7 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
     [items],
   );
   const lists: { id: ChangesList; label: string; n?: number }[] = [
-    { id: "drafts", label: "Drafts", n: items.length || undefined },
+    { id: "drafts", label: "Drafts", n: totalDraftCount || undefined },
     { id: "history", label: e ? `History of ${s.label(e)}` : "History" },
     { id: "scheduled", label: "Scheduled" },
     { id: "trash", label: "Trash" },
@@ -390,15 +395,40 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
           )}
         </div>
         {list === "drafts" &&
-          (items.length === 0 ? (
+          (totalDraftCount === 0 ? (
             <Empty icon="check" title="Everything is live" />
           ) : (
             <section className="chg-section" aria-labelledby="chg-drafts-head">
               <h3 className="chg-head" id="chg-drafts-head">
-                <span className="changes-count">{`${items.length} unpublished ${items.length === 1 ? "change" : "changes"}`}</span>
+                <span className="changes-count">{`${totalDraftCount} unpublished ${totalDraftCount === 1 ? "change" : "changes"}`}</span>
                 <Counts words={total} />
               </h3>
               <ul className="chg-list">
+                {hasCodeChanges && (
+                  <ChangeRow
+                    icon={<Icon name="layers" size={14} />}
+                    title="Site design & layout updates"
+                    meta={wsPreview.changedFiles.length > 0 ? `${wsPreview.changedFiles.length} ${wsPreview.changedFiles.length === 1 ? "file" : "files"} updated` : "Ready to publish live"}
+                    open={codeOpen}
+                    onToggle={() => setCodeOpen((v) => !v)}
+                    actions={
+                      <>
+                        <RowAction icon="eye" label="Show preview on canvas" onClick={() => onShow({ kind: "route", path: "/" })} data-change-show="site-code" />
+                        {s.allows("entries.publish") && (
+                          <RowAction icon="upload" label="Review and publish" onClick={() => s.setUi({ publishOpen: true })} data-change-publish="site-code" />
+                        )}
+                      </>
+                    }
+                    data-diff-entry="site-code"
+                    data-change-kind="changed"
+                  >
+                    <p className="chg-note change-note">
+                      {wsPreview.changedFiles.length > 0
+                        ? `Updated in draft preview: ${wsPreview.changedFiles.join(", ")}. Live site updates when you click Publish.`
+                        : "Reviewed in Canvas preview. Live site updates when you click Publish."}
+                    </p>
+                  </ChangeRow>
+                )}
                 {items.map((i) => (
                   <DraftRow key={i.entry.id} item={i} open={open.has(i.entry.id)} onToggle={() => toggle(i.entry.id)} onShow={onShow} />
                 ))}

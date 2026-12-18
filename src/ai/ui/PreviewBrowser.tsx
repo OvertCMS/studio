@@ -19,8 +19,8 @@
  * Tools drive it: a page a tool read or changed is navigated to, changes open Changes, a file
  * opens Files. Publishing and imports stay in their approval cards; the schema stays out of sight.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PHONE, ZOOMS, zoomStep, type LinkMenu } from "../../canvas/Canvas";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { frameOf, PHONE, ZOOMS, zoomStep, type LinkMenu } from "../../canvas/Canvas";
 import { activeCloudProject, cloudState, isCloudMode, useCloud } from "../../lib/cloud";
 import { mediaSrc } from "../../lib/api";
 import { variantsOf } from "../../lib/blocks";
@@ -886,8 +886,10 @@ function LinkMenuPopover({ menu, onClose, onOpen, onNewTab }: { menu: LinkMenu; 
 }
 
 /**
- * Double-buffered live site preview: keeps the current rendered static site visible and interactive
- * while the next build loads in an off-screen iframe, then swaps cleanly on load — zero white flash.
+ * Double-buffered live site preview: uses the exact ResizeObserver + frameOf + .stage geometry
+ * so Desktop fills the pane cleanly with crisp reflowing zoom, Mobile sits centered and auto-scaled
+ * inside a phone bezel, and background rebuilds NEVER blank or replace the current site until the
+ * newly built frame has finished loading.
  */
 function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: string; path: string; revision: number; device: number | "fill"; zoom: number }) {
   const cleanBase = baseUrl.replace(/\/+$/, "");
@@ -895,10 +897,27 @@ function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: str
   const sep = cleanPath.includes("?") ? "&" : "?";
   const targetSrc = `${cleanBase}${cleanPath}${revision > 0 ? `${sep}__v=${revision}` : ""}`;
 
-  // Two persistent slots (0 and 1): active slot is visible; incoming URL loads into the inactive slot,
-  // then swaps to active once loaded so updates appear instantaneously without blanking the viewport.
+  const areaRef = useRef<HTMLDivElement>(null);
+  const [pane, setPane] = useState({ w: 800, h: 600 });
+  useLayoutEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) setPane({ w: r.width, h: r.height });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Two persistent slots (0 and 1): active slot stays visible and interactive while the incoming
+  // build loads in the background slot, then swaps cleanly on load with zero white flash.
   const [slots, setSlots] = useState<[string, string | null]>([targetSrc, null]);
   const [front, setFront] = useState<0 | 1>(0);
+  const [firstLoaded, setFirstLoaded] = useState(false);
   const pendingRef = useRef<{ slot: 0 | 1; src: string } | null>(null);
 
   useEffect(() => {
@@ -912,22 +931,25 @@ function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: str
   }, [targetSrc]);
 
   const onSlotLoad = (slot: 0 | 1) => {
+    if (!firstLoaded && slot === front) setFirstLoaded(true);
     if (pendingRef.current && pendingRef.current.slot === slot) {
       pendingRef.current = null;
+      setFirstLoaded(true);
       setFront(slot);
     }
   };
 
-  const mobile = device !== "fill";
-  const frameStyle: React.CSSProperties = mobile
-    ? { width: device, height: PHONE.h, transform: zoom === 1 ? undefined : `scale(${zoom})`, transformOrigin: "top center", position: "relative" }
-    : zoom === 1
-      ? { width: "100%", height: "100%", position: "relative" }
-      : { width: `${100 / zoom}%`, height: `${100 / zoom}%`, transform: `scale(${zoom})`, transformOrigin: "top left", position: "relative" };
+  const frame = frameOf(pane, device, zoom);
+  const iframeStyleBase: React.CSSProperties = {
+    width: frame.width,
+    height: frame.height,
+    transform: frame.scale === 1 ? undefined : `scale(${frame.scale})`,
+    background: "var(--bg-canvas)",
+  };
 
   return (
-    <div className={cx("canvas", mobile && "canvas-mobile")} data-live-preview="">
-      <div className="canvas-frame" style={frameStyle}>
+    <div className="canvas" ref={areaRef} data-live-preview="" data-zoom={Math.round(zoom * 100)}>
+      <div className="stage" style={{ width: frame.stageW, height: frame.stageH }}>
         {([0, 1] as const).map((slot) => {
           const src = slots[slot];
           if (!src) return null;
@@ -939,23 +961,24 @@ function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: str
               title={isFront ? "Live site preview" : "Loading preview"}
               aria-hidden={!isFront || undefined}
               tabIndex={isFront ? undefined : -1}
+              className="canvas-frame"
               onLoad={() => onSlotLoad(slot)}
               style={{
-                position: "absolute",
-                inset: 0,
-                width: "100%",
-                height: "100%",
-                border: 0,
-                display: "block",
-                background: "var(--bg)",
-                opacity: isFront ? 1 : 0,
+                ...iframeStyleBase,
+                opacity: isFront && firstLoaded ? 1 : 0,
                 pointerEvents: isFront ? "auto" : "none",
                 zIndex: isFront ? 2 : 1,
               }}
               sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+              referrerPolicy="strict-origin-when-cross-origin"
             />
           );
         })}
+        {!firstLoaded && (
+          <div className="canvas-wait" aria-live="polite">
+            <span className="spinner" />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1006,6 +1029,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
           liveUrl: st.liveUrl ?? null,
           published: Boolean(st.published),
           hasUnpublishedCode: Boolean(st.hasUnpublishedCode),
+          changedFiles: st.changedFiles ?? [],
         });
         if (st.initialized) {
           void workspaceApi
@@ -1148,7 +1172,8 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     : wsPreview.previewUrl || s.config.previewUrl || (s.site?.baseUrl && /^https?:\/\//i.test(s.site.baseUrl) ? s.site.baseUrl.replace(/\/+$/, "") : null);
   const waitingForStaticPreview = isCloudMode() && !previewBase && (wsPreview.building || !matchesSite);
   const live = Boolean(previewBase);
-  const changes = s.pending.length;
+  const codePending = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const changes = s.pending.length + (codePending ? 1 : 0);
   const dark = s.ui.canvasTheme === "dark";
   const publicLiveBase = liveBaseOf(s, wsPreview, expectedSiteKey);
   const liveHref = publicLiveBase ? `${publicLiveBase}${path}` : previewBase ? `${previewBase}${path}` : null;
@@ -1286,11 +1311,6 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
           )}
         </div>
         <div className="chrome-tools">
-          {wsPreview.building && (
-            <span className="muted" style={{ fontSize: 12, paddingRight: 6 }} role="status">
-              Building…
-            </span>
-          )}
           {onCanvas && <LanguageSwitch view={view} onShow={show} />}
           <DeviceMenu mobile={mobile} onChange={setMobile} />
           <MoreMenu

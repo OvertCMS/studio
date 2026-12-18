@@ -1,6 +1,6 @@
 /** The chat's steps in Claude Code's grammar: run summaries, running and failed labels, and word counts. */
 import { describe, expect, it } from "vitest";
-import { activeLabel, countDiff, editedTitle, entryWords, stepLabel, summarize, textWords, wordsOf, type StepItem } from "../src/ai/steps";
+import { activeLabel, countDiff, editedTitle, entryWords, stepLabel, summarize, textWords, wordsOf, workedLabel, type StepItem } from "../src/ai/steps";
 
 const step = (label: string, extra: Partial<StepItem> = {}): StepItem => ({ kind: "tool", id: label, name: "get_entry", tier: "read", status: "done", label, input: {}, ...extra });
 const page = (name: string) => ({ name, noun: "page", nouns: "pages" });
@@ -66,6 +66,13 @@ describe("a step's own words", () => {
     expect(activeLabel([step("Listed 5 pages"), step("Read Home", { status: "running" })])).toBe("Reading Home…");
     expect(activeLabel([step("Listed 5 pages"), step("Published 1 change", { status: "awaiting" })])).toBe("Waiting for your approval…");
     expect(activeLabel([step("Listed 5 pages")])).toBeNull();
+  });
+
+  it("summarizes a finished run concisely as Worked for Xs", () => {
+    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 9200 })])).toBe("Worked for 8s");
+    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 5000 }), step("Built preview", { startedAt: 5000, endedAt: 66000 })])).toBe("Worked for 1m 5s");
+    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 3000 }), step("Build", { status: "error", startedAt: 3000, endedAt: 5000 })])).toBe("Worked for 4s · 1 issue");
+    expect(workedLabel([step("Read Home"), step("Updated Home")])).toBe("Worked · 2 steps");
   });
 });
 
