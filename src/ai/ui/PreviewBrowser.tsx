@@ -900,7 +900,7 @@ function LiveSiteFrame({
   onZoomKey?: (key: string) => void;
 }) {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  const cleanPath = (path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "") || "/";
   const sep = cleanPath.includes("?") ? "&" : "?";
   const targetSrc = `${cleanBase}${cleanPath}${revision > 0 ? `${sep}__v=${revision}` : ""}`;
 
@@ -908,6 +908,11 @@ function LiveSiteFrame({
   const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
   const scrollYRef = useRef<number>(0);
   const lastPathRef = useRef<string>(cleanPath);
+  const lastBaseRef = useRef<string>(cleanBase);
+  const lastRevRef = useRef<number>(revision);
+  // Tracks the actual URL path loaded inside each iframe slot so clicking links natively inside
+  // the preview NEVER triggers a redundant second iframe load or black flash.
+  const loadedPathRef = useRef<[string | null, string | null]>([cleanPath, null]);
   const preferredThemeRef = useRef<"light" | "dark" | null>(theme);
   const onPathChangeRef = useRef(onPathChange);
   const onZoomKeyRef = useRef(onZoomKey);
@@ -930,19 +935,20 @@ function LiveSiteFrame({
     return () => ro.disconnect();
   }, []);
 
-  // Two persistent slots (0 and 1): active slot stays visible and interactive while the incoming
-  // build loads in the background slot, then restores scroll and cross-fades cleanly once painted.
+  // Two persistent slots (0 and 1): active slot stays visible and interactive while background
+  // rebuilds or Studio chrome navigations load into the inactive slot, then swap cleanly once painted.
   const [slots, setSlots] = useState<[string, string | null]>([targetSrc, null]);
   const [front, setFront] = useState<0 | 1>(0);
   const frontRef = useRef<0 | 1>(0);
   frontRef.current = front;
   const [firstLoaded, setFirstLoaded] = useState(false);
-  const pendingRef = useRef<{ slot: 0 | 1; src: string; samePath: boolean; fallbackTimer?: ReturnType<typeof setTimeout> } | null>(null);
+  const pendingRef = useRef<{ slot: 0 | 1; src: string; targetPath: string; samePath: boolean; fallbackTimer?: ReturnType<typeof setTimeout> } | null>(null);
 
   const commitSlot = (slot: 0 | 1) => {
     const p = pendingRef.current;
     if (p && p.slot === slot) {
       if (p.fallbackTimer) clearTimeout(p.fallbackTimer);
+      loadedPathRef.current[slot] = p.targetPath;
       try {
         const win = frameRefs.current[slot]?.contentWindow;
         if (preferredThemeRef.current) {
@@ -970,8 +976,15 @@ function LiveSiteFrame({
   };
 
   useEffect(() => {
-    const frontSrc = slots[front];
-    if (targetSrc === frontSrc) return;
+    const sameBuild = cleanBase === lastBaseRef.current && revision === lastRevRef.current;
+    // If the user clicked a link natively inside the front iframe, that iframe is ALREADY showing
+    // `cleanPath` at this exact build — do NOT reload or swap slots!
+    if (sameBuild && loadedPathRef.current[frontRef.current] === cleanPath) {
+      lastPathRef.current = cleanPath;
+      return;
+    }
+    const frontSrc = slots[frontRef.current];
+    if (targetSrc === frontSrc && sameBuild) return;
     if (pendingRef.current?.src === targetSrc) return;
     if (pendingRef.current?.fallbackTimer) clearTimeout(pendingRef.current.fallbackTimer);
     const samePath = lastPathRef.current === cleanPath;
@@ -979,11 +992,13 @@ function LiveSiteFrame({
       lastPathRef.current = cleanPath;
       scrollYRef.current = 0;
     }
-    const back: 0 | 1 = front === 0 ? 1 : 0;
-    pendingRef.current = { slot: back, src: targetSrc, samePath };
+    lastBaseRef.current = cleanBase;
+    lastRevRef.current = revision;
+    const back: 0 | 1 = frontRef.current === 0 ? 1 : 0;
+    pendingRef.current = { slot: back, src: targetSrc, targetPath: cleanPath, samePath };
     setSlots((prev) => (back === 0 ? [targetSrc, prev[1]] : [prev[0], targetSrc]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetSrc]);
+  }, [targetSrc, cleanBase, cleanPath, revision]);
 
   // Listen for preview bridge events strictly from our two live preview iframes.
   useEffect(() => {
@@ -995,13 +1010,12 @@ function LiveSiteFrame({
       const d = ev.data as Record<string, unknown> | null;
       if (!d || typeof d !== "object" || typeof d.type !== "string") return;
       if (d.type === "overtcms:preview:ready") {
+        const clean = typeof d.path === "string" && d.path.startsWith("/") ? d.path.replace(/\/+$/, "") || "/" : null;
+        if (clean) loadedPathRef.current[slot] = clean;
         commitSlot(slot);
-        if (typeof d.path === "string" && d.path.startsWith("/")) {
-          const clean = d.path.replace(/\/+$/, "") || "/";
-          if (slot === frontRef.current || pendingRef.current === null) {
-            lastPathRef.current = clean;
-            onPathChangeRef.current?.(clean, typeof d.title === "string" ? d.title : "");
-          }
+        if (clean && (slot === frontRef.current || pendingRef.current === null)) {
+          lastPathRef.current = clean;
+          onPathChangeRef.current?.(clean, typeof d.title === "string" ? d.title : "");
         }
       } else if (d.type === "overtcms:preview:scroll" && slot === frontRef.current && typeof d.scrollY === "number") {
         scrollYRef.current = d.scrollY;
@@ -1030,25 +1044,31 @@ function LiveSiteFrame({
   const onSlotLoad = (slot: 0 | 1) => {
     const p = pendingRef.current;
     if (p && p.slot === slot) {
-      // Give the preview bridge up to 280ms to signal fonts-ready paint before swapping automatically.
+      // Give the preview bridge up to 140ms to signal fonts-ready paint before swapping automatically.
       if (p.fallbackTimer) clearTimeout(p.fallbackTimer);
-      p.fallbackTimer = setTimeout(() => commitSlot(slot), 280);
+      p.fallbackTimer = setTimeout(() => commitSlot(slot), 140);
     } else if (slot === frontRef.current && !firstLoaded) {
-      setTimeout(() => setFirstLoaded(true), 120);
+      setTimeout(() => setFirstLoaded(true), 80);
     }
   };
 
+  // On Desktop at 100% zoom, size the stage & iframe with native CSS 100% × 100% so there is zero
+  // ResizeObserver lag or 800px initial jump — identical to a real browser viewport.
+  const nativeFill = device === "fill" && Math.abs(zoom - 1) < 0.001;
   const frame = frameOf(pane, device, zoom);
-  const iframeStyleBase: React.CSSProperties = {
-    width: frame.width,
-    height: frame.height,
-    transform: frame.scale === 1 ? undefined : `scale(${frame.scale})`,
-    background: "var(--bg-canvas)",
-  };
+  const stageStyle: React.CSSProperties = nativeFill ? { width: "100%", height: "100%" } : { width: frame.stageW, height: frame.stageH };
+  const iframeStyleBase: React.CSSProperties = nativeFill
+    ? { width: "100%", height: "100%", background: firstLoaded ? "transparent" : "var(--bg-canvas)" }
+    : {
+        width: frame.width,
+        height: frame.height,
+        transform: frame.scale === 1 ? undefined : `scale(${frame.scale})`,
+        background: firstLoaded ? "transparent" : "var(--bg-canvas)",
+      };
 
   return (
     <div className="canvas" ref={areaRef} data-live-preview="" data-zoom={Math.round(zoom * 100)}>
-      <div className="stage" style={{ width: frame.stageW, height: frame.stageH }}>
+      <div className="stage" style={stageStyle}>
         {([0, 1] as const).map((slot) => {
           const src = slots[slot];
           if (!src) return null;
