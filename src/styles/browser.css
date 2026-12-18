@@ -14,6 +14,13 @@
   height: 100%;
   min-height: 0;
 }
+.workspace-split.resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+.workspace-split.resizing iframe {
+  pointer-events: none;
+}
 .workspace-split > .chat-pane {
   animation: fade 220ms var(--ease) both;
 }
@@ -168,7 +175,7 @@
   flex: 1;
   align-items: center;
   justify-content: center;
-  gap: 0;
+  gap: 6px;
   min-width: 0;
   height: 100%;
   padding: 0 10px;
@@ -198,26 +205,36 @@
   background: var(--bg-hover);
   color: var(--ink);
 }
-/* The domain gives way first: it shortens before the path does. */
-.address-host {
-  flex-shrink: 1000;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ink-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.address-path {
+/* Page switcher label: current page title in ink, quiet route path beside it, and a small chevron. */
+.address-title {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--ink);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.address-path {
+  flex-shrink: 1000;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.address-chev {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  transition: transform var(--dur) var(--ease);
+}
+.address-field.open .address-chev {
+  transform: rotate(180deg);
+}
 .address .draft-dot {
-  margin-left: 8px;
+  margin-left: 2px;
 }
 
 /* Browser | Changes (N) | Files: tabs, 29px, radius 8; the one in front on a grey fill. */
@@ -621,6 +638,7 @@
   border: 0;
   background: transparent;
   transform-origin: 0 0;
+  transition: opacity 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 .canvas-wait {
   position: absolute;
@@ -1196,9 +1214,9 @@ h1.sp-heading {
     padding: 0 9px;
   }
 }
-/* On a phone only the path shows (the domain is always in the title). */
+/* On a narrow canvas, keep the page title clean and hide the route path. */
 @container (max-width: 480px) {
-  .address-host {
+  .address-path {
     display: none;
   }
   .view-switch button svg {

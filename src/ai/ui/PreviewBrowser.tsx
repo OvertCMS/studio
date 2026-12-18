@@ -109,18 +109,6 @@ function liveBaseOf(s: Store, wsPreview?: WorkspacePreviewState, expectedSiteKey
   return null;
 }
 
-function hostOf(s: Store, wsPreview?: WorkspacePreviewState, expectedSiteKey?: string): string {
-  const base = liveBaseOf(s, wsPreview, expectedSiteKey) ?? (!isCloudMode() ? s.site?.baseUrl : undefined);
-  if (base) {
-    try {
-      return new URL(base).host;
-    } catch {
-      // Not an address: the site's name instead.
-    }
-  }
-  return s.site?.name || s.slug || "";
-}
-
 /** Each canvas's own history: Back and Forward move through the pages that canvas showed. */
 function useHistory(tab: string, view: View, go: (v: View) => void) {
   const all = useRef(new Map<string, { list: View[]; at: number }>());
@@ -888,16 +876,43 @@ function LinkMenuPopover({ menu, onClose, onOpen, onNewTab }: { menu: LinkMenu; 
 /**
  * Double-buffered live site preview: uses the exact ResizeObserver + frameOf + .stage geometry
  * so Desktop fills the pane cleanly with crisp reflowing zoom, Mobile sits centered and auto-scaled
- * inside a phone bezel, and background rebuilds NEVER blank or replace the current site until the
- * newly built frame has finished loading.
+ * inside a phone bezel, background rebuilds NEVER blank the viewport (preserving scroll position
+ * and cross-fading smoothly once fonts & paint are ready), internal link clicks sync the Canvas
+ * page switcher/history, and Light/Dark toggles apply live with zero reload.
  */
-function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: string; path: string; revision: number; device: number | "fill"; zoom: number }) {
+function LiveSiteFrame({
+  baseUrl,
+  path,
+  revision,
+  device,
+  zoom,
+  theme,
+  onPathChange,
+  onZoomKey,
+}: {
+  baseUrl: string;
+  path: string;
+  revision: number;
+  device: number | "fill";
+  zoom: number;
+  theme: "light" | "dark";
+  onPathChange?: (nextPath: string, docTitle: string) => void;
+  onZoomKey?: (key: string) => void;
+}) {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   const cleanPath = path.startsWith("/") ? path : `/${path}`;
   const sep = cleanPath.includes("?") ? "&" : "?";
   const targetSrc = `${cleanBase}${cleanPath}${revision > 0 ? `${sep}__v=${revision}` : ""}`;
 
   const areaRef = useRef<HTMLDivElement>(null);
+  const frameRefs = useRef<[HTMLIFrameElement | null, HTMLIFrameElement | null]>([null, null]);
+  const scrollYRef = useRef<number>(0);
+  const lastPathRef = useRef<string>(cleanPath);
+  const onPathChangeRef = useRef(onPathChange);
+  const onZoomKeyRef = useRef(onZoomKey);
+  onPathChangeRef.current = onPathChange;
+  onZoomKeyRef.current = onZoomKey;
+
   const [pane, setPane] = useState({ w: 800, h: 600 });
   useLayoutEffect(() => {
     const el = areaRef.current;
@@ -914,28 +929,99 @@ function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: str
   }, []);
 
   // Two persistent slots (0 and 1): active slot stays visible and interactive while the incoming
-  // build loads in the background slot, then swaps cleanly on load with zero white flash.
+  // build loads in the background slot, then restores scroll and cross-fades cleanly once painted.
   const [slots, setSlots] = useState<[string, string | null]>([targetSrc, null]);
   const [front, setFront] = useState<0 | 1>(0);
+  const frontRef = useRef<0 | 1>(0);
+  frontRef.current = front;
   const [firstLoaded, setFirstLoaded] = useState(false);
-  const pendingRef = useRef<{ slot: 0 | 1; src: string } | null>(null);
+  const pendingRef = useRef<{ slot: 0 | 1; src: string; samePath: boolean; fallbackTimer?: ReturnType<typeof setTimeout> } | null>(null);
+
+  const commitSlot = (slot: 0 | 1) => {
+    const p = pendingRef.current;
+    if (p && p.slot === slot) {
+      if (p.fallbackTimer) clearTimeout(p.fallbackTimer);
+      if (p.samePath && scrollYRef.current > 0) {
+        try {
+          frameRefs.current[slot]?.contentWindow?.postMessage({ type: "overtcms:preview:restore-scroll", scrollY: scrollYRef.current }, "*");
+        } catch {
+          // Ignore cross-origin postMessage errors.
+        }
+      }
+      pendingRef.current = null;
+      setFirstLoaded(true);
+      setFront(slot);
+    } else if (slot === frontRef.current) {
+      setFirstLoaded(true);
+    }
+  };
 
   useEffect(() => {
     const frontSrc = slots[front];
     if (targetSrc === frontSrc) return;
     if (pendingRef.current?.src === targetSrc) return;
+    if (pendingRef.current?.fallbackTimer) clearTimeout(pendingRef.current.fallbackTimer);
+    const samePath = lastPathRef.current === cleanPath;
+    if (!samePath) {
+      lastPathRef.current = cleanPath;
+      scrollYRef.current = 0;
+    }
     const back: 0 | 1 = front === 0 ? 1 : 0;
-    pendingRef.current = { slot: back, src: targetSrc };
+    pendingRef.current = { slot: back, src: targetSrc, samePath };
     setSlots((prev) => (back === 0 ? [targetSrc, prev[1]] : [prev[0], targetSrc]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetSrc]);
 
+  // Listen for preview bridge events strictly from our two live preview iframes.
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      const f0 = frameRefs.current[0]?.contentWindow;
+      const f1 = frameRefs.current[1]?.contentWindow;
+      const slot: 0 | 1 | null = ev.source && ev.source === f0 ? 0 : ev.source && ev.source === f1 ? 1 : null;
+      if (slot === null) return;
+      const d = ev.data as Record<string, unknown> | null;
+      if (!d || typeof d !== "object" || typeof d.type !== "string") return;
+      if (d.type === "overtcms:preview:ready") {
+        commitSlot(slot);
+        if (typeof d.path === "string" && d.path.startsWith("/")) {
+          const clean = d.path.replace(/\/+$/, "") || "/";
+          if (slot === frontRef.current || pendingRef.current === null) {
+            lastPathRef.current = clean;
+            onPathChangeRef.current?.(clean, typeof d.title === "string" ? d.title : "");
+          }
+        }
+      } else if (d.type === "overtcms:preview:scroll" && slot === frontRef.current && typeof d.scrollY === "number") {
+        scrollYRef.current = d.scrollY;
+      } else if (d.type === "overtcms:preview:key" && typeof d.key === "string") {
+        onZoomKeyRef.current?.(d.key);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  // Push Canvas Light/Dark toggles cleanly into the active iframe without reloading.
+  const themeInitRef = useRef(true);
+  useEffect(() => {
+    if (themeInitRef.current) {
+      themeInitRef.current = false;
+      return;
+    }
+    try {
+      frameRefs.current[front]?.contentWindow?.postMessage({ type: "overtcms:preview:theme", theme }, "*");
+    } catch {
+      // Ignore cross-origin postMessage errors.
+    }
+  }, [theme, front]);
+
   const onSlotLoad = (slot: 0 | 1) => {
-    if (!firstLoaded && slot === front) setFirstLoaded(true);
-    if (pendingRef.current && pendingRef.current.slot === slot) {
-      pendingRef.current = null;
-      setFirstLoaded(true);
-      setFront(slot);
+    const p = pendingRef.current;
+    if (p && p.slot === slot) {
+      // Give the preview bridge up to 280ms to signal fonts-ready paint before swapping automatically.
+      if (p.fallbackTimer) clearTimeout(p.fallbackTimer);
+      p.fallbackTimer = setTimeout(() => commitSlot(slot), 280);
+    } else if (slot === frontRef.current && !firstLoaded) {
+      setTimeout(() => setFirstLoaded(true), 120);
     }
   };
 
@@ -957,6 +1043,9 @@ function LiveSiteFrame({ baseUrl, path, revision, device, zoom }: { baseUrl: str
           return (
             <iframe
               key={slot}
+              ref={(el) => {
+                frameRefs.current[slot] = el;
+              }}
               src={src}
               title={isFront ? "Live site preview" : "Loading preview"}
               aria-hidden={!isFront || undefined}
@@ -1003,6 +1092,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const [mobile, setMobile] = useState(false);
   const [point, setPoint] = useState(false);
   const [reload, setReload] = useState(0);
+  const [liveDocTitle, setLiveDocTitle] = useState<string | null>(null);
   const [switcher, setSwitcher] = useState<Anchor | null>(null);
   const [linkMenu, setLinkMenu] = useState<(LinkMenu & { tab: string }) | null>(null);
   // The canvases opened beside the main one, and which is in front.
@@ -1012,6 +1102,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   useEffect(() => {
     setTabs([]);
     setActive(MAIN);
+    setLiveDocTitle(null);
   }, [site]);
 
   // Authoritative per-site static preview hydration: runs on initial boot, site switch, and project switch.
@@ -1177,7 +1268,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const dark = s.ui.canvasTheme === "dark";
   const publicLiveBase = liveBaseOf(s, wsPreview, expectedSiteKey);
   const liveHref = publicLiveBase ? `${publicLiveBase}${path}` : previewBase ? `${previewBase}${path}` : null;
-  const displayHost = hostOf(s, wsPreview, expectedSiteKey);
+  const pageTitle = mode === "files" ? file : (path === "/" ? tabTitle(s, view) : liveDocTitle || tabTitle(s, view));
   const canvases: CanvasTab[] = [{ id: MAIN, view: mainView, reload }, ...tabs];
   const onCanvas = mode === "browser";
 
@@ -1297,12 +1388,13 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             }}
             aria-haspopup="listbox"
             aria-expanded={Boolean(switcher)}
-            aria-label={`${displayHost}${mode === "files" ? `/${file}` : path}: go to a page of the site`}
+            aria-label={`Page: ${pageTitle}${mode === "files" ? "" : ` (${path})`} — go to a page of the site`}
             data-address={path}
           >
-            <span className="address-host">{displayHost}</span>
-            <span className="address-path">{mode === "files" ? `/${file}` : path}</span>
+            <span className="address-title">{pageTitle}</span>
+            {mode !== "files" && path !== "/" && <span className="address-path">{path}</span>}
             {mode !== "files" && s.pending.some((p) => viewKey(view) === `${view.kind}:${p.entry.id}`) && <span className="draft-dot" data-tip="Unpublished changes" aria-label="Unpublished changes" />}
+            <Icon name="chevron-down" size={12} className="address-chev" />
           </button>
           {liveHref && (
             <a className="address-open" href={liveHref} target="_blank" rel="noopener" aria-label="Open the live page in a new tab" data-tip="Open live" data-open-live="">
@@ -1349,6 +1441,19 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                     revision={wsPreview.revision + t.reload}
                     device={mobile ? PHONE.w : "fill"}
                     zoom={zoom}
+                    theme={dark ? "dark" : "light"}
+                    onPathChange={(nextPath, docTitle) => {
+                      if (!on) return;
+                      if (docTitle) setLiveDocTitle(docTitle);
+                      const curPath = pathOfView(s, t.view).replace(/\/+$/, "") || "/";
+                      if (nextPath !== curPath) {
+                        showIn(t.id, viewForPath(s, nextPath));
+                      }
+                    }}
+                    onZoomKey={(key) => {
+                      const next = key === "-" || key === "_" ? zoomStep(zoom, -1) : key === "=" || key === "+" ? zoomStep(zoom, 1) : key === "0" ? 1 : null;
+                      if (next !== null) setZoom(next);
+                    }}
                   />
                 </div>
               );

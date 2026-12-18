@@ -68,10 +68,10 @@ describe("a step's own words", () => {
     expect(activeLabel([step("Listed 5 pages")])).toBeNull();
   });
 
-  it("summarizes a finished run concisely as Worked for Xs", () => {
-    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 9200 })])).toBe("Worked for 8s");
-    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 5000 }), step("Built preview", { startedAt: 5000, endedAt: 66000 })])).toBe("Worked for 1m 5s");
-    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 3000 }), step("Build", { status: "error", startedAt: 3000, endedAt: 5000 })])).toBe("Worked for 4s · 1 issue");
+  it("summarizes a finished run concisely as Worked for Xs · N steps", () => {
+    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 9200 })])).toBe("Worked for 8s · 1 step");
+    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 5000 }), step("Built preview", { startedAt: 5000, endedAt: 66000 })])).toBe("Worked for 1m 5s · 2 steps");
+    expect(workedLabel([step("Read Home", { startedAt: 1000, endedAt: 3000 }), step("Build", { status: "error", startedAt: 3000, endedAt: 5000 })])).toBe("Worked for 4s · 2 steps · 1 issue");
     expect(workedLabel([step("Read Home"), step("Updated Home")])).toBe("Worked · 2 steps");
   });
 });

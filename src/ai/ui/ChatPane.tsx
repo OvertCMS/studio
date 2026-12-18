@@ -25,7 +25,7 @@ import { activeConfig } from "../keys";
 import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
 import { deleteThread, ensureCloudThreadLoaded, isCloudThreadLoading, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
-import { activeLabel, editedTitle, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
+import { activeLabel, editedTitle, formatWorkedDuration, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
 import type { Approval, ArtifactTab, Attachment, TranscriptItem } from "../types";
 import { Composer, withAttachment } from "./Composer";
 import { Markdown } from "./Markdown";
@@ -192,10 +192,20 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
   const running = items.some(active);
   // Between two steps of the run (the model choosing the next), the line goes on shimmering.
   const busy = running || working;
+  const runStart = items.reduce<number | null>((min, i) => (typeof i.startedAt === "number" ? (min === null ? i.startedAt : Math.min(min, i.startedAt)) : min), null);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!busy || runStart === null) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [busy, runStart]);
   const failed = items.some((i) => i.status === "error");
   const open = manual ?? (!running && failed);
   const one = items.length === 1 ? items[0]! : null;
-  const label = busy ? (running && activeLabel(items)) || "Working…" : workedLabel(items);
+  const elapsed = busy && runStart !== null ? formatWorkedDuration(Math.max(1000, now - runStart)) : null;
+  const activeText = (running && activeLabel(items)) || "Working…";
+  const label = busy ? (elapsed ? `${activeText} · ${elapsed}` : activeText) : workedLabel(items);
   const words = wordsOf(items.filter((i) => i.status === "done"));
   const waiting = items.filter((i) => i.status === "awaiting" && i.approval);
   const secrets = items.flatMap((i) => {
@@ -731,6 +741,7 @@ export function ChatSplit({ threadId }: { threadId: string | null }) {
 function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const s = useStore();
   const [ratio, setRatio] = useState(readSplit);
+  const [resizing, setResizing] = useState(false);
   const [view, setView] = useState<"chat" | "browser">("chat");
   // Expand: the browser takes the whole width, the chat steps aside (the button again, or Esc).
   const [expanded, setExpanded] = useState(false);
@@ -764,6 +775,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
     if (!el) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
+    setResizing(true);
     const r = el.getBoundingClientRect();
     let last = ratio;
     const move = (ev: PointerEvent) => {
@@ -772,6 +784,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
     };
     const up = (ev: PointerEvent) => {
       move(ev);
+      setResizing(false);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       saveSplit(last);
@@ -813,7 +826,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const drafts = s.ready && s.slug === site ? s.pending.length : 0;
   return (
     <div
-      className={cx("workspace-split", narrow && "narrow", narrow && `show-${view}`, !narrow && expanded && "expanded")}
+      className={cx("workspace-split", resizing && "resizing", narrow && "narrow", narrow && `show-${view}`, !narrow && expanded && "expanded")}
       ref={box}
       style={narrow || expanded ? undefined : { gridTemplateColumns: `minmax(340px, ${ratio}fr) 1px minmax(420px, ${100 - ratio}fr)` }}
       data-chat={rt?.thread.id ?? ""}
