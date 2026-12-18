@@ -98,8 +98,10 @@ export const deleteMedia: ToolDef = {
     return {
       approval: {
         title: `Delete ${a.filename}`,
-        rows: [{ label: a.filename, mono: a.mimeType, tone: "danger", detail: uses.length ? `Used in ${uses.length} ${uses.length === 1 ? "place" : "places"}: they lose it` : "Not used by any entry" }, ...uses.map((u) => ({ label: u.label, detail: u.live ? "Live: the file disappears from the site" : "Draft", tone: "danger" as const }))],
-        facts: [["Cannot be undone", "The file is removed from storage"]],
+        rows: [
+          { label: a.filename, mono: a.mimeType, tone: "danger", detail: uses.length ? `Used in ${uses.length} ${uses.length === 1 ? "place" : "places"}` : "Unused · cannot be undone" },
+          ...uses.map((u) => ({ label: u.label, detail: u.live ? "Live" : "Draft", tone: "danger" as const })),
+        ],
         action: force ? "Delete anyway" : "Delete file",
         danger: true,
       },

@@ -39,14 +39,14 @@ export const listWebhookDeliveries: ToolDef = {
 
 export const replayWebhookDelivery: ToolDef = {
   name: "replay_webhook_delivery",
-  tier: "high",
-  description: "Sends a failed or dead-letter delivery to its webhook again (list_webhook_deliveries). The webhook must be switched on. The person approves first.",
+  tier: "draft",
+  description: "Sends a failed or dead-letter delivery to its webhook again (list_webhook_deliveries). The webhook must be switched on.",
   input_schema: obj({ webhookId: str("The webhook id."), deliveryId: str("The delivery id (list_webhook_deliveries).") }, ["webhookId", "deliveryId"]),
   allowed: by("webhooks.change"),
   describe: () => "Resent a webhook delivery",
-  prepare: async (env, i) => {
+  run: async (env, i) => {
     const h = await hook(env, i.webhookId);
-    if (!h.enabled) throw new ToolError(`${h.name} is switched off, so nothing can be sent to it. Switch it on first (update_webhook with enabled: true), with the person's approval.`);
+    if (!h.enabled) throw new ToolError(`${h.name} is switched off, so nothing can be sent to it. Switch it on first (update_webhook with enabled: true).`);
     const want = text(i.deliveryId);
     const pages = await Promise.all(["failed", "dead_letter"].map((status) => call(env.api.webhooks.deliveries(h.id, { status, limit: 100 }))));
     let d = pages.flatMap((p) => p.items).find((x) => x.id === want);
@@ -56,59 +56,35 @@ export const replayWebhookDelivery: ToolDef = {
       d = any;
     }
     if (!d) throw new ToolError(`No delivery "${want}" among ${h.name}'s recent deliveries. Use list_webhook_deliveries.`);
-    return {
-      approval: {
-        title: `Send a delivery to ${h.name} again`,
-        rows: [{ label: d.eventType, mono: d.id, detail: `${d.status.replace("_", " ")}${d.httpStatus ? ` (HTTP ${d.httpStatus})` : ""}, ${d.attempts} ${d.attempts === 1 ? "attempt" : "attempts"}` }],
-        facts: [["Webhook", h.name], ["First sent", whenText(d.createdAt)], ...(d.lastError ? ([["Last error", quote(d.lastError, 120)]] as [string, string][]) : [])],
-        action: "Send again",
-      },
-      scope: { site: env.store.slug ?? "", webhookId: h.id, deliveryId: d.id, name: h.name },
-    };
-  },
-  run: async (env, _i, scope) => {
-    const sc = scoped<Scope & { webhookId: string; deliveryId: string; name: string }>(env, scope);
-    const d = await call(env.api.webhooks.replay(sc.webhookId, sc.deliveryId));
-    return { output: delivery(d), summary: `Resent a delivery to ${sc.name}` };
+    const replayed = await call(env.api.webhooks.replay(h.id, d.id));
+    return { output: delivery(replayed), summary: `Resent a delivery to ${h.name}` };
   },
 };
 
 export const updateWebhook: ToolDef = {
   name: "update_webhook",
-  tier: "high",
+  tier: "draft",
   description:
-    "Switches a webhook on or off, or gives it a new signing secret (the old one stops working; the receiving service needs the new one, which is shown to the person, never to you). The person approves first.",
+    "Switches a webhook on or off, or gives it a new signing secret (the old one stops working; the receiving service needs the new one, which is shown to the person, never to you).",
   input_schema: obj({ id: str("The webhook id (list_webhooks)."), enabled: { type: "boolean", description: "true switches it on, false off." }, rotateSecret: { type: "boolean", description: "true makes a new signing secret." } }, ["id"]),
   allowed: by("webhooks.change"),
   describe: () => "Updated a webhook",
-  prepare: async (env, i) => {
+  run: async (env, i) => {
     const h = await hook(env, i.id);
     const enabled = typeof i.enabled === "boolean" && i.enabled !== h.enabled ? i.enabled : undefined;
     const rotate = i.rotateSecret === true;
     if (enabled === undefined && !rotate) throw new ToolError(typeof i.enabled === "boolean" ? `${h.name} is already ${h.enabled ? "on" : "off"}.` : "Say what to change: enabled, rotateSecret, or both.");
-    const changes = enabled === undefined ? [] : [{ label: "Sends deliveries", before: h.enabled ? "On" : "Off", after: enabled ? "On" : "Off" }];
+    const r = await call(env.api.webhooks.update(h.id, { ...(enabled === undefined ? {} : { enabled }), ...(rotate ? { rotateSecret: true } : {}) }));
+    if (enabled !== undefined && !rotate) {
+      env.compensate(`Webhook ${h.name}`, async () => {
+        await call(env.api.webhooks.update(h.id, { enabled: !enabled }));
+      });
+    }
+    const what = [enabled === undefined ? "" : enabled ? "switched on" : "switched off", rotate ? "new signing secret" : ""].filter(Boolean).join(", ");
     return {
-      approval: {
-        title: rotate && enabled === undefined ? `New signing secret for ${h.name}` : `${enabled ? "Switch on" : "Switch off"} ${h.name}`,
-        rows: [
-          { label: h.name, mono: h.url, tone: enabled === false ? "danger" : "changed", changes },
-          ...(rotate ? [{ label: "Signing secret", detail: "Replaced now: the receiving service rejects deliveries until it has the new one", tone: "danger" as const }] : []),
-        ],
-        facts: [["Events", h.events.join(", ")]],
-        action: rotate ? "Rotate secret" : enabled ? "Switch on" : "Switch off",
-        danger: rotate || enabled === false,
-      },
-      scope: { site: env.store.slug ?? "", id: h.id, name: h.name, ...(enabled === undefined ? {} : { enabled }), rotate },
-    };
-  },
-  run: async (env, _i, scope) => {
-    const sc = scoped<Scope & { id: string; name: string; enabled?: boolean; rotate: boolean }>(env, scope);
-    const r = await call(env.api.webhooks.update(sc.id, { ...(sc.enabled === undefined ? {} : { enabled: sc.enabled }), ...(sc.rotate ? { rotateSecret: true } : {}) }));
-    const what = [sc.enabled === undefined ? "" : sc.enabled ? "switched on" : "switched off", sc.rotate ? "new signing secret" : ""].filter(Boolean).join(", ");
-    return {
-      output: { id: sc.id, enabled: r.webhook?.enabled ?? sc.enabled ?? null, secretRotated: Boolean(sc.rotate && r.signingSecret) },
-      summary: `Updated webhook ${sc.name} · ${what}`,
-      secret: r.signingSecret ? { label: `New signing secret of ${sc.name}`, value: r.signingSecret } : undefined,
+      output: { id: h.id, enabled: r.webhook?.enabled ?? enabled ?? null, secretRotated: Boolean(rotate && r.signingSecret) },
+      summary: `Updated webhook ${h.name} · ${what}`,
+      secret: r.signingSecret ? { label: `New signing secret of ${h.name}`, value: r.signingSecret } : undefined,
     };
   },
 };

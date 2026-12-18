@@ -205,4 +205,16 @@ describe("tool results and secrets", () => {
     expect(offered.length).toBeGreaterThan(0);
     for (const n of offered) expect(toolNamed(n)!.tier).toBe("read");
   });
+
+  it("rememberView keeps the user's manual canvas page instead of jumping back to an older tool tab", () => {
+    const { rt, saved } = setup(() => done());
+    rt.openTab({ id: "preview:post-1", kind: "preview", title: "Post 1", view: { kind: "route", path: "/writing/post-1" } });
+    const seqBefore = rt.focus?.seq ?? 0;
+    rt.rememberView({ kind: "route", path: "/" }, "Home");
+    // Does not bump focus (avoiding reload loop), updates activeTab and saves thread.
+    expect(rt.focus?.seq ?? 0).toBe(seqBefore);
+    const active = rt.thread.tabs.find((t) => t.id === rt.thread.activeTab);
+    expect(active).toMatchObject({ kind: "preview", view: { kind: "route", path: "/" } });
+    expect(saved.at(-1)?.activeTab).toBe(rt.thread.activeTab);
+  });
 });

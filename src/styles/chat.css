@@ -822,6 +822,33 @@
   text-underline-offset: 3px;
 }
 
+/* Quiet inline mini-receipts under a completed step run for auto-executed site actions. */
+.step-receipts {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.step-receipts li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 18px;
+}
+.step-receipts svg {
+  flex-shrink: 0;
+  color: var(--ok);
+}
+.step-receipts span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ------------------------------------------------------------------ Approval cards */
 
 /* Built from the call's real arguments; only a click approves it. */
@@ -835,21 +862,38 @@
   background: var(--bg-bubble);
 }
 .approval.danger {
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+}
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 .approval-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  min-width: 0;
   margin: 0;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 500;
+  line-height: 1.35;
 }
 .approval-title svg {
+  flex-shrink: 0;
   color: var(--ink-secondary);
 }
 .approval.danger .approval-title svg {
   color: var(--danger);
+}
+.approval-count {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--ink-secondary);
+  font-size: 11px;
 }
 .approval-rows {
   display: grid;
@@ -860,64 +904,120 @@
 }
 .approval-rows > li {
   display: grid;
-  gap: 4px;
+  gap: 2px;
   padding: 7px 0;
   border-bottom: 1px solid var(--border);
+  min-width: 0;
 }
 .approval-row-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
 }
-.approval-row-head strong {
-  font-weight: 500;
+.approval-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
 }
-.approval-row-head .mono {
+.approval-row-main strong {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.approval-row-detail {
+  color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
-.approval-diff {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--fs-secondary);
-  table-layout: fixed;
+.approval-row-mono {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
 }
-.approval-diff th,
-.approval-diff td {
-  padding: 2px 8px 2px 0;
+.approval-diff-summary {
+  margin: 1px 0 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
   overflow: hidden;
-  text-align: left;
   text-overflow: ellipsis;
-  vertical-align: top;
   white-space: nowrap;
 }
-.approval-diff th {
-  width: 28%;
+.approval-more {
+  justify-self: start;
+  margin-top: -4px;
   color: var(--ink-secondary);
-  font-weight: 400;
+  font-size: var(--fs-small);
 }
-.approval-diff .diff-before {
-  color: var(--ink-secondary);
-  text-decoration: line-through;
-  text-decoration-color: var(--border-focus);
+.approval-more:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .approval-import {
+  display: grid;
+  gap: 8px;
   padding: 10px 12px;
   border-radius: var(--r-field);
   background: var(--bg-chip);
 }
+.approval-import-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-small);
+}
+.approval-import-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ok);
+  font-weight: 500;
+}
+.approval-import-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 24px;
+}
+.approval-import-stat {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--fs-small);
+  color: var(--ink-secondary);
+}
+.approval-import-stat strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+.approval-import-stat.zero {
+  opacity: 0.45;
+}
+.approval-import-warn {
+  margin: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  color: var(--amber);
+  font-size: var(--fs-small);
+}
 .approval-facts {
   display: grid;
-  gap: 4px;
+  gap: 3px;
   margin: 0;
+  font-size: var(--fs-small);
 }
 .approval-facts div {
-  display: flex;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 10px;
 }
 .approval-facts dt {
-  min-width: 72px;
+  min-width: 64px;
   color: var(--ink-secondary);
 }
 .approval-facts dd {
@@ -927,27 +1027,8 @@
 .approval-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-}
-
-/* A narrow chat: what changes reads top to bottom, in full. */
-@container (max-width: 520px) {
-  .approval-diff,
-  .approval-diff tbody,
-  .approval-diff tr,
-  .approval-diff th,
-  .approval-diff td {
-    display: block;
-    width: auto;
-    padding: 0;
-    white-space: normal;
-  }
-  .approval-diff tr + tr {
-    margin-top: 6px;
-  }
-  .approval-diff th {
-    font-size: var(--fs-label);
-  }
+  gap: 6px;
+  padding-top: 2px;
 }
 
 /* ------------------------------------------------------------------ Keys and settings */

@@ -23,12 +23,12 @@ const SPEC: Record<ToolTier, string[]> = {
     ...["create_page", "create_entry", "update_entry_draft", "update_singleton_draft", "add_block", "update_block", "move_block", "remove_block", "upload_media", "update_media_meta", "create_redirect", "update_visibility", "update_site_details"],
     ...["restore_version", "restore_entry", "import_media_from_url"],
     ...["translate_entry"],
+    ...["schedule_entry", "cancel_schedule", "archive_entry", "trash_entry", "delete_redirect", "create_webhook", "update_webhook", "test_webhook", "replay_webhook_delivery"],
     ...["write_file", "edit_file", "delete_file", "build_preview"],
   ],
   schema: ["create_component", "update_component", "create_post_type", "update_post_type"],
   high: [
-    ...["publish_entries", "schedule_entry", "unpublish_entry", "trash_entry", "delete_post_type", "delete_component", "delete_redirect", "create_webhook", "delete_webhook", "test_webhook", "pause_agent_writes", "resume_agent_writes", "import_site_ndjson"],
-    ...["cancel_schedule", "archive_entry", "purge_entry", "batch_entries", "delete_media", "replay_webhook_delivery", "update_webhook"],
+    ...["publish_entries", "unpublish_entry", "purge_entry", "delete_post_type", "delete_component", "delete_media", "delete_webhook", "pause_agent_writes", "resume_agent_writes", "batch_entries", "import_site_ndjson"],
   ],
 };
 
@@ -75,7 +75,7 @@ describe("approvals", () => {
   const high = ALL_TOOLS.filter((t) => t.tier === "high");
 
   it.each(["confirm", "auto"] as const)("High-Impact tools never run when the person declines (schema setting %s)", async (schemaTier) => {
-    expect(high).toHaveLength(20);
+    expect(high).toHaveLength(11);
     for (const def of high) {
       const run = vi.spyOn(def, "run").mockResolvedValue({ output: null, summary: "ran" });
       expect(def.prepare, def.name).toBeDefined();

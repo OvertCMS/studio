@@ -63,13 +63,13 @@ export interface AiSettings {
   /** The provider the chat uses. */
   active: ProviderId | null;
   providers: Partial<Record<ProviderId, ProviderSettings>>;
-  /** Schema tools: ask first (default) or run at once. High-Impact tools always ask. */
+  /** Schema tools: run at once (default) or ask first. High-Impact tools always ask. */
   schemaTier: "confirm" | "auto";
   /** Enable native provider web search where supported (Anthropic, OpenRouter). */
   webSearch: boolean;
 }
 
-const DEFAULTS: AiSettings = { session: false, active: null, providers: {}, schemaTier: "confirm", webSearch: true };
+const DEFAULTS: AiSettings = { session: false, active: null, providers: {}, schemaTier: "auto", webSearch: true };
 
 type KeyMap = Partial<Record<ProviderId, string>>;
 

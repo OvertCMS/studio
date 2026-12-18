@@ -100,12 +100,12 @@ export const TOOL_TABLE: Record<ToolTier, readonly string[]> = {
     "create_page", "create_entry", "update_entry_draft", "update_singleton_draft", "add_block", "update_block", "move_block", "remove_block", "upload_media", "update_media_meta", "create_redirect", "update_visibility", "update_site_details",
     "restore_version", "restore_entry", "import_media_from_url",
     "translate_entry",
+    "schedule_entry", "cancel_schedule", "archive_entry", "trash_entry", "delete_redirect", "create_webhook", "update_webhook", "test_webhook", "replay_webhook_delivery",
     "write_file", "edit_file", "delete_file", "build_preview",
   ],
   schema: ["create_component", "update_component", "create_post_type", "update_post_type"],
   high: [
-    "publish_entries", "schedule_entry", "unpublish_entry", "trash_entry", "delete_post_type", "delete_component", "delete_redirect", "create_webhook", "delete_webhook", "test_webhook", "pause_agent_writes", "resume_agent_writes", "import_site_ndjson",
-    "cancel_schedule", "archive_entry", "purge_entry", "batch_entries", "delete_media", "replay_webhook_delivery", "update_webhook",
+    "publish_entries", "unpublish_entry", "purge_entry", "delete_post_type", "delete_component", "delete_media", "delete_webhook", "pause_agent_writes", "resume_agent_writes", "batch_entries", "import_site_ndjson",
   ],
 };
 
@@ -1085,9 +1085,9 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "schedule_entry",
-    tier: "high",
+    tier: "draft",
     description:
-      "Schedules a draft to go live at a time (ISO 8601), and optionally to come down at another (unpublishAt), with a note for its history (commitMessage). Only drafts and scheduled entries: a live entry cannot be scheduled. The person approves first.",
+      "Schedules a draft to go live at a time (ISO 8601), and optionally to come down at another (unpublishAt), with a note for its history (commitMessage). Only drafts and scheduled entries: a live entry cannot be scheduled.",
     input_schema: obj(
       {
         id: str("The entry id."),
@@ -1100,32 +1100,20 @@ const TOOLS: ToolDef[] = [
     ),
     allowed: by("entries.publish"),
     describe: (env, i) => `Scheduled ${env.store.label(env.store.get(text(i.id))) || "an entry"}`,
-    prepare: async (env, i) => {
+    run: async (env, i) => {
       const s = env.store;
       const e = entryIn(env, i.id, i.locale);
-      // Core schedules drafts only (domain/entry_state.go): say so before a card is shown.
+      // Core schedules drafts only (domain/entry_state.go).
       if (e.status === "published") throw new ToolError(`${s.label(e)} is live, so it cannot be scheduled: Core schedules drafts only. To put its changes live now, use publish_entries; to have it go live again later, take it down with unpublish_entry first and then schedule it.`);
       if (e.status !== "draft" && e.status !== "scheduled") throw new ToolError(`${s.label(e)} cannot be scheduled (it is ${e.status}).`);
       const at = futureTime(i.at, "`at`");
       const unpublishAt = i.unpublishAt ? futureTime(i.unpublishAt, "unpublishAt", at) : undefined;
       const message = note(i.commitMessage);
-      return {
-        approval: {
-          title: `Schedule ${s.label(e)}`,
-          rows: [{ label: s.label(e), mono: s.pathOf(e) ?? e.slug, detail: inLanguage(env, e), changes: entryDiff(e).slice(0, 6) }],
-          facts: [["Goes live", whenText(at)], ...(unpublishAt ? ([["Comes down", whenText(unpublishAt)]] as [string, string][]) : []), ...(e.status === "scheduled" && e.scheduledAt ? ([["Was going live", whenText(e.scheduledAt)]] as [string, string][]) : []), ...(message ? ([["Note", message]] as [string, string][]) : [])],
-          action: "Schedule",
-        },
-        scope: { site: s.slug ?? "", entry: snapOf(e), at, unpublishAt, message },
-      };
-    },
-    run: async (env, _i, scope) => {
-      const sc = scoped<Scope & { entry: Snap; at: string; unpublishAt?: string; message?: string }>(env, scope);
-      const e = entry(env, sc.entry.id);
-      if (!sameSnap(e, sc.entry)) throw new ToolError(`${env.store.label(e)} changed after the approval card was shown, so it was not scheduled. Ask again.`);
-      const r = await call(env.store.schedule([e.id], sc.at, sc.unpublishAt, sc.message));
+      const r = await call(s.schedule([e.id], at, unpublishAt, message));
       if (r.failed.length) throw new ToolError(failureText(r.failed[0]!));
-      return { output: { id: e.id, scheduledAt: sc.at, unpublishAt: sc.unpublishAt ?? null }, summary: `Scheduled ${env.store.label(e)} for ${whenText(sc.at)}` };
+      const label = s.label(e);
+      env.compensate(`Schedule of ${label}`, () => s.unpublish(e.id));
+      return { output: { id: e.id, scheduledAt: at, unpublishAt: unpublishAt ?? null }, summary: `Scheduled ${label} for ${whenText(at)}` };
     },
   },
   {
@@ -1200,21 +1188,24 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "trash_entry",
-    tier: "high",
-    description: "Moves an entry to the trash now, taking it off the live site if it is published. The person approves first.",
+    tier: "draft",
+    description: "Moves an entry to the trash now, taking it off the live site if it is published (restore_entry brings it back).",
     input_schema: obj({ id: str("The entry id.") }, ["id"]),
     allowed: by("entries.delete"),
     describe: (env, i) => `Trashed ${env.store.label(env.store.get(text(i.id))) || "an entry"}`,
-    prepare: async (env, i) => {
+    run: async (env, i) => {
+      const s = env.store;
       const e = entry(env, i.id);
       if (e.singleton) throw new ToolError("A singleton cannot be trashed.");
-      return { approval: { title: `Move ${env.store.label(e)} to the trash`, rows: [{ label: env.store.label(e), mono: env.store.pathOf(e) ?? e.slug, tone: "danger", detail: e.published ? "Live now" : "Draft" }], action: "Move to trash", danger: true }, scope: { site: env.store.slug ?? "", id: e.id } };
-    },
-    run: async (env, _i, scope) => {
-      const e = entry(env, scoped<Scope & { id: string }>(env, scope).id);
-      const label = env.store.label(e);
-      await call(env.store.trash(e.id));
-      return { output: { id: e.id, trashed: true }, summary: `Trashed ${label}` };
+      const label = s.label(e);
+      const pt = e.postType;
+      const id = e.id;
+      await call(s.trash(id));
+      env.compensate(`Trash of ${label}`, async () => {
+        const a = await call(env.api.content.get(pt, id));
+        await call(s.restoreTrashed(a));
+      });
+      return { output: { id, trashed: true }, summary: `Moved ${label} to trash` };
     },
   },
   {
@@ -1264,36 +1255,37 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "delete_redirect",
-    tier: "high",
-    description: "Deletes a redirect by id. The person approves first.",
+    tier: "draft",
+    description: "Deletes a redirect by id.",
     input_schema: obj({ id: str("The redirect id (list_redirects).") }, ["id"]),
     allowed: by("redirects.change"),
     describe: () => "Deleted a redirect",
-    prepare: async (env, i) => {
+    run: async (env, i) => {
       const r = (await call(env.api.site.redirects())).find((x) => x.id === text(i.id));
       if (!r) throw new ToolError(`No redirect "${text(i.id)}".`);
-      return { approval: { title: "Delete a redirect", rows: [{ label: `${r.fromPath} → ${r.toPath}`, mono: String(r.statusCode), tone: "danger" }], action: "Delete", danger: true }, scope: { site: env.store.slug ?? "", id: r.id, fromPath: r.fromPath } };
-    },
-    run: async (env, _i, scope) => {
-      const sc = scoped<Scope & { id: string; fromPath: string }>(env, scope);
-      await call(env.api.site.removeRedirect(sc.id));
-      return { output: { deleted: sc.id }, summary: `Deleted the redirect from ${sc.fromPath}` };
+      await call(env.api.site.removeRedirect(r.id));
+      env.compensate(`Redirect ${r.fromPath}`, async () => {
+        await call(env.api.site.addRedirect({ fromPath: r.fromPath, toPath: r.toPath, statusCode: r.statusCode }));
+      });
+      return { output: { deleted: r.id }, summary: `Deleted redirect ${r.fromPath} → ${r.toPath}` };
     },
   },
   {
     name: "create_webhook",
-    tier: "high",
-    description: "Creates a webhook: Core will POST these events to the URL. The person approves first; its signing secret is shown to them, never to you.",
+    tier: "draft",
+    description: "Creates a webhook: Core will POST these events to the URL. Its signing secret is shown to the person, never to you.",
     input_schema: obj({ name: str("A name."), url: str("The https URL to call."), events: { type: "array", items: { type: "string", enum: [...WEBHOOK_EVENTS] }, minItems: 1 } }, ["name", "url", "events"]),
     allowed: by("webhooks.change"),
     describe: (_e, i) => `Created webhook ${text(i.name)}`,
-    prepare: async (env, i) => {
+    run: async (env, i) => {
       const hook = { name: text(i.name), url: text(i.url), events: [...(i.events as string[])] };
-      return { approval: { title: `Create webhook ${hook.name}`, rows: [{ label: hook.name, mono: hook.url }], facts: [["Events", hook.events.join(", ")]], action: "Create webhook" }, scope: { site: env.store.slug ?? "", hook } };
-    },
-    run: async (env, _i, scope) => {
-      const { hook } = scoped<Scope & { hook: { name: string; url: string; events: string[] } }>(env, scope);
       const r = await call(env.api.webhooks.create({ ...hook, enabled: true }));
+      if (r.webhook?.id) {
+        const wid = r.webhook.id;
+        env.compensate(`Webhook ${hook.name}`, async () => {
+          await call(env.api.webhooks.remove(wid));
+        });
+      }
       return { output: { id: r.webhook?.id, name: hook.name, created: true }, summary: `Created webhook ${hook.name}`, secret: r.signingSecret ? { label: `Signing secret of ${hook.name}`, value: r.signingSecret } : undefined };
     },
   },
@@ -1316,18 +1308,15 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "test_webhook",
-    tier: "high",
-    description: "Sends a test delivery to a webhook now. The person approves first.",
+    tier: "draft",
+    description: "Sends a test delivery to a webhook now.",
     input_schema: obj({ id: str("The webhook id.") }, ["id"]),
     allowed: by("webhooks.change"),
     describe: () => "Tested a webhook",
-    prepare: async (env, i) => {
+    run: async (env, i) => {
       const h = await call(env.api.webhooks.get(text(i.id)));
-      return { approval: { title: `Send a test to ${h.name}`, rows: [{ label: h.name, mono: h.url }], action: "Send test" }, scope: { site: env.store.slug ?? "", id: h.id } };
-    },
-    run: async (env, _i, scope) => {
-      const d = await call(env.api.webhooks.test(scoped<Scope & { id: string }>(env, scope).id));
-      return { output: { status: d.status, httpStatus: d.httpStatus ?? null, error: d.lastError ?? null }, summary: `Test delivery: ${d.status}${d.httpStatus ? ` (${d.httpStatus})` : ""}` };
+      const d = await call(env.api.webhooks.test(h.id));
+      return { output: { status: d.status, httpStatus: d.httpStatus ?? null, error: d.lastError ?? null }, summary: `Test delivery to ${h.name}: ${d.status}${d.httpStatus ? ` (${d.httpStatus})` : ""}` };
     },
   },
   {
@@ -1373,23 +1362,10 @@ const TOOLS: ToolDef[] = [
       const r = await call(env.api.portable.import(new Blob([body], { type: "application/x-ndjson" }), { dryRun: true }));
       const tab: ArtifactTab = { id: "import", kind: "import", title: "Import preview", summary: r.summary, valid: r.valid, lines };
       if (!r.valid) throw new ToolError(`The dry run found problems: ${(r.summary.errors ?? []).slice(0, 5).join("; ") || "invalid file"}.`);
-      const sum = r.summary;
       return {
         approval: {
           title: "Import into this site",
-          rows: (
-            [
-              ["Models", sum.postTypes],
-              ["Components", sum.components],
-              ["Entries", sum.entries],
-              ["Media records", sum.media],
-              ["Redirects", sum.redirects],
-            ] as [string, number][]
-          ).map(([label, n]) => ({ label, mono: String(n) })),
-          facts: [
-            ["Lines", String(lines)],
-            ["Warnings", String(sum.warnings?.length ?? 0)],
-          ],
+          rows: [],
           action: "Import",
           danger: true,
         },

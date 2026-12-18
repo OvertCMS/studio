@@ -109,29 +109,26 @@ export const restoreEntry: ToolDef = {
 
 export const archiveEntry: ToolDef = {
   name: "archive_entry",
-  tier: "high",
-  description: "Archives an entry: it comes off the live site if it is published and leaves the lists, but is kept (restore_entry brings it back). For a scheduled entry, cancel_schedule first. The person approves first.",
+  tier: "draft",
+  description: "Archives an entry: it comes off the live site if it is published and leaves the lists, but is kept (restore_entry brings it back). For a scheduled entry, cancel_schedule first.",
   input_schema: obj({ id: str("The entry id.") }, ["id"]),
   allowed: by("entries.publish"),
   describe: (env, i) => `Archived ${env.store.label(env.store.get(text(i.id))) || "an entry"}`,
-  prepare: async (env, i) => {
+  run: async (env, i) => {
     const s = env.store;
     const e = entry(env, i.id);
     if (e.singleton) throw new ToolError("A singleton cannot be archived.");
     if (e.status === "scheduled") throw new ToolError(`${s.label(e)} is scheduled to go live ${e.scheduledAt ? whenText(e.scheduledAt) : "later"}: cancel the schedule first (cancel_schedule), then archive it.`);
     if (e.status !== "draft" && e.status !== "published") throw new ToolError(`${s.label(e)} cannot be archived (it is ${e.status}).`);
-    return {
-      approval: { title: `Archive ${s.label(e)}`, rows: [{ label: s.label(e), mono: s.pathOf(e) ?? e.slug, tone: "danger", detail: e.published ? "Live now: it comes off the site" : "Draft" }], facts: [["Kept in", "Archive (restore_entry brings it back)"]], action: "Archive", danger: true },
-      scope: { site: s.slug ?? "", entry: snapOf(e), status: e.status },
-    };
-  },
-  run: async (env, _i, scope) => {
-    const sc = scoped<Scope & { entry: Snap; status: string }>(env, scope);
-    const e = entry(env, sc.entry.id);
-    if (e.status !== sc.status || !sameSnap(e, sc.entry)) throw new ToolError(`${env.store.label(e)} changed after the approval card was shown, so it was not archived. Ask again.`);
-    const label = env.store.label(e);
-    await call(env.store.archive(e.id));
-    return { output: { id: e.id, archived: true }, summary: `Archived ${label}` };
+    const label = s.label(e);
+    const pt = e.postType;
+    const id = e.id;
+    await call(s.archive(id));
+    env.compensate(`Archive of ${label}`, async () => {
+      const a = await call(env.api.content.get(pt, id));
+      await call(s.restoreTrashed(a));
+    });
+    return { output: { id, archived: true }, summary: `Archived ${label}` };
   },
 };
 
@@ -148,13 +145,13 @@ export const purgeEntry: ToolDef = {
     if (a.status !== "trashed") throw new ToolError(`Only an entry in the trash can be deleted for good, and ${name} is ${a.status}. Move it to the trash first (trash_entry).`);
     return {
       approval: {
-        title: `Delete ${name} for good`,
+        title: `Delete ${name} permanently`,
         rows: [{ label: name, mono: a.slug, tone: "danger", detail: "Cannot be undone" }],
         facts: [
           ["Model", env.store.postType(a.postTypeSlug)?.pluralName ?? a.postTypeSlug],
-          ["In the trash since", a.trashedAt ? whenText(a.trashedAt) : "unknown"],
+          ["Trashed", a.trashedAt ? whenText(a.trashedAt) : "unknown"],
         ],
-        action: "Delete for good",
+        action: "Delete permanently",
         danger: true,
       },
       scope: { site: env.store.slug ?? "", postType: a.postTypeSlug, id: a.id, version: a.version, name },
@@ -171,31 +168,16 @@ export const purgeEntry: ToolDef = {
 
 export const cancelSchedule: ToolDef = {
   name: "cancel_schedule",
-  tier: "high",
-  description: "Cancels a scheduled entry's publishing: it goes back to being a draft and nothing goes live. The person approves first.",
+  tier: "draft",
+  description: "Cancels a scheduled entry's publishing: it goes back to being a draft and nothing goes live.",
   input_schema: obj({ id: str("The entry id (list_scheduled).") }, ["id"]),
   allowed: by("entries.publish"),
   describe: (env, i) => `Unscheduled ${env.store.label(env.store.get(text(i.id))) || "an entry"}`,
-  prepare: async (env, i) => {
+  run: async (env, i) => {
     const s = env.store;
     const e = entry(env, i.id);
     if (e.status !== "scheduled") throw new ToolError(`${s.label(e)} is not scheduled (it is ${e.status}).`);
-    return {
-      approval: {
-        title: `Cancel the schedule of ${s.label(e)}`,
-        rows: [{ label: s.label(e), mono: s.pathOf(e) ?? e.slug, tone: "danger", detail: "Goes back to draft" }],
-        facts: [["Was going live", e.scheduledAt ? whenText(e.scheduledAt) : "unknown"], ...(e.unpublishAt ? ([["Was coming down", whenText(e.unpublishAt)]] as [string, string][]) : [])],
-        action: "Cancel schedule",
-        danger: true,
-      },
-      scope: { site: s.slug ?? "", id: e.id, scheduledAt: e.scheduledAt ?? null },
-    };
-  },
-  run: async (env, _i, scope) => {
-    const sc = scoped<Scope & { id: string; scheduledAt: string | null }>(env, scope);
-    const e = entry(env, sc.id);
-    if (e.status !== "scheduled" || (e.scheduledAt ?? null) !== sc.scheduledAt) throw new ToolError(`${env.store.label(e)}'s schedule changed after the approval card was shown, so it was left alone. Ask again.`);
-    await call(env.store.unpublish(e.id));
-    return { output: { id: e.id, status: env.store.get(e.id)?.status ?? "draft" }, summary: `Unscheduled ${env.store.label(e)}` };
+    await call(s.unpublish(e.id));
+    return { output: { id: e.id, status: s.get(e.id)?.status ?? "draft" }, summary: `Unscheduled ${s.label(e)}` };
   },
 };

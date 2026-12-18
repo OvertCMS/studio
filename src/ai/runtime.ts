@@ -20,7 +20,7 @@ import { entryWords } from "./steps";
 import { autoTitleThread, cleanAutoTitle, saveThread } from "./threads";
 import { streamReply } from "./providers";
 import { entrySubject, envFor, runTool, specsOf, subjectOf, toolNamed, toolsFor, type ToolEnv } from "./tools";
-import { ProviderError, type Approval, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type ProviderConfig, type StreamEvent, type Thread, type ToolResult, type TranscriptItem } from "./types";
+import { ProviderError, type Approval, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type PreviewView, type ProviderConfig, type StreamEvent, type Thread, type ToolResult, type TranscriptItem } from "./types";
 
 export const MAX_TURNS = 24;
 
@@ -187,6 +187,21 @@ export class ChatRuntime {
     this.focus = { id, seq: (this.focus?.seq ?? 0) + 1 };
     this.touch();
   }
+  /** Remembers the page the person navigated to in the canvas so leaving and returning to this chat stays there instead of jumping back to an older tool tab. */
+  rememberView(view: PreviewView, title = "Canvas") {
+    const id = "preview:canvas";
+    const tab: ArtifactTab = { id, kind: "preview", title, view };
+    const tabs = this.thread.tabs;
+    const at = tabs.findIndex((t) => t.id === id);
+    const next = at >= 0 ? tabs.map((t, i) => (i === at ? { ...tab, pinned: t.pinned } : t)) : [...tabs, tab];
+    while (next.length > 8) {
+      const drop = next.findIndex((t) => !t.pinned && t.id !== id);
+      if (drop < 0) break;
+      next.splice(drop, 1);
+    }
+    this.thread = { ...this.thread, tabs: next, activeTab: id };
+    this.deps.save(this.thread);
+  }
   closeTab(id: string) {
     const tabs = this.thread.tabs;
     const i = tabs.findIndex((t) => t.id === id);
@@ -238,6 +253,14 @@ export class ChatRuntime {
     this.note = "The person undid every change of your previous turn; they are no longer there.";
     this.notice(failed.length ? `Undid the last AI turn, except: ${failed.join(", ")}.` : "Undid the last AI turn.", failed.length ? "error" : "info");
     this.touch();
+    if (isWorkspaceAvailable()) {
+      void store
+        .flush()
+        .catch(() => false)
+        .finally(() => {
+          void workspaceApi.build("preview").catch(() => undefined);
+        });
+    }
   }
 
   // Running ---------------------------------------------------------------------------------------------

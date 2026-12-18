@@ -1183,8 +1183,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const view: View = tab ? tab.view : mainView;
   /** Shows a page in one canvas: the main one through the store (tools and the chat see it), the others here. */
   const showIn = (id: string, v: View) => {
-    if (id === MAIN) s.setUi({ view: v });
-    else setTabs((all) => all.map((t) => (t.id === id ? { ...t, view: v } : t)));
+    if (id === MAIN) {
+      s.setUi({ view: v });
+      rt?.rememberView(v, tabTitle(s, v));
+    } else setTabs((all) => all.map((t) => (t.id === id ? { ...t, view: v } : t)));
   };
   const history = useHistory(front, view, (v) => showIn(front, v));
 

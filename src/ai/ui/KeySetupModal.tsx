@@ -341,7 +341,7 @@ export function AiSettings() {
         <div className="ai-setting-row">
           <span className="ai-setting-label">
             Schema changes
-            <HelpTip label="About schema changes">New or changed models and components. Publishing, deleting, webhooks and imports always ask first.</HelpTip>
+            <HelpTip label="About schema changes">New or changed models and components. Publishing, unpublishing, permanent deletes, batches, site imports and the agent switch still ask first.</HelpTip>
           </span>
           <Segmented<"confirm" | "auto">
             value={settings.schemaTier}

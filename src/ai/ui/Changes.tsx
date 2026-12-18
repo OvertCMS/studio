@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { entryDiff } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
 import { store, useStore, type Entry, type PublishItem, type View } from "../../lib/store";
-import { isWorkspaceAvailable, useWorkspacePreview } from "../../lib/workspace";
+import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { Button, Empty, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -243,13 +243,19 @@ const none = (v: string | undefined) => v === undefined || v === "" || v === "â€
 function revert(e: Entry, kind: PublishItem["kind"]) {
   if (kind === "deleted") {
     store.restoreLocal(e.id);
-    return;
-  }
-  if (!e.published) {
+  } else if (!e.published) {
     store.remove([e.id], `Remove ${store.label(e)}`);
-    return;
+  } else {
+    store.edit(`Revert ${store.label(e)}`, [{ id: e.id, data: structuredClone(e.published), slug: e.publishedSlug ?? e.slug }]);
   }
-  store.edit(`Revert ${store.label(e)}`, [{ id: e.id, data: structuredClone(e.published), slug: e.publishedSlug ?? e.slug }]);
+  if (isWorkspaceAvailable()) {
+    void store
+      .flush()
+      .catch(() => false)
+      .finally(() => {
+        void workspaceApi.build("preview").catch(() => undefined);
+      });
+  }
 }
 
 /** An entry's draft against what is live: field by field, words marked. */

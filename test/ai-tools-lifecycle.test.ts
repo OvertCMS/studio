@@ -47,7 +47,7 @@ describe("tiers and rights", () => {
   it("every new tool is in the table with its tier", () => {
     const tier = (n: string) => Object.entries(TOOL_TABLE).find(([, list]) => list.includes(n))?.[0];
     for (const n of NEW) expect(tier(n), n).toBe(toolNamed(n)?.tier);
-    expect(Object.fromEntries(Object.entries(TOOL_TABLE).map(([k, v]) => [k, v.length]))).toEqual({ read: 26, draft: 21, schema: 4, high: 20 });
+    expect(Object.fromEntries(Object.entries(TOOL_TABLE).map(([k, v]) => [k, v.length]))).toEqual({ read: 26, draft: 30, schema: 4, high: 11 });
   });
 
   it("a viewer reads trash, schedules and reference options, never deliveries, activity or writes", () => {
@@ -88,12 +88,12 @@ describe("scheduling", () => {
     const schedule = vi.spyOn(s, "schedule").mockResolvedValue({ done: [s.get("p1")!], failed: [] });
     const early = await runTool("schedule_entry", { id: "p1", at: soon(60), unpublishAt: soon(30) }, env(s), opts(s));
     expect(early).toMatchObject({ ok: false, error: expect.stringContaining("must come after") });
-    let card: Approval | undefined;
     const at = soon(60);
     const until = soon(120);
-    const r = await runTool("schedule_entry", { id: "p1", at, unpublishAt: until, commitMessage: "Launch" }, env(s), opts(s, async (a) => ((card = a), true)));
+    const ask = vi.fn(async () => true);
+    const r = await runTool("schedule_entry", { id: "p1", at, unpublishAt: until, commitMessage: "Launch" }, env(s), opts(s, ask));
     expect(r).toMatchObject({ ok: true });
-    expect(card?.facts?.map((f) => f[0])).toEqual(["Goes live", "Comes down", "Note"]);
+    expect(ask).not.toHaveBeenCalled();
     expect(schedule).toHaveBeenCalledWith(["p1"], new Date(at).toISOString(), new Date(until).toISOString(), "Launch");
   });
 
@@ -359,7 +359,7 @@ describe("history and the trash", () => {
     const purge = vi.spyOn(s, "purge").mockResolvedValue(undefined);
     let card: Approval | undefined;
     const r = await runTool("purge_entry", { postType: "posts", id: "t1" }, env(s, { content: { get: async () => a } }), opts(s, async (c) => ((card = c), true)));
-    expect(card).toMatchObject({ title: "Delete Gone for good", danger: true, rows: [{ detail: "Cannot be undone" }] });
+    expect(card).toMatchObject({ title: "Delete Gone permanently", danger: true, rows: [{ detail: "Cannot be undone" }] });
     expect(r).toMatchObject({ ok: true });
     expect(purge).toHaveBeenCalledTimes(1);
     const live = await runTool("purge_entry", { postType: "posts", id: "t1" }, env(s, { content: { get: async () => ({ ...a, status: "draft" }) } }), opts(s));

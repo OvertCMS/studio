@@ -15,7 +15,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { pageOf } from "../../lib/routes";
 import { store, useStore, type Store } from "../../lib/store";
-import { ImportPreview } from "../../pages/ImportPreview";
 import { Confirm, OneTimeSecret } from "../../pages/settings/kit";
 import { follow, navigate } from "../../router";
 import { CodeViewer } from "../../ui/CodeViewer";
@@ -40,48 +39,105 @@ type ToolItem = Extract<TranscriptItem, { kind: "tool" }>;
 
 // Approval cards ------------------------------------------------------------------------------------
 
+const MAX_APPROVAL_ROWS = 4;
+
+/** Compact 1-line summary of field changes on an approval row (avoids sprawling multi-line diff tables). */
+function compactChanges(changes: NonNullable<Approval["rows"][number]["changes"]>): string {
+  if (changes.length === 1) {
+    const c = changes[0]!;
+    if (c.before.length <= 28 && c.after.length <= 28) return `${c.label}: ${c.before} → ${c.after}`;
+    return `Updated ${c.label}`;
+  }
+  const names = changes.slice(0, 3).map((c) => c.label);
+  const extra = changes.length - names.length;
+  return `Updated ${names.join(", ")}${extra > 0 ? ` +${extra}` : ""}`;
+}
+
 function ApprovalCard({ approval, tab, onApprove, onDecline }: { approval: Approval; tab?: ArtifactTab; onApprove: () => void; onDecline: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const isImport = tab?.kind === "import";
+  const rows = isImport ? [] : approval.rows;
+  const shownRows = expanded ? rows : rows.slice(0, MAX_APPROVAL_ROWS);
+  const hiddenCount = rows.length - shownRows.length;
+  const facts = (approval.facts ?? []).filter(([, v]) => Boolean(v && v.trim()));
+
   return (
     <div className={cx("approval", approval.danger && "danger")} role="group" aria-label={approval.title} data-approval="">
-      <p className="approval-title">
-        <Icon name={approval.danger ? "warning" : "shield"} size={14} />
-        <span>{approval.title}</span>
-      </p>
-      {approval.rows.length > 0 && (
+      <div className="approval-head">
+        <p className="approval-title">
+          <Icon name={approval.danger ? "warning" : "shield"} size={14} />
+          <span>{approval.title}</span>
+        </p>
+        {rows.length > 1 && <span className="approval-count num">{rows.length}</span>}
+      </div>
+      {shownRows.length > 0 && (
         <ul className="approval-rows">
-          {approval.rows.map((r, i) => (
+          {shownRows.map((r, i) => (
             <li key={i} data-approval-row={r.mono ?? r.label}>
               <div className="approval-row-head">
-                <strong>{r.label}</strong>
-                {r.mono && <span className="mono muted">{r.mono}</span>}
-                {r.detail && <span className="muted">{r.detail}</span>}
-                {r.tone && r.tone !== "danger" && <Badge tone={r.tone === "new" ? "draft" : r.tone === "deleted" ? "danger" : "changed"}>{r.tone === "new" ? "New" : r.tone === "deleted" ? "Deleted" : "Changed"}</Badge>}
+                <div className="approval-row-main">
+                  <strong>{r.label}</strong>
+                  {r.detail && <span className="approval-row-detail">{r.detail}</span>}
+                </div>
+                {r.tone && r.tone !== "danger" && (
+                  <Badge tone={r.tone === "new" ? "draft" : r.tone === "deleted" ? "danger" : "changed"}>{r.tone === "new" ? "New" : r.tone === "deleted" ? "Deleted" : "Changed"}</Badge>
+                )}
               </div>
-              {r.changes && r.changes.length > 0 && (
-                <table className="approval-diff">
-                  <tbody>
-                    {r.changes.map((c, j) => (
-                      <tr key={j}>
-                        <th scope="row">{c.label}</th>
-                        <td className="diff-before">{c.before}</td>
-                        <td className="diff-after">{c.after}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+              {r.mono && <p className="approval-row-mono mono">{r.mono}</p>}
+              {r.changes && r.changes.length > 0 && <p className="approval-diff-summary">{compactChanges(r.changes)}</p>}
             </li>
           ))}
         </ul>
       )}
-      {tab?.kind === "import" && (
+      {hiddenCount > 0 && (
+        <button type="button" className="approval-more" onClick={() => setExpanded(true)}>
+          Show {hiddenCount} more
+        </button>
+      )}
+      {expanded && rows.length > MAX_APPROVAL_ROWS && (
+        <button type="button" className="approval-more" onClick={() => setExpanded(false)}>
+          Show fewer
+        </button>
+      )}
+      {isImport && (
         <div className="approval-import" data-approval-import="">
-          <ImportPreview result={{ summary: tab.summary, valid: tab.valid }} file={`${tab.lines} ${tab.lines === 1 ? "line" : "lines"}`} />
+          <div className="approval-import-head">
+            <span className="approval-import-status">
+              <Icon name={tab.valid ? "check" : "warning"} size={13} />
+              {tab.valid ? "Ready to import" : "Cannot import"}
+            </span>
+            <span className="mono muted">{tab.lines} {tab.lines === 1 ? "line" : "lines"}</span>
+          </div>
+          <div className="approval-import-grid">
+            {(
+              [
+                ["Models", tab.summary.postTypes],
+                ["Components", tab.summary.components],
+                ["Entries", tab.summary.entries],
+                ["Media", tab.summary.media],
+                ["Redirects", tab.summary.redirects],
+              ] as const
+            ).map(([label, n]) => (
+              <div key={label} className={cx("approval-import-stat", n === 0 && "zero")}>
+                <span>{label}</span>
+                <strong className="num">{n}</strong>
+              </div>
+            ))}
+            <div className={cx("approval-import-stat", !tab.summary.siteUpdated && "zero")}>
+              <span>Site</span>
+              <strong>{tab.summary.siteUpdated ? "Updated" : "Same"}</strong>
+            </div>
+          </div>
+          {(tab.summary.warnings?.length ?? 0) > 0 && (
+            <p className="approval-import-warn">
+              {tab.summary.warnings!.length} {tab.summary.warnings!.length === 1 ? "warning" : "warnings"}: {tab.summary.warnings![0]}
+            </p>
+          )}
         </div>
       )}
-      {approval.facts && (
+      {facts.length > 0 && (
         <dl className="approval-facts">
-          {approval.facts.map(([k, v]) => (
+          {facts.map(([k, v]) => (
             <div key={k}>
               <dt>{k}</dt>
               <dd>{v}</dd>
@@ -179,6 +235,35 @@ function StepRow({ item, rt, onPill }: { item: ToolItem; rt: ChatRuntime; onPill
   );
 }
 
+const RECEIPT_TOOLS = new Set([
+  "create_post_type",
+  "update_post_type",
+  "delete_post_type",
+  "create_component",
+  "update_component",
+  "delete_component",
+  "publish_entries",
+  "unpublish_entry",
+  "schedule_entry",
+  "cancel_schedule",
+  "archive_entry",
+  "trash_entry",
+  "restore_entry",
+  "purge_entry",
+  "batch_entries",
+  "create_redirect",
+  "delete_redirect",
+  "create_webhook",
+  "update_webhook",
+  "delete_webhook",
+  "test_webhook",
+  "replay_webhook_delivery",
+  "delete_media",
+  "pause_agent_writes",
+  "resume_agent_writes",
+  "import_site_ndjson",
+]);
+
 const active = (i: ToolItem) => i.status === "running" || i.status === "awaiting";
 
 /**
@@ -208,6 +293,7 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
   const label = busy ? (elapsed ? `${activeText} · ${elapsed}` : activeText) : workedLabel(items);
   const words = wordsOf(items.filter((i) => i.status === "done"));
   const waiting = items.filter((i) => i.status === "awaiting" && i.approval);
+  const receipts = !busy ? items.filter((i) => i.status === "done" && RECEIPT_TOOLS.has(i.name)) : [];
   const secrets = items.flatMap((i) => {
     const secret = rt.secrets.get(i.id);
     return secret ? [{ id: i.id, ...secret }] : [];
@@ -220,6 +306,16 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
         {!busy && <Counts words={words} />}
         <Icon name={open ? "chevron-down" : "chevron-right"} size={14} className="steps-chev" />
       </button>
+      {receipts.length > 0 && !open && (
+        <ul className="step-receipts" data-step-receipts="">
+          {receipts.map((i) => (
+            <li key={i.id}>
+              <Icon name="check" size={12} />
+              <span>{i.label}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       {waiting.map((i) => {
         const tab = i.tab ? rt.thread.tabs.find((t) => t.id === i.tab) : undefined;
         return <ApprovalCard key={i.id} approval={i.approval!} tab={tab} onApprove={() => rt.approve(i.id)} onDecline={() => rt.decline(i.id)} />;
