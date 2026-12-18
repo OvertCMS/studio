@@ -84,7 +84,7 @@ export const SETTINGS_INDEX: Readonly<Record<string, readonly { section: string;
     { section: "facts", title: "Details", words: "schema version created updated" },
   ],
   domains: [
-    { section: "default", title: "Default address", words: "domain overtcms.app address url live site admin delivery api routing route" },
+    { section: "default", title: "Site addresses", words: "domain overtcms.app address url live site admin cloud dashboard delivery api routing route" },
     { section: "custom", title: "Custom domains", words: "custom domain hostname www apex dns cname txt record verify provider https ssl plan" },
   ],
   visibility: [

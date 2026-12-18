@@ -476,8 +476,10 @@ export async function createCloudSite(
 
 // --- Project Domains & Routing (Studio Site Settings › Domains) ---
 
-export function loadProjectDomains(projectId: string): Promise<CloudProjectDomainsOverview> {
-  return cloudJson<CloudProjectDomainsOverview>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains`);
+export function loadProjectDomains(projectId: string, siteSlug?: string): Promise<CloudProjectDomainsOverview> {
+  const cleanSite = siteSlug?.trim();
+  const qs = cleanSite ? `?site=${encodeURIComponent(cleanSite)}` : "";
+  return cloudJson<CloudProjectDomainsOverview>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains${qs}`);
 }
 
 export async function addProjectDomain(projectId: string, input: { hostname: string; target?: string; targetClientId?: string }): Promise<CloudCustomDomain> {

@@ -148,6 +148,31 @@ export function planLimit(o: Pick<CloudProjectDomainsOverview, "customDomainsAll
 /** Billing in OvertCMS Cloud for the site's organization. */
 export const billingUrl = (appUrl: string, orgId: string | undefined) => (orgId ? `${appUrl}/orgs/${encodeURIComponent(orgId)}/billing` : appUrl);
 
+/** The project's Sites page in OvertCMS Cloud dashboard. */
+export function cloudDashboardUrl(appUrl: string, orgId?: string, projectId?: string): string {
+  const base = appUrl.replace(/\/+$/, "");
+  if (orgId && projectId) return `${base}/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}/sites`;
+  if (orgId) return `${base}/orgs/${encodeURIComponent(orgId)}`;
+  return base;
+}
+
+/** Whether a live site is actually reachable at `liveSiteUrl` (rather than an undeployed default address). */
+export function hasLiveSiteDeployment(o: Pick<CloudProjectDomainsOverview, "clients" | "domains" | "liveSiteUrl" | "primaryDomain">, configuredSiteBaseUrl?: string): boolean {
+  if (runningSite(o.clients ?? [])) return true;
+  if ((o.domains ?? []).some((d) => (d.status === "active" || d.status === "verified") && routeOf(d.target) !== "admin")) return true;
+  const customBase = configuredSiteBaseUrl?.trim().replace(/\/+$/, "");
+  const primary = o.primaryDomain?.trim().toLowerCase();
+  if (customBase && /^https?:\/\//i.test(customBase)) {
+    try {
+      const host = new URL(customBase).hostname.toLowerCase();
+      if (host && host !== primary && !host.endsWith(".overtcms.app")) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** What was typed, as a hostname: no scheme, path, port or trailing dot, in lower case. */
 export function normalizeHostname(input: string): string {
   return input
@@ -214,7 +239,10 @@ export class DomainsController {
   state: DomainsState = EMPTY_DOMAINS;
   private listeners = new Set<() => void>();
 
-  constructor(readonly projectId: string) {}
+  constructor(
+    readonly projectId: string,
+    readonly siteSlug?: string,
+  ) {}
 
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
@@ -245,7 +273,7 @@ export class DomainsController {
   /** Loads the overview; a failure shows in place of the page only when nothing has loaded yet. */
   async load(): Promise<void> {
     try {
-      const overview = await loadProjectDomains(this.projectId);
+      const overview = await loadProjectDomains(this.projectId, this.siteSlug);
       this.set({ overview: { ...overview, clients: overview.clients ?? [], domains: overview.domains ?? [] }, error: null });
     } catch (err) {
       if (!this.state.overview) this.set({ error: domainError(err) });

@@ -21,9 +21,11 @@ import { Select, type SelectOption } from "../../ui/Select";
 import {
   DomainsController,
   billingUrl,
+  cloudDashboardUrl,
   dnsRecordsOf,
   dnsSteps,
   domainStatus,
+  hasLiveSiteDeployment,
   needsDns,
   oneClickUrl,
   planLimit,
@@ -48,8 +50,20 @@ export interface DomainsActions {
   askRemove: (d: CloudCustomDomain) => void;
 }
 
-/** An address without its scheme or trailing slash, as people read it. */
-export const displayUrl = (url: string) => url.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+/** An address without its scheme, query string or trailing slash, as people read it. */
+export const displayUrl = (url: string) => url.replace(/^https?:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+
+function withSiteParam(rawUrl: string, siteSlug: string | undefined): string {
+  const clean = siteSlug?.trim();
+  if (!clean) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    if (!u.searchParams.has("site")) u.searchParams.set("site", clean);
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
 
 const isHttp = (url: string | undefined): url is string => Boolean(url && /^https?:\/\//i.test(url));
 
@@ -245,7 +259,21 @@ function DomainItem({ d, clients, row, dns, open, actions }: { d: CloudCustomDom
 }
 
 /** The page, drawn from the controller's state: no fetching here, so it renders anywhere (and in tests). */
-export function DomainsView({ state, appUrl, orgId, actions }: { state: DomainsState; appUrl: string; orgId?: string; actions: DomainsActions }) {
+export function DomainsView({
+  state,
+  appUrl,
+  orgId,
+  siteSlug,
+  siteBaseUrl,
+  actions,
+}: {
+  state: DomainsState;
+  appUrl: string;
+  orgId?: string;
+  siteSlug?: string;
+  siteBaseUrl?: string;
+  actions: DomainsActions;
+}) {
   const o = state.overview;
   if (!o)
     return state.error ? (
@@ -259,42 +287,62 @@ export function DomainsView({ state, appUrl, orgId, actions }: { state: DomainsS
   const primaryRoute = routeOf(o.primaryDomainTarget);
   const limit = planLimit(o);
   const billing = billingUrl(appUrl, orgId);
+  const cloudUrl = cloudDashboardUrl(appUrl, orgId, o.projectId);
+  const isSecondarySite = Boolean(siteSlug && siteSlug !== "default");
+  const adminHref = isHttp(o.adminUrl) ? withSiteParam(o.adminUrl, siteSlug) : "";
+  const liveDeployed = hasLiveSiteDeployment(o, siteBaseUrl);
+  const liveHref = isHttp(o.liveSiteUrl) ? o.liveSiteUrl : isHttp(siteBaseUrl) ? siteBaseUrl : "";
+  const liveDesc = liveDeployed
+    ? "Where visitors see this site."
+    : liveHref
+      ? `Publishes to ${displayUrl(liveHref)} once deployed, or connect a custom domain below.`
+      : "Not deployed yet. Publish this site or connect a custom domain below.";
+  const adminDesc = adminHref
+    ? isSecondarySite
+      ? `${displayUrl(adminHref)} · opens ${siteSlug}`
+      : displayUrl(adminHref)
+    : "Not reachable yet";
   return (
     <>
-      <Section title="Default address" id="default">
+      <Section title="Site addresses" id="default">
         <div data-domains-default="">
-          <Row label="Cloud address" desc="Every Cloud site has one, and it keeps answering.">
-            <CopyValue value={o.primaryDomain} label="Cloud address" mono={false} />
+          <Row label="Live site" desc={liveDesc}>
+            {liveDeployed && liveHref ? <AddressLink href={liveHref} label="Live site address" /> : <span className="muted">Not deployed yet</span>}
           </Row>
-          <Row label="Live site" desc="Where visitors see the site.">
-            {isHttp(o.liveSiteUrl) ? <AddressLink href={o.liveSiteUrl} label="Live site address" /> : <span className="muted">Not deployed yet</span>}
-          </Row>
-          <Row label="Admin" desc={isHttp(o.adminUrl) ? displayUrl(o.adminUrl) : "Not reachable yet"}>
-            {isHttp(o.adminUrl) && (
+          <Row label="Admin" desc={adminDesc}>
+            {adminHref && (
               <>
-                <a className="btn btn-outline btn-sm" href={o.adminUrl} target="_blank" rel="noreferrer" data-open-admin="">
+                <a className="btn btn-outline btn-sm" href={adminHref} target="_blank" rel="noreferrer" data-open-admin="">
                   Open Admin
                   <Icon name="external" size={14} />
                 </a>
-                <CopyButton value={o.adminUrl} label="Admin address" />
+                <CopyButton value={adminHref} label="Admin address" />
               </>
             )}
           </Row>
-          <Row label="Delivery API" desc="Published content, as the site's code reads it.">
+          <Row label="Cloud dashboard" desc="Manage billing, backups, and project settings in OvertCMS Cloud.">
+            <a className="btn btn-outline btn-sm" href={cloudUrl} target="_blank" rel="noreferrer" data-open-cloud="">
+              Open Cloud
+              <Icon name="external" size={14} />
+            </a>
+          </Row>
+          <Row label="Delivery API" desc="Published content, as this site's code reads it.">
             <CopyValue value={o.deliveryUrl} label="Delivery API address" />
           </Row>
-          <Row label="Routing" desc={routeSummary(primaryRoute, clients)} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
-            <Select<RouteTarget>
-              id="domain-primary-route"
-              look="inline"
-              value={primaryRoute}
-              options={routeOptions(clients, primaryRoute)}
-              onChange={(v) => v !== primaryRoute && actions.setPrimaryRoute(v, o.primaryDomainTargetClientId)}
-              disabled={state.primary.busy}
-              data-primary-route=""
-            />
-          </Row>
-          {clients.length > 1 && primaryRoute !== "admin" && (
+          {!isSecondarySite && (
+            <Row label="Routing" desc={routeSummary(primaryRoute, clients)} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
+              <Select<RouteTarget>
+                id="domain-primary-route"
+                look="inline"
+                value={primaryRoute}
+                options={routeOptions(clients, primaryRoute)}
+                onChange={(v) => v !== primaryRoute && actions.setPrimaryRoute(v, o.primaryDomainTargetClientId)}
+                disabled={state.primary.busy}
+                data-primary-route=""
+              />
+            </Row>
+          )}
+          {!isSecondarySite && clients.length > 1 && primaryRoute !== "admin" && (
             <Row label="Which site" desc="The deployed site this address serves." htmlFor="domain-primary-client">
               <Select<string>
                 id="domain-primary-client"
@@ -419,8 +467,8 @@ function AddDomainDialog({ clients, onAdd, onClose }: { clients: CloudProjectCli
 }
 
 /** One Cloud project's domains: the controller, its dialogs, and the view. */
-function ProjectDomains({ projectId, orgId, appUrl }: { projectId: string; orgId?: string; appUrl: string }) {
-  const c = useMemo(() => new DomainsController(projectId), [projectId]);
+function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl }: { projectId: string; orgId?: string; appUrl: string; siteSlug?: string; siteBaseUrl?: string }) {
+  const c = useMemo(() => new DomainsController(projectId, siteSlug), [projectId, siteSlug]);
   const state = useSyncExternalStore(c.subscribe, () => c.state);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<CloudCustomDomain | null>(null);
@@ -442,7 +490,7 @@ function ProjectDomains({ projectId, orgId, appUrl }: { projectId: string; orgId
   };
   return (
     <div className="domains" data-domains-page={projectId}>
-      <DomainsView state={state} appUrl={appUrl} orgId={orgId} actions={actions} />
+      <DomainsView state={state} appUrl={appUrl} orgId={orgId} siteSlug={siteSlug} siteBaseUrl={siteBaseUrl} actions={actions} />
       {adding && (
         <AddDomainDialog
           clients={state.overview?.clients ?? []}
@@ -658,6 +706,10 @@ export function DomainsSettings() {
     return <DomainsLocalNote />;
   }
   const project = cloud.activeProject;
+  const activeSite = useSyncExternalStore(
+    (fn) => store.subscribe(fn),
+    () => store.site,
+  );
   if (!project)
     return (
       <section className="set-section">
@@ -666,5 +718,6 @@ export function DomainsSettings() {
         </p>
       </section>
     );
-  return <ProjectDomains key={project.id} projectId={project.id} orgId={project.orgId} appUrl={cloud.appUrl} />;
+  const siteSlug = activeSite?.slug || "default";
+  return <ProjectDomains key={`${project.id}:${siteSlug}`} projectId={project.id} orgId={project.orgId} appUrl={cloud.appUrl} siteSlug={siteSlug} siteBaseUrl={activeSite?.baseUrl} />;
 }

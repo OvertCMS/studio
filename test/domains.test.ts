@@ -190,14 +190,14 @@ afterEach(() => {
 });
 
 describe("Domains: loading the overview", () => {
-  it("draws the default address, the live site, Admin, the Delivery API and how the address routes", async () => {
+  it("draws the live site, Admin, Cloud dashboard, the Delivery API and how the address routes", async () => {
     fakeCloud(overview());
     const c = new DomainsController(PID);
     expect(page(c.state)).toContain('role="status"'); // loading
     await c.load();
     const html = page(c.state);
     expect(c.state.overview?.primaryDomain).toBe("field-notes.overtcms.app");
-    expect(html).toContain('data-copy="Cloud address"');
+    expect(html).toContain(`href="${APP}/orgs/org_1/projects/${PID}/sites" target="_blank" rel="noreferrer" data-open-cloud="">Open Cloud`);
     expect(html).toContain('href="https://field-notes.overtcms.app" target="_blank"');
     expect(html).toMatch(/<a class="btn btn-outline btn-sm" href="https:\/\/field-notes\.overtcms\.app\/admin" target="_blank" rel="noreferrer" data-open-admin="">Open Admin/);
     expect(html).toContain('data-copy="Admin address"');
@@ -208,6 +208,27 @@ describe("Domains: loading the overview", () => {
     expect(html).toContain("data-domains-empty");
     expect(html).toContain('data-domains-count="">0 of 2');
     expect(html).not.toContain("data-domain-plan");
+  });
+
+  it("scopes Admin and Delivery API to a secondary site and shows Not deployed yet when undeployed", async () => {
+    fakeCloud(
+      overview({
+        clients: [],
+        domains: [],
+        liveSiteUrl: "https://bytenary-field-notes.overtcms.app",
+        adminUrl: "https://field-notes.overtcms.app/admin?site=bytenary",
+        deliveryUrl: "https://field-notes.overtcms.app/delivery/v1/sites/bytenary",
+      }),
+    );
+    const c = new DomainsController(PID, "bytenary");
+    await c.load();
+    const html = renderToStaticMarkup(createElement(DomainsView, { state: c.state, appUrl: APP, orgId: "org_1", siteSlug: "bytenary", actions: noop }));
+    expect(text(html)).toContain("Not deployed yet");
+    expect(text(html)).toContain("Publishes to bytenary-field-notes.overtcms.app once deployed");
+    expect(html).toContain('href="https://field-notes.overtcms.app/admin?site=bytenary"');
+    expect(text(html)).toContain("opens bytenary");
+    expect(html).toContain("https://field-notes.overtcms.app/delivery/v1/sites/bytenary");
+    expect(html).not.toContain("data-primary-route");
   });
 
   it("says what went wrong, with Try again, when the overview cannot load", async () => {
