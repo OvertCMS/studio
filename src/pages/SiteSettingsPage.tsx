@@ -12,7 +12,7 @@ import { navigate } from "../router";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
-import { Badge, Button, Empty, FieldShell, HelpTip, TextInput, cx } from "../ui/controls";
+import { Badge, Button, Empty, FieldShell, HelpTip, Modal, TextInput, cx } from "../ui/controls";
 import { TimeZoneSelect } from "../ui/TimeZoneSelect";
 import { Icon } from "../ui/Icon";
 import { LanguagesField } from "../ui/LanguageSelect";
@@ -38,7 +38,10 @@ function General() {
   const [instruction, setInstruction] = useState(site?.instruction ?? "");
   const [busy, setBusy] = useState(false);
   const [issues, setIssues] = useState<Record<string, string>>({});
-  const [confirmTrash, setConfirmTrash] = useState(false);
+  const [trashStep, setTrashStep] = useState<"closed" | "warn" | "verify">("closed");
+  const [trashConfirmSlug, setTrashConfirmSlug] = useState("");
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [trashError, setTrashError] = useState<string | null>(null);
   if (!site) return <Loading />;
   const can = s.allows("site.update");
   const allLocales = locales.includes(defaultLocale) ? locales : [defaultLocale, ...locales];
@@ -143,7 +146,17 @@ function General() {
             title="Move site to trash"
             id="danger"
             actions={
-              <Button size="sm" kind="danger" icon="trash" onClick={() => setConfirmTrash(true)} data-site-trash="">
+              <Button
+                size="sm"
+                kind="danger"
+                icon="trash"
+                onClick={() => {
+                  setTrashConfirmSlug("");
+                  setTrashError(null);
+                  setTrashStep("warn");
+                }}
+                data-site-trash=""
+              >
                 Move to trash
               </Button>
             }
@@ -152,26 +165,109 @@ function General() {
               Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
             </p>
           </Section>
-          {confirmTrash && (
-            <Confirm
+          {trashStep === "warn" && (
+            <Modal
               title={`Move ${site.name} to trash?`}
-              action="Move to trash"
-              onClose={() => setConfirmTrash(false)}
-              onConfirm={async () => {
-                try {
-                  await trashCloudSite(cloud.activeProject!.id, site.slug);
-                  await store.loadSites().catch(() => undefined);
-                  store.toast(`Moved ${site.name} to Trash.`, "success");
-                  setConfirmTrash(false);
-                  navigate("/sites");
-                } catch (err) {
-                  if (!cancelled(err)) store.toast(errorText(err), "error");
-                  setConfirmTrash(false);
-                }
-              }}
+              onClose={() => setTrashStep("closed")}
+              width={440}
+              footer={
+                <>
+                  <Button kind="ghost" onClick={() => setTrashStep("closed")}>
+                    Cancel
+                  </Button>
+                  <Button
+                    kind="danger"
+                    onClick={() => {
+                      setTrashConfirmSlug("");
+                      setTrashError(null);
+                      setTrashStep("verify");
+                    }}
+                    data-site-trash-continue=""
+                  >
+                    Continue
+                  </Button>
+                </>
+              }
             >
-              The live site and all API endpoints for <span className="mono">{site.slug}</span> will turn off immediately. You can restore it from Trash within 30 days.
-            </Confirm>
+              <p className="muted">
+                The live site and all API endpoints for <span className="mono">{site.slug}</span> will turn off immediately. You can restore it from Settings → Trash within 30 days. Other sites in this project stay unaffected.
+              </p>
+            </Modal>
+          )}
+          {trashStep === "verify" && (
+            <Modal
+              title={`Confirm moving ${site.name} to trash`}
+              onClose={() => {
+                if (!trashBusy) setTrashStep("closed");
+              }}
+              width={440}
+              footer={
+                <>
+                  <Button kind="ghost" disabled={trashBusy} onClick={() => setTrashStep("warn")}>
+                    Back
+                  </Button>
+                  <Button kind="ghost" disabled={trashBusy} onClick={() => setTrashStep("closed")}>
+                    Cancel
+                  </Button>
+                  <Button
+                    kind="danger"
+                    disabled={trashBusy || trashConfirmSlug.trim() !== site.slug}
+                    onClick={async () => {
+                      setTrashBusy(true);
+                      setTrashError(null);
+                      try {
+                        await trashCloudSite(cloud.activeProject!.id, site.slug);
+                        await store.loadSites().catch(() => undefined);
+                        store.toast(`Moved ${site.name} to Trash.`, "success");
+                        setTrashStep("closed");
+                        navigate("/sites");
+                      } catch (err) {
+                        if (!cancelled(err)) setTrashError(errorText(err));
+                      } finally {
+                        setTrashBusy(false);
+                      }
+                    }}
+                    data-site-trash-confirm=""
+                  >
+                    {trashBusy ? "Moving…" : "Move to trash"}
+                  </Button>
+                </>
+              }
+            >
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (trashBusy || trashConfirmSlug.trim() !== site.slug) return;
+                  setTrashBusy(true);
+                  setTrashError(null);
+                  try {
+                    await trashCloudSite(cloud.activeProject!.id, site.slug);
+                    await store.loadSites().catch(() => undefined);
+                    store.toast(`Moved ${site.name} to Trash.`, "success");
+                    setTrashStep("closed");
+                    navigate("/sites");
+                  } catch (err) {
+                    if (!cancelled(err)) setTrashError(errorText(err));
+                  } finally {
+                    setTrashBusy(false);
+                  }
+                }}
+              >
+                <p className="muted">
+                  To confirm taking <span className="mono">{site.slug}</span> offline and moving it to Trash, type <strong className="mono">{site.slug}</strong> below.
+                </p>
+                <FieldShell label={`Type "${site.slug}" to confirm`} htmlFor="trash-site-confirm" error={trashError ?? undefined}>
+                  <TextInput
+                    id="trash-site-confirm"
+                    className="mono"
+                    value={trashConfirmSlug}
+                    onChange={(v) => setTrashConfirmSlug(v ?? "")}
+                    placeholder={site.slug}
+                    autoFocus
+                  />
+                </FieldShell>
+              </form>
+            </Modal>
           )}
         </>
       )}
