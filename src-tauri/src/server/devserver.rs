@@ -225,7 +225,26 @@ impl DevServer {
             return fail(self, "Studio could not find its Node runtime.".into());
         };
         if !root.join("node_modules").join("astro").join("dist").join("index.js").is_file() {
-            return fail(self, "This site's packages are not installed yet. Run `npm install` in its folder once, then try again.".into());
+            self.set(|s| *s = Status { state: "starting", port: None, folder: folder.clone(), generation, ..Default::default() });
+            self.log("out", "Installing site packages (npm install)…");
+            let install_res = {
+                let _lock = st.build_lock.lock().await;
+                if root.join("node_modules").join("astro").join("dist").join("index.js").is_file() {
+                    Ok(String::new())
+                } else {
+                    super::workspace::install_packages(&root).await
+                }
+            };
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return self.status();
+            }
+            if let Err(msg) = install_res {
+                return fail(self, msg);
+            }
+            if !root.join("node_modules").join("astro").join("dist").join("index.js").is_file() {
+                return fail(self, "Astro is not installed in this folder. Check package.json and try again.".into());
+            }
+            self.log("out", "Packages installed.");
         }
         let Some(port) = free_port(FIRST_PORT) else {
             return fail(self, "No free port for the site's dev server.".into());

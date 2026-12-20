@@ -151,7 +151,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             json_response(StatusCode::OK, json!({ "ok": true }))
         }
         (_, ["canvas", rest @ ..]) => super::canvas_api::handle(st, &method, rest, req).await,
-        (m, ["agents", rest @ ..]) => super::agents::handle(st, &m, rest).await,
+        (m, ["agents", rest @ ..]) => super::agents::handle(st, &m, rest, req).await,
         (m, ["dev", rest @ ..]) => {
             let q = req.uri().query().map(str::to_string);
             match super::devserver::handle(st, &m, rest, q.as_deref()).await {
@@ -180,6 +180,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             json_response(StatusCode::OK, json!({ "ok": true }))
         }
         (m, ["cloud-link"]) => super::sync::link(st, &m, req).await,
+        (Method::POST, ["clone-site"]) => clone_site(st, req).await,
 
         (Method::POST, ["connections"]) => {
             let body: NewConnection = match read_json(req).await {
@@ -405,6 +406,137 @@ async fn add_connection(st: &Shared, body: NewConnection) -> Response {
         }
     });
     state(st)
+}
+
+async fn clone_site(st: &Shared, req: Request<Body>) -> Response {
+    let q: std::collections::HashMap<String, String> = req
+        .uri()
+        .query()
+        .map(|qs| url::form_urlencoded::parse(qs.as_bytes()).into_owned().collect())
+        .unwrap_or_default();
+    let parent_raw = q.get("dir").map(String::as_str).unwrap_or("").trim();
+    let core_raw = q.get("coreUrl").map(String::as_str).unwrap_or("").trim().trim_end_matches('/');
+    let project_id = q.get("projectId").map(String::as_str).unwrap_or("").trim().to_string();
+    let project_name = q.get("projectName").map(String::as_str).unwrap_or("").trim().to_string();
+    let site_slug = q.get("siteSlug").map(String::as_str).unwrap_or("site").trim().to_string();
+    let site_name = q.get("siteName").map(String::as_str).unwrap_or(&site_slug).trim().to_string();
+    let live_url = q.get("liveUrl").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let delivery_url = q.get("deliveryUrl").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let org_id = q.get("orgId").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    if parent_raw.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "no_folder", "Choose a folder on this computer first.");
+    }
+    let parent = PathBuf::from(parent_raw);
+    if !parent.is_dir() {
+        return error(StatusCode::BAD_REQUEST, "no_folder", "That folder does not exist.");
+    }
+    let with_scheme = if core_raw.contains("://") { core_raw.to_string() } else { format!("http://{core_raw}") };
+    let Ok(u) = url::Url::parse(&with_scheme) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_url", "Enter a valid local Core address, like http://127.0.0.1:8080.");
+    };
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid_url", "Enter a valid local Core address, like http://127.0.0.1:8080.");
+    }
+    let core = with_scheme.trim_end_matches('/').to_string();
+    match st.http.get(format!("{core}/healthz")).timeout(std::time::Duration::from_secs(8)).send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => return error(StatusCode::BAD_GATEWAY, "not_core", &format!("{core} answered, but not as an OvertCMS Core ({}).", r.status().as_u16())),
+        Err(_) => return error(StatusCode::BAD_GATEWAY, "unreachable", &format!("No Core answered at {core}.")),
+    }
+
+    let bytes = match axum::body::to_bytes(req.into_body(), super::sync::MAX_REMOTE_ZIP).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The Cloud site archive is too large."),
+    };
+    let clean_slug: String = site_slug
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let folder_name = if clean_slug.is_empty() { "site".to_string() } else { clean_slug };
+    let is_empty_dir = |p: &Path| std::fs::read_dir(p).map(|mut rd| rd.next().is_none()).unwrap_or(false);
+    let dest = if is_empty_dir(&parent) {
+        parent.clone()
+    } else {
+        let mut candidate = parent.join(&folder_name);
+        let mut n = 2usize;
+        while candidate.exists() && !is_empty_dir(&candidate) {
+            candidate = parent.join(format!("{folder_name}-{n}"));
+            n += 1;
+        }
+        candidate
+    };
+    if let Err(e) = std::fs::create_dir_all(&dest) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "mkdir_failed", &format!("Could not create folder: {e}"));
+    }
+    let (zip, d) = (bytes.to_vec(), dest.clone());
+    match tokio::task::spawn_blocking(move || super::sync::unpack(&zip, &d)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, "unpack_failed", &e),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "unpack_failed", &e.to_string()),
+    }
+    if !dest.join("package.json").is_file() {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "not_site", "The downloaded Cloud site did not contain a package.json.");
+    }
+    let dest_str = dest.to_string_lossy().to_string();
+    let conn = Connection {
+        id: new_id(),
+        kind: ConnectionKind::Core,
+        name: site_name.clone(),
+        core_url: Some(core),
+        workspace_dir: Some(dest_str.clone()),
+        cloud_api_url: None,
+        cloud_app_url: None,
+        admin_url: None,
+    };
+    let mut final_id = conn.id.clone();
+    switched(st);
+    st.update(|s| {
+        let same = s.connections.iter().find(|c| c.kind == conn.kind && c.core_url == conn.core_url && c.workspace_dir == conn.workspace_dir).map(|c| c.id.clone());
+        match same {
+            Some(existing) => {
+                final_id = existing.clone();
+                s.active = Some(existing);
+            }
+            None => {
+                s.connections.push(conn);
+                s.active = Some(final_id.clone());
+            }
+        }
+    });
+    if let Ok(canon) = std::fs::canonicalize(&dest) {
+        super::workspace::Snapshots::of(st, &canon).ensure();
+    }
+    if !project_id.is_empty() && !site_slug.is_empty() {
+        let now = chrono_like_now();
+        let mut link = json!({
+            "version": 1,
+            "projectId": project_id,
+            "projectName": project_name,
+            "siteSlug": site_slug,
+            "siteName": site_name,
+            "linkedAt": now,
+            "base": {},
+        });
+        if let Some(oid) = org_id {
+            link["orgId"] = json!(oid);
+        }
+        if let Some(u) = live_url {
+            link["liveUrl"] = json!(u);
+        }
+        if let Some(u) = delivery_url {
+            link["deliveryUrl"] = json!(u);
+        }
+        let _ = super::sync::save_link_for(st, &final_id, &link);
+    }
+    json_response(StatusCode::OK, json!({ "ok": true, "folder": dest_str, "connectionId": final_id }))
+}
+
+fn chrono_like_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{secs}")
 }
 
 fn save_download(st: &Shared, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {

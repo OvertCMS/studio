@@ -85,6 +85,37 @@ export const desktop = {
   forget: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   pickFolder: () => call<PickedFolder>("/pick-folder", { method: "POST" }),
   openExternal: (url: string) => call<{ ok: boolean }>("/open-external", { method: "POST", body: JSON.stringify({ url }) }),
+  cloneSite: (
+    params: {
+      dir: string;
+      coreUrl: string;
+      projectId: string;
+      projectName: string;
+      siteSlug: string;
+      siteName: string;
+      liveUrl?: string;
+      deliveryUrl?: string;
+      orgId?: string;
+    },
+    zip: Blob,
+  ) => {
+    const q = new URLSearchParams({
+      dir: params.dir,
+      coreUrl: params.coreUrl,
+      projectId: params.projectId,
+      projectName: params.projectName,
+      siteSlug: params.siteSlug,
+      siteName: params.siteName,
+      ...(params.liveUrl ? { liveUrl: params.liveUrl } : {}),
+      ...(params.deliveryUrl ? { deliveryUrl: params.deliveryUrl } : {}),
+      ...(params.orgId ? { orgId: params.orgId } : {}),
+    });
+    return call<{ ok: boolean; folder: string; connectionId: string }>(`/clone-site?${q.toString()}`, {
+      method: "POST",
+      body: zip,
+      headers: { "Content-Type": "application/zip" },
+    });
+  },
 };
 
 /**

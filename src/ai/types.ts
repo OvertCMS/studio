@@ -4,8 +4,8 @@
  */
 import type { ImportSummary, VisibilityArtifact } from "../lib/types";
 
-/** "demo" is the scripted assistant (providers/demo.ts): no key, no provider. */
-export type ProviderId = "anthropic" | "openai" | "gemini" | "deepseek" | "openrouter" | "custom" | "demo";
+/** "demo" is the scripted assistant (providers/demo.ts): no key, no provider. "agent" is a signed-in local CLI account on desktop. */
+export type ProviderId = "anthropic" | "openai" | "gemini" | "deepseek" | "openrouter" | "custom" | "agent" | "demo";
 
 /** What the chat needs to call a provider: the provider, its key (never stored here) and model. */
 export interface ProviderConfig {

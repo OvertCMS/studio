@@ -2,10 +2,12 @@
  * One interface over every provider: stream a reply (text and tool calls), list the models a key
  * can use, and test a connection. The chat never knows which provider it talks to.
  */
+import { isDesktop } from "../../desktop/desktop";
 import { cloudListModelsAI, cloudStreamAI, isCloudMode } from "../../lib/cloud";
 import { hasKey, providerInfo, redact } from "../keys";
 import type { AssistantTurn, ProviderConfig, ProviderRequest, StreamEvent } from "../types";
 import { ProviderError } from "../types";
+import { streamLocalAgent } from "./agent";
 import { AnthropicParser, buildAnthropicRequest, listAnthropicModels, streamAnthropic } from "./anthropic";
 import { DEMO_MODEL, streamDemo } from "./demo";
 import { GeminiParser, buildGeminiRequest, listGeminiModels, streamGemini } from "./gemini";
@@ -69,7 +71,8 @@ async function listModelsViaCloud(cfg: ProviderConfig, signal?: AbortSignal): Pr
 export async function streamReply(cfg: ProviderConfig, req: ProviderRequest, onEvent: (e: StreamEvent) => void, signal?: AbortSignal): Promise<AssistantTurn> {
   try {
     if (cfg.provider === "demo") return await streamDemo(cfg, req, onEvent, signal);
-    if (isCloudMode()) return await streamViaCloud(cfg, req, onEvent, signal);
+    if (cfg.provider === "agent") return await streamLocalAgent(cfg, req, onEvent, signal);
+    if (isCloudMode() && !isDesktop()) return await streamViaCloud(cfg, req, onEvent, signal);
     if (cfg.provider === "anthropic") return await streamAnthropic(cfg, req, onEvent, signal);
     if (cfg.provider === "gemini") return await streamGemini(cfg, req, onEvent, signal);
     return await streamOpenAi(cfg, req, onEvent, signal);
@@ -82,7 +85,8 @@ export async function streamReply(cfg: ProviderConfig, req: ProviderRequest, onE
 export async function listModels(cfg: ProviderConfig, signal?: AbortSignal): Promise<string[]> {
   try {
     if (cfg.provider === "demo") return [DEMO_MODEL];
-    if (isCloudMode()) return await listModelsViaCloud(cfg, signal);
+    if (cfg.provider === "agent") return [cfg.model];
+    if (isCloudMode() && !isDesktop()) return await listModelsViaCloud(cfg, signal);
     if (cfg.provider === "anthropic") return await listAnthropicModels(cfg, signal);
     if (cfg.provider === "gemini") return await listGeminiModels(cfg, signal);
     return await listOpenAiModels(cfg, signal);
@@ -93,7 +97,8 @@ export async function listModels(cfg: ProviderConfig, signal?: AbortSignal): Pro
 
 /** Test connection: the key works and the provider answers. Resolves with its models. */
 export async function testConnection(cfg: ProviderConfig, signal?: AbortSignal): Promise<string[]> {
-  if (cfg.provider !== "custom" && cfg.provider !== "demo" && !cfg.key && !(isCloudMode() && hasKey(cfg.provider))) throw new ProviderError("Paste a key first.", 0, "auth");
+  if (cfg.provider === "agent") return [cfg.model];
+  if (cfg.provider !== "custom" && cfg.provider !== "demo" && !cfg.key && !(isCloudMode() && !isDesktop() && hasKey(cfg.provider))) throw new ProviderError("Paste a key first.", 0, "auth");
   return listModels(cfg, signal);
 }
 

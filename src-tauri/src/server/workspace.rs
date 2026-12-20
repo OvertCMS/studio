@@ -244,7 +244,7 @@ impl Snapshots {
         self.git(&["commit", "-q", "-m", "studio: initial workspace", "--allow-empty"]);
     }
 
-    fn head(&self) -> String {
+    pub(super) fn head(&self) -> String {
         self.git(&["rev-parse", "HEAD"])
     }
 
@@ -287,6 +287,9 @@ struct Body_ {
     commit: Option<String>,
     mode: Option<String>,
     url: Option<String>,
+    core_url: Option<String>,
+    delivery_url: Option<String>,
+    site_slug: Option<String>,
 }
 
 fn query_map(req: &Request<Body>) -> HashMap<String, String> {
@@ -522,10 +525,29 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             Ok(res)
         }
 
+        (Method::POST, "/install") => {
+            let _one_at_a_time = st.build_lock.lock().await;
+            match install_packages(&root).await {
+                Ok(output) => Ok(json_response(
+                    StatusCode::OK,
+                    json!({ "ok": true, "installed": astro_entry(&root).is_some(), "output": output }),
+                )),
+                Err(msg) => Ok(json_response(
+                    StatusCode::OK,
+                    json!({ "ok": false, "installed": astro_entry(&root).is_some(), "error": msg }),
+                )),
+            }
+        }
+
         (Method::POST, "/build") => {
             let b = read_body(req, 4096).await?;
             let mode = if b.mode.as_deref() == Some("publish") { "publish" } else { "preview" };
-            Ok(json_response(StatusCode::OK, build(st, &root, &conn, mode).await))
+            let overrides = BuildOverrides {
+                core_url: b.core_url,
+                delivery_url: b.delivery_url,
+                site_slug: b.site_slug,
+            };
+            Ok(json_response(StatusCode::OK, build(st, &root, &conn, mode, overrides).await))
         }
 
         _ => Err(fail(StatusCode::NOT_FOUND, "not_found", "Unknown workspace route")),
@@ -617,7 +639,78 @@ fn astro_entry(root: &Path) -> Option<PathBuf> {
     entry.is_file().then_some(entry)
 }
 
-async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str) -> Value {
+/// Finds `npm` next to the bundled Node or on the person's login PATH.
+pub(super) fn npm_binary() -> Option<PathBuf> {
+    if let Some(node) = node_binary() {
+        if let Some(dir) = node.parent() {
+            for name in ["npm", "npm.cmd"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    super::agents::find_bin(&["npm"])
+}
+
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Installs npm packages for a site folder when `node_modules` is missing.
+pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
+    if !root.join("package.json").is_file() {
+        return Err("This folder has no package.json.".into());
+    }
+    let Some(npm) = npm_binary() else {
+        return Err("Could not find npm on this computer. Install Node.js or run `npm install` in this folder.".into());
+    };
+    let tmp_home = std::env::temp_dir().join("overtcms-studio-npm");
+    let npm_cache = tmp_home.join(".npm-cache");
+    let _ = fs::create_dir_all(&npm_cache);
+    let mut path_parts: Vec<String> = vec![];
+    if let Some(node_dir) = node_binary().and_then(|n| n.parent().map(|p| p.to_string_lossy().to_string())) {
+        path_parts.push(node_dir);
+    }
+    if let Some(npm_dir) = npm.parent().map(|p| p.to_string_lossy().to_string()) {
+        if !path_parts.contains(&npm_dir) {
+            path_parts.push(npm_dir);
+        }
+    }
+    path_parts.push(super::agents::search_path().to_string());
+    let mut cmd = tokio::process::Command::new(&npm);
+    cmd.args(["install", "--no-audit", "--no-fund", "--prefer-offline"])
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", path_parts.join(":"))
+        .env("HOME", &tmp_home)
+        .env("npm_config_cache", &npm_cache)
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(format!("Could not start npm install: {e}")),
+        Err(_) => return Err(format!("npm install took longer than {} seconds.", INSTALL_TIMEOUT.as_secs())),
+    };
+    let combined = strip_ansi(&format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+    let tail: String = {
+        let chars: Vec<char> = combined.trim().chars().collect();
+        chars[chars.len().saturating_sub(4000)..].iter().collect()
+    };
+    if !output.status.success() {
+        return Err(if tail.is_empty() { "npm install failed.".into() } else { format!("npm install failed:\n{tail}") });
+    }
+    Ok(tail)
+}
+
+#[derive(Default)]
+struct BuildOverrides {
+    core_url: Option<String>,
+    delivery_url: Option<String>,
+    site_slug: Option<String>,
+}
+
+async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, overrides: BuildOverrides) -> Value {
     let _one_at_a_time = st.build_lock.lock().await;
     let started = Instant::now();
     let preview_url = st.preview_url();
@@ -632,9 +725,20 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str) -> Value
     let Some(node) = node_binary() else {
         return done(false, String::new(), Some("Studio could not find its Node runtime.".into()));
     };
-    let Some(astro) = astro_entry(root) else {
-        let msg = "This site's packages are not installed yet. Run `npm install` in its folder once, then build again.".to_string();
-        return done(false, msg.clone(), Some(msg));
+    let astro = match astro_entry(root) {
+        Some(a) => a,
+        None => {
+            if let Err(msg) = install_packages(root).await {
+                return done(false, msg.clone(), Some(msg));
+            }
+            match astro_entry(root) {
+                Some(a) => a,
+                None => {
+                    let msg = "Astro is not installed in this folder after npm install.".to_string();
+                    return done(false, msg.clone(), Some(msg));
+                }
+            }
+        }
     };
 
     let out_dir = root.join(".preview-dist-next");
@@ -642,10 +746,14 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str) -> Value
     let tmp_home = std::env::temp_dir().join("overtcms-studio-build");
     let _ = fs::create_dir_all(&tmp_home);
     let node_dir = node.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let core_url = match conn.kind {
-        ConnectionKind::Core => conn.core_url.clone().unwrap_or_default(),
-        ConnectionKind::Cloud => String::new(),
-    };
+    let core_url = overrides
+        .core_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match conn.kind {
+            ConnectionKind::Core => conn.core_url.clone().unwrap_or_default(),
+            ConnectionKind::Cloud => String::new(),
+        });
 
     // Scrubbed: nothing from this computer's environment reaches the site's build.
     let mut cmd = tokio::process::Command::new(&node);
@@ -660,6 +768,12 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str) -> Value
         .env("ASTRO_TELEMETRY_DISABLED", "1")
         .env("OVERTCMS_URL", &core_url)
         .kill_on_drop(true);
+    if let Some(delivery) = overrides.delivery_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cmd.env("OVERTCMS_DELIVERY_URL", delivery);
+    }
+    if let Some(slug) = overrides.site_slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cmd.env("OVERTCMS_SITE", slug);
+    }
     let output = match tokio::time::timeout(BUILD_TIMEOUT, cmd.output()).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return done(false, String::new(), Some(format!("Could not start the build: {e}"))),
@@ -702,7 +816,7 @@ fn strip_ansi(s: &str) -> String {
     RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("ansi")).replace_all(s, "").to_string()
 }
 
-fn verify_static_output(dist: &Path) -> Option<String> {
+pub(super) fn verify_static_output(dist: &Path) -> Option<String> {
     let allowed_special: HashSet<&str> = ["_headers", "_redirects", ".assetsignore", "_overtcms-redirects.conf"].into_iter().collect();
     let (mut count, mut bytes) = (0usize, 0u64);
     let mut stack = vec![dist.to_path_buf()];

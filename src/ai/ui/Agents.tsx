@@ -3,8 +3,9 @@
  * installed and signed in, and its own sign-in. First in Connect AI and in Settings → AI & models;
  * an API key comes second.
  */
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { cancelAgentSignIn, refreshAgents, signInAgent, signOutAgent, useAgents, type LocalAgent } from "../agents";
+import { activeConfig, keysVersion, subscribeKeys, useLocalAgent } from "../keys";
 import { desktop } from "../../desktop/desktop";
 import { useStore } from "../../lib/store";
 import { Button, cx } from "../../ui/controls";
@@ -17,10 +18,19 @@ function statusOf(a: LocalAgent): string {
   return "Installed";
 }
 
-export function AgentList({ compact = false }: { compact?: boolean }) {
+export function AgentList({ compact = false, onUsed }: { compact?: boolean; onUsed?: () => void }) {
   const s = useStore();
   const st = useAgents();
+  useSyncExternalStore(subscribeKeys, keysVersion);
+  const current = activeConfig();
+  const activeAgentId = current?.provider === "agent" ? current.model : null;
   const [busy, setBusy] = useState<string | null>(null);
+
+  const pickAgent = (a: LocalAgent) => {
+    useLocalAgent(a.id);
+    s.toast(`Using ${a.name}`, "success");
+    onUsed?.();
+  };
 
   const act = async (id: string, fn: () => Promise<unknown>) => {
     setBusy(id);
@@ -57,10 +67,12 @@ export function AgentList({ compact = false }: { compact?: boolean }) {
         {list.map((a) => {
           const flow = st.flows[a.id];
           const on = a.auth === "signed-in";
+          const inUse = activeAgentId === a.id;
+          const usable = st.chat && a.installed && (on || a.auth === "unknown");
           return (
             <li key={a.id} className={cx("agent", !a.installed && "off")} data-agent={a.id} data-agent-auth={a.installed ? a.auth : "missing"}>
               <div className="agent-row">
-                <span className={cx("ai-dot", on && "on")} aria-hidden="true" />
+                <span className={cx("ai-dot", (on || inUse) && "on")} aria-hidden="true" />
                 <span className="agent-name">
                   <strong>{a.name}</strong>
                   <span className="muted small">{a.maker}</span>
@@ -90,14 +102,21 @@ export function AgentList({ compact = false }: { compact?: boolean }) {
                           Sign out
                         </Button>
                       )}
-                      <Button size="sm" kind="outline" disabled={!st.chat} data-tip={st.chat ? undefined : `Chatting through ${a.name} comes in the next update`} data-agent-use={a.id}>
-                        Use
+                      <Button size="sm" kind={inUse ? "primary" : "outline"} disabled={!usable || inUse} onClick={() => pickAgent(a)} data-agent-use={a.id}>
+                        {inUse ? "In use" : "Use"}
                       </Button>
                     </>
                   ) : (
-                    <Button size="sm" kind="outline" disabled={busy === a.id} onClick={() => void act(a.id, () => signInAgent(a.id))} data-agent-sign-in={a.id}>
-                      Sign in
-                    </Button>
+                    <>
+                      <Button size="sm" kind="outline" disabled={busy === a.id} onClick={() => void act(a.id, () => signInAgent(a.id))} data-agent-sign-in={a.id}>
+                        Sign in
+                      </Button>
+                      {a.auth === "unknown" && st.chat && (
+                        <Button size="sm" kind={inUse ? "primary" : "ghost"} disabled={inUse} onClick={() => pickAgent(a)} data-agent-use={a.id}>
+                          {inUse ? "In use" : "Use"}
+                        </Button>
+                      )}
+                    </>
                   )}
                 </span>
               </div>

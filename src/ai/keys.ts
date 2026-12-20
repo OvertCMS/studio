@@ -45,8 +45,28 @@ export const PROVIDERS: ProviderInfo[] = [
   { id: "demo", label: "Demo (no key)", keyRequired: false, keyHint: "", defaultModel: "studio-demo", suggestions: [], listsModels: false },
 ];
 
-export const providerInfo = (id: ProviderId) => PROVIDERS.find((p) => p.id === id)!;
-export const isProviderId = (v: unknown): v is ProviderId => typeof v === "string" && PROVIDERS.some((p) => p.id === v);
+const AGENT_PROVIDER_INFO: ProviderInfo = {
+  id: "agent",
+  label: "AI account",
+  keyRequired: false,
+  keyHint: "",
+  defaultModel: "claude",
+  suggestions: [],
+  listsModels: false,
+};
+
+const AGENT_LABELS: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  gemini: "Gemini CLI",
+  opencode: "OpenCode",
+  copilot: "Copilot CLI",
+  kiro: "Kiro",
+};
+
+export const providerInfo = (id: ProviderId) => (id === "agent" ? AGENT_PROVIDER_INFO : PROVIDERS.find((p) => p.id === id)!);
+export const isProviderId = (v: unknown): v is ProviderId => v === "agent" || (typeof v === "string" && PROVIDERS.some((p) => p.id === v));
 
 export interface ProviderSettings {
   model?: string;
@@ -168,11 +188,14 @@ export function readSettings(): AiSettings {
   };
 }
 
+/** Desktop keeps all AI keys, prefs and traffic local (system keychain, direct calls). */
+const useCloudVault = () => isCloudMode() && !isDesktop();
+
 export function writeSettings(patch: Partial<AiSettings>) {
   const merged = { ...readSettings(), ...patch };
   write(storage("local"), SETTINGS_KEY, merged);
   changed();
-  if (isCloudMode() && (patch.active !== undefined || patch.schemaTier !== undefined)) {
+  if (useCloudVault() && (patch.active !== undefined || patch.schemaTier !== undefined)) {
     void cloudUpdatePrefs({
       ...(patch.active !== undefined ? { activeProvider: patch.active ?? "" } : {}),
       ...(patch.schemaTier !== undefined ? { schemaTier: patch.schemaTier } : {}),
@@ -184,7 +207,7 @@ export function setProviderSettings(id: ProviderId, patch: ProviderSettings) {
   const s = readSettings();
   const next = { ...s.providers[id], ...patch };
   writeSettings({ providers: { ...s.providers, [id]: next } });
-  if (isCloudMode() && id !== "demo" && (patch.model !== undefined || patch.baseUrl !== undefined || patch.keyless !== undefined)) {
+  if (useCloudVault() && id !== "demo" && id !== "agent" && (patch.model !== undefined || patch.baseUrl !== undefined || patch.keyless !== undefined)) {
     void cloudSaveProvider(id, {
       ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl } : {}),
@@ -205,20 +228,20 @@ const readKeys = (): KeyMap => readJson<KeyMap>(keyStorage(), KEYS_KEY) ?? {};
 
 /** The key saved for a provider (for the adapters only: never show or log it). */
 export function getKey(id: ProviderId): string | undefined {
-  if (isCloudMode()) return undefined;
+  if (useCloudVault()) return undefined;
   const k = readKeys()[id];
   return typeof k === "string" && k ? k : undefined;
 }
 
-export const hasKey = (id: ProviderId) => (isCloudMode() ? Boolean(cloudProviders[id]?.configured) : Boolean(getKey(id)));
+export const hasKey = (id: ProviderId) => (useCloudVault() ? Boolean(cloudProviders[id]?.configured) : Boolean(getKey(id)));
 
 /** Masked hint for a saved key (works in both browser-local and Cloud encrypted-vault modes). */
-export const keyHintOf = (id: ProviderId): string => (isCloudMode() ? cloudProviders[id]?.keyHint || (cloudProviders[id]?.configured ? "••••" : "") : mask(getKey(id)));
+export const keyHintOf = (id: ProviderId): string => (useCloudVault() ? cloudProviders[id]?.keyHint || (cloudProviders[id]?.configured ? "••••" : "") : mask(getKey(id)));
 
 export function saveKey(id: ProviderId, key: string) {
   const trimmed = key.trim();
-  if (isCloudMode()) {
-    if (id === "demo") return;
+  if (useCloudVault()) {
+    if (id === "demo" || id === "agent") return;
     if (!trimmed) {
       delete cloudProviders[id];
       changed();
@@ -267,7 +290,7 @@ export function setSessionOnly(session: boolean) {
 export function wipeKeys() {
   write(savedKeys(), KEYS_KEY, null);
   write(storage("session"), KEYS_KEY, null);
-  if (isCloudMode()) {
+  if (useCloudVault()) {
     cloudProviders = {};
     void cloudWipeProviders().catch(() => undefined);
   }
@@ -287,7 +310,17 @@ export function mask(key: string | undefined | null): string {
 export function configuredProviders(): ProviderId[] {
   const s = readSettings();
   const custom = s.providers.custom;
-  return PROVIDERS.filter((p) => (p.id === "demo" ? s.providers.demo?.enabled === true : p.id === "custom" ? Boolean(custom?.baseUrl) && (hasKey("custom") || custom?.keyless === true) : hasKey(p.id))).map((p) => p.id);
+  const list = PROVIDERS.filter((p) => (p.id === "demo" ? s.providers.demo?.enabled === true : p.id === "custom" ? Boolean(custom?.baseUrl) && (hasKey("custom") || custom?.keyless === true) : hasKey(p.id))).map((p) => p.id);
+  if (isDesktop() && s.providers.agent?.enabled === true && s.providers.agent?.model) {
+    return ["agent", ...list];
+  }
+  return list;
+}
+
+/** Selects a local CLI AI account (Claude Code, Codex, Gemini CLI, etc.) on this computer. */
+export function useLocalAgent(agentId: string) {
+  setProviderSettings("agent", { enabled: true, model: agentId });
+  writeSettings({ active: "agent" });
 }
 
 /** Turns the demo on and makes it the provider in use: the chat works without a key. */
@@ -335,6 +368,7 @@ export function activeConfig(): ProviderConfig | null {
 /** A short name for the model pill: "Claude Sonnet 5.5", or the model id. */
 export function modelLabel(model: string): string {
   if (model === "studio-demo") return "Demo";
+  if (AGENT_LABELS[model]) return AGENT_LABELS[model]!;
   const m = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(model);
   if (m) return `Claude ${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ""}`;
   return model.replace(/^models\//, "");

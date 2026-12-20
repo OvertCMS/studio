@@ -12,13 +12,16 @@
  *   not on Cloud yet. Until they are, binary files wait, and the sync says so.
  */
 import { CloudApiError, completeDesktopCloudOAuth, fetchCloudOAuthProviders, parseError, type CloudProject, type CloudStudioSite, type CloudUser } from "../cloud";
-import { desktopInfo } from "../../desktop/desktop";
+import { desktopInfo, isDesktop } from "../../desktop/desktop";
+import type { MediaAsset } from "../types";
 
 export interface CloudCapabilities {
   /** `PUT /v1/studio/projects/{id}/workspace/raw?site=&path=` takes a file's bytes (images, fonts). */
   workspaceRawUpload: boolean;
-  /** Media files travel with the content (`POST …/sync/media`). */
+  /** Media files travel with the content. */
   mediaSync: boolean;
+  /** `POST /v1/studio/projects/{id}/workspace/publish-static?site=` takes a locally built static site `.zip`. */
+  staticPublish: boolean;
 }
 
 export interface CloudBuildResult {
@@ -47,8 +50,9 @@ let refreshing: Promise<boolean> | null = null;
 
 const base = () => {
   const c = desktopInfo()?.cloud;
-  if (!c) throw new CloudApiError("OvertCMS Cloud is not in reach from this site.", 0, "no_cloud");
-  return c.apiUrl.replace(/\/+$/, "");
+  if (c) return c.apiUrl.replace(/\/+$/, "");
+  if (isDesktop()) return `${location.origin}/cloud-api`;
+  throw new CloudApiError("OvertCMS Cloud is not in reach from this site.", 0, "no_cloud");
 };
 
 /** Cloud can be reached from this site (the desktop app, with the site's folder here). */
@@ -142,9 +146,13 @@ export const cloudLink = {
   providers: () => fetchCloudOAuthProviders(base()),
   async capabilities(): Promise<CloudCapabilities> {
     const res = await request("/v1/studio/capabilities").catch(() => null);
-    if (!res?.ok) return { workspaceRawUpload: false, mediaSync: false };
+    if (!res?.ok) return { workspaceRawUpload: false, mediaSync: false, staticPublish: false };
     const data = (await res.json().catch(() => ({}))) as Partial<CloudCapabilities>;
-    return { workspaceRawUpload: data.workspaceRawUpload === true, mediaSync: data.mediaSync === true };
+    return {
+      workspaceRawUpload: data.workspaceRawUpload === true,
+      mediaSync: data.mediaSync === true,
+      staticPublish: data.staticPublish === true,
+    };
   },
 
   projects: () => json<{ projects: CloudProject[] }>("/v1/studio/projects").then((r) => r.projects ?? []),
@@ -170,6 +178,42 @@ export const cloudLink = {
   removeFile: (projectId: string, site: string, path: string) => json<{ path: string }>(ws(projectId, site, "/file", { path }), { method: "DELETE" }),
   publish: (projectId: string, site: string) =>
     json<CloudBuildResult>(ws(projectId, site, "/build"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "publish" }) }),
+  /** Publishes a locally compiled static site `.zip` directly to OvertCMS Cloud (no server build). */
+  publishStatic: (projectId: string, site: string, zip: Blob) =>
+    json<CloudBuildResult>(ws(projectId, site, "/publish-static"), {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: zip,
+    }),
+
+  /** Lists media assets in Cloud's Core for a site (used to skip already-uploaded files). */
+  async listMedia(projectId: string, site: string): Promise<MediaAsset[]> {
+    const out: MediaAsset[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const q = new URLSearchParams({ limit: "100" });
+      if (cursor) q.set("cursor", cursor);
+      const res = await json<{ assets?: MediaAsset[]; nextCursor?: string; hasMore?: boolean }>(
+        `/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media?${q.toString()}`,
+      );
+      out.push(...(res.assets ?? []));
+      if (!res.hasMore || !res.nextCursor) break;
+      cursor = res.nextCursor;
+    }
+    return out;
+  },
+  /** Uploads one media file into Cloud's Core media library for a site. */
+  async uploadMedia(projectId: string, site: string, bytes: Blob, filename: string): Promise<MediaAsset> {
+    const form = new FormData();
+    form.append("file", bytes, filename);
+    const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw await parseError(res);
+    const data = (await res.json()) as { asset: MediaAsset };
+    return data.asset;
+  },
 
   /** The site's content into Cloud's Core (an NDJSON export from this computer's Core). */
   importContent: (projectId: string, site: string, ndjson: Blob, dryRun: boolean) =>

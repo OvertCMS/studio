@@ -23,7 +23,7 @@ import { Icon } from "../../ui/Icon";
 import { activeConfig } from "../keys";
 import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
-import { deleteThread, ensureCloudThreadLoaded, isCloudThreadLoading, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
+import { deleteThread, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
 import { activeLabel, editedTitle, formatWorkedDuration, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
 import type { Approval, ArtifactTab, Attachment, TranscriptItem } from "../types";
 import { Composer, withAttachment } from "./Composer";
@@ -788,33 +788,23 @@ function useNarrow(width = 900) {
 /** The thread the address names; a prompt sent from a new chat runs in it once. */
 function useThread(threadId: string | null) {
   const tv = useSyncExternalStore(subscribeThreads, threadsVersion);
-  useEffect(() => {
-    if (threadId && !loadThread(threadId)) ensureCloudThreadLoaded(threadId);
-  }, [threadId]);
   const thread = useMemo(() => (threadId ? loadThread(threadId) : null), [threadId, tv]);
-  const loading = isCloudThreadLoading(threadId);
   useEffect(() => {
     if (!threadId || !thread) return;
     rememberChat(thread.site, threadId);
     const pending = takePending(threadId);
     if (pending) void runtimeFor(thread).send(pending.text, pending.attachments);
   }, [threadId, thread]);
-  return { thread, loading };
+  return { thread };
 }
 
 /** `/chat/:threadId`, or `/` with the preview open (no thread until the first message). */
 export function ChatSplit({ threadId }: { threadId: string | null }) {
   const s = useStore();
-  const { thread, loading } = useThread(threadId);
+  const { thread } = useThread(threadId);
   const rt = thread ? runtimeFor(thread) : null;
   // The same split before and after the first message, so the preview never reloads.
   useRuntime(rt);
-  if (threadId && !thread && loading)
-    return (
-      <div className="loading" role="status" aria-label="Loading chat">
-        <span className="spinner" />
-      </div>
-    );
   if (threadId && !thread)
     return (
       <div className="page-center">

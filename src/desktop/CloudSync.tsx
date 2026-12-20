@@ -293,11 +293,11 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
       if (mode === "new") {
         const res = await cloudLink.createSite(project.id, { name: name.trim() || siteName, slug: slugify(slug) });
         const made = res.site as { slug?: string; name?: string };
-        onLinked(await linkSite({ orgId: project.orgId, projectId: project.id, projectName: project.name, siteSlug: String(made.slug ?? slugify(slug)), siteName: String(made.name ?? name) }));
+        onLinked(await linkSite({ orgId: project.orgId, projectId: project.id, projectName: project.name, siteSlug: String(made.slug ?? slugify(slug)), siteName: String(made.name ?? name), deliveryUrl: project.deliveryUrl }));
       } else {
         const site = inProject.find((x) => x.key === siteKey);
         if (!site) return;
-        onLinked(await linkSite({ orgId: project.orgId, projectId: project.id, projectName: project.name, siteSlug: site.siteSlug, siteName: site.name, liveUrl: site.liveSiteUrl }));
+        onLinked(await linkSite({ orgId: project.orgId, projectId: project.id, projectName: project.name, siteSlug: site.siteSlug, siteName: site.name, liveUrl: site.liveSiteUrl, deliveryUrl: site.deliveryUrl || project.deliveryUrl }));
       }
     } catch (err) {
       setError(message(err, "Could not set that up on Cloud."));
@@ -554,6 +554,12 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
           {c && !contentFailed && (
             <li>
               <Icon name="check" size={14} /> Content: {plural(c.postTypes, "collection")}, {plural(c.entries, "entry", "entries")}, {plural(c.redirects, "redirect")}
+              {result.mediaUploaded ? `, ${plural(result.mediaUploaded, "media file")}` : ""}
+            </li>
+          )}
+          {result.builtLocally && result.liveUrl && (
+            <li>
+              <Icon name="check" size={14} /> Built locally and uploaded as a verified static site
             </li>
           )}
         </ul>

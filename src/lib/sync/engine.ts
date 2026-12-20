@@ -14,7 +14,7 @@
  * The base is saved after every sync, so the next one only moves what changed since.
  */
 import { useSyncExternalStore } from "react";
-import { portable } from "../api";
+import { media, mediaSrc, portable } from "../api";
 import { markWorkspaceCodeDirty, refreshPreview } from "../workspace";
 import { call as desktopCall, DesktopError } from "../../desktop/desktop";
 import { cloudLink, cloudLinkAvailable, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
@@ -28,6 +28,7 @@ export interface CloudLinkRecord {
   siteSlug: string;
   siteName: string;
   liveUrl?: string;
+  deliveryUrl?: string;
   linkedAt: string;
   lastSyncAt?: string;
   lastPublishAt?: string;
@@ -51,8 +52,11 @@ export interface SyncResult {
   pulled: string[];
   failed: { path: string; reason: string }[];
   content?: ContentImportResult;
+  mediaUploaded?: number;
+  mediaFailed?: number;
   liveUrl?: string;
   publishError?: string;
+  builtLocally?: boolean;
 }
 
 export type SyncProgress = { step: "code" | "content" | "publish"; done: number; total: number; label: string };
@@ -82,6 +86,40 @@ const here = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ snapshot, paths, remove, message: "studio: sync from OvertCMS Cloud" }),
     }),
+  async build(opts: { deliveryUrl?: string; siteSlug?: string } = {}): Promise<{ ok: boolean; error?: string; output?: string }> {
+    const res = await fetch("/workspace-api/v1/build", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "publish",
+        ...(opts.deliveryUrl ? { deliveryUrl: opts.deliveryUrl } : {}),
+        ...(opts.siteSlug ? { siteSlug: opts.siteSlug } : {}),
+      }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string | { message?: string }; output?: string };
+    if (!res.ok) {
+      const msg = typeof body.error === "string" ? body.error : body.error?.message;
+      throw new DesktopError(msg ?? `Local build failed (${res.status}).`);
+    }
+    return {
+      ok: body.ok === true,
+      error: typeof body.error === "string" ? body.error : body.error?.message,
+      output: body.output,
+    };
+  },
+  async packDist(): Promise<Blob> {
+    const res = await fetch("/workspace-api/v1/sync/pack-dist", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { Accept: "application/zip, application/json" },
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+      throw new DesktopError(body.error?.message ?? `Could not package the built site (${res.status}).`);
+    }
+    return res.blob();
+  },
 };
 
 export const linkStore = {
@@ -158,7 +196,7 @@ export async function runSync(check: SyncCheck, opts: { choices?: Record<string,
 
   const saved: CloudLinkRecord = { ...link, base: nextBase(link.base, check.here, check.cloud, result.pushed, result.pulled), lastSyncAt: new Date().toISOString() };
 
-  // Content: this Core's export, checked on Cloud first.
+  // Content + media: this Core's export, checked on Cloud first.
   if (opts.content) {
     opts.onProgress?.({ step: "content", done: 0, total: 1, label: "Checking the content on Cloud" });
     try {
@@ -170,24 +208,94 @@ export async function runSync(check: SyncCheck, opts: { choices?: Record<string,
         opts.onProgress?.({ step: "content", done: 0, total: 1, label: "Sending the content" });
         result.content = await cloudLink.importContent(link.projectId, link.siteSlug, blob, false);
         saved.contentSyncedAt = new Date().toISOString();
+        if (check.caps.mediaSync) {
+          try {
+            const [localAssets, cloudAssets] = await Promise.all([
+              media.list().catch(() => []),
+              cloudLink.listMedia(link.projectId, link.siteSlug).catch(() => []),
+            ]);
+            const have = new Set(cloudAssets.map((a) => `${a.filename}|${a.byteSize ?? 0}`));
+            const missing = localAssets.filter((a) => a.filename && !have.has(`${a.filename}|${a.byteSize ?? 0}`));
+            if (missing.length) {
+              let uploaded = 0;
+              let failedMedia = 0;
+              let idx = 0;
+              await pool(missing, 3, async (asset) => {
+                opts.onProgress?.({ step: "content", done: idx, total: missing.length, label: `Sending media (${asset.filename})` });
+                try {
+                  const res = await fetch(mediaSrc(asset.id), { credentials: "same-origin" });
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                  const bytes = await res.blob();
+                  await cloudLink.uploadMedia(link.projectId, link.siteSlug, bytes, asset.filename);
+                  uploaded++;
+                } catch {
+                  failedMedia++;
+                } finally {
+                  idx++;
+                }
+              });
+              result.mediaUploaded = uploaded;
+              if (failedMedia) result.mediaFailed = failedMedia;
+            }
+          } catch {
+            // Non-fatal: content already imported cleanly.
+          }
+        }
       }
     } catch (err) {
       result.content = { dryRun: true, siteSlug: link.siteSlug, components: 0, postTypes: 0, media: 0, entries: 0, redirects: 0, errors: [reason(err)] };
     }
   }
 
-  // Live on Cloud.
+  // Live on Cloud: build locally on this computer and upload the validated static bundle.
   if (opts.publish) {
-    opts.onProgress?.({ step: "publish", done: 0, total: 1, label: "Building and publishing on Cloud" });
-    try {
-      const res = await cloudLink.publish(link.projectId, link.siteSlug);
-      if (res.ok) {
-        result.liveUrl = res.liveUrl?.replace(/\/+$/, "") || link.liveUrl;
-        saved.liveUrl = result.liveUrl;
-        saved.lastPublishAt = new Date().toISOString();
-      } else result.publishError = res.error || res.output || "Cloud's build did not finish.";
-    } catch (err) {
-      result.publishError = reason(err);
+    if (check.caps.staticPublish) {
+      opts.onProgress?.({ step: "publish", done: 0, total: 2, label: "Building the site on this computer…" });
+      try {
+        let deliveryUrl = saved.deliveryUrl;
+        if (!deliveryUrl && (opts.content || saved.contentSyncedAt)) {
+          const sites = await cloudLink.sites().catch(() => []);
+          const matched = sites.find((s) => s.projectId === link.projectId && s.siteSlug === link.siteSlug);
+          if (matched?.deliveryUrl) {
+            deliveryUrl = matched.deliveryUrl;
+            saved.deliveryUrl = deliveryUrl;
+          }
+        }
+        const useCloudDelivery = Boolean(deliveryUrl && (opts.content || saved.contentSyncedAt));
+        const built = await here.build({
+          deliveryUrl: useCloudDelivery ? deliveryUrl : undefined,
+          siteSlug: useCloudDelivery ? link.siteSlug : undefined,
+        });
+        if (!built.ok) {
+          result.publishError = built.error || built.output || "Local site build failed.";
+        } else {
+          opts.onProgress?.({ step: "publish", done: 1, total: 2, label: "Uploading static site to Cloud…" });
+          const zip = await here.packDist();
+          const res = await cloudLink.publishStatic(link.projectId, link.siteSlug, zip);
+          if (res.ok) {
+            result.builtLocally = true;
+            result.liveUrl = res.liveUrl?.replace(/\/+$/, "") || link.liveUrl;
+            saved.liveUrl = result.liveUrl;
+            saved.lastPublishAt = new Date().toISOString();
+          } else {
+            result.publishError = res.error || res.output || "Cloud rejected the static bundle.";
+          }
+        }
+      } catch (err) {
+        result.publishError = reason(err);
+      }
+    } else {
+      opts.onProgress?.({ step: "publish", done: 0, total: 1, label: "Building and publishing on Cloud" });
+      try {
+        const res = await cloudLink.publish(link.projectId, link.siteSlug);
+        if (res.ok) {
+          result.liveUrl = res.liveUrl?.replace(/\/+$/, "") || link.liveUrl;
+          saved.liveUrl = result.liveUrl;
+          saved.lastPublishAt = new Date().toISOString();
+        } else result.publishError = res.error || res.output || "Cloud's build did not finish.";
+      } catch (err) {
+        result.publishError = reason(err);
+      }
     }
   }
 
@@ -266,7 +374,7 @@ export function refreshSyncStatus(): Promise<void> {
 }
 
 /** Links this folder to a Cloud site (new or existing). The base starts empty: the first sync decides. */
-export async function linkSite(input: { orgId?: string; projectId: string; projectName: string; siteSlug: string; siteName: string; liveUrl?: string }): Promise<CloudLinkRecord> {
+export async function linkSite(input: { orgId?: string; projectId: string; projectName: string; siteSlug: string; siteName: string; liveUrl?: string; deliveryUrl?: string }): Promise<CloudLinkRecord> {
   const link: CloudLinkRecord = { version: 1, ...input, linkedAt: new Date().toISOString(), base: {} };
   const saved = await linkStore.save(link);
   setState({ link: saved, phase: "ready", summary: null });

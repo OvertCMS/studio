@@ -8,7 +8,7 @@
  */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { offerDemo } from "./ai/keys";
-import { syncCloudThreads } from "./ai/threads";
+import { notifyThreadsChanged } from "./ai/threads";
 import { Connect } from "./desktop/Connect";
 import { isDesktop, onShowConnect, startDesktop } from "./desktop/desktop";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
@@ -408,7 +408,7 @@ export function App() {
         }
         preferSite(picked.siteSlug);
         bindCloudProjectTransport(picked.project);
-        void syncCloudThreads(picked.project.id);
+        notifyThreadsChanged();
         const me = await auth.me();
         await enter(me.user);
       } catch (err) {

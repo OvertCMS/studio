@@ -4,8 +4,12 @@
  * this computer so Studio builds and previews it here. The same quiet column as signing in.
  */
 import { useEffect, useState } from "react";
+import { CloudApiError, type CloudStudioSite, type CloudUser } from "../lib/cloud";
+import { cloudLink } from "../lib/sync/cloudLink";
+import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
 import { Button, FieldShell, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
+import { Select } from "../ui/Select";
 import { desktop, DesktopError, restartStudio, type DesktopConnection, type DesktopState, type PickedFolder } from "./desktop";
 
 const message = (err: unknown, fallback: string) => (err instanceof DesktopError || err instanceof Error ? err.message : fallback);
@@ -35,7 +39,7 @@ const detail = (c: DesktopConnection) => (c.kind === "cloud" ? "overtcms.com" : 
 
 export function Connect() {
   const [state, setState] = useState<DesktopState | null>(null);
-  const [step, setStep] = useState<"choose" | "core">("choose");
+  const [step, setStep] = useState<"choose" | "core" | "clone">("choose");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -56,6 +60,10 @@ export function Connect() {
   };
 
   if (step === "core") return <CoreForm onBack={() => setStep("choose")} />;
+  if (step === "clone") {
+    const defaultCore = state?.connections.find((c) => c.kind === "core" && c.coreUrl)?.coreUrl ?? "http://127.0.0.1:8080";
+    return <CloneCloudForm defaultCoreUrl={defaultCore} onBack={() => setStep("choose")} />;
+  }
 
   const saved = state?.connections ?? [];
   const forget = async (id: string) => {
@@ -107,6 +115,10 @@ export function Connect() {
           <Icon name="server" size={16} />
           <span>Your own Core</span>
         </Button>
+        <Button kind="outline" className="auth-oauth-btn" disabled={busy} onClick={() => setStep("clone")} data-connect="clone">
+          <Icon name="download" size={16} />
+          <span>Clone a site from Cloud</span>
+        </Button>
       </div>
       <ErrorLine error={error} />
     </Frame>
@@ -157,13 +169,199 @@ function CoreForm({ onBack }: { onBack: () => void }) {
             <span>{name ?? "Choose a folder…"}</span>
           </button>
         </FieldShell>
-        {folder?.folder && folder.folder.isSite && !folder.folder.installed && <p className="connect-note">Run npm install in this folder once, so Studio can build it.</p>}
+        {folder?.folder && folder.folder.isSite && !folder.folder.installed && <p className="connect-note">Packages are not installed yet — Studio will install them automatically when it opens.</p>}
         <ErrorLine error={error} />
         <Button kind="primary" type="submit" disabled={busy || !coreUrl.trim()} className="auth-submit">
           {busy ? "Connecting…" : "Connect"}
         </Button>
         <div className="auth-links">
           <button type="button" className="link-btn" onClick={onBack}>
+            Back
+          </button>
+        </div>
+      </form>
+    </Frame>
+  );
+}
+
+function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; onBack: () => void }) {
+  const [checking, setChecking] = useState(true);
+  const [user, setUser] = useState<CloudUser | null>(null);
+  const [sites, setSites] = useState<CloudStudioSite[]>([]);
+  const [siteKey, setSiteKey] = useState("");
+  const [folder, setFolder] = useState<PickedFolder | null>(null);
+  const [coreUrl, setCoreUrl] = useState(defaultCoreUrl);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadCloud = async () => {
+    setChecking(true);
+    setError(null);
+    try {
+      const me = await cloudLink.session();
+      setUser(me);
+      if (me) {
+        const list = await cloudLink.sites();
+        const running = list.filter((s) => s.status === "running");
+        setSites(running);
+        setSiteKey(running[0]?.key ?? "");
+      }
+    } catch (err) {
+      setError(message(err, "Could not reach OvertCMS Cloud."));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadCloud();
+  }, []);
+
+  const oauth = useCloudOAuth(
+    () => void loadCloud(),
+    setError,
+    { providers: () => cloudLink.providers(), complete: (c, v, r) => cloudLink.completeOAuth(c, v, r) },
+  );
+
+  const login = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await cloudLink.login(email, password);
+      await loadCloud();
+    } catch (err) {
+      setError(err instanceof CloudApiError && (err.status === 400 || err.status === 401) ? "That email and password do not match." : message(err, "Could not sign in."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pick = async () => {
+    setError(null);
+    try {
+      const picked = await desktop.pickFolder();
+      if (picked.path) setFolder(picked);
+    } catch (err) {
+      setError(message(err, "Could not open the folder picker."));
+    }
+  };
+
+  const clone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const site = sites.find((x) => x.key === siteKey);
+    if (!site || !folder?.path) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setStatus("Downloading site code from Cloud…");
+      const zip = await cloudLink.exportZip(site.projectId, site.siteSlug);
+      setStatus("Unpacking into folder and linking…");
+      await desktop.cloneSite(
+        {
+          dir: folder.path,
+          coreUrl: coreUrl.trim(),
+          projectId: site.projectId,
+          projectName: site.projectName,
+          siteSlug: site.siteSlug,
+          siteName: site.name,
+          liveUrl: site.liveSiteUrl,
+          deliveryUrl: site.deliveryUrl,
+        },
+        zip,
+      );
+      restartStudio();
+    } catch (err) {
+      setError(message(err, "Could not clone that site."));
+      setStatus(null);
+      setBusy(false);
+    }
+  };
+
+  if (checking) {
+    return (
+      <Frame title="Clone from Cloud" lead="Checking your OvertCMS Cloud account…">
+        <div className="sync-loading" role="status">
+          <span className="spinner" />
+        </div>
+        <div className="auth-links">
+          <button type="button" className="link-btn" onClick={onBack}>
+            Back
+          </button>
+        </div>
+      </Frame>
+    );
+  }
+
+  if (!user) {
+    const disabled = busy || oauth.busy !== null;
+    return (
+      <Frame title="Clone from Cloud" lead="Sign in to OvertCMS Cloud to download a site onto this computer.">
+        <OAuthButtons busy={oauth.busy} pending={oauth.pending} disabled={disabled} onPick={(p) => void oauth.begin(p)} />
+        {oauth.pending && (
+          <p className="auth-pending" role="status">
+            Finish signing in in your browser, then come back here.{" "}
+            <button type="button" className="link-btn" onClick={oauth.cancel}>
+              Cancel
+            </button>
+          </p>
+        )}
+        <div className="auth-divider" aria-hidden="true">
+          <span>or</span>
+        </div>
+        <form className={cx("form", disabled && "busy")} onSubmit={login}>
+          <FieldShell label="Email" htmlFor="clone-email">
+            <input id="clone-email" className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          </FieldShell>
+          <FieldShell label="Password" htmlFor="clone-password">
+            <input id="clone-password" className="input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+          </FieldShell>
+          <ErrorLine error={error} />
+          <Button kind="primary" type="submit" disabled={disabled} className="auth-submit">
+            {busy ? "Signing in…" : "Sign in"}
+          </Button>
+          <div className="auth-links">
+            <button type="button" className="link-btn" onClick={onBack}>
+              Back
+            </button>
+          </div>
+        </form>
+      </Frame>
+    );
+  }
+
+  return (
+    <Frame title="Clone from Cloud" lead={`Signed in as ${user.email}. Download a Cloud site to edit locally and publish back.`}>
+      <form className={cx("form", busy && "busy")} onSubmit={clone} data-connect-clone="">
+        <FieldShell label="Cloud site" htmlFor="clone-site">
+          <Select
+            id="clone-site"
+            value={siteKey}
+            placeholder={sites.length ? "Choose a site" : "No Studio sites found on Cloud"}
+            disabled={!sites.length || busy}
+            options={sites.map((x) => ({ value: x.key, label: x.name, meta: `${x.projectName} · ${x.siteSlug}` }))}
+            onChange={setSiteKey}
+          />
+        </FieldShell>
+        <FieldShell label="Save into folder" help="Empty folder is used directly; otherwise a subfolder is created for the site." htmlFor="clone-folder">
+          <button id="clone-folder" type="button" className={cx("input", "connect-folder", !folder?.path && "unset")} onClick={() => void pick()} disabled={busy} data-pick-folder="">
+            <Icon name="folder" size={14} />
+            <span>{folder?.folder?.name ?? "Choose a folder…"}</span>
+          </button>
+        </FieldShell>
+        <FieldShell label="Local Core address" htmlFor="clone-core">
+          <input id="clone-core" className="input" type="text" inputMode="url" spellCheck={false} placeholder="http://127.0.0.1:8080" value={coreUrl} onChange={(e) => setCoreUrl(e.target.value)} required />
+        </FieldShell>
+        {status && <p className="connect-note">{status}</p>}
+        <ErrorLine error={error} />
+        <Button kind="primary" type="submit" disabled={busy || !siteKey || !folder?.path || !coreUrl.trim()} className="auth-submit">
+          {busy ? "Cloning…" : "Clone and open"}
+        </Button>
+        <div className="auth-links">
+          <button type="button" className="link-btn" onClick={onBack} disabled={busy}>
             Back
           </button>
         </div>

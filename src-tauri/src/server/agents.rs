@@ -18,15 +18,19 @@
 
 use super::{error, json_response};
 use crate::state::Shared;
-use axum::http::{Method, StatusCode};
-use axum::response::Response;
+use axum::body::Body;
+use axum::http::{header, HeaderValue, Method, Request, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// How an agent tells whether someone is signed in, without starting anything.
 #[derive(Clone, Copy)]
@@ -165,7 +169,7 @@ fn home() -> PathBuf {
 
 /// The PATH of the person's login shell: an app opened from the Finder gets only the system's, and
 /// agents installed with npm, Homebrew or their own installers live elsewhere. Read once.
-fn search_path() -> &'static str {
+pub(super) fn search_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
         let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
@@ -201,7 +205,7 @@ fn search_path() -> &'static str {
     })
 }
 
-fn find_bin(names: &[&str]) -> Option<PathBuf> {
+pub(super) fn find_bin(names: &[&str]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     for dir in search_path().split(':') {
         for n in names {
@@ -380,14 +384,15 @@ async fn start_browser_flow(st: &Shared, a: &'static Agent, args: &'static [&'st
     json_response(StatusCode::OK, json!({ "started": true, "kind": "browser" }))
 }
 
-pub async fn handle(st: &Shared, method: &Method, rest: &[&str]) -> Response {
+pub async fn handle(st: &Shared, method: &Method, rest: &[&str], req: Request<Body>) -> Response {
     match (method.clone(), rest) {
         (Method::GET, []) => {
             let all = futures_util::future::join_all(AGENTS.iter().map(describe)).await;
-            // `chat`: whether Studio can chat through these agents yet. The next step turns it on
-            // (DESKTOP.md, "AI through the person's own accounts"); until then they sign in here and
-            // the chat uses a key.
-            json_response(StatusCode::OK, json!({ "agents": all, "chat": false }))
+            json_response(StatusCode::OK, json!({ "agents": all, "chat": true }))
+        }
+        (Method::POST, [id, "chat"]) => {
+            let Some(a) = agent(id) else { return error(StatusCode::NOT_FOUND, "unknown_agent", "No such agent.") };
+            chat(st, a, req).await
         }
         (m, [id, action]) => {
             let Some(a) = agent(id) else { return error(StatusCode::NOT_FOUND, "unknown_agent", "No such agent.") };
@@ -440,5 +445,452 @@ pub async fn handle(st: &Shared, method: &Method, rest: &[&str]) -> Response {
             }
         }
         _ => error(StatusCode::NOT_FOUND, "not_found", "Unknown agent route"),
+    }
+}
+
+// Chatting through local AI accounts --------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ChatBody {
+    #[serde(default)]
+    system: String,
+    #[serde(default)]
+    prompt: String,
+}
+
+const MAX_CHAT_BODY: usize = 2 * 1024 * 1024;
+const CHAT_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn strip_ansi_line(s: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("ansi")).replace_all(s, "").to_string()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+#[derive(Default)]
+struct StreamAcc {
+    streamed_chars: usize,
+    saw_error: bool,
+    codex_seen: HashMap<String, usize>,
+}
+
+fn parse_claude_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let mut out = vec![];
+    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "stream_event" => {
+            let Some(ev) = v.get("event") else { return out };
+            match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                "content_block_delta" => {
+                    if let Some(delta) = ev.get("delta") {
+                        if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+                            if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    acc.streamed_chars += t.len();
+                                    out.push(json!({ "type": "text", "text": t }));
+                                }
+                            }
+                        }
+                    }
+                }
+                "content_block_start" => {
+                    if let Some(cb) = ev.get("content_block") {
+                        if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let id = cb.get("id").and_then(Value::as_str).unwrap_or("tool");
+                            let name = cb.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            out.push(json!({ "type": "tool", "id": id, "name": name }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            if acc.streamed_chars == 0 {
+                if let Some(blocks) = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("text") {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    acc.streamed_chars += t.len();
+                                    out.push(json!({ "type": "text", "text": t }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "result" => {
+            let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let text = v.get("result").and_then(Value::as_str).unwrap_or("").trim();
+            if is_err {
+                acc.saw_error = true;
+                out.push(json!({ "type": "error", "message": if text.is_empty() { "Claude Code returned an error." } else { text } }));
+            } else if acc.streamed_chars == 0 && !text.is_empty() {
+                acc.streamed_chars += text.len();
+                out.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_codex_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let mut out = vec![];
+    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "item.updated" | "item.completed" => {
+            if let Some(item) = v.get("item") {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "agent_message" | "message") {
+                    let id = item.get("id").and_then(Value::as_str).unwrap_or("msg").to_string();
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("content").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("")
+                            })
+                        })
+                        .unwrap_or_default();
+                    let prev = *acc.codex_seen.get(&id).unwrap_or(&0);
+                    if text.len() > prev && text.is_char_boundary(prev) {
+                        let delta = &text[prev..];
+                        acc.codex_seen.insert(id, text.len());
+                        acc.streamed_chars += delta.len();
+                        out.push(json!({ "type": "text", "text": delta }));
+                    }
+                }
+            }
+        }
+        "error" | "turn.failed" => {
+            acc.saw_error = true;
+            let msg = v
+                .get("message")
+                .or_else(|| v.get("error").and_then(|e| e.get("message")))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex returned an error.");
+            out.push(json!({ "type": "error", "message": msg }));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_gemini_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let clean = strip_ansi_line(line);
+        if !clean.trim().is_empty() {
+            acc.streamed_chars += clean.len();
+            return vec![json!({ "type": "text", "text": format!("{clean}\n") })];
+        }
+        return vec![];
+    };
+    let mut out = vec![];
+    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "message" => {
+            if v.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(t) = v.get("content").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        acc.streamed_chars += t.len();
+                        out.push(json!({ "type": "text", "text": t }));
+                    }
+                }
+            }
+        }
+        "error" => {
+            acc.saw_error = true;
+            let msg = v.get("message").or_else(|| v.get("error")).and_then(Value::as_str).unwrap_or("Gemini CLI returned an error.");
+            out.push(json!({ "type": "error", "message": msg }));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_opencode_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let mut out = vec![];
+    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "text" => {
+            let text = v.get("part").and_then(|p| p.get("text")).or_else(|| v.get("text")).and_then(Value::as_str).unwrap_or("");
+            if !text.is_empty() {
+                acc.streamed_chars += text.len();
+                out.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        "error" => {
+            acc.saw_error = true;
+            let msg = v
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("OpenCode returned an error.");
+            out.push(json!({ "type": "error", "message": msg }));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_agent_line(agent_id: &str, line: &str, acc: &mut StreamAcc) -> Vec<Value> {
+    match agent_id {
+        "claude" => parse_claude_line(line, acc),
+        "codex" => parse_codex_line(line, acc),
+        "gemini" => parse_gemini_line(line, acc),
+        "opencode" => parse_opencode_line(line, acc),
+        _ => {
+            let clean = strip_ansi_line(line);
+            if clean.is_empty() {
+                vec![]
+            } else {
+                acc.streamed_chars += clean.len();
+                vec![json!({ "type": "text", "text": format!("{clean}\n") })]
+            }
+        }
+    }
+}
+
+async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
+    let Some(bin) = find_bin(a.bins) else {
+        return error(StatusCode::NOT_FOUND, "not_installed", &format!("{} is not installed on this computer.", a.name));
+    };
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_CHAT_BODY).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Prompt is too large."),
+    };
+    let body: ChatBody = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_json", &e.to_string()),
+    };
+    let prompt = body.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "empty_prompt", "prompt is required");
+    }
+    let system = truncate_chars(body.system.trim(), 32_000);
+    let combined = if system.is_empty() { prompt.clone() } else { format!("{system}\n\n{prompt}") };
+
+    let workspace_root: Option<PathBuf> = st
+        .active()
+        .and_then(|c| c.workspace_dir)
+        .filter(|d| !d.trim().is_empty())
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .filter(|p| p.is_dir());
+
+    let cwd = match &workspace_root {
+        Some(r) => r.clone(),
+        None => {
+            let tmp = std::env::temp_dir().join("overtcms-studio-agent-cwd");
+            let _ = std::fs::create_dir_all(&tmp);
+            tmp
+        }
+    };
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.current_dir(&cwd)
+        .env("PATH", search_path())
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let stdin_payload: Option<String>;
+    match a.id {
+        "claude" => {
+            cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "acceptEdits"]);
+            if !system.is_empty() {
+                cmd.args(["--append-system-prompt", &system]);
+            }
+            cmd.stdin(Stdio::piped());
+            stdin_payload = Some(prompt);
+        }
+        "codex" => {
+            cmd.args(["exec", "--json", "--full-auto", "--skip-git-repo-check", "-"]);
+            cmd.stdin(Stdio::piped());
+            stdin_payload = Some(combined);
+        }
+        "gemini" => {
+            cmd.args(["-p", "", "--output-format", "stream-json", "--yolo"]);
+            cmd.stdin(Stdio::piped());
+            stdin_payload = Some(combined);
+        }
+        "opencode" => {
+            let msg = truncate_chars(&combined, 48_000);
+            cmd.args(["run", "--format", "json", "--dir", &cwd.to_string_lossy(), &msg]);
+            cmd.stdin(Stdio::null());
+            stdin_payload = None;
+        }
+        "kiro" => {
+            cmd.args(["chat", "--no-interactive", "--trust-all-tools"]);
+            cmd.stdin(Stdio::piped());
+            stdin_payload = Some(combined);
+        }
+        _ => {
+            let msg = truncate_chars(&combined, 48_000);
+            cmd.args(["-p", &msg]);
+            cmd.stdin(Stdio::null());
+            stdin_payload = None;
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "spawn_failed", &format!("Could not start {}: {e}", a.name)),
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(128);
+    let st2 = st.clone();
+    let agent_id = a.id;
+    let agent_name = a.name;
+
+    tokio::spawn(async move {
+        if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        }
+
+        let stderr_handle = child.stderr.take().map(|err_stream| {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(err_stream).lines();
+                let mut tail: Vec<String> = vec![];
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let clean = strip_ansi_line(&line);
+                    if !clean.trim().is_empty() {
+                        tail.push(clean);
+                        if tail.len() > 20 {
+                            tail.remove(0);
+                        }
+                    }
+                }
+                tail.join("\n")
+            })
+        });
+
+        let mut acc = StreamAcc::default();
+        if let Some(out_stream) = child.stdout.take() {
+            let mut lines = BufReader::new(out_stream).lines();
+            let deadline = tokio::time::Instant::now() + CHAT_TIMEOUT;
+            loop {
+                match tokio::time::timeout_at(deadline, lines.next_line()).await {
+                    Ok(Ok(Some(line))) => {
+                        for ev in parse_agent_line(agent_id, &line, &mut acc) {
+                            if tx.send(ev).await.is_err() {
+                                let _ = child.kill().await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = tx.send(json!({ "type": "error", "message": format!("{agent_name} timed out.") })).await;
+                        return;
+                    }
+                }
+            }
+        }
+
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(|r| r.ok());
+        let stderr_text = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        let mut workspace_changed = false;
+        if let Some(root) = workspace_root {
+            let repo = super::workspace::Snapshots::of(&st2, &root);
+            let (prev, next) = repo.commit(&format!("studio: {agent_name} edit"));
+            workspace_changed = !prev.is_empty() && !next.is_empty() && prev != next;
+        }
+
+        if !status.is_some_and(|s| s.success()) && !acc.saw_error && acc.streamed_chars == 0 {
+            let msg = if stderr_text.trim().is_empty() {
+                format!("{agent_name} exited without a reply. Make sure you are signed in to {agent_name}.")
+            } else {
+                truncate_chars(stderr_text.trim(), 400)
+            };
+            let _ = tx.send(json!({ "type": "error", "message": msg })).await;
+        } else {
+            let _ = tx.send(json!({ "type": "done", "workspaceChanged": workspace_changed })).await;
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|v| (Ok::<_, Infallible>(Event::default().data(v.to_string())), rx))
+    });
+    let mut res = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_stream_json_deltas_and_fallback() {
+        let mut acc = StreamAcc::default();
+        let ev1 = parse_claude_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}"#,
+            &mut acc,
+        );
+        assert_eq!(ev1, vec![json!({ "type": "text", "text": "Hello " })]);
+        // Duplicate assistant block after deltas is ignored.
+        let ev2 = parse_claude_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello world"}]}}"#,
+            &mut acc,
+        );
+        assert!(ev2.is_empty());
+        // Tool start event is surfaced.
+        let ev3 = parse_claude_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"Edit"}}}"#,
+            &mut acc,
+        );
+        assert_eq!(ev3, vec![json!({ "type": "tool", "id": "t1", "name": "Edit" })]);
+        // Error result is surfaced.
+        let ev4 = parse_claude_line(r#"{"type":"result","is_error":true,"result":"Not logged in"}"#, &mut acc);
+        assert_eq!(ev4, vec![json!({ "type": "error", "message": "Not logged in" })]);
+    }
+
+    #[test]
+    fn parses_codex_incremental_messages() {
+        let mut acc = StreamAcc::default();
+        let ev1 = parse_codex_line(
+            r#"{"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"Hi"}}"#,
+            &mut acc,
+        );
+        assert_eq!(ev1, vec![json!({ "type": "text", "text": "Hi" })]);
+        let ev2 = parse_codex_line(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hi there!"}}"#,
+            &mut acc,
+        );
+        assert_eq!(ev2, vec![json!({ "type": "text", "text": " there!" })]);
+    }
+
+    #[test]
+    fn parses_opencode_and_gemini_json() {
+        let mut acc = StreamAcc::default();
+        let oc = parse_opencode_line(r#"{"type":"text","part":{"text":"Updated header"}}"#, &mut acc);
+        assert_eq!(oc, vec![json!({ "type": "text", "text": "Updated header" })]);
+        let mut acc2 = StreamAcc::default();
+        let gm = parse_gemini_line(r#"{"type":"message","role":"assistant","content":"Done."}"#, &mut acc2);
+        assert_eq!(gm, vec![json!({ "type": "text", "text": "Done." })]);
     }
 }

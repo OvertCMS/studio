@@ -1,10 +1,11 @@
 /**
- * Chat threads, kept in this browser only (localStorage, per site, with a size cap); they never go
- * to Core. Light on purpose: the sidebar lists, renames and deletes threads without loading the AI
- * runtime, which saves them as a conversation runs.
+ * Chat threads, kept locally on this computer only (localStorage, per site, with a size cap);
+ * chats never leave the device and are never synced to Core or OvertCMS Cloud. Light on purpose:
+ * the sidebar lists, renames and deletes threads without loading the AI runtime, which saves them
+ * as a conversation runs.
  */
 import { useRef, useSyncExternalStore } from "react";
-import { activeCloudProject, cloudDeleteThread, cloudGetThread, cloudListThreads, cloudPatchThread, cloudSaveThread, isCloudMode, type CloudRetention } from "../lib/cloud";
+import { activeCloudProject, isCloudMode } from "../lib/cloud";
 import { redact } from "./keys";
 import type { ArtifactTab, Thread } from "./types";
 
@@ -29,6 +30,17 @@ const local = (): Storage | null => {
   }
 };
 
+/** Isolates local threads per Cloud project when in Cloud mode without syncing anything to Cloud. */
+function storageKey(site: string): string {
+  const projectId = isCloudMode() ? activeCloudProject()?.id : null;
+  return projectId ? `${THREADS_PREFIX}${projectId}:${site}` : `${THREADS_PREFIX}${site}`;
+}
+
+function activeScopePrefix(): string {
+  const projectId = isCloudMode() ? activeCloudProject()?.id : null;
+  return projectId ? `${THREADS_PREFIX}${projectId}:` : THREADS_PREFIX;
+}
+
 // Changes, for the lists that show threads -----------------------------------------------------------
 
 let version = 0;
@@ -42,94 +54,7 @@ export function subscribeThreads(fn: () => void) {
   return () => listeners.delete(fn);
 }
 export const threadsVersion = () => version;
-
-// Cloud-backed thread cache (used when isCloudMode() is true) ----------------------------------------
-
-const CLOUD_THREAD_CAP = 460_000;
-let cloudProjectId: string | null = null;
-let cloudMetas: ThreadMeta[] = [];
-const cloudThreads = new Map<string, Thread>();
-const cloudLoading = new Set<string>();
-const cloudSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
-let cloudRetention: CloudRetention | null = null;
-
-export function currentCloudRetention(): CloudRetention | null {
-  return cloudRetention;
-}
-
-export function resetCloudThreads() {
-  for (const t of cloudSaveTimers.values()) clearTimeout(t);
-  cloudSaveTimers.clear();
-  cloudProjectId = null;
-  cloudMetas = [];
-  cloudThreads.clear();
-  cloudLoading.clear();
-  cloudRetention = null;
-  changed();
-}
-
-export async function syncCloudThreads(projectId: string, site = ""): Promise<void> {
-  if (!isCloudMode() || !projectId) return;
-  if (cloudProjectId !== projectId) {
-    for (const t of cloudSaveTimers.values()) clearTimeout(t);
-    cloudSaveTimers.clear();
-    cloudThreads.clear();
-    cloudLoading.clear();
-    cloudProjectId = projectId;
-  }
-  try {
-    const res = await cloudListThreads(projectId, site);
-    if (cloudProjectId !== projectId) return;
-    cloudRetention = res.retention ?? null;
-    const incoming: ThreadMeta[] = (res.threads ?? []).map((t) => ({
-      id: t.id,
-      site: t.site,
-      title: t.title,
-      updatedAt: Date.parse(t.updatedAt) || Date.now(),
-      ...(t.pinned ? { pinned: true } : {}),
-    }));
-    if (site) {
-      cloudMetas = [...cloudMetas.filter((m) => m.site !== site), ...incoming];
-    } else {
-      cloudMetas = incoming;
-    }
-    changed();
-  } catch {
-    // Keep any already cached threads on transient network errors.
-  }
-}
-
-export function isCloudThreadLoading(id: string | null): boolean {
-  return Boolean(id && isCloudMode() && cloudLoading.has(id));
-}
-
-export function ensureCloudThreadLoaded(id: string): void {
-  if (!isCloudMode() || !id) return;
-  if (cloudThreads.has(id) || cloudLoading.has(id)) return;
-  const projectId = cloudProjectId ?? activeCloudProject()?.id;
-  if (!projectId) return;
-  cloudLoading.add(id);
-  changed();
-  void cloudGetThread<Thread>(projectId, id)
-    .then((res) => {
-      if (res?.payload) {
-        const normalized = normalizeThread({
-          ...res.payload,
-          id: res.thread.id,
-          site: res.thread.site || res.payload.site,
-          title: res.thread.title || res.payload.title,
-          pinned: res.thread.pinned || undefined,
-          updatedAt: Date.parse(res.thread.updatedAt) || res.payload.updatedAt || Date.now(),
-        });
-        cloudThreads.set(id, normalized);
-      }
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      cloudLoading.delete(id);
-      changed();
-    });
-}
+export const notifyThreadsChanged = () => changed();
 
 // Another tab saved or deleted a thread.
 if (typeof window !== "undefined")
@@ -139,9 +64,9 @@ if (typeof window !== "undefined")
 
 // Reading --------------------------------------------------------------------------------------------
 
-function readSite(site: string): Thread[] {
+function readKey(key: string): Thread[] {
   try {
-    const raw = local()?.getItem(THREADS_PREFIX + site);
+    const raw = local()?.getItem(key);
     const list = raw ? (JSON.parse(raw) as Thread[]) : [];
     return Array.isArray(list) ? list.filter((t) => t && typeof t.id === "string") : [];
   } catch {
@@ -149,22 +74,29 @@ function readSite(site: string): Thread[] {
   }
 }
 
+function readSite(site: string): Thread[] {
+  return readKey(storageKey(site));
+}
+
 function sitesWithThreads(): string[] {
   const s = local();
   if (!s) return [];
+  const prefix = activeScopePrefix();
+  const scopedProject = isCloudMode() && Boolean(activeCloudProject()?.id);
   const out: string[] = [];
   for (let i = 0; i < s.length; i++) {
     const k = s.key(i);
-    if (k?.startsWith(THREADS_PREFIX)) out.push(k.slice(THREADS_PREFIX.length));
+    if (!k?.startsWith(prefix)) continue;
+    const rest = k.slice(prefix.length);
+    // In local Core mode, skip project-scoped Cloud keys (`<projectId>:<site>`).
+    if (!scopedProject && rest.includes(":")) continue;
+    out.push(rest);
   }
   return out;
 }
 
 /** Recent threads, newest first (of one site, or of all). */
 export function listThreads(site?: string): ThreadMeta[] {
-  if (isCloudMode()) {
-    return (site ? cloudMetas.filter((m) => m.site === site) : [...cloudMetas]).sort((a, b) => b.updatedAt - a.updatedAt);
-  }
   return (site ? [site] : sitesWithThreads())
     .flatMap(readSite)
     .map(({ id, site: s, title, updatedAt, pinned }) => ({ id, site: s, title, updatedAt, ...(pinned ? { pinned: true } : {}) }))
@@ -185,9 +117,6 @@ function useCache() {
 }
 
 export function loadThread(id: string): Thread | null {
-  if (isCloudMode()) {
-    return cloudThreads.get(id) ?? null;
-  }
   for (const site of sitesWithThreads()) {
     const t = readSite(site).find((x) => x.id === id);
     if (t) return normalizeThread(t, site);
@@ -292,18 +221,19 @@ function trimThread(t: Thread, cap: number): Thread {
 function writeSite(site: string, list: Thread[]) {
   const s = local();
   if (!s) return;
+  const key = storageKey(site);
   if (!list.length) {
-    s.removeItem(THREADS_PREFIX + site);
+    s.removeItem(key);
     return;
   }
   // Keys never reach storage: any saved key in a message (pasted by mistake) is replaced.
   const text = redact(JSON.stringify(list), [], { patterns: false });
   try {
-    s.setItem(THREADS_PREFIX + site, text);
+    s.setItem(key, text);
   } catch {
     // Storage full: keep the newest thread only.
     try {
-      s.setItem(THREADS_PREFIX + site, redact(JSON.stringify([list[0]]), [], { patterns: false }));
+      s.setItem(key, redact(JSON.stringify([list[0]]), [], { patterns: false }));
     } catch {
       // Not kept.
     }
@@ -311,45 +241,6 @@ function writeSite(site: string, list: Thread[]) {
 }
 
 export function saveThread(t: Thread) {
-  if (isCloudMode()) {
-    const projectId = cloudProjectId ?? activeCloudProject()?.id;
-    const prev = cloudThreads.get(t.id);
-    const prevMeta = cloudMetas.find((x) => x.id === t.id);
-    const kept = {
-      ...(prev?.renamed ? { title: prev.title, renamed: true } : {}),
-      ...(prev?.pinned || prevMeta?.pinned ? { pinned: true } : {}),
-    };
-    const next = trimThread(storable({ ...t, ...kept }), CLOUD_THREAD_CAP);
-    cloudThreads.set(next.id, next);
-    const meta: ThreadMeta = {
-      id: next.id,
-      site: next.site,
-      title: next.title,
-      updatedAt: next.updatedAt,
-      ...(next.pinned ? { pinned: true } : {}),
-    };
-    cloudMetas = [meta, ...cloudMetas.filter((x) => x.id !== next.id)].sort((a, b) => b.updatedAt - a.updatedAt);
-    changed();
-    if (projectId) {
-      const prevTimer = cloudSaveTimers.get(next.id);
-      if (prevTimer) clearTimeout(prevTimer);
-      const send = () => {
-        cloudSaveTimers.delete(next.id);
-        const latest = cloudThreads.get(next.id);
-        if (!latest) return;
-        const redactedPayload = JSON.parse(redact(JSON.stringify(latest), [], { patterns: false }));
-        void cloudSaveThread(projectId, latest.id, {
-          site: latest.site,
-          title: latest.title,
-          pinned: Boolean(latest.pinned),
-          payload: redactedPayload,
-        }).catch(() => undefined);
-      };
-      if (!prev) send();
-      else cloudSaveTimers.set(next.id, setTimeout(send, 400));
-    }
-    return;
-  }
   if (!local()) return;
   // A name given by hand and a pin are kept: the chat's own copy of the thread may not know them.
   const prev = readSite(t.site).find((x) => x.id === t.id);
@@ -385,19 +276,6 @@ export function cleanAutoTitle(raw: string): string {
 export function autoTitleThread(id: string, title: string): boolean {
   const name = cleanAutoTitle(title);
   if (!name) return false;
-  if (isCloudMode()) {
-    const projectId = cloudProjectId ?? activeCloudProject()?.id;
-    const loaded = cloudThreads.get(id);
-    if (loaded?.renamed) return false;
-    const meta = cloudMetas.find((x) => x.id === id);
-    if (!meta && !loaded) return false;
-    if (meta?.title === name && loaded?.title === name) return false;
-    cloudMetas = cloudMetas.map((x) => (x.id === id ? { ...x, title: name } : x));
-    if (loaded) cloudThreads.set(id, { ...loaded, title: name });
-    changed();
-    if (projectId) void cloudPatchThread(projectId, id, { title: name }).catch(() => undefined);
-    return true;
-  }
   const t = loadThread(id);
   if (!t || t.renamed || name === t.title) return false;
   writeSite(
@@ -412,17 +290,6 @@ export function autoTitleThread(id: string, title: string): boolean {
 export function renameThread(id: string, title: string) {
   const name = title.replace(/\s+/g, " ").trim().slice(0, 120);
   if (!name) return;
-  if (isCloudMode()) {
-    const projectId = cloudProjectId ?? activeCloudProject()?.id;
-    const meta = cloudMetas.find((x) => x.id === id);
-    if (!meta || meta.title === name) return;
-    cloudMetas = cloudMetas.map((x) => (x.id === id ? { ...x, title: name } : x));
-    const loaded = cloudThreads.get(id);
-    if (loaded) cloudThreads.set(id, { ...loaded, title: name, renamed: true });
-    changed();
-    if (projectId) void cloudPatchThread(projectId, id, { title: name }).catch(() => undefined);
-    return;
-  }
   const t = loadThread(id);
   if (!t || name === t.title) return;
   writeSite(
@@ -434,24 +301,6 @@ export function renameThread(id: string, title: string) {
 
 /** Pins a thread to the top of the list, or unpins it (the order stays). */
 export function pinThread(id: string, pinned: boolean) {
-  if (isCloudMode()) {
-    const projectId = cloudProjectId ?? activeCloudProject()?.id;
-    const meta = cloudMetas.find((x) => x.id === id);
-    if (!meta || Boolean(meta.pinned) === pinned) return;
-    cloudMetas = cloudMetas.map((x) => {
-      if (x.id !== id) return x;
-      const { pinned: _was, ...rest } = x;
-      return pinned ? { ...rest, pinned: true } : rest;
-    });
-    const loaded = cloudThreads.get(id);
-    if (loaded) {
-      const { pinned: _was, ...rest } = loaded;
-      cloudThreads.set(id, pinned ? { ...rest, pinned: true } : rest);
-    }
-    changed();
-    if (projectId) void cloudPatchThread(projectId, id, { pinned }).catch(() => undefined);
-    return;
-  }
   const t = loadThread(id);
   if (!t || Boolean(t.pinned) === pinned) return;
   writeSite(
@@ -466,17 +315,6 @@ export function pinThread(id: string, pinned: boolean) {
 }
 
 export function deleteThread(id: string) {
-  if (isCloudMode()) {
-    const projectId = cloudProjectId ?? activeCloudProject()?.id;
-    const timer = cloudSaveTimers.get(id);
-    if (timer) clearTimeout(timer);
-    cloudSaveTimers.delete(id);
-    cloudMetas = cloudMetas.filter((x) => x.id !== id);
-    cloudThreads.delete(id);
-    changed();
-    if (projectId) void cloudDeleteThread(projectId, id).catch(() => undefined);
-    return;
-  }
   const t = loadThread(id);
   if (!t) return;
   writeSite(

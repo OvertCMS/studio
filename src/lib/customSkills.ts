@@ -12,6 +12,7 @@
  * slip anything longer or stranger into the prompt than an import could.
  */
 
+import { isDesktop } from "../desktop/desktop";
 import { cloudUpdatePrefs, isCloudMode } from "./cloud";
 
 /** Custom skills turned on at once: each adds one line to the always-present index. */
@@ -329,7 +330,7 @@ function write(list: readonly CustomSkill[]) {
   }
   cache = null;
   for (const l of listeners) l();
-  if (isCloudMode()) {
+  if (isCloudMode() && !isDesktop()) {
     void cloudUpdatePrefs({ customSkills: list }).catch(() => undefined);
   }
 }

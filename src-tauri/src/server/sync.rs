@@ -16,7 +16,7 @@
 //!
 //! Nothing here talks to Cloud: Studio does, through `/cloud-api` and the person's Cloud session.
 
-use super::workspace::{check_quota, fail, safe_path, validate_source, validate_writable, walk_files, Fail, Snapshots, MAX_FILE_BYTES};
+use super::workspace::{check_quota, fail, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, Snapshots, MAX_FILE_BYTES};
 use super::{error, json_response};
 use crate::state::Shared;
 use axum::body::Body;
@@ -25,11 +25,13 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Cloud's copy of a site arrives as its export; a site's code is far smaller than this.
-const MAX_REMOTE_ZIP: usize = 64 * 1024 * 1024;
+pub(super) const MAX_REMOTE_ZIP: usize = 64 * 1024 * 1024;
+/// Maximum compiled static site zip size accepted by OvertCMS Cloud (`/workspace/publish-static`).
+const MAX_DIST_ZIP: usize = 25 * 1024 * 1024;
 /// The link holds the base (a path and a SHA-256 per file): a few hundred files at most.
 const MAX_LINK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -71,7 +73,7 @@ fn snapshot_path(st: &Shared, id: &str) -> Result<PathBuf, Fail> {
 
 /// Unpacks a site's export. Entries that would leave the folder, links, hidden and build folders
 /// are skipped; a single top folder (`my-site/…`) is taken off.
-fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
+pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| format!("Cloud's copy is not a readable .zip: {e}"))?;
     let mut names: Vec<(usize, PathBuf)> = vec![];
     for i in 0..archive.len() {
@@ -223,8 +225,69 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             Ok(json_response(StatusCode::OK, json!({ "written": written, "removed": removed, "skipped": skipped, "commit": head, "prevCommit": prev })))
         }
 
+        (Method::POST, "pack-dist") => {
+            let dist = root.join(".preview-dist");
+            if !dist.join("index.html").is_file() {
+                return Err(fail(StatusCode::CONFLICT, "no_build", "Build the site first before publishing to Cloud."));
+            }
+            if let Some(msg) = verify_static_output(&dist) {
+                return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, "invalid_static_output", msg));
+            }
+            let d = dist.clone();
+            let zip_bytes = tokio::task::spawn_blocking(move || pack_dist_zip(&d))
+                .await
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "pack_failed", e.to_string()))?
+                .map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, "pack_failed", e))?;
+            if zip_bytes.len() > MAX_DIST_ZIP {
+                return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large", "The built site exceeds the 25 MiB upload limit."));
+            }
+            let mut res = Response::new(Body::from(zip_bytes));
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(res)
+        }
+
         _ => Err(fail(StatusCode::NOT_FOUND, "not_found", "Unknown sync route")),
     }
+}
+
+/// Packs `.preview-dist` into a flat static site `.zip` for Cloud's `/workspace/publish-static`.
+fn pack_dist_zip(dist: &Path) -> Result<Vec<u8>, String> {
+    let mut files: Vec<(String, PathBuf)> = vec![];
+    let mut stack = vec![dist.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let full = ent.path();
+            let rel = full.strip_prefix(dist).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            if name.starts_with('.') && name != ".well-known" && !rel.starts_with(".well-known/") {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(full);
+            } else if ft.is_file() {
+                files.push((rel, full));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (rel, full) in files {
+            let data = fs::read(&full).map_err(|e| e.to_string())?;
+            zw.start_file(&rel, opts).map_err(|e| e.to_string())?;
+            zw.write_all(&data).map_err(|e| e.to_string())?;
+        }
+        zw.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(buf.into_inner())
 }
 
 // The link -------------------------------------------------------------------------------------
@@ -232,6 +295,14 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
 fn link_file(st: &Shared, connection_id: &str) -> PathBuf {
     let safe: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     st.config_dir.join("links").join(format!("{safe}.json"))
+}
+
+pub(super) fn save_link_for(st: &Shared, connection_id: &str, v: &Value) -> Result<(), String> {
+    let file = link_file(st, connection_id);
+    let tmp = file.with_extension("json.tmp");
+    fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap_or_default()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &file).map_err(|e| e.to_string())
 }
 
 /// Forgets a connection's link (when the connection itself is forgotten).

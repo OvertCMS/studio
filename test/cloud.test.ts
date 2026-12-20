@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KEYS_KEY, configuredProviders, getKey, hasKey, hydrateCloudProviders, keyHintOf, resetCloudProviders, saveKey } from "../src/ai/keys";
-import { listThreads, loadThread, newThread, resetCloudThreads, saveThread, syncCloudThreads } from "../src/ai/threads";
+import { listThreads, loadThread, newThread, notifyThreadsChanged, saveThread } from "../src/ai/threads";
 import { ApiError, configureApiTransport, content, mediaSrc, sites } from "../src/lib/api";
 import { configureCloud, isCloudMode, setActiveCloudProject } from "../src/lib/cloud";
 import { store } from "../src/lib/store";
@@ -37,7 +37,7 @@ afterEach(() => {
   configureCloud("", "https://app.overtcms.com");
   setActiveCloudProject(null);
   resetCloudProviders();
-  resetCloudThreads();
+  notifyThreadsChanged();
   localStorage.clear();
   sessionStorage.clear();
   vi.unstubAllGlobals();
@@ -95,48 +95,18 @@ describe("OvertCMS Cloud mode", () => {
     );
   });
 
-  it("syncs and persists threads via Cloud API without touching localStorage", async () => {
+  it("keeps chat threads 100% local without syncing them to Cloud API", () => {
     configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
     setActiveCloudProject("proj_1");
 
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/threads")) {
-        return new Response(
-          JSON.stringify({
-            threads: [
-              {
-                id: "t-remote",
-                orgId: "org_1",
-                projectId: "proj_1",
-                userId: "u_1",
-                site: "default",
-                title: "Synced thread",
-                pinned: true,
-                createdAt: "2026-12-16T00:00:00Z",
-                updatedAt: "2026-12-16T01:00:00Z",
-                expiresAt: "2027-01-15T01:00:00Z",
-              },
-            ],
-            retention: { planTier: "free", retentionDays: 30, maxThreads: 25 },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ thread: { id: "t-new" } }), { status: 200, headers: { "Content-Type": "application/json" } });
-    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
 
-    await syncCloudThreads("proj_1");
-    expect(listThreads("default")).toHaveLength(1);
-    expect(listThreads("default")[0]?.title).toBe("Synced thread");
-
-    const created = { ...newThread("default"), title: "New cloud chat" };
+    const created = { ...newThread("default"), title: "Local-only chat" };
     saveThread(created);
-    expect(loadThread(created.id)?.title).toBe("New cloud chat");
-    expect(fetchMock).toHaveBeenCalledWith(
-      `https://api.overtcms.com/v1/studio/projects/proj_1/threads/${encodeURIComponent(created.id)}`,
-      expect.objectContaining({ method: "PUT" }),
-    );
+    expect(listThreads("default")).toHaveLength(1);
+    expect(listThreads("default")[0]?.title).toBe("Local-only chat");
+    expect(loadThread(created.id)?.title).toBe("Local-only chat");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("never calls relative /admin-api/v1 routes when Cloud mode has no active project", async () => {

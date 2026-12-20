@@ -32,7 +32,7 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
   const savedKey = getKey(provider);
   const hasSavedKey = hasKey(provider);
   const savedHint = keyHintOf(provider);
-  const cloud = isCloudMode();
+  const cloud = isCloudMode() && !agentsAvailable();
   const id = useId();
   const [key, setKey] = useState("");
   const [baseUrl, setBaseUrl] = useState(saved.baseUrl ?? (provider === "custom" ? "http://localhost:11434/v1" : ""));
@@ -205,8 +205,9 @@ function DemoForm({ onSaved }: { onSaved?: () => void }) {
 /** The key modal: choose a provider, connect it, then the prompt that asked for it runs. */
 export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => void; onSaved?: () => void; initial?: ProviderId }) {
   const settings = useAiSettings();
-  const [provider, setProvider] = useState<ProviderId>(initial ?? settings.active ?? "anthropic");
-  const cloud = isCloudMode();
+  const defaultProvider: ProviderId = initial && initial !== "agent" ? initial : settings.active && settings.active !== "agent" ? settings.active : "anthropic";
+  const [provider, setProvider] = useState<ProviderId>(defaultProvider);
+  const cloud = isCloudMode() && !agentsAvailable();
   return (
     <Modal title="Connect AI" onClose={onClose} width={agentsAvailable() ? 520 : 480}>
       <div className="ai-modal" data-key-modal="">
@@ -215,7 +216,13 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
             <section className="ai-accounts" data-ai-accounts="">
               <div className="ai-accounts-head">Use an account you already have</div>
               <p className="muted small">Claude, ChatGPT, Gemini and others, signed in on this computer. Your plan pays; no key needed.</p>
-              <AgentList compact />
+              <AgentList
+                compact
+                onUsed={() => {
+                  onSaved?.();
+                  onClose();
+                }}
+              />
             </section>
             <div className="auth-divider" aria-hidden="true">
               <span>or use an API key</span>
@@ -266,7 +273,7 @@ export function AiSettings() {
   const [open, setOpen] = useState<ProviderId | null>(null);
   const [wiped, setWiped] = useState(false);
   const ready = configuredProviders();
-  const cloud = isCloudMode();
+  const cloud = isCloudMode() && !agentsAvailable();
   const savedKeyCount = PROVIDERS.filter((p) => p.id !== "demo" && hasKey(p.id)).length;
   return (
     <div className="ai-settings" data-ai-settings="">

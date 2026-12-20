@@ -3,7 +3,8 @@
  * content store, encrypted BYOK provider vault, custom skills, and persisted threads.
  */
 import { hydrateCloudProviders, resetCloudProviders } from "../ai/keys";
-import { resetCloudThreads, syncCloudThreads } from "../ai/threads";
+import { notifyThreadsChanged } from "../ai/threads";
+import { isDesktop } from "../desktop/desktop";
 import { auth, configureApiTransport } from "../lib/api";
 import {
   activeCloudProject,
@@ -25,9 +26,9 @@ import { resetWorkspacePreview, setWorkspacePreviewUrl, workspacePreviewState } 
 import { navigate } from "../router";
 import { preferSite, switchSite } from "./site";
 
-/** Hydrates synced BYOK provider metadata, prefs, and custom skills from OvertCMS Cloud. */
+/** Hydrates synced BYOK provider metadata, prefs, and custom skills from OvertCMS Cloud (web only; desktop stays 100% local). */
 export async function hydrateCloudAccount(): Promise<void> {
-  if (!isCloudMode()) return;
+  if (!isCloudMode() || isDesktop()) return;
   try {
     const view = await cloudGetProviders();
     hydrateCloudProviders(view);
@@ -99,8 +100,8 @@ export async function switchCloudProject(project: CloudProject, siteSlug?: strin
   }
   if (!(await store.resetProject())) return false;
   if (siteSlug) preferSite(siteSlug);
-  resetCloudThreads();
   bindCloudProjectTransport(project);
+  notifyThreadsChanged();
   navigate("/", { replace: true });
   try {
     const me = await auth.me();
@@ -114,7 +115,7 @@ export async function switchCloudProject(project: CloudProject, siteSlug?: strin
   if (siteSlug && store.slug !== siteSlug) {
     await switchSite(siteSlug).catch(() => undefined);
   }
-  void syncCloudThreads(project.id);
+  notifyThreadsChanged();
   return true;
 }
 
@@ -146,5 +147,5 @@ export function clearCloudRuntime(): void {
   resetWorkspacePreview();
   configureApiTransport(null);
   resetCloudProviders();
-  resetCloudThreads();
+  notifyThreadsChanged();
 }
