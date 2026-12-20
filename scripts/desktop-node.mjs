@@ -18,8 +18,10 @@ const triple =
 if (!triple) throw new Error("Could not tell the Rust target (is rustc installed?).");
 
 const source = process.env.STUDIO_NODE || process.execPath;
-const dir = join(root, "src-tauri", "binaries");
-const target = join(dir, `node-${triple}${triple.includes("windows") ? ".exe" : ""}`);
+// Bundle inside Resources/bin (not Contents/MacOS) so macOS LaunchServices never treats
+// spawned Node processes as foreground GUI apps with bouncing Dock icons.
+const dir = join(root, "src-tauri", "resources", "bin");
+const target = join(dir, `node${triple.includes("windows") ? ".exe" : ""}`);
 mkdirSync(dir, { recursive: true });
 let same = false;
 try {

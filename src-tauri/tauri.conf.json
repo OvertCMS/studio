@@ -31,10 +31,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": [
-      "binaries/node",
-      "binaries/overtcms"
-    ],
+    "resources": {
+      "resources/bin/*": "bin/"
+    },
     "macOS": {
       "minimumSystemVersion": "11.0"
     }

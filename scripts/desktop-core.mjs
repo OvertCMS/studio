@@ -14,8 +14,10 @@ const triple =
 if (!triple) throw new Error("Could not determine Rust target triple.");
 
 const ext = triple.includes("windows") ? ".exe" : "";
-const binDir = join(root, "src-tauri", "binaries");
-const target = join(binDir, `overtcms-${triple}${ext}`);
+// Bundle inside Resources/bin (not Contents/MacOS) so macOS LaunchServices never treats
+// the bundled Core binary as a foreground GUI app in the Dock.
+const binDir = join(root, "src-tauri", "resources", "bin");
+const target = join(binDir, `overtcms${ext}`);
 mkdirSync(binDir, { recursive: true });
 
 if (process.env.STUDIO_CORE_BIN && existsSync(process.env.STUDIO_CORE_BIN)) {

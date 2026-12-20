@@ -605,14 +605,27 @@ pub fn export_zip(root: &Path, folder: &str) -> Result<Vec<u8>, String> {
 
 // -------------------------------------------------------------------------------------- build
 
-/// The app's own Node: next to the app's binary (bundled), else the one on this computer.
+/// The app's own Node: bundled in `Contents/Resources/bin/` (outside `Contents/MacOS/` so macOS
+/// never gives spawned Node processes a bouncing Dock icon), else on this computer.
 pub fn node_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    for name in ["node", "node.exe"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(dir) = exe.parent() {
+            let mut dirs: Vec<PathBuf> = vec![];
+            if let Some(contents) = dir.parent() {
+                dirs.push(contents.join("Resources").join("bin"));
+            }
+            dirs.push(dir.join("bin"));
+            dirs.push(dir.join("resources").join("bin"));
+            dirs.push(dir.to_path_buf());
+            dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("bin"));
+            for d in dirs {
+                for name in ["node", "node.exe"] {
+                    let p = d.join(name);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
         }
     }
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
@@ -653,8 +666,15 @@ pub(super) fn npm_binary() -> Option<PathBuf> {
 }
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+const INSTALL_MARKER: &str = ".studio-npm-installing";
 
-/// Installs npm packages for a site folder when `node_modules` is missing.
+/// True when `node_modules` is missing Astro or was left half-installed by an interrupted run.
+pub(super) fn needs_install(root: &Path) -> bool {
+    let nm = root.join("node_modules");
+    !nm.join("astro").join("dist").join("index.js").is_file() || nm.join(INSTALL_MARKER).exists()
+}
+
+/// Installs npm packages for a site folder when `node_modules` is missing or interrupted.
 pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
     if !root.join("package.json").is_file() {
         return Err("This folder has no package.json.".into());
@@ -662,6 +682,16 @@ pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
     let Some(npm) = npm_binary() else {
         return Err("Could not find npm on this computer. Install Node.js or run `npm install` in this folder.".into());
     };
+    let nm = root.join("node_modules");
+    let marker = nm.join(INSTALL_MARKER);
+    // If an earlier install was interrupted mid-extract, wipe the partial node_modules first so npm
+    // cannot skip half-unpacked packages (e.g. missing dist/esm/index.js).
+    if marker.exists() {
+        let _ = fs::remove_dir_all(&nm);
+    }
+    let _ = fs::create_dir_all(&nm);
+    let _ = fs::write(&marker, b"1");
+
     let tmp_home = std::env::temp_dir().join("overtcms-studio-npm");
     let npm_cache = tmp_home.join(".npm-cache");
     let _ = fs::create_dir_all(&npm_cache);
@@ -685,6 +715,8 @@ pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
         .env("NO_COLOR", "1")
         .env("CI", "1")
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let output = match tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(format!("Could not start npm install: {e}")),
@@ -698,6 +730,7 @@ pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
     if !output.status.success() {
         return Err(if tail.is_empty() { "npm install failed.".into() } else { format!("npm install failed:\n{tail}") });
     }
+    let _ = fs::remove_file(&marker);
     Ok(tail)
 }
 
@@ -723,7 +756,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     let Some(node) = node_binary() else {
         return done(false, String::new(), Some("Studio could not find its Node runtime.".into()));
     };
-    let astro = match astro_entry(root) {
+    let astro = match (!needs_install(root)).then(|| astro_entry(root)).flatten() {
         Some(a) => a,
         None => {
             if let Err(msg) = install_packages(root).await {

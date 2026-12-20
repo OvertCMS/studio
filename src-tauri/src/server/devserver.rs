@@ -93,7 +93,11 @@ struct Running {
 
 pub struct DevServer {
     events: tokio::sync::broadcast::Sender<Value>,
+    /// Serializes ensure/start/restart so concurrent boot calls never double-spawn or cancel each other.
+    ensure_lock: tokio::sync::Mutex<()>,
     running: tokio::sync::Mutex<Option<Running>>,
+    /// The key currently starting or running (set before npm install begins).
+    active_key: Mutex<Option<String>>,
     status: Mutex<Status>,
     logs: Mutex<VecDeque<LogLine>>,
     seq: AtomicU64,
@@ -102,7 +106,16 @@ pub struct DevServer {
 
 impl DevServer {
     pub fn new(events: tokio::sync::broadcast::Sender<Value>) -> Self {
-        Self { events, running: tokio::sync::Mutex::new(None), status: Mutex::new(Status { state: "idle", ..Default::default() }), logs: Mutex::new(VecDeque::new()), seq: AtomicU64::new(0), generation: AtomicU64::new(0) }
+        Self {
+            events,
+            ensure_lock: tokio::sync::Mutex::new(()),
+            running: tokio::sync::Mutex::new(None),
+            active_key: Mutex::new(None),
+            status: Mutex::new(Status { state: "idle", ..Default::default() }),
+            logs: Mutex::new(VecDeque::new()),
+            seq: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+        }
     }
 }
 
@@ -168,10 +181,21 @@ impl DevServer {
             return self.status();
         };
         let key = key_of(conn, &root);
+        // Fast path: if this exact site is already starting (e.g. npm install in flight) or ready,
+        // return its current status immediately without spawning a duplicate.
         {
-            let running = self.running.lock().await;
+            let cur_key = self.active_key.lock().ok().and_then(|k| k.clone());
             let state = self.status().state;
-            if running.as_ref().is_some_and(|r| r.key == key) && matches!(state, "starting" | "ready") {
+            if cur_key.as_deref() == Some(key.as_str()) && matches!(state, "starting" | "ready") {
+                return self.status();
+            }
+        }
+        let _guard = self.ensure_lock.lock().await;
+        // Re-check under the lock in case another caller just started or finished starting the same site.
+        {
+            let cur_key = self.active_key.lock().ok().and_then(|k| k.clone());
+            let state = self.status().state;
+            if cur_key.as_deref() == Some(key.as_str()) && matches!(state, "starting" | "ready") {
                 return self.status();
             }
         }
@@ -179,12 +203,20 @@ impl DevServer {
     }
 
     pub async fn restart(&self, st: &Shared, conn: &Connection) -> Status {
+        let _guard = self.ensure_lock.lock().await;
         self.stop().await;
-        self.ensure(st, conn).await
+        let Some(root) = folder_of(conn) else {
+            return self.status();
+        };
+        let key = key_of(conn, &root);
+        self.start(st, conn.clone(), root, key).await
     }
 
     /// Stops it (the whole process group: Vite's own helpers too).
     pub async fn stop(&self) {
+        if let Ok(mut k) = self.active_key.lock() {
+            *k = None;
+        }
         let mut running = self.running.lock().await;
         if let Some(r) = running.take() {
             if let Some(pid) = r.pid {
@@ -214,9 +246,15 @@ impl DevServer {
 
     async fn start(&self, st: &Shared, conn: Connection, root: PathBuf, key: String) -> Status {
         self.stop().await;
+        if let Ok(mut k) = self.active_key.lock() {
+            *k = Some(key.clone());
+        }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let folder = root.file_name().map(|n| n.to_string_lossy().to_string());
         let fail = |this: &Self, msg: String| {
+            if let Ok(mut k) = this.active_key.lock() {
+                *k = None;
+            }
             this.log("err", &msg);
             this.set(|s| *s = Status { state: "error", folder: folder.clone(), error: Some(msg.clone()), generation, ..Default::default() });
             this.status()
@@ -224,12 +262,12 @@ impl DevServer {
         let Some(node) = super::workspace::node_binary() else {
             return fail(self, "Studio could not find its Node runtime.".into());
         };
-        if !root.join("node_modules").join("astro").join("dist").join("index.js").is_file() {
+        if super::workspace::needs_install(&root) {
             self.set(|s| *s = Status { state: "starting", port: None, folder: folder.clone(), generation, ..Default::default() });
             self.log("out", "Installing site packages (npm install)…");
             let install_res = {
                 let _lock = st.build_lock.lock().await;
-                if root.join("node_modules").join("astro").join("dist").join("index.js").is_file() {
+                if !super::workspace::needs_install(&root) {
                     Ok(String::new())
                 } else {
                     super::workspace::install_packages(&root).await
@@ -241,7 +279,7 @@ impl DevServer {
             if let Err(msg) = install_res {
                 return fail(self, msg);
             }
-            if !root.join("node_modules").join("astro").join("dist").join("index.js").is_file() {
+            if super::workspace::needs_install(&root) {
                 return fail(self, "Astro is not installed in this folder. Check package.json and try again.".into());
             }
             self.log("out", "Packages installed.");
@@ -338,6 +376,9 @@ impl DevServer {
                     s.url = None;
                     s.error = Some(if tail.is_empty() { msg.clone() } else { format!("{msg}\n\n{tail}") });
                 });
+                if let Ok(mut k) = dev.active_key.lock() {
+                    *k = None;
+                }
                 if let Ok(mut r) = dev.running.try_lock() {
                     *r = None;
                 }

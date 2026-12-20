@@ -3,4 +3,5 @@
 /gen/schemas
 # The bundled Node & Core runtimes and starter template zips are built per platform, not committed
 /binaries/
+/resources/bin/
 /templates/

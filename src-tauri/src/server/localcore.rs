@@ -78,23 +78,27 @@ fn load_or_create_creds(dir: &Path) -> Result<CoreCreds, String> {
     Ok(creds)
 }
 
-/// Finds the bundled `overtcms` binary next to the app executable (or in `src-tauri/binaries/` during dev).
+/// Finds the bundled `overtcms` binary in `Contents/Resources/bin/` (macOS), `bin/` (Windows/Linux),
+/// `src-tauri/resources/bin/` (dev), or next to the app executable.
 pub fn core_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    for name in ["overtcms", "overtcms.exe"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
+    let mut dirs: Vec<PathBuf> = vec![];
+    // macOS bundle: Contents/MacOS/../Resources/bin
+    if let Some(contents) = dir.parent() {
+        dirs.push(contents.join("Resources").join("bin"));
     }
-    // Dev build fallback: check `src-tauri/binaries/overtcms-*`.
-    let dev_bin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    if let Ok(rd) = fs::read_dir(&dev_bin_dir) {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with("overtcms-") && ent.path().is_file() {
-                return Some(ent.path());
+    // Windows / Linux resource layouts and legacy sidecar fallback
+    dirs.push(dir.join("bin"));
+    dirs.push(dir.join("resources").join("bin"));
+    dirs.push(dir.to_path_buf());
+    // Dev build fallback
+    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("bin"));
+    for d in dirs {
+        for name in ["overtcms", "overtcms.exe"] {
+            let p = d.join(name);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
