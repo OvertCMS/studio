@@ -5,11 +5,13 @@
  * everywhere live in Settings › Account.
  */
 import { useEffect, useState } from "react";
-import { isDesktop, showConnect } from "../desktop/desktop";
+import { canvasApi } from "../desktop/browser";
+import { isDesktop, isLocalCore, showConnect } from "../desktop/desktop";
 import { auth, ApiError, type WebAuthnCredential } from "../lib/api";
 import { isCloudMode, logoutCloud, useCloud } from "../lib/cloud";
 import { ROLES } from "../lib/permissions";
 import { store, useStore } from "../lib/store";
+import { cloudLink, useCloudLinkUser } from "../lib/sync/cloudLink";
 import { fromB64, toB64, webauthnSupported } from "../lib/webauthn";
 import { navigate } from "../router";
 import { Avatar } from "../ui/Avatar";
@@ -21,7 +23,13 @@ import { setUiTheme, uiTheme, type UiTheme } from "./uiTheme";
 export const DOCS_URL = "https://docs.overtcms.com";
 
 export async function signOut() {
+  if (isLocalCore()) {
+    await cloudLink.logout();
+    store.toast("Signed out.", "success");
+    return;
+  }
   await store.flush().catch(() => undefined);
+  if (isDesktop()) await canvasApi.hideAll().catch(() => undefined);
   if (isCloudMode()) {
     await logoutCloud().catch(() => undefined);
     clearCloudRuntime();
@@ -56,16 +64,35 @@ const THEMES: { value: UiTheme; label: string; icon: string }[] = [
 export function AccountMenu() {
   const s = useStore();
   const cloud = useCloud();
+  const localCore = isLocalCore();
+  const linkedUser = useCloudLinkUser();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [theme, setTheme] = useState<UiTheme>(uiTheme);
-  const user = s.user ?? (isCloudMode() && cloud.user ? { displayName: cloud.user.name, email: cloud.user.email, role: undefined, avatarAssetId: undefined } : null);
-  const name = displayName(user);
-  const role = roleName(user?.role);
+
+  // Quietly hydrate the user's OvertCMS publishing account in local-first Desktop mode.
+  useEffect(() => {
+    if (!localCore) return;
+    void cloudLink.session().catch(() => null);
+  }, [localCore]);
+
+  const user = localCore
+    ? linkedUser
+      ? { displayName: linkedUser.name, email: linkedUser.email, role: undefined, avatarAssetId: undefined }
+      : null
+    : (s.user ?? (isCloudMode() && cloud.user ? { displayName: cloud.user.name, email: cloud.user.email, role: undefined, avatarAssetId: undefined } : null));
+  const name = localCore && !linkedUser ? "Sign in" : displayName(user);
+  const role = localCore ? "" : roleName(user?.role);
   const close = () => setAnchor(null);
   return (
     <>
-      <button type="button" className="account-bar" aria-label={`Account: ${name}${role ? `, ${role}` : ""}`} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(e) => setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect())} data-account>
-        <Avatar name={name} assetId={user?.avatarAssetId} />
+      <button type="button" className="account-bar" aria-label={localCore && !linkedUser ? "Account: Not signed in" : `Account: ${name}${role ? `, ${role}` : ""}`} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(e) => setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect())} data-account>
+        {localCore && !linkedUser ? (
+          <span className="avatar" style={{ width: 28, height: 28, display: "grid", placeItems: "center", background: "var(--surface-2)", color: "var(--muted)" }} aria-hidden="true">
+            <Icon name="user" size={14} />
+          </span>
+        ) : (
+          <Avatar name={name} assetId={user?.avatarAssetId} />
+        )}
         <span className="account-name">
           {name}
           {role && <span className="account-role"> · {role}</span>}
@@ -74,11 +101,13 @@ export function AccountMenu() {
       </button>
       {anchor && (
         <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} placement="top-start" className="menu account-menu" width={250} label="Account">
-          {user?.email && (
+          {user?.email ? (
             <div className="menu-email" data-tip={user.email} data-tip-overflow="">
               {user.email}
             </div>
-          )}
+          ) : localCore ? (
+            <div className="menu-email">Not signed in</div>
+          ) : null}
           {!(isCloudMode() && !cloud.activeProject) && (
             <button
               type="button"
@@ -152,7 +181,7 @@ export function AccountMenu() {
             </a>
           )}
           <div className="menu-sep" />
-          {isDesktop() && (
+          {isDesktop() && !localCore && (
             <button
               type="button"
               className="menu-item"
@@ -166,10 +195,33 @@ export function AccountMenu() {
               <span>Switch connection…</span>
             </button>
           )}
-          <button type="button" className="menu-item" onClick={() => void signOut()} data-sign-out>
-            <Icon name="logout" size={16} />
-            <span>Sign out</span>
-          </button>
+          {localCore && !linkedUser ? (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                close();
+                s.setUi({ signInOpen: true });
+              }}
+              data-sign-in=""
+            >
+              <Icon name="user" size={16} />
+              <span>Sign in</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                close();
+                void signOut();
+              }}
+              data-sign-out
+            >
+              <Icon name="logout" size={16} />
+              <span>Sign out</span>
+            </button>
+          )}
         </Popover>
       )}
     </>

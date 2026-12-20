@@ -42,6 +42,24 @@ export function CloudSyncDialog() {
   return <SyncFlow onClose={() => s.setUi({ cloudSyncOpen: false })} />;
 }
 
+/** Standalone sign-in modal opened from the sidebar footer or Settings › Account in local Studio. */
+export function AccountSignInDialog() {
+  const s = useStore();
+  if (!s.ui.signInOpen) return null;
+  const close = () => s.setUi({ signInOpen: false });
+  return (
+    <AccountStep
+      title="Sign in to OvertCMS"
+      lead="Sign in to publish sites online and manage your published domains."
+      onClose={close}
+      onSignedIn={() => {
+        close();
+        s.toast("Signed in.", "success");
+      }}
+    />
+  );
+}
+
 function SyncFlow({ onClose }: { onClose: () => void }) {
   const s = useStore();
   const [step, setStep] = useState<Step>("loading");
@@ -208,7 +226,17 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
 
 // 1. The account -------------------------------------------------------------------------------------
 
-function AccountStep({ onClose, onSignedIn }: { onClose: () => void; onSignedIn: () => void }) {
+function AccountStep({
+  onClose,
+  onSignedIn,
+  title = "Sign in to publish",
+  lead = "Sign in to publish your site online. Local editing stays unlimited on this computer.",
+}: {
+  onClose: () => void;
+  onSignedIn: () => void;
+  title?: string;
+  lead?: string;
+}) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -224,7 +252,7 @@ function AccountStep({ onClose, onSignedIn }: { onClose: () => void; onSignedIn:
       await cloudLink.login(email, password);
       onSignedIn();
     } catch (err) {
-      setError(err instanceof CloudApiError && (err.status === 401 || err.status === 400) ? "That email and password do not match." : message(err, "Could not sign in to OvertCMS Cloud."));
+      setError(err instanceof CloudApiError && (err.status === 401 || err.status === 400) ? "That email and password do not match." : message(err, "Could not sign in."));
     } finally {
       setBusy(false);
     }
@@ -232,9 +260,9 @@ function AccountStep({ onClose, onSignedIn }: { onClose: () => void; onSignedIn:
   const disabled = busy || oauth.busy !== null;
 
   return (
-    <Modal title="Sign in to publish" onClose={onClose} width={440}>
+    <Modal title={title} onClose={onClose} width={440}>
       <div className="sync-account" data-cloud-sync="account">
-        <p className="muted sync-lead">Sign in to publish your site online. Local editing stays unlimited on this computer.</p>
+        <p className="muted sync-lead">{lead}</p>
         <OAuthButtons busy={oauth.busy} pending={oauth.pending} disabled={disabled} onPick={(p) => void oauth.begin(p)} />
         {oauth.pending && (
           <p className="auth-pending" role="status">

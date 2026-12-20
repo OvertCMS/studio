@@ -142,8 +142,10 @@ export interface Ui {
   /** Where the block palette inserts, on the page being edited. */
   palette: { index: number; x: number; y: number } | null;
   publishOpen: boolean;
-  /** Going live on, and syncing with, OvertCMS Cloud from this computer (src/desktop/CloudSync.tsx). */
+  /** Publishing a local site live (src/desktop/CloudSync.tsx). */
   cloudSyncOpen: boolean;
+  /** Signing in to an OvertCMS account from local Studio (src/desktop/CloudSync.tsx). */
+  signInOpen: boolean;
   historyFor: string | null;
   commandOpen: boolean;
   helpOpen: boolean;
@@ -200,6 +202,7 @@ const INITIAL_UI: Ui = {
   palette: null,
   publishOpen: false,
   cloudSyncOpen: false,
+  signInOpen: false,
   historyFor: null,
   commandOpen: false,
   helpOpen: false,

@@ -5,11 +5,13 @@
  * security keys and passkeys, and signing out of every device. Core keeps no list of one's own
  * sessions, so there is no table of them.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { desktop, isLocalCore } from "../../desktop/desktop";
 import { auth, people } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
+import { cloudLink, cloudLinkAppUrl, useCloudLinkUser } from "../../lib/sync/cloudLink";
 import type { User } from "../../lib/types";
-import { ChangePasswordForm, SecurityKeysBody, displayName, signOutEverywhere } from "../../shell/Account";
+import { ChangePasswordForm, SecurityKeysBody, displayName, signOut, signOutEverywhere } from "../../shell/Account";
 import { EnrollTotp } from "../../shell/Auth";
 import { Avatar } from "../../ui/Avatar";
 import { Badge, Button, Modal, Popover } from "../../ui/controls";
@@ -164,10 +166,45 @@ function Profile() {
 
 export function AccountSettings() {
   const s = useStore();
+  const localCore = isLocalCore();
+  const linkedUser = useCloudLinkUser();
   const user = s.user;
   const [password, setPassword] = useState(false);
   const [enrolling, setEnrolling] = useState(false);
   const [everywhere, setEverywhere] = useState(false);
+
+  useEffect(() => {
+    if (localCore) void cloudLink.session().catch(() => null);
+  }, [localCore]);
+
+  if (localCore) {
+    return (
+      <div className="set-body">
+        <Section title="OvertCMS account" id="account">
+          {linkedUser ? (
+            <>
+              <Row label="Signed in as" desc={linkedUser.email}>
+                <Button size="sm" kind="outline" onClick={() => void signOut()} data-sign-out="">
+                  Sign out
+                </Button>
+              </Row>
+              <Row label="Account & billing" desc="Manage password, two-step sign-in, and your publishing plan on overtcms.com.">
+                <Button size="sm" kind="outline" onClick={() => void desktop.openExternal(cloudLinkAppUrl())}>
+                  Open account
+                </Button>
+              </Row>
+            </>
+          ) : (
+            <Row label="Not signed in" desc="Local editing is unlimited on this computer. Sign in when you want to publish a site online.">
+              <Button size="sm" kind="primary" onClick={() => s.setUi({ signInOpen: true })} data-sign-in="">
+                Sign in
+              </Button>
+            </Row>
+          )}
+        </Section>
+      </div>
+    );
+  }
   const dismiss = async () => {
     try {
       const r = await auth.dismissPasswordPrompt();

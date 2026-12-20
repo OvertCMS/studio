@@ -11,6 +11,7 @@
  * - binary files (`PUT /workspace/raw`) and the capability list (`GET /v1/studio/capabilities`):
  *   not on Cloud yet. Until they are, binary files wait, and the sync says so.
  */
+import { useSyncExternalStore } from "react";
 import { CloudApiError, completeDesktopCloudOAuth, fetchCloudOAuthProviders, parseError, type CloudProject, type CloudStudioSite, type CloudUser } from "../cloud";
 import { desktopInfo, isDesktop } from "../../desktop/desktop";
 import type { MediaAsset } from "../types";
@@ -47,6 +48,12 @@ export interface ContentImportResult {
 let token: string | null = null;
 let user: CloudUser | null = null;
 let refreshing: Promise<boolean> | null = null;
+const userSubs = new Set<() => void>();
+function setUser(next: CloudUser | null) {
+  if (user === next || (user && next && user.id === next.id && user.email === next.email && user.name === next.name)) return;
+  user = next;
+  for (const fn of userSubs) fn();
+}
 
 const base = () => {
   const c = desktopInfo()?.cloud;
@@ -59,6 +66,15 @@ const base = () => {
 export const cloudLinkAvailable = () => Boolean(desktopInfo()?.cloud);
 export const cloudLinkAppUrl = () => desktopInfo()?.cloud?.appUrl ?? "https://app.overtcms.com";
 export const cloudLinkUser = () => user;
+export function useCloudLinkUser(): CloudUser | null {
+  return useSyncExternalStore(
+    (fn) => {
+      userSubs.add(fn);
+      return () => void userSubs.delete(fn);
+    },
+    () => user,
+  );
+}
 
 async function refresh(): Promise<boolean> {
   refreshing ??= (async () => {
@@ -66,12 +82,12 @@ async function refresh(): Promise<boolean> {
       const res = await fetch(`${base()}/v1/auth/refresh`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: "{}" });
       if (!res.ok) {
         token = null;
-        user = null;
+        setUser(null);
         return false;
       }
       const data = (await res.json()) as { accessToken?: string; user?: CloudUser };
       token = data.accessToken ?? null;
-      user = data.user ?? user;
+      if (data.user) setUser(data.user);
       return Boolean(token);
     } catch {
       return false;
@@ -113,13 +129,13 @@ const ws = (projectId: string, site: string, sub: string, extra: Record<string, 
 };
 
 export const cloudLink = {
-  /** The signed-in Cloud account, or null. */
+  /** The signed-in OvertCMS account, or null. */
   async session(): Promise<CloudUser | null> {
     if (!token && !(await refresh())) return null;
     try {
       const res = await json<{ user: CloudUser }>("/v1/auth/me");
-      user = res.user;
-      return user;
+      setUser(res.user);
+      return res.user;
     } catch {
       return null;
     }
@@ -134,14 +150,28 @@ export const cloudLink = {
     if (!res.ok) throw await parseError(res);
     const data = (await res.json()) as { accessToken: string; user: CloudUser };
     token = data.accessToken;
-    user = data.user;
-    return user;
+    setUser(data.user);
+    return data.user;
   },
   async completeOAuth(code: string, verifier: string, redirectUri: string): Promise<CloudUser> {
     const res = await completeDesktopCloudOAuth(code, verifier, redirectUri, base());
     token = res.accessToken;
-    user = res.user;
-    return user;
+    setUser(res.user);
+    return res.user;
+  },
+  async logout(): Promise<void> {
+    try {
+      await fetch(`${base()}/v1/auth/logout`, {
+        method: "POST",
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } : { "Content-Type": "application/json" },
+        body: "{}",
+      });
+    } catch {
+      // Clear local state regardless.
+    }
+    token = null;
+    setUser(null);
   },
   providers: () => fetchCloudOAuthProviders(base()),
   async capabilities(): Promise<CloudCapabilities> {

@@ -10,6 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { offerDemo } from "./ai/keys";
 import { notifyThreadsChanged } from "./ai/threads";
 import { Connect } from "./desktop/Connect";
+import { canvasApi } from "./desktop/browser";
 import { isDesktop, onShowConnect, startDesktop } from "./desktop/desktop";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
 import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, loadCloudStudioSites, onCloudSignedOut, pickInitialCloudStudioSite, refreshCloudSession, useCloud, type CloudStudioSite } from "./lib/cloud";
@@ -26,7 +27,7 @@ import { Sidebar } from "./shell/Sidebar";
 import { preferSite, useActiveSite } from "./shell/site";
 import { StepUpModal } from "./shell/StepUpModal";
 import { Toasts } from "./shell/Toasts";
-import { CloudSyncDialog } from "./desktop/CloudSync";
+import { AccountSignInDialog, CloudSyncDialog } from "./desktop/CloudSync";
 import { Empty, cx } from "./ui/controls";
 import { Icon } from "./ui/Icon";
 import { Tooltips } from "./ui/Tooltip";
@@ -314,6 +315,7 @@ function Shell() {
       <HelpSheet />
       <PublishDialog />
       {isDesktop() && <CloudSyncDialog />}
+      {isDesktop() && <AccountSignInDialog />}
       <Toasts />
       <Tooltips />
     </div>
@@ -481,6 +483,17 @@ export function App() {
   useEffect(() => {
     if (phase.kind === "ready" && s.loadError && /enrol|2fa|mfa/i.test(s.loadError)) setPhase({ kind: "enroll" });
   }, [phase.kind, s.loadError]);
+
+  // Native macOS browser views sit above the main webview; hide/reset them whenever Studio is not
+  // showing the workspace so they can never float over sign-in, connection, or error screens.
+  useEffect(() => {
+    if (!isDesktop() || phase.kind === "ready") return;
+    if (phase.kind === "connect" || phase.kind === "signin" || phase.kind === "cloud-signin" || phase.kind === "error") {
+      void canvasApi.reset().catch(() => undefined);
+    } else {
+      void canvasApi.hideAll().catch(() => undefined);
+    }
+  }, [phase.kind]);
 
   // In the desktop app the screens before Studio opens offer the connections screen too.
   const onSwitch = isDesktop() ? () => setPhase({ kind: "connect" }) : undefined;
