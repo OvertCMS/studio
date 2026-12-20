@@ -77,6 +77,8 @@ export type DesktopEvent =
   | { type: "cloud-auth" }
   /** An AI agent's own sign-in program ended (server/agents.rs). */
   | { type: "agent-sign-in"; id: string; exit: number }
+  /** An AI agent's official CLI installer ended (server/agents.rs). */
+  | { type: "agent-install"; id: string; exit: number }
   | { type: "page-point-cancel"; canvas: string }
   | { type: "page-nav"; canvas: string; url: string; title: string }
   | { type: "page-error"; canvas: string; text: string };

@@ -33,10 +33,11 @@ export interface LocalAgent {
   note?: string | null;
 }
 
-/** A sign-in started from Studio: in the person's browser, or in Terminal. */
+/** A sign-in or CLI install started from Studio: in the person's browser, in Terminal, or installing. */
 export interface AgentFlow {
-  kind: "browser" | "terminal";
+  kind: "browser" | "terminal" | "install";
   url?: string | null;
+  lastLine?: string | null;
   error?: string;
 }
 
@@ -80,8 +81,11 @@ export async function refreshAgents(): Promise<void> {
     const res = await call<{ agents: LocalAgent[]; chat?: boolean }>("/agents");
     loaded = true;
     const flows = { ...state.flows };
-    // A sign-in that has finished drops its "waiting" line.
-    for (const a of res.agents) if (a.auth === "signed-in") delete flows[a.id];
+    // A sign-in or install that has finished drops its "waiting" line.
+    for (const a of res.agents) {
+      if (a.auth === "signed-in") delete flows[a.id];
+      else if (a.installed && flows[a.id]?.kind === "install") delete flows[a.id];
+    }
     set({ loading: false, agents: ordered(res.agents), chat: res.chat === true, error: null, flows });
   } catch (err) {
     set({ loading: false, error: err instanceof Error ? err.message : "Could not look for AI agents on this computer." });
@@ -89,17 +93,38 @@ export async function refreshAgents(): Promise<void> {
 }
 
 let poll: ReturnType<typeof setInterval> | null = null;
-/** While a browser sign-in runs: its link (in case the browser did not open) and its end. */
+/** While a browser sign-in or CLI install runs: live progress and end status. */
 function watchFlow() {
   if (poll) return;
   poll = setInterval(async () => {
-    const ids = Object.keys(state.flows).filter((k) => state.flows[k]!.kind === "browser");
+    const ids = Object.keys(state.flows).filter((k) => {
+      const kind = state.flows[k]?.kind;
+      return kind === "browser" || kind === "install";
+    });
     if (!ids.length) {
       clearInterval(poll!);
       poll = null;
       return;
     }
     for (const k of ids) {
+      const flow = state.flows[k];
+      if (!flow) continue;
+      if (flow.kind === "install") {
+        const r = await call<{ running: boolean; exitCode?: number | null; lastLine?: string }>(`/agents/${k}/install`).catch(() => null);
+        if (!r) continue;
+        if (r.running) {
+          if (r.lastLine && flow.lastLine !== r.lastLine) {
+            set({ flows: { ...state.flows, [k]: { ...flow, lastLine: r.lastLine } } });
+          }
+        } else if (r.exitCode != null) {
+          const flows = { ...state.flows };
+          if (r.exitCode === 0) delete flows[k];
+          else flows[k] = { kind: "install", error: r.lastLine || "Installation did not finish." };
+          set({ flows });
+          void refreshAgents();
+        }
+        continue;
+      }
       const r = await call<{ running: boolean; url?: string | null; exitCode?: number | null; lastLine?: string }>(`/agents/${k}/sign-in`).catch(() => null);
       if (!r) continue;
       if (r.url && state.flows[k] && state.flows[k]!.url !== r.url) set({ flows: { ...state.flows, [k]: { ...state.flows[k]!, url: r.url } } });
@@ -112,6 +137,19 @@ function watchFlow() {
       }
     }
   }, 1500);
+}
+
+export async function installAgent(id: string): Promise<void> {
+  await call<{ started: boolean }>(`/agents/${id}/install`, { method: "POST" });
+  set({ flows: { ...state.flows, [id]: { kind: "install" } } });
+  watchFlow();
+}
+
+export async function cancelAgentInstall(id: string): Promise<void> {
+  const flows = { ...state.flows };
+  delete flows[id];
+  set({ flows });
+  await call(`/agents/${id}/install`, { method: "DELETE" }).catch(() => undefined);
 }
 
 export async function signInAgent(id: string): Promise<void> {
@@ -143,6 +181,14 @@ function wire() {
   wired = true;
   onDesktopEvent((e) => {
     if (e.type === "agent-sign-in") void refreshAgents();
+    if (e.type === "agent-install") {
+      if (e.exit === 0) {
+        const flows = { ...state.flows };
+        delete flows[e.id];
+        set({ flows });
+      }
+      void refreshAgents();
+    }
   });
   // Back from Terminal or the browser: look again (a sign-in may have finished there).
   window.addEventListener("focus", () => {

@@ -39,6 +39,8 @@ enum Status {
     ClaudeJson,
     /// `codex login status`: exit 0, "Logged in using …".
     CodexStatus,
+    /// `agy login --status`: exit 0 when signed in to Google Antigravity, exit 1 otherwise.
+    AgyStatus,
     /// `kiro-cli whoami --format json`: `{"account": …}` (null when signed out).
     KiroWhoami,
     /// A credentials file the agent writes once signed in (relative to the home folder).
@@ -81,7 +83,7 @@ const AGENTS: &[Agent] = &[
         status: Status::ClaudeJson,
         sign_in: SignIn::Browser(&["auth", "login", "--claudeai"]),
         sign_out: Some(SignIn::Browser(&["auth", "logout"])),
-        install: "npm install -g @anthropic-ai/claude-code",
+        install: "curl -fsSL https://claude.ai/install.sh | bash",
         docs: "https://docs.anthropic.com/en/docs/claude-code",
         app: None,
     },
@@ -101,12 +103,12 @@ const AGENTS: &[Agent] = &[
         id: "antigravity",
         name: "Antigravity",
         maker: "Google",
-        bins: &["agy", "antigravity"],
-        status: Status::Unknown,
-        sign_in: SignIn::Terminal("agy"),
-        sign_out: None,
-        install: "",
-        docs: "https://antigravity.google",
+        bins: &["agy"],
+        status: Status::AgyStatus,
+        sign_in: SignIn::Browser(&["login"]),
+        sign_out: Some(SignIn::Browser(&["logout"])),
+        install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        docs: "https://antigravity.google/docs/cli/reference",
         app: Some("/Applications/Antigravity.app"),
     },
     Agent {
@@ -129,7 +131,7 @@ const AGENTS: &[Agent] = &[
         status: Status::File(".local/share/opencode/auth.json"),
         sign_in: SignIn::Terminal("opencode auth login"),
         sign_out: Some(SignIn::Terminal("opencode auth logout")),
-        install: "npm install -g opencode-ai",
+        install: "curl -fsSL https://opencode.ai/install | bash",
         docs: "https://opencode.ai/docs",
         app: Some("/Applications/OpenCode.app"),
     },
@@ -153,7 +155,7 @@ const AGENTS: &[Agent] = &[
         status: Status::KiroWhoami,
         sign_in: SignIn::Terminal("kiro-cli login"),
         sign_out: None,
-        install: "",
+        install: "curl -fsSL https://cli.kiro.dev/install | bash",
         docs: "https://kiro.dev",
         app: Some("/Applications/Kiro.app"),
     },
@@ -191,6 +193,9 @@ pub(super) fn search_path() -> &'static str {
             h.join(".bun/bin"),
             h.join(".opencode/bin"),
             h.join(".antigravity/antigravity/bin"),
+            h.join(".antigravity/bin"),
+            h.join(".agy/bin"),
+            h.join(".kiro/bin"),
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/bin"),
@@ -266,6 +271,16 @@ async fn describe(a: &'static Agent) -> Value {
             Some(_) => ("signed-out", None, None),
             None => ("unknown", None, None),
         },
+        Status::AgyStatus => match run(&bin, &["login", "--status"], Duration::from_secs(8)).await {
+            Some((true, t)) => {
+                let email = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+                    .ok()
+                    .and_then(|re| re.find(&t).map(|m| m.as_str().to_string()));
+                ("signed-in", email, Some(first_line(&t)).filter(|s| !s.is_empty()))
+            }
+            Some((false, _)) => ("signed-out", None, None),
+            None => ("unknown", None, None),
+        },
         Status::KiroWhoami => match run(&bin, &["whoami", "--format", "json"], Duration::from_secs(8)).await {
             Some((_, t)) => {
                 let v: Value = t.find('{').and_then(|i| serde_json::from_str(&t[i..]).ok()).unwrap_or(Value::Null);
@@ -307,6 +322,94 @@ struct Run {
 #[derive(Default)]
 pub struct Agents {
     runs: Mutex<HashMap<String, Run>>,
+    installs: Mutex<HashMap<String, Run>>,
+}
+
+/// Runs the agent's official CLI installer in the background (`POST /agents/{id}/install`).
+/// Only executes the fixed, official command declared in `AGENTS`.
+async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
+    if a.install.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "no_installer", &format!("{} must be installed from its website.", a.name));
+    }
+    if let Ok(inst) = st.agents.installs.lock() {
+        if inst.get(a.id).is_some_and(|r| r.exit.is_none()) {
+            return json_response(StatusCode::OK, json!({ "started": true, "alreadyRunning": true }));
+        }
+    }
+    let mut path_parts: Vec<String> = vec![];
+    if let Some(node_dir) = super::workspace::node_binary().and_then(|n| n.parent().map(|p| p.to_string_lossy().to_string())) {
+        path_parts.push(node_dir);
+    }
+    path_parts.push(search_path().to_string());
+    let npm_prefix = home().join(".npm-global");
+    let _ = std::fs::create_dir_all(npm_prefix.join("bin"));
+
+    let mut cmd = tokio::process::Command::new("/bin/bash");
+    cmd.args(["-lc", a.install])
+        .env("PATH", path_parts.join(":"))
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    if a.install.starts_with("npm install -g ") {
+        cmd.env("npm_config_prefix", &npm_prefix);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "install_failed", &format!("Could not start installer for {}: {e}", a.name)),
+    };
+    let id = a.id.to_string();
+    if let Ok(mut inst) = st.agents.installs.lock() {
+        inst.insert(id.clone(), Run { pid: child.id(), ..Run::default() });
+    }
+    for stream in [
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (st2, id2) = (st.clone(), id.clone());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let clean = strip_ansi_line(&line);
+                if clean.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(mut inst) = st2.agents.installs.lock() {
+                    if let Some(r) = inst.get_mut(&id2) {
+                        r.lines.push(clean.chars().take(240).collect());
+                        if r.lines.len() > 30 {
+                            r.lines.remove(0);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let code = match tokio::time::timeout(Duration::from_secs(300), child.wait()).await {
+            Ok(Ok(s)) => s.code().unwrap_or(-1),
+            _ => {
+                let _ = child.kill().await;
+                -1
+            }
+        };
+        if let Ok(mut inst) = st2.agents.installs.lock() {
+            if let Some(r) = inst.get_mut(&id) {
+                r.exit = Some(code);
+            }
+        }
+        let _ = st2.events.send(json!({ "type": "agent-install", "id": id, "exit": code }));
+    });
+    json_response(StatusCode::OK, json!({ "started": true }))
 }
 
 /// Opens a command in Terminal (a `.command` file: no Apple Events permission needed). Only the
@@ -397,6 +500,29 @@ pub async fn handle(st: &Shared, method: &Method, rest: &[&str], req: Request<Bo
         (m, [id, action]) => {
             let Some(a) = agent(id) else { return error(StatusCode::NOT_FOUND, "unknown_agent", "No such agent.") };
             match (m, *action) {
+                (Method::POST, "install") => start_install_flow(st, a).await,
+                (Method::GET, "install") => {
+                    let inst = st.agents.installs.lock();
+                    let r = inst.as_ref().ok().and_then(|m| m.get(a.id));
+                    json_response(
+                        StatusCode::OK,
+                        match r {
+                            Some(r) => json!({ "running": r.exit.is_none(), "exitCode": r.exit, "lastLine": r.lines.last() }),
+                            None => json!({ "running": false }),
+                        },
+                    )
+                }
+                (Method::DELETE, "install") => {
+                    if let Ok(mut inst) = st.agents.installs.lock() {
+                        if let Some(pid) = inst.remove(a.id).and_then(|r| if r.exit.is_none() { r.pid } else { None }) {
+                            #[cfg(unix)]
+                            unsafe {
+                                libc::kill(-(pid as i32), libc::SIGTERM);
+                            }
+                        }
+                    }
+                    json_response(StatusCode::OK, json!({ "ok": true }))
+                }
                 (Method::POST, "sign-in") => match a.sign_in {
                     SignIn::Browser(args) => start_browser_flow(st, a, args).await,
                     SignIn::Terminal(cmd) => match open_in_terminal(st, a.id, cmd) {
@@ -648,10 +774,49 @@ fn parse_opencode_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
     out
 }
 
+fn parse_antigravity_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let mut out = vec![];
+    match v.get("event").and_then(Value::as_str).unwrap_or("") {
+        "step_update" => {
+            if let Some(su) = v.get("step_update") {
+                if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        acc.streamed_chars += delta.len();
+                        out.push(json!({ "type": "text", "text": delta }));
+                    }
+                }
+                if su.get("step_type").and_then(Value::as_str) == Some("tool") && su.get("state").and_then(Value::as_str) == Some("ACTIVE") {
+                    if let Some(name) = su.get("tool_name").and_then(Value::as_str) {
+                        let id = su.get("step_index").map(|i| i.to_string()).unwrap_or_default();
+                        out.push(json!({ "type": "tool", "id": id, "name": name }));
+                    }
+                }
+            }
+        }
+        "result" => {
+            if let Some(res) = v.get("result") {
+                if let Some(err) = res.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    acc.saw_error = true;
+                    out.push(json!({ "type": "error", "message": err }));
+                } else if acc.streamed_chars == 0 {
+                    if let Some(text) = res.get("response").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        acc.streamed_chars += text.len();
+                        out.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn parse_agent_line(agent_id: &str, line: &str, acc: &mut StreamAcc) -> Vec<Value> {
     match agent_id {
         "claude" => parse_claude_line(line, acc),
         "codex" => parse_codex_line(line, acc),
+        "antigravity" => parse_antigravity_line(line, acc),
         "gemini" => parse_gemini_line(line, acc),
         "opencode" => parse_opencode_line(line, acc),
         _ => {
@@ -733,6 +898,12 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             cmd.args(["exec", "--json", "--full-auto", "--skip-git-repo-check", "-"]);
             cmd.stdin(Stdio::piped());
             stdin_payload = Some(combined);
+        }
+        "antigravity" => {
+            let msg = truncate_chars(&combined, 48_000);
+            cmd.args(["-p", &msg, "--output-format", "stream-json", "--mode", "accept-edits"]);
+            cmd.stdin(Stdio::null());
+            stdin_payload = None;
         }
         "gemini" => {
             cmd.args(["-p", "", "--output-format", "stream-json", "--yolo"]);
@@ -940,5 +1111,17 @@ mod tests {
         let mut acc2 = StreamAcc::default();
         let gm = parse_gemini_line(r#"{"type":"message","role":"assistant","content":"Done."}"#, &mut acc2);
         assert_eq!(gm, vec![json!({ "type": "text", "text": "Done." })]);
+        let mut acc3 = StreamAcc::default();
+        let ag1 = parse_antigravity_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hi from AGY"}}"#,
+            &mut acc3,
+        );
+        assert_eq!(ag1, vec![json!({ "type": "text", "text": "Hi from AGY" })]);
+        // Final result does not duplicate already-streamed deltas.
+        let ag2 = parse_antigravity_line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Hi from AGY"}}"#,
+            &mut acc3,
+        );
+        assert!(ag2.is_empty());
     }
 }

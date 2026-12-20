@@ -4,7 +4,7 @@
  * an API key comes second.
  */
 import { useState, useSyncExternalStore } from "react";
-import { cancelAgentSignIn, refreshAgents, signInAgent, signOutAgent, useAgents, type LocalAgent } from "../agents";
+import { cancelAgentInstall, cancelAgentSignIn, installAgent, refreshAgents, signInAgent, signOutAgent, useAgents, type LocalAgent } from "../agents";
 import { activeConfig, keysVersion, subscribeKeys, useLocalAgent } from "../keys";
 import { desktop } from "../../desktop/desktop";
 import { useStore } from "../../lib/store";
@@ -78,13 +78,29 @@ export function AgentList({ compact = false, onUsed }: { compact?: boolean; onUs
                   <span className="muted small">{a.maker}</span>
                 </span>
                 <span className="agent-status small ellipsis" data-tip={a.path ? `${a.path}${a.version ? ` · ${a.version}` : ""}` : undefined}>
-                  {flow && !flow.error ? (flow.kind === "browser" ? "Waiting for your browser…" : "Finish in Terminal, then come back") : statusOf(a)}
+                  {flow && !flow.error
+                    ? flow.kind === "install"
+                      ? flow.lastLine || "Installing…"
+                      : flow.kind === "browser"
+                        ? "Waiting for your browser…"
+                        : "Finish in Terminal, then come back"
+                    : statusOf(a)}
                 </span>
                 <span className="agent-actions">
                   {!a.installed ? (
-                    <Button size="sm" kind="ghost" icon="external" onClick={() => void desktop.openExternal(a.docs)} data-agent-get={a.id}>
-                      Get it
-                    </Button>
+                    flow && flow.kind === "install" && !flow.error ? (
+                      <Button size="sm" kind="ghost" onClick={() => void cancelAgentInstall(a.id)} data-agent-cancel-install={a.id}>
+                        Cancel
+                      </Button>
+                    ) : a.install ? (
+                      <Button size="sm" kind="outline" icon="download" disabled={busy === a.id} onClick={() => void act(a.id, () => installAgent(a.id))} data-agent-install={a.id}>
+                        Install
+                      </Button>
+                    ) : (
+                      <Button size="sm" kind="ghost" icon="external" onClick={() => void desktop.openExternal(a.docs)} data-agent-get={a.id}>
+                        Docs
+                      </Button>
+                    )
                   ) : flow && !flow.error ? (
                     flow.kind === "browser" ? (
                       <Button size="sm" kind="ghost" onClick={() => void cancelAgentSignIn(a.id)} data-agent-cancel={a.id}>
