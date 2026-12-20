@@ -1,0 +1,577 @@
+/**
+ * Three-way content sync planner for OvertCMS Studio Desktop (local Core <-> OvertCMS Cloud Core).
+ *
+ * Mirrors `plan.ts` (code sync) for Core's portable NDJSON format:
+ * - Parses local and Cloud NDJSON exports into canonical keyed records (`site:settings`,
+ *   `component:<slug>`, `post_type:<slug>`, `entry:<id>`, `redirect:<fromPath>`).
+ * - Computes deterministic content hashes that ignore volatile per-instance fields (`siteId`,
+ *   timestamps, version numbers, ETags, `baseUrl`, instance-specific media URLs/IDs when a
+ *   matching media SHA-256 exists) so identical content across local and Cloud never false-diffs.
+ * - Plans push (local -> Cloud), pull (Cloud -> local), and conflicts (both edited same item).
+ * - Builds minimal surgical NDJSON patches containing ONLY the records that need to move,
+ *   always stripping `baseUrl` so neither environment overwrites the other's domain.
+ *
+ * Pure: zero I/O. `engine.ts` fetches exports, syncs media first, and executes the plan.
+ */
+import type { Change, Side } from "./plan";
+
+export type ContentKind = "site" | "component" | "post_type" | "entry" | "redirect";
+
+export interface PortableRecord {
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export interface PortableMediaRecord {
+  id: string;
+  sha256: string;
+  filename: string;
+  byteSize: number;
+  mimeType: string;
+  url: string;
+  raw: PortableRecord;
+}
+
+export interface ContentRecordMeta {
+  key: string;
+  kind: ContentKind;
+  label: string;
+  detail?: string;
+  hash: string;
+  raw: PortableRecord;
+  /** Media asset IDs referenced directly by this record (used to bundle media records in patches). */
+  mediaIds: string[];
+}
+
+export interface ContentSnapshot {
+  header: PortableRecord | null;
+  records: Record<string, ContentRecordMeta>;
+  hashes: Record<string, string>;
+  mediaById: Record<string, PortableMediaRecord>;
+  mediaBySha256: Record<string, PortableMediaRecord>;
+}
+
+/** Key -> canonical hash of what both Cores agreed on at the last sync. */
+export type ContentBase = Record<string, string>;
+
+export interface ContentSyncItem {
+  key: string;
+  kind: ContentKind;
+  label: string;
+  detail?: string;
+  change: Change;
+}
+
+export interface ContentConflict {
+  key: string;
+  kind: ContentKind;
+  label: string;
+  detail?: string;
+  here: Change;
+  cloud: Change;
+}
+
+export interface ContentSyncPlan {
+  push: ContentSyncItem[];
+  pull: ContentSyncItem[];
+  conflicts: ContentConflict[];
+  unchanged: number;
+  firstSync: boolean;
+}
+
+// Pure deterministic SHA-256 (synchronous, zero Node/WebCrypto dependency so planning stays pure) ---------
+
+const K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const padLen = ((bytes.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15]! >>> 7) | (w[i - 15]! << 25)) ^ ((w[i - 15]! >>> 18) | (w[i - 15]! << 14)) ^ (w[i - 15]! >>> 3);
+      const s1 = ((w[i - 2]! >>> 17) | (w[i - 2]! << 15)) ^ ((w[i - 2]! >>> 19) | (w[i - 2]! << 13)) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[i]! + w[i]!) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, "0")).join("");
+}
+
+function stableStringify(v: unknown): string {
+  if (v === null || v === undefined) return "null";
+  if (typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stableStringify(val)}`).join(",")}}`;
+}
+
+// Canonicalization & media reference tracking ------------------------------------------------------------
+
+const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
+function collectAndNormalizeMedia(
+  value: unknown,
+  mediaById: Record<string, PortableMediaRecord>,
+  mediaByUrl: Map<string, PortableMediaRecord>,
+  found: Set<string>,
+): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    if (typeof value === "string" && mediaByUrl.has(value)) {
+      const m = mediaByUrl.get(value)!;
+      found.add(m.id);
+      return m.sha256 ? `media:sha256:${m.sha256}` : `media:id:${m.id}`;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => collectAndNormalizeMedia(item, mediaById, mediaByUrl, found));
+  }
+  const obj = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const assetId = str(obj.assetId);
+  const mediaMatch = assetId ? mediaById[assetId] : undefined;
+  if (mediaMatch) found.add(mediaMatch.id);
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "assetId" && mediaMatch) {
+      out[k] = mediaMatch.sha256 ? `media:sha256:${mediaMatch.sha256}` : mediaMatch.id;
+    } else if (k === "url" && mediaMatch && typeof v === "string") {
+      // Media URL differs between local Core and Cloud R2; normalize to SHA-256/ID so synced entries match.
+      out[k] = mediaMatch.sha256 ? `media:sha256:${mediaMatch.sha256}` : mediaMatch.id;
+    } else {
+      out[k] = collectAndNormalizeMedia(v, mediaById, mediaByUrl, found);
+    }
+  }
+  return out;
+}
+
+function normalizeFields(fields: unknown): unknown {
+  if (!Array.isArray(fields)) return fields ?? [];
+  return fields.map((f) => {
+    if (!f || typeof f !== "object") return f;
+    const copy = { ...(f as Record<string, unknown>) };
+    // Core assigns per-instance field IDs on import; exclude volatile `id`.
+    delete copy.id;
+    if (copy.constraints && typeof copy.constraints === "object") {
+      const c = { ...(copy.constraints as Record<string, unknown>) };
+      if (c.of && typeof c.of === "object") {
+        const ofObj = { ...(c.of as Record<string, unknown>) };
+        if (Array.isArray(ofObj.fields)) ofObj.fields = normalizeFields(ofObj.fields);
+        if (Array.isArray(ofObj.variants)) {
+          ofObj.variants = ofObj.variants.map((vr) => {
+            if (!vr || typeof vr !== "object") return vr;
+            const vc = { ...(vr as Record<string, unknown>) };
+            if (Array.isArray(vc.fields)) vc.fields = normalizeFields(vc.fields);
+            return vc;
+          });
+        }
+        c.of = ofObj;
+      }
+      copy.constraints = c;
+    }
+    return copy;
+  });
+}
+
+function canonicalComponent(d: Record<string, unknown>) {
+  return {
+    slug: str(d.slug),
+    label: str(d.label),
+    description: str(d.description),
+    fields: normalizeFields(d.fields),
+  };
+}
+
+function canonicalPostType(d: Record<string, unknown>) {
+  return {
+    slug: str(d.slug),
+    name: str(d.name),
+    singularName: str(d.singularName),
+    pluralName: str(d.pluralName),
+    description: str(d.description),
+    kind: str(d.kind) || "collection",
+    urlTemplate: str(d.urlTemplate),
+    icon: str(d.icon),
+    fields: normalizeFields(d.fields),
+  };
+}
+
+function canonicalRedirect(d: Record<string, unknown>) {
+  return {
+    fromPath: str(d.fromPath),
+    toPath: str(d.toPath),
+    statusCode: typeof d.statusCode === "number" ? d.statusCode : 301,
+    enabled: d.enabled !== false,
+  };
+}
+
+function canonicalSite(d: Record<string, unknown>, mediaById: Record<string, PortableMediaRecord>, found: Set<string>) {
+  const vis = d.visibility && typeof d.visibility === "object" ? JSON.parse(JSON.stringify(d.visibility)) as Record<string, unknown> : null;
+  if (vis) {
+    const seo = vis.seo as Record<string, unknown> | undefined;
+    const ogId = str(seo?.defaultOgImageAssetId);
+    if (ogId && mediaById[ogId]) {
+      found.add(ogId);
+      seo!.defaultOgImageAssetId = mediaById[ogId]!.sha256 ? `media:sha256:${mediaById[ogId]!.sha256}` : ogId;
+    }
+    const aeo = vis.aeo as Record<string, unknown> | undefined;
+    const entity = aeo?.entity as Record<string, unknown> | undefined;
+    const logoId = str(entity?.logoAssetId);
+    if (logoId && mediaById[logoId]) {
+      found.add(logoId);
+      entity!.logoAssetId = mediaById[logoId]!.sha256 ? `media:sha256:${mediaById[logoId]!.sha256}` : logoId;
+    }
+  }
+  const locales = Array.isArray(d.locales) ? d.locales.map((x) => str(x)).filter(Boolean) : [];
+  // Deliberately exclude `baseUrl`, `slug`, `id`, timestamps, and `metadataVersion`.
+  return {
+    name: str(d.name),
+    defaultLocale: str(d.defaultLocale) || "en",
+    locales,
+    timezone: str(d.timezone),
+    instruction: str(d.instruction),
+    visibility: vis,
+  };
+}
+
+function entryLabel(d: Record<string, unknown>): { label: string; detail: string } {
+  const pt = str(d.postTypeSlug) || "entry";
+  const slug = str(d.slug);
+  const locale = str(d.locale);
+  const display = str(d.displayLabel);
+  const draft = d.draftData && typeof d.draftData === "object" ? (d.draftData as Record<string, unknown>) : {};
+  const title = display || str(draft.title) || str(draft.name) || str(draft.heading) || slug || str(d.id);
+  const detail = [pt, slug ? `/${slug}` : "", locale && locale !== "en" ? locale : ""].filter(Boolean).join(" · ");
+  return { label: title, detail };
+}
+
+/** Parses an OvertCMS Core NDJSON export into a canonical ContentSnapshot. */
+export function parsePortableNDJSON(text: string): ContentSnapshot {
+  let header: PortableRecord | null = null;
+  const rawRecords: PortableRecord[] = [];
+  const mediaById: Record<string, PortableMediaRecord> = {};
+  const mediaBySha256: Record<string, PortableMediaRecord> = {};
+  const mediaByUrl = new Map<string, PortableMediaRecord>();
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const rec = parsed as PortableRecord;
+    if (typeof rec.type !== "string" || !rec.data || typeof rec.data !== "object") continue;
+    if (rec.type === "header") {
+      header = rec;
+      continue;
+    }
+    if (rec.type === "media") {
+      const id = str(rec.data.id);
+      if (!id) continue;
+      const m: PortableMediaRecord = {
+        id,
+        sha256: str(rec.data.sha256),
+        filename: str(rec.data.filename),
+        byteSize: typeof rec.data.byteSize === "number" ? rec.data.byteSize : 0,
+        mimeType: str(rec.data.mimeType),
+        url: str(rec.data.url),
+        raw: rec,
+      };
+      mediaById[id] = m;
+      if (m.sha256) mediaBySha256[m.sha256] = m;
+      if (m.url) mediaByUrl.set(m.url, m);
+      continue;
+    }
+    rawRecords.push(rec);
+  }
+
+  const records: Record<string, ContentRecordMeta> = {};
+  const hashes: Record<string, string> = {};
+
+  for (const rec of rawRecords) {
+    const d = rec.data;
+    if (rec.type === "site") {
+      const found = new Set<string>();
+      const canon = canonicalSite(d, mediaById, found);
+      const hash = sha256Hex(stableStringify(canon));
+      const key = "site:settings";
+      records[key] = { key, kind: "site", label: "Site settings", detail: str(d.name) || undefined, hash, raw: rec, mediaIds: [...found] };
+      hashes[key] = hash;
+    } else if (rec.type === "component") {
+      const slug = str(d.slug);
+      if (!slug) continue;
+      const hash = sha256Hex(stableStringify(canonicalComponent(d)));
+      const key = `component:${slug}`;
+      records[key] = { key, kind: "component", label: str(d.label) || slug, detail: `Component · ${slug}`, hash, raw: rec, mediaIds: [] };
+      hashes[key] = hash;
+    } else if (rec.type === "post_type") {
+      const slug = str(d.slug);
+      if (!slug) continue;
+      const hash = sha256Hex(stableStringify(canonicalPostType(d)));
+      const key = `post_type:${slug}`;
+      records[key] = { key, kind: "post_type", label: str(d.pluralName) || str(d.name) || slug, detail: `Collection · ${slug}`, hash, raw: rec, mediaIds: [] };
+      hashes[key] = hash;
+    } else if (rec.type === "entry") {
+      const id = str(d.id);
+      if (!id) continue;
+      const found = new Set<string>();
+      const canon = {
+        id,
+        postTypeSlug: str(d.postTypeSlug),
+        slug: str(d.slug),
+        locale: str(d.locale) || "en",
+        status: str(d.status) || "draft",
+        translationGroupId: str(d.translationGroupId),
+        scheduledAt: d.scheduledAt ?? null,
+        unpublishAt: d.unpublishAt ?? null,
+        draftData: collectAndNormalizeMedia(d.draftData ?? {}, mediaById, mediaByUrl, found),
+        publishedData: d.status === "published" && d.publishedData ? collectAndNormalizeMedia(d.publishedData, mediaById, mediaByUrl, found) : null,
+      };
+      const hash = sha256Hex(stableStringify(canon));
+      const key = `entry:${id}`;
+      const { label, detail } = entryLabel(d);
+      records[key] = { key, kind: "entry", label, detail, hash, raw: rec, mediaIds: [...found] };
+      hashes[key] = hash;
+    } else if (rec.type === "redirect") {
+      const fromPath = str(d.fromPath);
+      if (!fromPath) continue;
+      const hash = sha256Hex(stableStringify(canonicalRedirect(d)));
+      const key = `redirect:${fromPath}`;
+      records[key] = { key, kind: "redirect", label: `${fromPath} → ${str(d.toPath)}`, detail: "Redirect", hash, raw: rec, mediaIds: [] };
+      hashes[key] = hash;
+    }
+  }
+
+  return { header, records, hashes, mediaById, mediaBySha256 };
+}
+
+// 3-way planning -----------------------------------------------------------------------------------------
+
+const KIND_ORDER: Record<ContentKind, number> = { site: 0, component: 1, post_type: 2, entry: 3, redirect: 4 };
+const changeOf = (now: string | undefined, base: string | undefined): Change => (now === undefined ? "removed" : base === undefined ? "added" : "changed");
+
+function sortItems<T extends { kind: ContentKind; label: string; key: string }>(items: T[]): T[] {
+  return items.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+}
+
+export function planContentSync(here: ContentSnapshot, cloud: ContentSnapshot, base: ContentBase | null | undefined, opts: { prefer?: Side } = {}): ContentSyncPlan {
+  const firstSync = !base || Object.keys(base).length === 0;
+  const b: ContentBase = base ?? {};
+  const plan: ContentSyncPlan = { push: [], pull: [], conflicts: [], unchanged: 0, firstSync };
+  const keys = [...new Set([...Object.keys(here.hashes), ...Object.keys(cloud.hashes), ...Object.keys(b)])].sort();
+
+  for (const key of keys) {
+    const h = here.hashes[key];
+    const c = cloud.hashes[key];
+    if (h === c) {
+      if (h !== undefined) plan.unchanged++;
+      continue;
+    }
+    const hm = here.records[key];
+    const cm = cloud.records[key];
+
+    if (firstSync) {
+      if (opts.prefer === "here") {
+        if (hm) plan.push.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail, change: c === undefined ? "added" : "changed" });
+        continue;
+      }
+      if (opts.prefer === "cloud") {
+        if (cm) plan.pull.push({ key, kind: cm.kind, label: cm.label, detail: cm.detail, change: h === undefined ? "added" : "changed" });
+        continue;
+      }
+      if (hm && !cm) {
+        plan.push.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail, change: "added" });
+      } else if (cm && !hm) {
+        plan.pull.push({ key, kind: cm.kind, label: cm.label, detail: cm.detail, change: "added" });
+      } else if (hm && cm) {
+        plan.conflicts.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail || cm.detail, here: "changed", cloud: "changed" });
+      }
+      continue;
+    }
+
+    const prev = b[key];
+    const hereMoved = h !== prev;
+    const cloudMoved = c !== prev;
+
+    if (hereMoved && !cloudMoved) {
+      // Core NDJSON import is additive (intentional deletes use `status: "trashed"` which is a "changed" push).
+      if (hm) plan.push.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail, change: changeOf(h, prev) });
+    } else if (cloudMoved && !hereMoved) {
+      if (cm) plan.pull.push({ key, kind: cm.kind, label: cm.label, detail: cm.detail, change: changeOf(c, prev) });
+    } else if (hereMoved && cloudMoved) {
+      // If one side removed and the other still has it, keep the surviving side rather than silently dropping.
+      if (hm && cm) {
+        plan.conflicts.push({
+          key,
+          kind: hm.kind,
+          label: hm.label,
+          detail: hm.detail || cm.detail,
+          here: changeOf(h, prev),
+          cloud: changeOf(c, prev),
+        });
+      } else if (hm) {
+        plan.push.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail, change: changeOf(h, prev) });
+      } else if (cm) {
+        plan.pull.push({ key, kind: cm.kind, label: cm.label, detail: cm.detail, change: changeOf(c, prev) });
+      }
+    }
+  }
+
+  sortItems(plan.push);
+  sortItems(plan.pull);
+  sortItems(plan.conflicts);
+  return plan;
+}
+
+export function resolveContent(plan: ContentSyncPlan, choices: Record<string, Side>, here: ContentSnapshot, cloud: ContentSnapshot): ContentSyncPlan {
+  const next: ContentSyncPlan = { ...plan, push: [...plan.push], pull: [...plan.pull], conflicts: [] };
+  for (const x of plan.conflicts) {
+    const side = choices[x.key];
+    if (!side) {
+      next.conflicts.push(x);
+      continue;
+    }
+    if (side === "here") {
+      const hm = here.records[x.key];
+      if (hm) next.push.push({ key: x.key, kind: hm.kind, label: hm.label, detail: hm.detail, change: x.here });
+    } else {
+      const cm = cloud.records[x.key];
+      if (cm) next.pull.push({ key: x.key, kind: cm.kind, label: cm.label, detail: cm.detail, change: x.cloud });
+    }
+  }
+  sortItems(next.push);
+  sortItems(next.pull);
+  return next;
+}
+
+/**
+ * Builds a minimal valid OvertCMS NDJSON archive containing ONLY the records named in `keys`,
+ * plus the header, any referenced media records, and stripping `baseUrl` from `site` so neither
+ * local nor Cloud overwrites the other's domain.
+ */
+export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[]): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; site: boolean } } {
+  const keySet = new Set(keys);
+  const lines: string[] = [];
+  const header = source.header ?? { type: "header", data: { format: "overtcms-portable", formatVersion: 1 } };
+  lines.push(JSON.stringify(header));
+
+  const mediaIds = new Set<string>();
+  const siteRec = keySet.has("site:settings") ? source.records["site:settings"] : undefined;
+  const components: ContentRecordMeta[] = [];
+  const postTypes: ContentRecordMeta[] = [];
+  const entries: ContentRecordMeta[] = [];
+  const redirects: ContentRecordMeta[] = [];
+
+  for (const key of keySet) {
+    const meta = source.records[key];
+    if (!meta) continue;
+    for (const mid of meta.mediaIds) mediaIds.add(mid);
+    if (meta.kind === "component") components.push(meta);
+    else if (meta.kind === "post_type") postTypes.push(meta);
+    else if (meta.kind === "entry") entries.push(meta);
+    else if (meta.kind === "redirect") redirects.push(meta);
+  }
+
+  if (siteRec) {
+    const cleanData = { ...siteRec.raw.data };
+    // Never overwrite target Core's production/local baseUrl.
+    delete cleanData.baseUrl;
+    lines.push(JSON.stringify({ type: "site", data: cleanData }));
+  }
+  for (const c of components) lines.push(JSON.stringify(c.raw));
+  for (const p of postTypes) lines.push(JSON.stringify(p.raw));
+
+  const mediaNeeded: PortableMediaRecord[] = [];
+  for (const mid of mediaIds) {
+    const m = source.mediaById[mid];
+    if (!m) continue;
+    mediaNeeded.push(m);
+    lines.push(JSON.stringify(m.raw));
+  }
+
+  for (const e of entries) lines.push(JSON.stringify(e.raw));
+  for (const r of redirects) lines.push(JSON.stringify(r.raw));
+
+  return {
+    ndjson: `${lines.join("\n")}\n`,
+    mediaNeeded,
+    counts: {
+      site: Boolean(siteRec),
+      components: components.length,
+      postTypes: postTypes.length,
+      entries: entries.length,
+      redirects: redirects.length,
+    },
+  };
+}
+
+export function nextContentBase(prev: ContentBase | null | undefined, here: ContentSnapshot, cloud: ContentSnapshot, pushedKeys: readonly string[], pulledKeys: readonly string[]): ContentBase {
+  const out: ContentBase = {};
+  const pushed = new Set(pushedKeys);
+  const pulled = new Set(pulledKeys);
+  const all = new Set([...Object.keys(here.hashes), ...Object.keys(cloud.hashes), ...Object.keys(prev ?? {})]);
+  for (const key of all) {
+    const h = here.hashes[key];
+    const c = cloud.hashes[key];
+    let agreed: string | undefined;
+    if (pushed.has(key)) agreed = h;
+    else if (pulled.has(key)) agreed = c;
+    else if (h === c) agreed = h;
+    else agreed = prev?.[key];
+    if (agreed !== undefined) out[key] = agreed;
+  }
+  return out;
+}
+
+export function summarizeContent(plan: ContentSyncPlan): { toCloud: number; toHere: number; conflicts: number; state: "in-sync" | "ahead" | "behind" | "diverged" } {
+  const toCloud = plan.push.length;
+  const toHere = plan.pull.length;
+  const conflicts = plan.conflicts.length;
+  const state = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
+  return { toCloud, toHere, conflicts, state };
+}

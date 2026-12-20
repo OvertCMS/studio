@@ -197,6 +197,12 @@ export const cloudLink = {
   },
 
   projects: () => json<{ projects: CloudProject[] }>("/v1/studio/projects").then((r) => r.projects ?? []),
+  createProject: (input: { name: string; slug?: string }) =>
+    json<{ project: CloudProject; job?: { id: string; status: string } }>("/v1/studio/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...input, starterBlueprint: "blank" }),
+    }),
   sites: () => json<{ sites: CloudStudioSite[] }>("/v1/studio/sites").then((r) => r.sites ?? []),
   createSite: (projectId: string, input: { name: string; slug: string }) =>
     json<{ site: Record<string, unknown> }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/sites`, {
@@ -256,13 +262,51 @@ export const cloudLink = {
     return data.asset;
   },
 
+  /** Downloads one media file's bytes from Cloud's Core so pulled entries keep their images locally. */
+  async downloadMedia(projectId: string, site: string, asset: { id: string; url?: string }): Promise<Blob> {
+    const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/delivery/v1/media/${encodeURIComponent(asset.id)}`, {
+      headers: { Accept: "*/*", "X-OvertCMS-Site": site },
+    });
+    if (res.ok) return res.blob();
+    if (asset.url && /^https?:\/\//i.test(asset.url)) {
+      const direct = await fetch(asset.url);
+      if (direct.ok) return direct.blob();
+    }
+    throw await parseError(res);
+  },
+
+  /** Exports the Cloud site's content (secret-free NDJSON) for 3-way content comparison and pull. */
+  async exportContent(projectId: string, site: string): Promise<string> {
+    const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/export`, {
+      headers: { Accept: "application/x-ndjson, text/plain, */*" },
+    });
+    if (!res.ok) throw await parseError(res);
+    return res.text();
+  },
+
   /** The site's content into Cloud's Core (an NDJSON export from this computer's Core). */
-  importContent: (projectId: string, site: string, ndjson: Blob, dryRun: boolean) =>
-    json<ContentImportResult>(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/import${dryRun ? "?dryRun=true" : ""}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-ndjson" },
-      body: ndjson,
-    }),
+  async importContent(projectId: string, site: string, ndjson: Blob, dryRun: boolean): Promise<ContentImportResult> {
+    const raw = await json<{ valid?: boolean; summary?: ContentImportResult } & Partial<ContentImportResult>>(
+      `/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/import${dryRun ? "?dryRun=true" : ""}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: ndjson,
+      },
+    );
+    const s = raw.summary ?? raw;
+    return {
+      dryRun: s.dryRun ?? dryRun,
+      siteSlug: s.siteSlug ?? site,
+      components: s.components ?? 0,
+      postTypes: s.postTypes ?? 0,
+      media: s.media ?? 0,
+      entries: s.entries ?? 0,
+      redirects: s.redirects ?? 0,
+      warnings: s.warnings ?? [],
+      errors: s.errors ?? [],
+    };
+  },
 
   /** Signed in to the admin of a Cloud project (a one-minute link). */
   adminSignIn: (orgId: string, projectId: string) => json<{ url: string; expiresIn: number }>(`/v1/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}/admin-sso`, { method: "POST" }),

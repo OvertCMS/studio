@@ -247,6 +247,37 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             Ok(res)
         }
 
+        (Method::POST, "backup-content") => {
+            let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
+                .await
+                .map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Backup archive is too large."))?;
+            let slug = st.active().map(|c| c.active_site_slug()).unwrap_or_else(|| "default".into());
+            let safe_slug: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            let prefix = if safe_slug.is_empty() { "default".to_string() } else { safe_slug };
+            let dir = st.config_dir.join("backups");
+            fs::create_dir_all(&dir).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", e.to_string()))?;
+            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let file = dir.join(format!("{prefix}-{ts}.ndjson"));
+            fs::write(&file, &bytes).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", e.to_string()))?;
+            // Keep only the latest 10 backups for this site.
+            let mut existing: Vec<PathBuf> = fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{prefix}-")) && n.ends_with(".ndjson")))
+                .collect();
+            existing.sort();
+            while existing.len() > 10 {
+                if let Some(oldest) = existing.first().cloned() {
+                    let _ = fs::remove_file(&oldest);
+                    existing.remove(0);
+                }
+            }
+            Ok(json_response(StatusCode::OK, json!({ "ok": true, "path": file.to_string_lossy() })))
+        }
+
         _ => Err(fail(StatusCode::NOT_FOUND, "not_found", "Unknown sync route")),
     }
 }

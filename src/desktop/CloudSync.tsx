@@ -13,7 +13,8 @@ import { useStore } from "../lib/store";
 import { currentSite } from "../lib/api";
 import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../lib/cloud";
 import { cloudLink, cloudLinkAppUrl } from "../lib/sync/cloudLink";
-import { checkSync, linkSite, linkStore, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
+import { resolveContent } from "../lib/sync/contentPlan";
+import { checkSync, ensureCloudProject, linkSite, linkStore, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
 import { resolve, type Side } from "../lib/sync/plan";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
 import { Button, FieldShell, Modal, Segmented, cx } from "../ui/controls";
@@ -212,10 +213,10 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
         s.toast("This site is no longer linked to Cloud. Nothing on Cloud was changed.", "success");
         onClose();
       }}
-      onRun={async (choices, content, publish) => {
+      onRun={async (choices, contentChoices, content, publish) => {
         setStep("running");
         setProgress(null);
-        const res = await runSync(check, { choices, content, publish, onProgress: setProgress });
+        const res = await runSync(check, { choices, contentChoices, content, publish, onProgress: setProgress });
         setLink((await linkStore.get().catch(() => null)) ?? link);
         setResult(res);
         setStep("done");
@@ -314,6 +315,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
   const [name, setName] = useState(siteName);
   const [slug, setSlug] = useState(slugify(currentSite() && currentSite() !== "default" ? currentSite() : siteName));
   const [busy, setBusy] = useState(false);
+  const [statusLabel, setStatusLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [limitHit, setLimitHit] = useState(false);
 
@@ -331,23 +333,47 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
 
   const inProject = useMemo(() => sites.filter((x) => x.projectId === projectId), [sites, projectId]);
   const project = projects?.find((p) => p.id === projectId);
+  const needsNewProject = projects !== null && projects.length === 0;
 
   const go = async () => {
-    if (!project) return;
     setBusy(true);
+    setStatusLabel(null);
     setError(null);
     setLimitHit(false);
     try {
+      const cleanName = name.trim() || siteName;
+      const cleanSlug = slugify(slug);
+      if (needsNewProject) {
+        const created = await ensureCloudProject({
+          name: cleanName,
+          slug: cleanSlug,
+          onStatus: (label) => setStatusLabel(label),
+        });
+        onLinked(
+          await linkSite({
+            orgId: created.orgId,
+            projectId: created.id,
+            projectName: created.name,
+            siteSlug: "default",
+            siteName: cleanName,
+            liveUrl: created.liveSiteUrl,
+            deliveryUrl: created.deliveryUrl,
+          }),
+          true,
+        );
+        return;
+      }
+      if (!project) return;
       if (mode === "new") {
-        const res = await cloudLink.createSite(project.id, { name: name.trim() || siteName, slug: slugify(slug) });
+        const res = await cloudLink.createSite(project.id, { name: cleanName, slug: cleanSlug });
         const made = res.site as { slug?: string; name?: string };
         onLinked(
           await linkSite({
             orgId: project.orgId,
             projectId: project.id,
             projectName: project.name,
-            siteSlug: String(made.slug ?? slugify(slug)),
-            siteName: String(made.name ?? name),
+            siteSlug: String(made.slug ?? cleanSlug),
+            siteName: String(made.name ?? cleanName),
             deliveryUrl: project.deliveryUrl,
           }),
           true,
@@ -373,19 +399,21 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
       setLimitHit(isLimit);
       setError(message(err, "Could not set up your live site."));
       setBusy(false);
+      setStatusLabel(null);
     }
   };
 
   const appUrl = cloudLinkAppUrl();
+  const canSubmit = needsNewProject ? Boolean(name.trim()) : Boolean(project && (mode === "existing" ? siteKey : name.trim()));
   return (
     <Modal
       title={`Publish ${siteName}`}
-      onClose={onClose}
+      onClose={busy ? () => undefined : onClose}
       width={500}
       footer={
         <>
-          <span className="modal-foot-note muted small ellipsis">{user ? `Signed in as ${user.email}` : ""}</span>
-          <Button kind="ghost" onClick={onClose}>
+          <span className="modal-foot-note muted small ellipsis">{statusLabel ?? (user ? `Signed in as ${user.email}` : "")}</span>
+          <Button kind="ghost" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
           {limitHit && (
@@ -393,8 +421,8 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
               Upgrade plan
             </Button>
           )}
-          <Button kind="primary" icon="upload" onClick={() => void go()} disabled={busy || !project || (mode === "existing" && !siteKey) || (mode === "new" && !name.trim())} data-cloud-sync-link="">
-            {busy ? "Publishing…" : mode === "new" ? "Publish now" : "Continue"}
+          <Button kind="primary" icon="upload" onClick={() => void go()} disabled={busy || !canSubmit} data-cloud-sync-link="">
+            {busy ? (needsNewProject ? "Setting up…" : "Publishing…") : needsNewProject || mode === "new" ? "Publish now" : "Continue"}
           </Button>
         </>
       }
@@ -405,13 +433,6 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
             <span className="spinner" />
             <span className="muted">Preparing your account…</span>
           </div>
-        ) : projects?.length === 0 ? (
-          <div className="sync-empty">
-            <p>Set up your hosting workspace once to publish sites online.</p>
-            <Button kind="outline" icon="external" onClick={() => void desktop.openExternal(appUrl)}>
-              Open OvertCMS dashboard
-            </Button>
-          </div>
         ) : (
           <>
             {(projects?.length ?? 0) > 1 && (
@@ -419,7 +440,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
                 <Select id="sync-project" value={projectId} options={(projects ?? []).map((p) => ({ value: p.id, label: p.name, meta: p.orgName }))} onChange={(v) => setProjectId(v)} />
               </FieldShell>
             )}
-            {inProject.length > 0 && (
+            {!needsNewProject && inProject.length > 0 && (
               <FieldShell label="Destination">
                 <Segmented
                   label="Destination"
@@ -432,20 +453,24 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
                 />
               </FieldShell>
             )}
-            {mode === "new" ? (
+            {needsNewProject || mode === "new" ? (
               <div className="sync-fields">
                 <FieldShell label="Site name" htmlFor="sync-name">
-                  <input id="sync-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
+                  <input id="sync-name" className="input" value={name} disabled={busy} onChange={(e) => setName(e.target.value)} />
                 </FieldShell>
                 <FieldShell label="Address" htmlFor="sync-slug">
-                  <input id="sync-slug" className="input mono" value={slug} onChange={(e) => setSlug(e.target.value)} onBlur={() => setSlug(slugify(slug))} />
-                  <p className="muted small sync-hint">Content, media, and your built site publish together automatically.</p>
+                  <input id="sync-slug" className="input mono" value={slug} disabled={busy} onChange={(e) => setSlug(e.target.value)} onBlur={() => setSlug(slugify(slug))} />
+                  <p className="muted small sync-hint">
+                    {needsNewProject
+                      ? "We'll spin up your OvertCMS Cloud workspace and publish your content, media, and site automatically."
+                      : "Content, media, and your built site publish together automatically."}
+                  </p>
                 </FieldShell>
               </div>
             ) : (
               <FieldShell label="Existing live site" htmlFor="sync-site">
-                <Select id="sync-site" value={siteKey} placeholder={inProject.length ? "Choose a site" : "No published sites yet"} disabled={!inProject.length} options={inProject.map((x) => ({ value: x.key, label: x.name, meta: x.siteSlug }))} onChange={setSiteKey} />
-                <p className="muted small sync-hint">We compare your local files before publishing updates.</p>
+                <Select id="sync-site" value={siteKey} placeholder={inProject.length ? "Choose a site" : "No published sites yet"} disabled={!inProject.length || busy} options={inProject.map((x) => ({ value: x.key, label: x.name, meta: x.siteSlug }))} onChange={setSiteKey} />
+                <p className="muted small sync-hint">We compare your local files and content before publishing updates.</p>
               </FieldShell>
             )}
           </>
@@ -491,14 +516,27 @@ function PathList({ title, items, tone, icon }: { title: string; items: { path: 
 
 const CHANGE: Record<string, string> = { added: "new", changed: "changed", removed: "removed" };
 
-function ReviewStep({ check, onClose, onUnlink, onRun }: { check: SyncCheck; onClose: () => void; onUnlink: () => Promise<void>; onRun: (choices: Record<string, Side>, content: boolean, publish: boolean) => Promise<void> }) {
+function ReviewStep({
+  check,
+  onClose,
+  onUnlink,
+  onRun,
+}: {
+  check: SyncCheck;
+  onClose: () => void;
+  onUnlink: () => Promise<void>;
+  onRun: (choices: Record<string, Side>, contentChoices: Record<string, Side>, content: boolean, publish: boolean) => Promise<void>;
+}) {
   const { link } = check;
   const [choices, setChoices] = useState<Record<string, Side>>({});
+  const [contentChoices, setContentChoices] = useState<Record<string, Side>>({});
   const plan = useMemo(() => resolve(check.plan, choices, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload }), [check, choices]);
+  const contentPlan = useMemo(() => resolveContent(check.contentPlan, contentChoices, check.localContent, check.cloudContent), [check, contentChoices]);
   const config = plan.blocked.filter((b) => b.config);
   const held = plan.blocked.filter((b) => !b.config);
-  const open = plan.conflicts.length;
-  const nothing = !plan.push.length && !plan.pull.length && !open;
+  const open = plan.conflicts.length + contentPlan.conflicts.length;
+  const hasPull = plan.pull.length > 0 || contentPlan.pull.length > 0;
+  const nothing = !plan.push.length && !plan.pull.length && !contentPlan.push.length && !contentPlan.pull.length && !open;
 
   return (
     <Modal
@@ -515,12 +553,12 @@ function ReviewStep({ check, onClose, onUnlink, onRun }: { check: SyncCheck; onC
           <Button kind="ghost" onClick={onClose}>
             Cancel
           </Button>
-          {plan.pull.length > 0 && (
-            <Button kind="outline" onClick={() => void onRun(choices, false, false)} disabled={open > 0} data-cloud-sync-run="">
-              Sync files only
+          {hasPull && (
+            <Button kind="outline" onClick={() => void onRun(choices, contentChoices, true, false)} disabled={open > 0} data-cloud-sync-run="">
+              Sync only
             </Button>
           )}
-          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, true, true)} disabled={open > 0} data-cloud-sync-live="">
+          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true)} disabled={open > 0} data-cloud-sync-live="">
             {link.lastPublishAt ? "Publish updates" : "Publish now"}
           </Button>
         </>
@@ -539,16 +577,55 @@ function ReviewStep({ check, onClose, onUnlink, onRun }: { check: SyncCheck; onC
 
         <p className="sync-summary" data-cloud-sync-summary="">
           {nothing
-            ? "Code matches your live site. Publishing will sync your latest content, media, and build."
-            : [plan.push.length && `${plural(plan.push.length, "file")} to publish`, plan.pull.length && `${plural(plan.pull.length, "file")} to pull`, open && `${open} to choose`].filter(Boolean).join(" · ")}
+            ? "Code and content match your live site. Publish again anytime to rebuild."
+            : [
+                plan.push.length && `${plural(plan.push.length, "file")} to publish`,
+                plan.pull.length && `${plural(plan.pull.length, "file")} to pull`,
+                contentPlan.push.length && `${plural(contentPlan.push.length, "content update")} to publish`,
+                contentPlan.pull.length && `${plural(contentPlan.pull.length, "live content update")} to bring here`,
+                open && `${open} to choose`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
         </p>
+
+        {check.contentPlan.conflicts.length > 0 && (
+          <section className="sync-group" data-cloud-sync-content-conflicts="">
+            <div className="sync-group-head static">
+              <Icon name="warning" size={14} />
+              <span>Content edited in both places</span>
+              {contentPlan.conflicts.length > 0 && <span className="muted small">Choose the version to keep</span>}
+              <span className="sync-count">{check.contentPlan.conflicts.length}</span>
+            </div>
+            <ul className="sync-paths sync-choices">
+              {check.contentPlan.conflicts.map((c) => (
+                <li key={c.key}>
+                  <span className="ellipsis" data-tip={c.detail ? `${c.label} (${c.detail})` : c.label} data-tip-overflow="">
+                    {c.label}
+                    {c.detail && <span className="muted small"> · {c.detail}</span>}
+                  </span>
+                  <Segmented
+                    size="sm"
+                    label={`Keep which version of ${c.label}`}
+                    value={contentChoices[c.key]}
+                    onChange={(v) => setContentChoices({ ...contentChoices, [c.key]: v })}
+                    options={[
+                      { value: "here", label: "Local", title: `Local: ${CHANGE[c.here]}` },
+                      { value: "cloud", label: "Live", title: `Live: ${CHANGE[c.cloud]}` },
+                    ]}
+                  />
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         {check.plan.conflicts.length > 0 && (
           <section className="sync-group" data-cloud-sync-conflicts="">
             <div className="sync-group-head static">
               <Icon name="warning" size={14} />
-              <span>Changed in both places</span>
-              {open > 0 && <span className="muted small">Choose the version to keep</span>}
+              <span>Files changed in both places</span>
+              {plan.conflicts.length > 0 && <span className="muted small">Choose the version to keep</span>}
               <span className="sync-count">{check.plan.conflicts.length}</span>
             </div>
             <ul className="sync-paths sync-choices">
@@ -573,6 +650,8 @@ function ReviewStep({ check, onClose, onUnlink, onRun }: { check: SyncCheck; onC
           </section>
         )}
 
+        <PathList title="Content to publish" icon="upload" items={contentPlan.push.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
+        <PathList title="Live content to bring here" icon="download" items={contentPlan.pull.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
         <PathList title="Files to publish" icon="upload" items={plan.push.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
         <PathList title="Files to bring here" icon="download" items={plan.pull.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
         <PathList title="Not sent" icon="clock" items={held.map((b) => ({ path: b.path, note: b.reason }))} />
@@ -584,7 +663,7 @@ function ReviewStep({ check, onClose, onUnlink, onRun }: { check: SyncCheck; onC
           </p>
         ))}
 
-        <p className="muted small">Publishing automatically syncs your content and media, builds the site on this computer, and updates your live address.</p>
+        <p className="muted small">Only changed items move. Before pulling any live content locally, Studio saves an automatic backup on this computer.</p>
       </div>
     </Modal>
   );
@@ -623,10 +702,20 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
           <li>
             <Icon name="check" size={14} /> {result.pushed.length || result.pulled.length ? [result.pushed.length && `${plural(result.pushed.length, "file")} updated`, result.pulled.length && `${plural(result.pulled.length, "file")} pulled`].filter(Boolean).join(", ") : "Code is up to date"}
           </li>
-          {c && !contentFailed && (
+          {c && !contentFailed && (result.contentPushed ?? 0) > 0 && (
             <li>
-              <Icon name="check" size={14} /> Content: {plural(c.postTypes, "collection")}, {plural(c.entries, "entry", "entries")}, {plural(c.redirects, "redirect")}
-              {result.mediaUploaded ? `, ${plural(result.mediaUploaded, "media file")}` : ""}
+              <Icon name="check" size={14} /> Published content: {[c.postTypes && plural(c.postTypes, "collection"), c.entries && plural(c.entries, "entry", "entries"), c.redirects && plural(c.redirects, "redirect"), result.mediaUploaded && plural(result.mediaUploaded, "media file")].filter(Boolean).join(", ") || plural(result.contentPushed ?? 0, "item")}
+            </li>
+          )}
+          {(result.contentPulled ?? 0) > 0 && (
+            <li>
+              <Icon name="check" size={14} /> Brought {plural(result.contentPulled ?? 0, "live content update")} here
+              {result.mediaPulled ? ` (${plural(result.mediaPulled, "media file")})` : ""}
+            </li>
+          )}
+          {!result.contentPushed && !result.contentPulled && !contentFailed && !result.contentPullError && (
+            <li>
+              <Icon name="check" size={14} /> Content is up to date
             </li>
           )}
           {result.builtLocally && result.liveUrl && (
@@ -642,7 +731,12 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
         )}
         {contentFailed && (
           <div className="form-error" role="alert">
-            Content sync reported an issue: {c!.errors!.slice(0, 3).join(" ")}
+            Content push reported an issue: {c!.errors!.slice(0, 3).join(" ")}
+          </div>
+        )}
+        {result.contentPullError && (
+          <div className="form-error" role="alert">
+            Could not bring live content here: {result.contentPullError}
           </div>
         )}
         {result.failed.length > 0 && <PathList title="Did not go through" icon="warning" items={result.failed.map((f) => ({ path: f.path, note: f.reason }))} />}
