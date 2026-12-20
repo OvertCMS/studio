@@ -53,7 +53,7 @@ export function onKeyDown(e: KeyboardEvent, ctx: ShortcutContext) {
   }
   if (mod && e.key === "," && !e.shiftKey && !e.altKey) {
     e.preventDefault();
-    // Settings is a page: ⌘, opens it (Back leaves it, as any page).
+    // ⌘, opens Settings over the page (src/router.ts); Esc, × or Back close it.
     if (!/^\/settings(\/|$)/.test(location.pathname)) navigate("/settings");
     return;
   }

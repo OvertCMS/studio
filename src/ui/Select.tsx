@@ -14,6 +14,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { Popover, cx } from "./controls";
 import { Icon } from "./Icon";
 import { PAGE, SEARCH_ABOVE, edge, filterItems, optionsOf, printable, step, typeAhead, type SelectItem, type SelectOption } from "./listbox";
+import { scaled } from "./scale";
 
 export type { SelectItem, SelectOption } from "./listbox";
 
@@ -305,7 +306,7 @@ export function Select<T extends string>(props: SelectProps<T>) {
           onClose={(why) => close(why !== "frame")}
           className="menu picker select-menu"
           placement={placement ?? (look === "inline" ? "bottom-end" : "bottom-start")}
-          minWidth={Math.max(anchor.width, panelWidth ?? 180)}
+          minWidth={Math.max(anchor.width, scaled(panelWidth ?? 180))}
           role="presentation"
           within={trigger}
         >

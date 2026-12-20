@@ -991,7 +991,7 @@ async function shellSuite(browser) {
       await page.waitForSelector('[data-settings-result="skills"]');
       await page.click('[data-settings-result="skills"]');
       await page.waitForSelector('[data-page="settings"][data-tab="ai"] [data-set-section="skills"]');
-      await page.click('[data-nav="media"]');
+      await page.click("[data-settings-close]");
       await page.waitForSelector('[data-page="settings"]', { state: "detached" });
       return `${studio.length} Studio skills, then “${template.label}” (${template.size}); “skills” → AI models › Skills`;
     });
@@ -1492,9 +1492,9 @@ async function authChecks(core) {
     await page.fill("#pw-current", creds.password);
     await page.fill("#pw-new", next);
     await page.fill("#pw-again", next);
-    await page.locator(".modal button[type=submit]").click();
+    await page.locator(".modal:not(.settings-modal) button[type=submit]").click();
     await page.locator("[data-toast]", { hasText: "Password changed" }).waitFor({ timeout: 10000 });
-    await page.waitForSelector(".modal-backdrop", { state: "detached" });
+    await page.waitForSelector(".modal-backdrop:not(.settings-backdrop)", { state: "detached" });
     creds.password = next;
     saveCreds("empty", creds);
     return "old password accepted once, new one stored (creds.txt)";
@@ -1546,9 +1546,10 @@ async function authChecks(core) {
     const codes = await page.locator("[data-recovery-codes] li").count();
     await page.locator(".auth-overlay .btn", { hasText: "I have saved them" }).click();
     await page.locator("[data-toast]", { hasText: "Two-step sign-in is on" }).waitFor();
-    // Settings is a page: leave it for a new chat (signing in again lands where the page was).
-    await page.click("[data-new-chat]");
+    // Settings is a dialog: close it, then a new chat (signing in again lands where the page was).
+    await page.click("[data-settings-close]");
     await page.waitForSelector('[data-page="settings"]', { state: "detached" });
+    await page.click("[data-new-chat]");
     return `wrong code rejected; ${codes} recovery codes shown once`;
   });
 
@@ -1595,8 +1596,9 @@ async function authChecks(core) {
     }
     await page.waitForTimeout(300);
     await shot("security-keys");
-    await page.click("[data-new-chat]");
+    await page.click("[data-settings-close]");
     await page.waitForSelector('[data-page="settings"]', { state: "detached" });
+    await page.click("[data-new-chat]");
     await page.click("[data-account]");
     await page.click("[data-sign-out]");
     await signIn(creds);
@@ -1720,38 +1722,44 @@ async function settingsSuite(browser) {
       return `${records} records; dry run ${JSON.stringify(counts)}; applied`;
     });
 
-    await check(8, "Settings is a page: ⌘, opens it beside the sidebar, /settings/<tab> opens a tab, Back goes to the tab and the page before, Search finds a setting", async () => {
+    await check(8, "Settings is a dialog over the page: ⌘, opens it over Media; Esc, × and Back close it; a tab replaces the address; /settings/<tab> opens a tab; Search finds a setting", async () => {
       await go("/media", '[data-page="media"]');
       await page.keyboard.press("ControlOrMeta+Comma");
       await page.waitForSelector('[data-page="settings"]');
-      // In the main area, in place of Media: "Settings" in the header row, no ×, Settings lit in the sidebar.
-      expect(!(await page.isVisible('[data-page="media"]')), "Media is still showing under Settings");
-      expect((await page.locator('.app-main [data-page="settings"] .page-bar h1').innerText()).trim() === "Settings", "no Settings title in the header row");
-      expect((await page.locator('[data-page="settings"] [aria-label*="Close" i], [data-settings-close], [aria-modal="true"]').count()) === 0, "Settings still has a × or is a dialog");
-      expect((await page.getAttribute('[data-nav="settings"]', "aria-current")) === "page", "Settings is not lit in the sidebar");
-      const nav = await page.locator(".set-nav").boundingBox();
-      const side = await page.locator(".sidebar").boundingBox();
-      expect(Math.abs(nav.x - (side.x + side.width)) <= 2, `the settings tabs start at ${nav.x}, the sidebar ends at ${side.x + side.width}`);
+      // Over Media, which stays under it: a dialog with "Settings" and × in its head.
+      expect(await page.isVisible('[data-page="media"]'), "Media is not under Settings");
+      expect((await page.locator('[role="dialog"][aria-modal="true"][data-page="settings"] .settings-head h2').innerText()).trim() === "Settings", "no Settings title in the dialog's head");
+      expect((await page.locator("[data-settings-close]").count()) === 1, "Settings has no ×");
+      const box = await page.locator('[data-page="settings"]').boundingBox();
+      const vp = page.viewportSize();
+      expect(box.width <= 1041 && box.width >= Math.min(1040, vp.width * 0.92) - 2 && box.height <= 761, `the dialog is ${box.width}×${box.height}`);
       const column = await page.locator(".settings-main > .set-page").first().boundingBox();
-      expect(column.width >= 640 && column.width <= 760, `the open tab is ${column.width}px wide`);
-      // Esc stays (a page), ⌘, again stays; Back goes to Media.
+      expect(column.width >= 560 && column.width <= 780, `the open tab is ${column.width}px wide`);
+      // Esc closes it, back to Media; ⌘, opens it again.
       await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-page="settings"]', { state: "detached" });
+      expect(new URL(page.url()).pathname === "/media", `Esc left Settings for ${page.url()}`);
       await page.keyboard.press("ControlOrMeta+Comma");
-      expect((await page.locator('[data-page="settings"]').count()) === 1, "Esc or ⌘, left Settings");
+      await page.waitForSelector('[data-page="settings"]');
+      // A tab replaces the address, so Back closes Settings, back to Media.
       await page.click('[data-settings-tab="team"]');
       await page.waitForSelector('[data-page="settings"][data-tab="team"]');
+      expect(new URL(page.url()).pathname === "/settings/team", `the tab opened ${page.url()}`);
       await page.goBack();
-      await page.waitForSelector('[data-page="settings"]:not([data-tab="team"])');
-      await page.goBack();
-      await page.waitForSelector('[data-page="media"]');
+      await page.waitForSelector('[data-page="settings"]', { state: "detached" });
       expect(new URL(page.url()).pathname === "/media", `Back left Settings for ${page.url()}`);
+      // × closes it too.
+      await page.keyboard.press("ControlOrMeta+Comma");
+      await page.click("[data-settings-close]");
+      await page.waitForSelector('[data-page="settings"]', { state: "detached" });
+      expect(await page.isVisible('[data-page="media"]'), "× did not return to Media");
       await go("/settings/team", '[data-page="settings"][data-tab="team"]');
       await page.fill("[data-settings-search]", "robots");
       await page.waitForSelector("[data-settings-result]");
       await page.locator("[data-settings-result]").first().click();
       await page.waitForSelector('[data-page="settings"][data-tab="visibility"]');
       expect(new URL(page.url()).pathname === "/settings/visibility", `the result opened ${page.url()}`);
-      return `beside the sidebar, the tab ${Math.round(column.width)}px wide; Esc and ⌘, stay; Back: Team → the tab before → Media; “robots” → Search & AI`;
+      return `over Media, ${Math.round(box.width)}×${Math.round(box.height)}, the tab ${Math.round(column.width)}px wide; Esc, Back and × back to Media; “robots” → Search & AI`;
     });
 
     await check(8, "Site settings: General saves the site's name; Redirects adds one", async () => {
@@ -1916,7 +1924,8 @@ async function settingsSuite(browser) {
     });
 
     await check(8, "Media: a 5 MiB file goes straight to storage (upload intent, PUT, complete) with progress", async () => {
-      // Media from the sidebar (Settings is a page; the sidebar is beside it).
+      // Media from the sidebar, once Settings (a dialog over the page) is closed.
+      if (await page.$('[data-page="settings"]')) await page.click("[data-settings-close]");
       await page.click("[data-nav=media]");
       await page.waitForSelector('[data-page="media"] [data-upload-input]', { state: "attached", timeout: 10000 });
       const seen = [];

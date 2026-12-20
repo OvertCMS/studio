@@ -35,13 +35,13 @@
 .htable {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 14px;
   font-variant-numeric: tabular-nums;
   table-layout: auto;
 }
 .htable th,
 .htable td {
-  height: 38px;
+  height: 41px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: left;
@@ -56,7 +56,7 @@
   padding-right: 0;
 }
 .htable thead th {
-  height: 30px;
+  height: 32px;
   color: var(--muted-fg);
   font-size: var(--fs-small);
   font-weight: 400;
@@ -103,7 +103,7 @@
   font-weight: 500;
 }
 .cell-2 small {
-  font-size: 12px;
+  font-size: 13px;
 }
 .cell-end {
   width: 1%;
@@ -135,7 +135,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 34px;
+  min-height: 37px;
   padding: 2px 4px 2px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
@@ -161,7 +161,7 @@
   scrollbar-width: none;
 }
 .code-tab {
-  height: 24px;
+  height: 26px;
   padding: 0 9px;
   border-radius: var(--r-row);
   color: var(--muted-fg);
@@ -183,7 +183,7 @@
   padding: 10px 0;
   overflow: auto;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.6;
   scrollbar-width: thin;
 }
@@ -219,7 +219,7 @@
   justify-content: center;
   min-height: 72px;
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 /* Drop a file here. */
@@ -277,7 +277,7 @@
 .import-notes {
   padding: 8px 12px;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: 13px;
 }
 .import-notes.bad {
   background: var(--danger-soft);
@@ -313,7 +313,7 @@
   gap: 6px;
   margin: 0;
   color: color-mix(in srgb, var(--amber) 55%, var(--fg));
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 .secret-row {
@@ -330,7 +330,7 @@
   align-items: center;
   gap: 6px;
   margin: 8px 0 0;
-  font-size: 12px;
+  font-size: 13px;
 }
 .check-result.inline {
   margin: 0;
@@ -358,19 +358,21 @@
 /* ------------------------------------------------------------------ settings */
 
 /*
- * Settings, a page in the grammar of Claude Code's settings dialog: "Settings" in the header row;
- * a 202px column with a search field, the tabs (30px rows, 16px icons, groups split by inset
- * hairlines, no labels) and a link pinned at its foot; the open tab beside it in a column about
- * 700px wide: sections (titles 14/500) of rows, each with its label at the left and its control at
- * the right, hairlines between.
+ * Settings, a large dialog over the page, as Claude Code's: "Settings" and × in its head; a column
+ * with a search field, the tabs (rows with icons, groups split by inset hairlines, no labels) and a
+ * link pinned at its foot, on the dialog's darker nav plane; the open tab beside it, scrolling on
+ * its own, in a column about 740px wide: sections of rows, each with its label at the left and its
+ * control at the right, hairlines between.
  */
-.settings-page {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  background: var(--bg-canvas);
+.settings-modal {
+  width: min(1040px, 92vw);
+  height: min(760px, 88vh);
+  max-height: none;
+  overflow: hidden;
   container: settings / inline-size;
+}
+.settings-head {
+  padding-right: 8px;
 }
 /* Settings › AI models › Skills: a list after the AI settings, read only. */
 .skills-section {
@@ -388,7 +390,7 @@
 .settings-frame {
   display: grid;
   flex: 1;
-  grid-template-columns: 202px minmax(0, 1fr);
+  grid-template-columns: 224px minmax(0, 1fr);
   min-height: 0;
 }
 .settings-main {
@@ -397,6 +399,7 @@
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+  background: var(--bg-modal);
 }
 /* The open tab keeps the dialog's comfortable measure: about 700px of rows, centred in the room. */
 .settings-main > .set-page,
@@ -409,16 +412,17 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: 15px 15px 10px;
+  padding: 14px 12px 10px;
   overflow: auto;
-  border-right: 1px solid var(--border);
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-modal-nav);
 }
 .set-search {
   display: flex;
   flex-shrink: 0;
   align-items: center;
   gap: 8px;
-  height: 26px;
+  height: 28px;
   margin-bottom: 10px;
   padding: 0 8px;
   border: 1px solid transparent;
@@ -584,12 +588,12 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: 30px;
   margin-bottom: 2px;
 }
 .set-head h2,
 .set-head h3 {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
 }
 .set-meta {
@@ -611,7 +615,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 22px;
+  min-height: 24px;
 }
 .set-head-desc {
   max-width: 640px;
@@ -676,7 +680,7 @@
   margin: 0 0 24px;
   padding: 10px 0;
   border-top: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+  background: var(--bg-modal);
 }
 .filter-bar {
   display: flex;
@@ -726,7 +730,7 @@
 }
 .audit-table .audit-record .mono {
   margin-left: 8px;
-  font-size: 12px;
+  font-size: 13px;
 }
 .audit-table .audit-who {
   width: 24%;
@@ -750,7 +754,7 @@
   display: flex;
   align-items: center;
   gap: 24px;
-  min-height: 48px;
+  min-height: 52px;
   padding: 10px 0;
 }
 .set-row.wide {
@@ -808,7 +812,7 @@ button.set-avatar:hover .avatar {
   filter: brightness(1.12);
 }
 .set-avatar .avatar {
-  font-size: 17px;
+  font-size: 18.5px;
 }
 .copy-value {
   display: inline-flex;
@@ -854,7 +858,7 @@ button.set-avatar:hover .avatar {
     grid-template-columns: minmax(0, 1fr) auto;
     column-gap: 24px;
     align-items: center;
-    min-height: 48px;
+    min-height: 52px;
   }
   .set-section .field:not(.field-switch):has(> .field-head):not(:has(> textarea, > .tags, > .wide, > .code-view, > .inline-row, > .segmented, > .lang-field)) > :not(.field-head) {
     grid-column: 2;
@@ -907,7 +911,7 @@ button.set-avatar:hover .avatar {
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
-  min-height: 40px;
+  min-height: 43px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .action-list li:last-child {
@@ -927,7 +931,7 @@ button.set-avatar:hover .avatar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
+  min-height: 26px;
   padding: 0 8px 0 6px;
   border-radius: var(--r-row);
   background: var(--bg-chip);
@@ -953,7 +957,7 @@ button.set-avatar:hover .avatar {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 26px;
+  min-height: 28px;
   font-size: var(--fs-secondary);
   cursor: pointer;
 }
@@ -974,7 +978,7 @@ button.set-avatar:hover .avatar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
+  height: 28px;
   margin: 4px 0;
   color: var(--soft-fg);
   font-size: var(--fs-small);
@@ -1015,7 +1019,7 @@ button.set-avatar:hover .avatar {
   display: flex;
   align-items: center;
   gap: 16px;
-  min-height: 52px;
+  min-height: 56px;
   padding: 0 8px 0 4px;
   border-radius: var(--r-row);
   transition: background var(--dur) var(--ease);
@@ -1030,7 +1034,7 @@ button.set-avatar:hover .avatar {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  min-height: 44px;
+  min-height: 48px;
   text-align: left;
 }
 .hook-main .cell-2 {
@@ -1088,14 +1092,14 @@ button.set-avatar:hover .avatar {
   background: var(--bg-chip);
   color: var(--ink-secondary);
   font-size: var(--fs-small);
-  line-height: 20px;
+  line-height: 22px;
   white-space: nowrap;
 }
 .hook-bar {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 28px;
+  min-height: 30px;
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
 }
@@ -1139,7 +1143,7 @@ button.set-avatar:hover .avatar {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 48px;
+  min-height: 52px;
 }
 .domain-main {
   display: flex;
@@ -1147,7 +1151,7 @@ button.set-avatar:hover .avatar {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  min-height: 40px;
+  min-height: 43px;
   color: var(--ink);
   font-size: var(--fs-ui);
   text-align: left;
@@ -1200,7 +1204,7 @@ button.set-avatar:hover .avatar {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 28px;
+  min-height: 30px;
   color: var(--ink-secondary);
   font-size: var(--fs-ui);
 }
@@ -1298,7 +1302,7 @@ button.set-avatar:hover .avatar {
 }
 .og-pick img {
   width: 96px;
-  height: 50px;
+  height: 54px;
   object-fit: cover;
   border-radius: var(--r-row);
   background: var(--bg-chip);
@@ -1366,7 +1370,7 @@ button.set-avatar:hover .avatar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: 32px;
   padding: 0 6px 0 2px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
@@ -1389,7 +1393,7 @@ button.set-avatar:hover .avatar {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 30px;
+  min-height: 32px;
 }
 .key-type .select-trigger {
   width: auto;
@@ -1429,7 +1433,7 @@ button.set-avatar:hover .avatar {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 30px;
+  min-height: 32px;
 }
 .bot-rule > .mono {
   flex: 1;
@@ -1469,8 +1473,8 @@ button.set-avatar:hover .avatar {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 32px;
-  height: 32px;
+  width: 35px;
+  height: 35px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--ok) 14%, transparent);
   color: color-mix(in srgb, var(--ok) 65%, var(--fg));
@@ -1551,11 +1555,11 @@ button.set-avatar:hover .avatar {
 .diff-table {
   width: calc(100% - 32px);
   margin: 4px 0 6px 32px;
-  font-size: 12px;
+  font-size: 13px;
 }
 .diff-table th,
 .diff-table td {
-  height: 32px;
+  height: 35px;
   border-bottom: 0;
 }
 .diff-table th {
@@ -1563,12 +1567,12 @@ button.set-avatar:hover .avatar {
   color: var(--muted-fg);
 }
 .diff-before {
-  width: 40%;
+  width: 36%;
   color: var(--muted-fg);
   overflow-wrap: anywhere;
 }
 .diff-after {
-  width: 40%;
+  width: 36%;
   overflow-wrap: anywhere;
 }
 .diff-arrow {
@@ -1679,7 +1683,7 @@ button.set-avatar:hover .avatar {
   background: var(--bg-elevated);
   color: var(--ink);
   font-size: var(--fs-badge);
-  line-height: 16px;
+  line-height: 17px;
   pointer-events: none;
 }
 /* Use in chat, Copy URL and Inspect: on hover, and whenever one of them has the keyboard. */
@@ -1706,7 +1710,7 @@ button.set-avatar:hover .avatar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
+  height: 26px;
   padding: 0 8px;
   border-radius: var(--r-row);
   background: var(--bg-elevated);
@@ -1785,7 +1789,7 @@ button.set-avatar:hover .avatar {
 .uploads li {
   display: grid;
   gap: 4px;
-  font-size: 12px;
+  font-size: 13px;
 }
 .uploads progress {
   width: 100%;
@@ -1834,8 +1838,8 @@ button.set-avatar:hover .avatar {
 }
 .focal-dot {
   position: absolute;
-  width: 18px;
-  height: 18px;
+  width: 19px;
+  height: 19px;
   border: 2px solid #fff;
   border-radius: 50%;
   box-shadow:
@@ -1965,7 +1969,7 @@ button.set-avatar:hover .avatar {
 }
 .library span {
   overflow: hidden;
-  font-size: 12px;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1986,17 +1990,17 @@ button.set-avatar:hover .avatar {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: 30px;
 }
 .mcp-head h3 {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
 }
 .mcp-icon {
   display: inline-grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border-radius: var(--r-row);
   background: var(--bg-btn);
   color: var(--ink);
@@ -2018,7 +2022,7 @@ button.set-avatar:hover .avatar {
   overflow: hidden;
   color: var(--ink-secondary);
   font-size: var(--fs-small);
-  line-height: 26px;
+  line-height: 28px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2111,11 +2115,11 @@ button.set-avatar:hover .avatar {
   opacity: 0.45;
 }
 .site-card-mark {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   margin-bottom: 10px;
   border-radius: 7px;
-  font-size: 13px;
+  font-size: 14px;
 }
 .site-card-name,
 .site-card-host {

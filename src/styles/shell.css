@@ -190,8 +190,8 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
   text-decoration: none;
@@ -228,20 +228,20 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border-radius: 5px;
   background: var(--ink);
   color: var(--bg-canvas);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1;
 }
 .site-mark.sm {
-  width: 18px;
-  height: 18px;
+  width: 19px;
+  height: 19px;
   border-radius: 5px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .site-switcher-globe {
   flex-shrink: 0;
@@ -277,7 +277,7 @@
 /* A site in the switcher's menu: one 30px row of mark, name, host (muted), state and a check. */
 .menu-item.site-row {
   gap: 8px;
-  min-height: 30px;
+  min-height: 32px;
 }
 .menu-item.site-row > .site-row-name {
   flex: 0 1 auto;
@@ -372,7 +372,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
+  height: 26px;
   padding: 0 8px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
@@ -436,8 +436,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   color: var(--ink-secondary);
   opacity: 0;
@@ -490,7 +490,7 @@
   gap: 8px;
   width: 100%;
   min-width: 0;
-  height: 32px;
+  height: 35px;
   padding: 0 8px 0 6px;
   border-radius: var(--r-row);
   text-align: left;
@@ -513,16 +513,28 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   background: var(--bg-btn);
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   object-fit: cover;
   user-select: none;
+}
+/* Not signed in (Studio on this computer, no OvertCMS account): a quiet outlined circle with a
+   person, on the theme's own button plane, so it reads in light and dark alike. */
+.avatar-signed-out {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-btn);
+  color: var(--ink-secondary);
+  transition: color var(--dur) var(--ease);
+}
+.account-bar:hover .avatar-signed-out,
+.account-bar[aria-expanded="true"] .avatar-signed-out {
+  color: var(--ink);
 }
 .account-name {
   flex: 1;
@@ -573,8 +585,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 20px;
+  width: 28px;
+  height: 22px;
   border-radius: 5px;
   color: var(--ink-secondary);
 }
@@ -613,7 +625,7 @@
   border: 1px solid var(--border-strong);
   border-radius: 9999px;
   color: var(--ink-secondary);
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 1;
   transition:
@@ -655,7 +667,7 @@
   justify-content: center;
   gap: 6px;
   height: var(--control-md);
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: var(--r-row);
   font-size: var(--fs-secondary);
   font-weight: 400;
@@ -669,12 +681,12 @@
 }
 .btn-sm {
   height: var(--control-sm);
-  padding: 0 8px;
+  padding: 0 9px;
   font-size: var(--fs-small);
 }
 .btn-lg {
   height: var(--control-lg);
-  padding: 0 14px;
+  padding: 0 16px;
   font-size: var(--fs-ui);
 }
 .btn-icon {
@@ -761,7 +773,7 @@
   background: var(--bg-input);
   color: var(--ink);
   font-size: var(--fs-ui);
-  line-height: 16px;
+  line-height: 17px;
   outline: none;
   transition:
     border-color var(--dur) var(--ease),
@@ -792,7 +804,7 @@
 .textarea,
 textarea.input {
   resize: vertical;
-  min-height: 52px;
+  min-height: 56px;
   padding-top: 6px;
   padding-bottom: 6px;
   line-height: 1.45;
@@ -916,7 +928,7 @@ textarea.input {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: 24px;
   padding: 0 10px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
@@ -932,7 +944,7 @@ textarea.input {
   box-shadow: var(--seg-shadow);
 }
 .segmented-sm button {
-  height: 20px;
+  height: 22px;
   padding: 0 8px;
   font-size: var(--fs-small);
 }
@@ -971,7 +983,7 @@ textarea.input {
   align-items: center;
   gap: 2px;
   max-width: 100%;
-  height: 20px;
+  height: 22px;
   padding: 0 2px 0 7px;
   border-radius: var(--r-badge);
   background: var(--bg-btn);
@@ -1008,7 +1020,7 @@ textarea.input {
   display: flex;
   align-items: center;
   gap: 5px;
-  min-height: 18px;
+  min-height: 19px;
 }
 .field-head > .field-aside,
 .field-head > .switch {
@@ -1090,7 +1102,7 @@ textarea.input {
   align-items: center;
   gap: 9px;
   width: 100%;
-  min-height: 26px;
+  min-height: 28px;
   padding: 3px 8px;
   border-radius: var(--r-row);
   color: var(--ink);
@@ -1155,7 +1167,7 @@ textarea.input {
 /* Pickers (the model menu, ⌘K; the route switcher in browser.css): 30px rows. */
 .picker .menu-item,
 .command-list .menu-item {
-  min-height: 30px;
+  min-height: 32px;
 }
 .menu-label {
   padding: 5px 8px 3px;
@@ -1179,7 +1191,7 @@ textarea.input {
   max-width: 100%;
   color: var(--ink);
   font-size: var(--fs-ui);
-  line-height: 16px;
+  line-height: 17px;
   text-align: left;
   white-space: nowrap;
   cursor: default;
@@ -1291,7 +1303,7 @@ textarea.input {
   flex-shrink: 0;
   align-items: center;
   gap: 8px;
-  height: 36px;
+  height: 39px;
   margin: -5px -5px 5px;
   padding: 0 13px;
   border-bottom: 1px solid var(--menu-sep);
@@ -1373,7 +1385,7 @@ textarea.input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  height: 28px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
   font-size: var(--fs-small);
@@ -1399,7 +1411,7 @@ textarea.input {
   table-layout: fixed;
 }
 .cal-grid th {
-  height: 24px;
+  height: 26px;
   color: var(--ink-muted);
   font-size: var(--fs-label);
   font-weight: 400;
@@ -1410,8 +1422,8 @@ textarea.input {
   text-align: center;
 }
 .cal-day {
-  width: 32px;
-  height: 30px;
+  width: 35px;
+  height: 32px;
   border-radius: var(--r-row);
   color: var(--ink);
   font-size: var(--fs-small);
@@ -1480,7 +1492,7 @@ textarea.input {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 34px;
+  min-height: 37px;
   padding: 2px 0;
   border-bottom: 1px solid var(--row-line);
 }
@@ -1551,7 +1563,7 @@ textarea.input {
   border-bottom: 1px solid var(--border-modal);
 }
 .modal-head h2 {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
 }
 .modal-body {
@@ -1630,8 +1642,8 @@ textarea.input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 19px;
+  height: 19px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
   color: transparent;
@@ -1703,7 +1715,7 @@ textarea.input {
   gap: 8px;
 }
 .command-input {
-  height: 32px;
+  height: 35px;
   font-size: var(--fs-prose);
 }
 .command-list {
@@ -1756,7 +1768,7 @@ textarea.input {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 28px;
+  min-height: 30px;
 }
 .publish-row.failed .publish-line {
   flex-wrap: wrap;
@@ -1809,7 +1821,7 @@ textarea.input {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
-  min-height: 34px;
+  min-height: 37px;
 }
 .publish-opt-label {
   width: 116px;
@@ -1877,8 +1889,8 @@ textarea.input {
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 35px;
+  height: 35px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--ok) 14%, transparent);
   color: color-mix(in srgb, var(--ok) 65%, var(--ink));
@@ -1934,15 +1946,15 @@ textarea.input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 39px;
+  height: 39px;
   margin-bottom: 6px;
   border-radius: 9999px;
   background: var(--bg-btn);
   color: var(--ink-secondary-on-active);
 }
 .empty-title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
 }
 .empty-text {
@@ -1978,7 +1990,7 @@ textarea.input {
   align-items: center;
   gap: 12px;
   max-width: 560px;
-  min-height: 34px;
+  min-height: 37px;
   padding: 4px 4px 4px 12px;
   border: 1px solid var(--border-menu);
   border-radius: 10px;
@@ -2005,13 +2017,13 @@ textarea.input {
 }
 .toast button,
 .toast a {
-  height: 24px;
+  height: 26px;
   padding: 0 9px;
   border-radius: var(--r-row);
   background: var(--bg-btn);
   color: inherit;
   font-weight: 500;
-  line-height: 24px;
+  line-height: 26px;
   text-decoration: none;
 }
 .toast-error button,
@@ -2036,7 +2048,7 @@ textarea.input {
 }
 /* The title and its line are centred over the column; the form below keeps its labels left. */
 .auth-title {
-  font-size: 22px;
+  font-size: 24px;
   font-weight: 500;
   line-height: 1.2;
   letter-spacing: -0.02em;
@@ -2064,7 +2076,7 @@ textarea.input {
 }
 .auth-oauth-btn {
   width: 100%;
-  height: 34px;
+  height: 37px;
   gap: 8px;
   font-size: var(--fs-ui);
   font-weight: 500;
@@ -2110,7 +2122,7 @@ textarea.input {
   padding: 6px 0;
 }
 .form .input {
-  min-height: 32px;
+  min-height: 35px;
   font-size: var(--fs-prose);
 }
 .form-error {
@@ -2129,7 +2141,7 @@ textarea.input {
 }
 .auth-submit {
   width: 100%;
-  height: 34px;
+  height: 37px;
   margin-top: 14px;
   font-size: var(--fs-ui);
 }
@@ -2139,8 +2151,8 @@ textarea.input {
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
 }
@@ -2179,7 +2191,7 @@ textarea.input {
   padding-top: 3px;
   color: var(--ink);
   font-size: var(--fs-small);
-  line-height: 18px;
+  line-height: 19px;
   word-break: break-all;
 }
 .totp-open {
@@ -2229,7 +2241,7 @@ textarea.input {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 40px;
+  min-height: 43px;
   padding: 4px 0;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -2308,7 +2320,7 @@ textarea.input {
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 32px;
+  height: 35px;
   padding: 0 10px;
   color: var(--ink);
   font-size: var(--fs-ui);
@@ -2341,7 +2353,7 @@ button.sync-group-head:hover {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 28px;
+  min-height: 30px;
   padding: 0 10px 0 32px;
   font-size: var(--fs-small);
 }
@@ -2355,7 +2367,7 @@ button.sync-group-head:hover {
   color: var(--ink-secondary);
 }
 .sync-choices li {
-  min-height: 36px;
+  min-height: 39px;
 }
 .sync-option {
   display: flex;
@@ -2433,7 +2445,7 @@ button.sync-group-head:hover {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  min-height: 44px;
+  min-height: 48px;
   width: 100%;
   padding: 6px 40px 6px 10px;
   border-radius: var(--r-field);

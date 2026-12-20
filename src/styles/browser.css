@@ -10,7 +10,7 @@
 
 .workspace-split {
   display: grid;
-  grid-template-columns: minmax(340px, 42fr) 1px minmax(420px, 58fr);
+  grid-template-columns: minmax(min(340px, 42%), 42fr) 1px minmax(min(420px, 58%), 58fr);
   height: 100%;
   min-height: 0;
 }
@@ -111,7 +111,7 @@
   flex-shrink: 0;
   align-items: center;
   gap: 6px;
-  height: 35px;
+  height: 38px;
   padding: 0 8px 0 6px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-canvas);
@@ -128,8 +128,8 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 26px;
+  width: 30px;
+  height: 28px;
   border-radius: var(--r-row);
   color: var(--ink-secondary);
   transition:
@@ -161,7 +161,7 @@
   flex: 1;
   align-items: center;
   min-width: 0;
-  height: 26px;
+  height: 28px;
   margin: 0;
   border: 1px solid transparent;
   border-radius: var(--r-field);
@@ -215,8 +215,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 20px;
+  width: 24px;
+  height: 22px;
   border-radius: 5px;
   color: var(--ink-secondary);
   transform: translateY(-50%);
@@ -241,7 +241,7 @@
   flex-shrink: 0;
   align-items: center;
   gap: 8px;
-  height: 29px;
+  height: 31px;
   padding: 0 11px 0 9px;
   border-radius: var(--r-field);
   color: var(--ink-secondary);
@@ -291,8 +291,8 @@
   white-space: nowrap;
 }
 .view-switch .tab-close {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   margin-right: 4px;
   padding: 0;
   justify-content: center;
@@ -354,7 +354,7 @@
   background: var(--bg-btn);
   color: var(--ink);
   font-size: var(--fs-badge);
-  line-height: 16px;
+  line-height: 17px;
   text-align: center;
 }
 
@@ -376,7 +376,7 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  min-height: 30px;
+  min-height: 32px;
   padding: 0 4px 0 8px;
   font-size: var(--fs-ui);
 }
@@ -388,7 +388,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 24px;
+  height: 26px;
   border-radius: var(--r-row);
   color: var(--ink);
   transition: background var(--dur) var(--ease);
@@ -416,7 +416,7 @@
   flex-shrink: 0;
   align-items: center;
   gap: 4px;
-  height: 26px;
+  height: 28px;
   margin-left: 4px;
   padding: 0 10px;
   border-radius: var(--r-row);
@@ -435,7 +435,7 @@
   flex-shrink: 0;
   align-items: center;
   gap: 6px;
-  height: 26px;
+  height: 28px;
   margin-left: 4px;
   padding: 0 8px 0 6px;
   color: var(--ink-secondary);
@@ -456,7 +456,7 @@
   flex-shrink: 0;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  height: 28px;
   margin-left: 4px;
   padding: 0 9px 0 7px;
   border: 1px solid var(--border);
@@ -521,7 +521,7 @@
   align-items: center;
   gap: 16px;
   width: 100%;
-  min-height: 30px;
+  min-height: 32px;
   padding: 4px 8px;
   border: 0;
   border-radius: var(--r-row);
@@ -660,14 +660,14 @@
   position: absolute;
   top: -20px;
   left: -1px;
-  height: 20px;
+  height: 22px;
   padding: 0 7px;
   border-radius: 5px 5px 5px 0;
   background: var(--accent);
   color: var(--accent-fg);
   font-size: var(--fs-label);
   font-weight: 500;
-  line-height: 20px;
+  line-height: 22px;
   white-space: nowrap;
 }
 
@@ -932,7 +932,7 @@ h1.sp-heading {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  min-height: 30px;
+  min-height: 32px;
   margin-bottom: 6px;
 }
 /* Drafts · History · Scheduled · Trash: quiet text sub-tabs, the open one on a faint chip. */
@@ -946,7 +946,7 @@ h1.sp-heading {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
+  height: 28px;
   max-width: 260px;
   padding: 0 9px;
   overflow: hidden;
@@ -979,7 +979,7 @@ h1.sp-heading {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 28px;
+  height: 30px;
   margin: 0;
   padding: 0 10px;
   color: var(--ink-secondary);
@@ -1003,7 +1003,7 @@ h1.sp-heading {
   position: relative;
   display: flex;
   align-items: center;
-  min-height: 32px;
+  min-height: 35px;
   border-radius: var(--r-row);
   transition: background var(--dur) var(--ease);
 }
@@ -1017,7 +1017,7 @@ h1.sp-heading {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  height: 32px;
+  height: 35px;
   padding: 0 10px;
   border-radius: var(--r-row);
   color: var(--ink);
@@ -1127,8 +1127,8 @@ h1.sp-heading {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr);
   font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 20px;
+  font-size: 13.5px;
+  line-height: 22px;
 }
 .udiff-line.del {
   background: color-mix(in srgb, var(--del) 9%, transparent);

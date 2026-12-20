@@ -914,7 +914,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
     <div
       className={cx("workspace-split", resizing && "resizing", narrow && "narrow", narrow && `show-${view}`, !narrow && expanded && "expanded")}
       ref={box}
-      style={narrow || expanded ? undefined : { gridTemplateColumns: `minmax(340px, ${ratio}fr) 1px minmax(420px, ${100 - ratio}fr)` }}
+      style={narrow || expanded ? undefined : { gridTemplateColumns: `minmax(min(340px, 42%), ${ratio}fr) 1px minmax(min(420px, 58%), ${100 - ratio}fr)` }}
       data-chat={rt?.thread.id ?? ""}
       data-chat-status={rt?.status ?? "idle"}
     >

@@ -24,7 +24,7 @@ function colorFor(name: string, color?: string): string {
   return color && /^#[0-9a-f]{6}$/i.test(color) ? color : avatarColor(name);
 }
 
-export function Avatar({ name, size = 20, color, assetId, className }: { name: string; size?: number; color?: string; assetId?: string | null; className?: string }) {
+export function Avatar({ name, size = 22, color, assetId, className }: { name: string; size?: number; color?: string; assetId?: string | null; className?: string }) {
   const style = { width: size, height: size, fontSize: Math.round(size * 0.5), background: colorFor(name, color) };
   if (assetId) return <img className={`avatar${className ? ` ${className}` : ""}`} src={mediaSrc(assetId)} alt="" style={{ width: size, height: size }} aria-hidden="true" />;
   return (

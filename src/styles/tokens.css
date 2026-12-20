@@ -1,9 +1,14 @@
 /*
  * Studio's look: neutral grey planes told apart by tone (the sidebar, the canvas, raised
- * surfaces), hairlines only under header bars and between panes, the system font at 13px for the
- * interface and 13.5px for prose, 30px rows and 26px controls, radius 6 for rows and buttons, 8 for
- * fields and tabs, 12 for the composer, menus and dialogs. 16px line icons on a 1.5px stroke; one
+ * surfaces), hairlines only under header bars and between panes, the system font at 14px for the
+ * interface and 14.5px for prose, 32px rows and 28px controls, radius 6 for rows and buttons, 8 for
+ * fields and tabs, 12 for the composer, menus and dialogs. 17px line icons on a 1.5px stroke; one
  * motion (140ms, --ease).
+ *
+ * The sizes are Claude Code's measured ones drawn 8% larger (UI_SCALE in ui/scale.ts), for a calmer,
+ * easier-to-click interface: the tokens below, the pixel sizes in the other sheets, and the icons,
+ * dialogs and menus sized in code all follow it. The 40px header bars stay (the macOS window's
+ * traffic lights are placed for them).
  *
  * Colour: switches are blue; green and red mark only what was added and removed; amber and red
  * warn. The active site's own accent (STUDIO_THEME or its canvas manifest, lib/theme.ts) fills
@@ -106,11 +111,11 @@
   --ease: cubic-bezier(0.2, 0, 0, 1);
   --dur: 140ms;
   /* Sizes. */
-  --row: 30px;
+  --row: 32px;
   --header: 40px;
-  --control-sm: 24px;
-  --control-md: 26px;
-  --control-lg: 30px;
+  --control-sm: 26px;
+  --control-md: 28px;
+  --control-lg: 32px;
   --sidebar: 220px;
   --r-code: 3px;
   --r-badge: 5px;
@@ -119,14 +124,14 @@
   --r-bubble: 10px;
   --r-pop: 12px;
   /* Type. */
-  --fs-prose: 13.5px;
-  --lh-prose: 19.4px;
-  --fs-ui: 13px;
-  --fs-secondary: 12.5px;
-  --fs-small: 12px;
-  --fs-label: 11.5px;
-  --fs-badge: 10.5px;
-  --fs-meta: 10px;
+  --fs-prose: 14.5px;
+  --lh-prose: 21px;
+  --fs-ui: 14px;
+  --fs-secondary: 13.5px;
+  --fs-small: 13px;
+  --fs-label: 12.5px;
+  --fs-badge: 11.5px;
+  --fs-meta: 11px;
 
   /* Older names. */
   --bg: var(--bg-canvas);
@@ -294,14 +299,14 @@ kbd {
 .tip {
   position: fixed;
   z-index: 100;
-  max-width: 260px;
-  padding: 4px 8px;
+  max-width: 280px;
+  padding: 5px 9px;
   border: 1px solid var(--border-tip);
   border-radius: 6px;
   background: var(--bg-tip);
   color: var(--ink-tip);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 13px;
+  line-height: 17px;
   white-space: nowrap;
   pointer-events: none;
   animation: tip-in 120ms var(--ease) both;

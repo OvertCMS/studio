@@ -7,7 +7,7 @@
  *   /sites             every site (Cloud projects, or this Core's sites): open one, export its code
  *   /chat/:threadId    a chat and the site's live preview
  *   /media             the active site's media
- *   /settings/:tab?    the site's and the workspace's settings
+ *   /settings/:tab?    the site's and the workspace's settings, a dialog over the page it was opened on
  *
  * Addresses of earlier versions (`/sites/:site/...`, `/publish`, `/chat`) go to `/`,
  * with the site they name made the active one, so old bookmarks never land on nothing.
@@ -78,22 +78,56 @@ export function href(route: Route): string {
 const listeners = new Set<() => void>();
 let current = typeof location !== "undefined" ? location.pathname + location.search : "/";
 
+const isSettings = (url: string) => /^\/settings(\/|\?|$)/.test(url);
+
+/** The last address that was not Settings: the page Settings shows over when its entry does not say. */
+let lastPage: string | null = current && !isSettings(current) ? current : null;
+
 function changed() {
   const next = location.pathname + location.search;
   if (next === current) return;
   current = next;
+  if (!isSettings(next)) lastPage = next;
   for (const l of listeners) l();
 }
 
 if (typeof window !== "undefined") window.addEventListener("popstate", changed);
 
+/**
+ * Settings is a dialog over the page it was opened on. Its history entry remembers that page
+ * (`over`), and moving between its tabs replaces the entry rather than adding one, so closing it,
+ * or Back, returns to the page as it was.
+ */
+type SettingsEntry = { over?: string; replaced?: boolean } | null;
+const settingsEntry = (): SettingsEntry => (typeof history !== "undefined" && history.state && typeof history.state === "object" ? (history.state as SettingsEntry) : null);
+
 /** Goes to an address (pushing a history entry, or replacing the current one). */
 export function navigate(to: string | Route, { replace = false }: { replace?: boolean } = {}) {
   const url = typeof to === "string" ? to : href(to);
-  if (url === location.pathname + location.search) return;
-  if (replace) history.replaceState(history.state, "", url);
+  const here = location.pathname + location.search;
+  if (url === here) return;
+  if (isSettings(url)) {
+    if (isSettings(here)) history.replaceState(history.state, "", url);
+    else if (replace) history.replaceState({ over: here, replaced: true }, "", url);
+    else history.pushState({ over: here }, "", url);
+  } else if (replace) history.replaceState(isSettings(here) ? null : history.state, "", url);
   else history.pushState(null, "", url);
   changed();
+}
+
+/** The address of the page under Settings: the one it was opened on, else the last page shown, else a new chat. */
+export function settingsBackground(): string {
+  const over = settingsEntry()?.over;
+  const page = over && !isSettings(over) ? over : lastPage;
+  return page ?? "/";
+}
+
+/** Closes Settings: back to the page it was opened on (or, opened from an address, a new chat). */
+export function closeSettings() {
+  if (!isSettings(location.pathname)) return;
+  const entry = settingsEntry();
+  if (entry?.over && !entry.replaced) history.back();
+  else navigate(settingsBackground(), { replace: true });
 }
 
 /** Re-renders with the current route. */

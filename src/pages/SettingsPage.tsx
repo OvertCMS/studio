@@ -1,19 +1,22 @@
 /**
- * Settings, a page beside Studio's sidebar (⌘, or the account menu), in the grammar of Claude
- * Code's settings dialog: "Settings" in the header row; a search field and the tabs on the left,
- * in groups split by inset hairlines (the site's, Domains among them; AI; the workspace's), a link to the developer
- * docs pinned at its foot; the open tab beside them in a column about 700px wide. Its address is
- * `/settings/:tab`, so every tab deep-links and Back goes to the tab (or the page) before. Each tab
- * shows only to accounts that can act on it (lib/surfaces.ts); tabs of earlier versions land on
- * their section.
+ * Settings, a large dialog over the page it was opened on (⌘, or the account menu), as Claude
+ * Code's: "Settings" and × in its head; a search field and the tabs on the left, in groups split by
+ * inset hairlines (the site's, Domains among them; AI; the workspace's), a link to the developer
+ * docs pinned at its foot; the open tab beside them, scrolling on its own. Its address is
+ * `/settings/:tab`, so every tab deep-links; moving between tabs replaces the address, and ×, Esc,
+ * a click outside or Back close it, back to the page as it was (src/router.ts). Its backdrop is a
+ * `.modal-backdrop`, so the desktop Canvas's native views hide under it (ai/ui/NativeCanvas.tsx).
+ * Each tab shows only to accounts that can act on it (lib/surfaces.ts); tabs of earlier versions
+ * land on their section.
  */
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { isLocalCore } from "../desktop/desktop";
 import { useStore } from "../lib/store";
 import { SETTINGS_ALIASES, aiSettingsFor, globalSettingsFor, isSiteSetting, searchSettings, siteSettingsFor, type Surface } from "../lib/surfaces";
-import { follow, navigate } from "../router";
+import { closeSettings, follow, navigate } from "../router";
 import { DOCS_URL } from "../shell/Account";
-import { Empty, cx } from "../ui/controls";
+import { Button, Empty, cx, useDismiss, useFocusTrap } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { AccountSettings } from "./settings/AccountSecurity";
 import { AuditSettings } from "./settings/Audit";
@@ -58,113 +61,129 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
     if (alias && current?.id === alias.tab) scrollToSection(alias.section);
   }, [alias, current?.id]);
   const results = q.trim() ? searchSettings(q, all) : null;
-  return (
-    <div className="settings-page" data-page="settings" data-tab={current?.id ?? ""}>
-      <header className="page-bar" data-tauri-drag-region="deep">
-        <h1 id="settings-title">Settings</h1>
-      </header>
-      <div className="settings-frame">
-        <nav className="set-nav" aria-label="Settings">
-          <label className="set-search">
-            <Icon name="search" size={14} />
-            <input
-              type="search"
-              value={q}
-              placeholder="Search"
-              aria-label="Search settings"
-              onChange={(e) => setQ(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && q) {
-                  e.preventDefault();
-                  e.nativeEvent.stopImmediatePropagation();
-                  setQ("");
-                }
-              }}
-              data-settings-search=""
-            />
-          </label>
-          {results ? (
-            results.length ? (
-              <ul className="set-nav-list" data-settings-results={results.length}>
-                {results.map((r) => (
-                  <li key={`${r.tab.id}:${r.section ?? ""}`}>
-                    <a
-                      href={`/settings/${r.tab.id}`}
-                      className={cx("set-nav-link", !r.section && r.tab.id === current?.id && "on")}
-                      onClick={(e) => {
-                        follow(e);
-                        if (r.section) scrollToSection(r.section);
-                      }}
-                      data-settings-result={r.section ?? r.tab.id}
-                    >
-                      <Icon name={r.tab.icon} size={16} />
-                      <span>{r.title}</span>
-                      {r.section && <small className="set-nav-in">{r.tab.label}</small>}
-                    </a>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="set-nav-none">No settings match</p>
-            )
-          ) : (
-            [site, ai, workspace]
-              .filter((g) => g.length > 0)
-              .map((g, i) => (
-                <ul key={i} className="set-nav-list" aria-label={i === 0 ? (s.site?.name ? `Site · ${s.site.name}` : "Site") : undefined}>
-                  {g.map((t: Surface) => (
-                    <li key={t.id}>
+  const box = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  useFocusTrap(box);
+  // Opened, the search field has the focus: ⌘, then typing finds a setting.
+  useEffect(() => search.current?.focus({ preventScroll: true }), []);
+  // Esc clears a search first, then closes. A dialog or menu opened over Settings closes before it.
+  useDismiss(null, () => (q ? setQ("") : closeSettings()));
+  // A click outside closes it; a drag that only ends outside (selecting text) does not.
+  const downOutside = useRef(false);
+  return createPortal(
+    <div
+      className="modal-backdrop settings-backdrop"
+      onPointerDown={(e) => {
+        downOutside.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (downOutside.current && e.target === e.currentTarget) closeSettings();
+        downOutside.current = false;
+      }}
+    >
+      <div ref={box} className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" data-page="settings" data-tab={current?.id ?? ""}>
+        <header className="modal-head settings-head">
+          <h2 id="settings-title">Settings</h2>
+          <Button kind="quiet" size="sm" icon="x" title="Close" onClick={closeSettings} data-settings-close="" />
+        </header>
+        <div className="settings-frame">
+          <nav className="set-nav" aria-label="Settings">
+            <label className="set-search">
+              <Icon name="search" size={14} />
+              <input
+                type="search"
+                value={q}
+                placeholder="Search"
+                aria-label="Search settings"
+                ref={search}
+                onChange={(e) => setQ(e.target.value)}
+                data-settings-search=""
+              />
+            </label>
+            {results ? (
+              results.length ? (
+                <ul className="set-nav-list" data-settings-results={results.length}>
+                  {results.map((r) => (
+                    <li key={`${r.tab.id}:${r.section ?? ""}`}>
                       <a
-                        href={`/settings/${t.id}`}
-                        className={cx("set-nav-link", t.id === current?.id && "on")}
-                        aria-current={t.id === current?.id ? "page" : undefined}
-                        onClick={follow}
-                        data-settings-tab={t.id}
+                        href={`/settings/${r.tab.id}`}
+                        className={cx("set-nav-link", !r.section && r.tab.id === current?.id && "on")}
+                        onClick={(e) => {
+                          follow(e);
+                          if (r.section) scrollToSection(r.section);
+                        }}
+                        data-settings-result={r.section ?? r.tab.id}
                       >
-                        <Icon name={t.icon} size={16} />
-                        <span>{t.label}</span>
+                        <Icon name={r.tab.icon} size={16} />
+                        <span>{r.title}</span>
+                        {r.section && <small className="set-nav-in">{r.tab.label}</small>}
                       </a>
                     </li>
                   ))}
                 </ul>
-              ))
-          )}
-          <a className="set-nav-foot" href={DOCS_URL} target="_blank" rel="noreferrer" data-settings-docs="">
-            <span>Developer docs</span>
-            <Icon name="external" size={14} />
-          </a>
-        </nav>
-        <div className="settings-main" key={current?.id ?? "none"}>
-          {!current ? (
-            <div className="page-center">
-              <Empty icon="lock" title="No settings for your role" />
-            </div>
-          ) : isSiteSetting(current.id) ? (
-            <SiteSettingsSection id={current.id} />
-          ) : (
-            <div className="set-page" data-workspace-settings={current.id}>
-              <header className="set-page-head">
-                <h2>{current.label}</h2>
-              </header>
-              {current.id === "ai" && (
-                <Suspense fallback={<Loading />}>
-                  <AiSettings />
-                  <SkillsSettings />
-                </Suspense>
-              )}
-              {current.id === "team" && <TeamSettings />}
-              {current.id === "audit" && (
-                <div className="set-body">
-                  {s.allows("audit.read") && <AuditSettings />}
-                  {s.allows("system.read") && <SystemSettings />}
-                </div>
-              )}
-              {current.id === "trash" && <TrashSettings />}
-              {current.id === "account" && <AccountSettings />}
-            </div>
-          )}
+              ) : (
+                <p className="set-nav-none">No settings match</p>
+              )
+            ) : (
+              [site, ai, workspace]
+                .filter((g) => g.length > 0)
+                .map((g, i) => (
+                  <ul key={i} className="set-nav-list" aria-label={i === 0 ? (s.site?.name ? `Site · ${s.site.name}` : "Site") : undefined}>
+                    {g.map((t: Surface) => (
+                      <li key={t.id}>
+                        <a
+                          href={`/settings/${t.id}`}
+                          className={cx("set-nav-link", t.id === current?.id && "on")}
+                          aria-current={t.id === current?.id ? "page" : undefined}
+                          onClick={follow}
+                          data-settings-tab={t.id}
+                        >
+                          <Icon name={t.icon} size={16} />
+                          <span>{t.label}</span>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                ))
+            )}
+            <a className="set-nav-foot" href={DOCS_URL} target="_blank" rel="noreferrer" data-settings-docs="">
+              <span>Developer docs</span>
+              <Icon name="external" size={14} />
+            </a>
+          </nav>
+          <div className="settings-main" key={current?.id ?? "none"}>
+            {!current ? (
+              <div className="page-center">
+                <Empty icon="lock" title="No settings for your role" />
+              </div>
+            ) : isSiteSetting(current.id) ? (
+              <SiteSettingsSection id={current.id} />
+            ) : (
+              <div className="set-page" data-workspace-settings={current.id}>
+                <header className="set-page-head">
+                  <h2>{current.label}</h2>
+                </header>
+                {current.id === "ai" && (
+                  <Suspense fallback={<Loading />}>
+                    <AiSettings />
+                    <SkillsSettings />
+                  </Suspense>
+                )}
+                {current.id === "team" && <TeamSettings />}
+                {current.id === "audit" && (
+                  <div className="set-body">
+                    {s.allows("audit.read") && <AuditSettings />}
+                    {s.allows("system.read") && <SystemSettings />}
+                  </div>
+                )}
+                {current.id === "trash" && <TrashSettings />}
+                {current.id === "account" && <AccountSettings />}
+              </div>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

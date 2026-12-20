@@ -18,6 +18,7 @@ import { navigate } from "../router";
 import { Button, Empty, FieldShell, Modal, Popover, SearchBox, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import "../styles/pages.css";
+import { scaled } from "../ui/scale";
 
 /** "1600×900 · 240 KB", "0:42 · 3.1 MB", "PDF · 88 KB". */
 export function assetFacts(a: MediaAsset): string {
@@ -325,7 +326,7 @@ function ImportFromUrl() {
         Import from URL
       </Button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} placement="bottom-end" className="import-url" width={340} label="Import from URL">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} placement="bottom-end" className="import-url" width={scaled(340)} label="Import from URL">
           <form
             onSubmit={(e) => {
               e.preventDefault();

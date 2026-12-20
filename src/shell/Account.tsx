@@ -19,6 +19,7 @@ import { Button, FieldShell, Popover, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { clearCloudRuntime } from "./cloudSession";
 import { setUiTheme, uiTheme, type UiTheme } from "./uiTheme";
+import { scaled } from "../ui/scale";
 
 export const DOCS_URL = "https://docs.overtcms.com";
 
@@ -87,8 +88,8 @@ export function AccountMenu() {
     <>
       <button type="button" className="account-bar" aria-label={localCore && !linkedUser ? "Account: Not signed in" : `Account: ${name}${role ? `, ${role}` : ""}`} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(e) => setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect())} data-account>
         {localCore && !linkedUser ? (
-          <span className="avatar" style={{ width: 28, height: 28, display: "grid", placeItems: "center", background: "var(--surface-2)", color: "var(--muted)" }} aria-hidden="true">
-            <Icon name="user" size={14} />
+          <span className="avatar avatar-signed-out" aria-hidden="true" data-avatar-signed-out="">
+            <Icon name="user" size={12} />
           </span>
         ) : (
           <Avatar name={name} assetId={user?.avatarAssetId} />
@@ -100,7 +101,7 @@ export function AccountMenu() {
         <Icon name="chevron-down" size={14} className="account-more" />
       </button>
       {anchor && (
-        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} placement="top-start" className="menu account-menu" width={250} label="Account">
+        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} placement="top-start" className="menu account-menu" width={scaled(250)} label="Account">
           {user?.email ? (
             <div className="menu-email" data-tip={user.email} data-tip-overflow="">
               {user.email}

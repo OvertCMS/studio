@@ -20,6 +20,7 @@ import { Icon } from "../../ui/Icon";
 import { LanguageSelect } from "../../ui/LanguageSelect";
 import { Select } from "../../ui/Select";
 import { Confirm, CopyValue, Row, Section, cancelled, errorText } from "./kit";
+import { scaled } from "../../ui/scale";
 
 /** Post types whose entries are people (an author, a team member): one of them can be "you". */
 const PEOPLE = /author|person|people|team|staff|writer|contributor|member/i;
@@ -123,7 +124,7 @@ function Profile() {
         </div>
       )}
       {picking && (
-        <Popover anchor={{ x: picking.left, y: picking.top, w: picking.width, h: picking.height }} onClose={() => setPicking(null)} placement="bottom-end" className="menu photo-pick" width={276} label="Profile photo">
+        <Popover anchor={{ x: picking.left, y: picking.top, w: picking.width, h: picking.height }} onClose={() => setPicking(null)} placement="bottom-end" className="menu photo-pick" width={scaled(276)} label="Profile photo">
           <div className="photo-grid" role="listbox" aria-label="Images">
             {images.slice(0, 48).map((a) => (
               <button

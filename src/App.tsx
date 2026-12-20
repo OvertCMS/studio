@@ -2,9 +2,10 @@
  * Studio: setup or sign-in first, then the app at the address the browser asked for (src/router.ts):
  * the sidebar (shell/Sidebar.tsx) beside one place: All sites (`/sites`, where Studio lands when
  * there is more than one site to choose from), the workspace (a new chat at `/`, a chat beside
- * the site's live canvas at `/chat/:id`), Media or Settings. Places other than the new chat load when first opened. Step-up
- * confirmations (StepUpModal), ⌘K, the shortcuts sheet, the Publish dialog and toasts sit above
- * everything.
+ * the site's live canvas at `/chat/:id`) or Media. Places other than the new chat load when first opened.
+ * Settings (`/settings/:tab`) is a large dialog over the page it was opened on, which stays as it
+ * was under it (src/router.ts). Step-up confirmations (StepUpModal), ⌘K, the shortcuts sheet, the
+ * Publish dialog and toasts sit above everything.
  */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { offerDemo } from "./ai/keys";
@@ -18,7 +19,7 @@ import { onKeyDown } from "./lib/shortcuts";
 import { store, useStore } from "./lib/store";
 import { applyTheme, asThemePair } from "./lib/theme";
 import type { User } from "./lib/types";
-import { follow, navigate, useRoute } from "./router";
+import { follow, navigate, parse, settingsBackground, useRoute, type Route } from "./router";
 import { AcceptInvite, CloudNoProjects, CloudPrivatePreview, CloudSignIn, EnrollTotp, ForgotPassword, ResetPassword, Setup, SignIn, Unreachable } from "./shell/Auth";
 import { bindCloudProjectTransport, clearCloudRuntime, hydrateCloudAccount } from "./shell/cloudSession";
 import { CommandPalette, HelpSheet } from "./shell/Command";
@@ -150,8 +151,18 @@ function useLanding(loaded: boolean, siteCount: number) {
   }, [loaded, siteCount]);
 }
 
+/** The page shown: the route, or with Settings open, the page under it. */
+function pageUnder(route: Route): Route {
+  if (route.name !== "settings") return route;
+  const under = parse(settingsBackground().split("?")[0]!);
+  return under.name === "settings" ? { name: "home" } : under;
+}
+
 function Shell() {
   const route = useRoute();
+  const settingsOpen = route.name === "settings";
+  // With Settings open, the page it was opened on stays mounted under it (chat and Canvas as they were).
+  const view = pageUnder(route);
   const cloud = useCloud();
   const noCloudProject = isCloudMode() && !cloud.activeProject;
   useSiteAccent();
@@ -233,14 +244,14 @@ function Shell() {
     }
   }, []);
   // The slide-over closes on its own when the place changes.
-  const path = route.name === "chat" ? `chat:${route.threadId}` : route.name;
+  const path = view.name === "chat" ? `chat:${view.threadId}` : view.name;
   useEffect(() => setDrawer(false), [path]);
   // The preview opened on a new chat closes when the new chat is left (a later new chat starts calm).
-  const was = useRef(route.name);
+  const was = useRef(view.name);
   useEffect(() => {
-    if (was.current === "home" && route.name !== "home" && store.ui.preview) store.setUi({ preview: false });
-    was.current = route.name;
-  }, [route.name]);
+    if (was.current === "home" && view.name !== "home" && store.ui.preview) store.setUi({ preview: false });
+    was.current = view.name;
+  }, [view.name]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => onKeyDown(e, { toggleSidebar: toggle, closeSidebar: () => setDrawer(false), sidebarOpen: narrow && drawer });
     window.addEventListener("keydown", keys);
@@ -255,13 +266,13 @@ function Shell() {
   if (noCloudProject) {
     page = <SitesPage />;
   } else {
-    switch (route.name) {
+    switch (view.name) {
       // One element for both, so sending the first message keeps the canvas as it is.
       case "home":
         page = <WorkspaceView />;
         break;
       case "chat":
-        page = <WorkspaceView threadId={route.threadId} />;
+        page = <WorkspaceView threadId={view.threadId} />;
         break;
       case "sites":
         page = <SitesPage />;
@@ -269,12 +280,8 @@ function Shell() {
       case "media":
         page = <MediaPage />;
         break;
-      // A page like any other: Back leaves it (or goes to the tab before).
-      case "settings":
-        page = <SettingsPage tab={route.tab} />;
-        break;
       case "redirect":
-        page = <Redirect to={route.to} site={route.site} />;
+        page = <Redirect to={view.to} site={view.site} />;
         break;
       default:
         page = <NotFound />;
@@ -284,10 +291,11 @@ function Shell() {
     <div
       className={cx("app", hidden && "sidebar-hidden", narrow && "narrow", resizing && "sidebar-resizing")}
       style={!narrow && !hidden ? ({ "--sidebar": `${sidebarWidth}px` } as React.CSSProperties) : undefined}
-      data-route={route.name}
+      data-route={view.name}
+      data-settings-open={settingsOpen ? "" : undefined}
     >
       <Sidebar
-        route={route}
+        route={view}
         sites={sites}
         open={!hidden}
         onClose={() => setDrawer(false)}
@@ -311,6 +319,11 @@ function Shell() {
         )}
         <Suspense fallback={<Spinner />}>{page}</Suspense>
       </main>
+      {route.name === "settings" && !noCloudProject && (
+        <Suspense fallback={null}>
+          <SettingsPage tab={route.tab} />
+        </Suspense>
+      )}
       <CommandPalette />
       <HelpSheet />
       <PublishDialog />

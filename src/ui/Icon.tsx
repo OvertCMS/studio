@@ -1,11 +1,13 @@
 /**
  * Studio's interface icons: thin line icons on a 24px grid (a 1.5 stroke, round ends), 16px in
- * rows and menus, 14px in the composer's footer and in actions. Icons of the site itself
+ * rows and menus, 14px in the composer's footer and in actions, at the measured scale: they are
+ * drawn at Studio's (ui/scale.ts), so 16 is 17px on screen. Icons of the site itself
  * (navigation buttons, categories) come from the canvas manifest's `icons`, as SVG markup rebuilt
  * through an allowlist (lib/svg.ts), so they match the canvas exactly.
  */
 import { safeSvg } from "../lib/svg";
 import { store } from "../lib/store";
+import { scaled } from "./scale";
 
 const PATHS: Record<string, string> = {
   pages: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
@@ -117,11 +119,12 @@ const PATHS: Record<string, string> = {
 export function Icon({ name, size = 16, className }: { name: string; size?: number; className?: string }) {
   const body = PATHS[name];
   if (!body) return <SiteIcon name={name} size={size} className={className} />;
+  const px = scaled(size);
   return (
     <svg
       className={className}
-      width={size}
-      height={size}
+      width={px}
+      height={px}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -140,11 +143,12 @@ export function SiteIcon({ name, size = 16, className }: { name: string; size?: 
   // A manifest may give an icon as SVG markup itself rather than by name.
   const svg = name.trimStart().startsWith("<svg") ? name : store.model.manifest.icons?.[name];
   const safe = svg ? safeSvg(svg) : "";
+  const px = scaled(size);
   if (!safe)
     return (
-      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true" focusable="false">
+      <svg className={className} width={px} height={px} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true" focusable="false">
         <circle cx="12" cy="12" r="3" />
       </svg>
     );
-  return <span className={["site-icon", className].filter(Boolean).join(" ")} style={{ width: size, height: size }} dangerouslySetInnerHTML={{ __html: safe }} />;
+  return <span className={["site-icon", className].filter(Boolean).join(" ")} style={{ width: px, height: px }} dangerouslySetInnerHTML={{ __html: safe }} />;
 }

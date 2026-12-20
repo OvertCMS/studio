@@ -2,6 +2,7 @@
 import { Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./Icon";
+import { scaled } from "./scale";
 
 // Studio's own dropdown (ui/Select.tsx) loads with the first screen that has one (Settings, the
 // AI settings), not with Studio.
@@ -541,7 +542,7 @@ export function Modal({ title, onClose, children, footer, width = 520 }: { title
   useFocusTrap(ref);
   return createPortal(
     <div className="modal-backdrop">
-      <div ref={ref} className="modal" style={{ width }} role="dialog" aria-modal="true" aria-label={typeof title === "string" ? title : undefined}>
+      <div ref={ref} className="modal" style={{ width: scaled(width) }} role="dialog" aria-modal="true" aria-label={typeof title === "string" ? title : undefined}>
         <div className="modal-head">
           <h2>{title}</h2>
           <Button kind="quiet" size="sm" icon="x" title="Close" onClick={onClose} />

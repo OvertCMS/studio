@@ -15,6 +15,7 @@ import { Icon } from "../../ui/Icon";
 import { activeConfig, configuredProviders, keysVersion, modelLabel, providerInfo, readSettings, subscribeKeys, writeSettings } from "../keys";
 import type { Attachment } from "../types";
 import { agentsAvailable } from "../agents";
+import { scaled } from "../../ui/scale";
 
 /** The AI provider and model in use, live. */
 export function useActiveConfig() {
@@ -55,7 +56,7 @@ export function ModelSelect({ onConnect }: { onConnect: () => void }) {
         <Icon name="chevron-down" size={12} />
       </button>
       {at && (
-        <Popover anchor={at} onClose={() => setAt(null)} className="menu picker" width={280} placement="top-end" label="Model">
+        <Popover anchor={at} onClose={() => setAt(null)} className="menu picker" width={scaled(280)} placement="top-end" label="Model">
           <p className="menu-label">Model</p>
           {configuredProviders().map((id) => {
             const model = settings.providers[id]?.model || providerInfo(id).defaultModel;
@@ -145,7 +146,7 @@ function AttachButton({ site, onPick, onFiles, canUpload }: { site: string; onPi
         data-attach-file=""
       />
       {at && (
-        <Popover anchor={at} onClose={() => setAt(null)} className="menu attach-pop" placement="top-start" width={300} label="Attach">
+        <Popover anchor={at} onClose={() => setAt(null)} className="menu attach-pop" placement="top-start" width={scaled(300)} label="Attach">
           {canUpload && (
             <>
               <button

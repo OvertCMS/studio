@@ -49,6 +49,7 @@ import { CloudPill } from "../../desktop/CloudPill";
 import { isLocalCore } from "../../desktop/desktop";
 import "../../styles/browser.css";
 import "../../styles/languages.css";
+import { scaled } from "../../ui/scale";
 
 type Mode = "browser" | "changes" | "files";
 
@@ -647,7 +648,7 @@ function DeviceMenu({ mobile, onChange }: { mobile: boolean; onChange: (mobile: 
         <Icon name={mobile ? "phone" : "desktop"} size={16} />
       </button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} placement="bottom-end" className="menu" width={220} label="Viewport">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} placement="bottom-end" className="menu" width={scaled(220)} label="Viewport">
           <div role="menu" aria-label="Viewport">
             {options.map((o, i) => (
               <button
@@ -686,7 +687,7 @@ function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, o
         <Icon name="more" size={16} />
       </button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={close} placement="bottom-end" className="menu browser-menu" width={240} label="Canvas">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={close} placement="bottom-end" className="menu browser-menu" width={scaled(240)} label="Canvas">
           <div className="menu-zoom" role="group" aria-label="Zoom" data-zoom={Math.round(zoom * 100)}>
             <Icon name="zoom" size={16} />
             <span>Zoom</span>
@@ -888,7 +889,7 @@ function LinkMenuPopover({ menu, onClose, onOpen, onNewTab }: { menu: LinkMenu; 
     );
   };
   return (
-    <Popover anchor={{ x: menu.x, y: menu.y, w: 0, h: 0 }} onClose={onClose} placement="bottom-start" className="menu link-menu" width={232} label="Link">
+    <Popover anchor={{ x: menu.x, y: menu.y, w: 0, h: 0 }} onClose={onClose} placement="bottom-start" className="menu link-menu" width={scaled(232)} label="Link">
       <p className="menu-label link-menu-path mono" data-tip={path} data-tip-overflow="">
         {path}
       </p>

@@ -19,6 +19,7 @@ import { AccountMenu } from "./Account";
 import { openCloudStudioSite } from "./cloudSession";
 import { NewSiteDialog } from "./NewSite";
 import { siteState, switchSite } from "./site";
+import { scaled } from "../ui/scale";
 
 function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => void }) {
   const s = useStore();
@@ -43,7 +44,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
         <Icon name="chevron-down" size={14} className="site-switcher-chev" />
       </button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} className="menu site-menu" width={Math.max(280, at.width)} label="Sites">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} className="menu site-menu" width={Math.max(scaled(280), at.width)} label="Sites">
           <a
             href="/sites"
             className="menu-item"
