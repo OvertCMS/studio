@@ -1,7 +1,8 @@
 /**
  * The BYOK key store, in this browser only. Keys never go to OvertCMS Core: they sit in
  * localStorage under `overtcms.studio.ai.keys` (or in sessionStorage with "Session only", so they
- * go when the tab closes), and only the provider adapters read them, to call the provider directly.
+ * go when the tab closes; in the desktop app, in the system keychain instead of localStorage), and
+ * only the provider adapters read them, to call the provider directly.
  * They never appear in logs, toasts, threads, exports or the prompt: every provider error passes
  * through `redact()`, and the interface shows the last four characters at most.
  *
@@ -9,6 +10,7 @@
  * secret and stay in localStorage under `overtcms.studio.ai.settings`.
  */
 import { cloudDeleteProvider, cloudSaveProvider, cloudUpdatePrefs, cloudWipeProviders, isCloudMode, type CloudProvidersView } from "../lib/cloud";
+import { isDesktop, keychainStorage } from "../desktop/desktop";
 import type { ProviderConfig, ProviderId } from "./types";
 
 export const KEYS_KEY = "overtcms.studio.ai.keys";
@@ -75,7 +77,9 @@ type KeyMap = Partial<Record<ProviderId, string>>;
 
 // Storage, tolerant of browsers that refuse it ------------------------------------------------
 
-function storage(kind: "local" | "session"): Storage | null {
+type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function storage(kind: "local" | "session"): Store | null {
   try {
     return kind === "local" ? globalThis.localStorage : globalThis.sessionStorage;
   } catch {
@@ -83,7 +87,10 @@ function storage(kind: "local" | "session"): Storage | null {
   }
 }
 
-function readJson<T>(where: Storage | null, key: string): T | null {
+/** Where saved (not session-only) keys live: the keychain in the desktop app, else localStorage. */
+const savedKeys = (): Store | null => (isDesktop() ? keychainStorage : storage("local"));
+
+function readJson<T>(where: Store | null, key: string): T | null {
   try {
     const raw = where?.getItem(key);
     return raw ? (JSON.parse(raw) as T) : null;
@@ -92,7 +99,7 @@ function readJson<T>(where: Storage | null, key: string): T | null {
   }
 }
 
-function write(where: Storage | null, key: string, value: unknown) {
+function write(where: Store | null, key: string, value: unknown) {
   try {
     if (value === null) where?.removeItem(key);
     else where?.setItem(key, JSON.stringify(value));
@@ -138,7 +145,7 @@ export function hydrateCloudProviders(view: CloudProvidersView) {
   const schemaTier = view.schemaTier === "auto" ? "auto" : view.schemaTier === "confirm" ? "confirm" : prev.schemaTier;
   write(storage("local"), SETTINGS_KEY, { ...prev, active, schemaTier, providers: nextProviders });
   // Ensure no legacy plaintext keys remain in browser storage in Cloud mode.
-  write(storage("local"), KEYS_KEY, null);
+  write(savedKeys(), KEYS_KEY, null);
   write(storage("session"), KEYS_KEY, null);
   changed();
 }
@@ -193,7 +200,7 @@ export function setProviderSettings(id: ProviderId, patch: ProviderSettings) {
 
 // Keys ----------------------------------------------------------------------------------------
 
-const keyStorage = (session = readSettings().session) => storage(session ? "session" : "local");
+const keyStorage = (session = readSettings().session) => (session ? storage("session") : savedKeys());
 const readKeys = (): KeyMap => readJson<KeyMap>(keyStorage(), KEYS_KEY) ?? {};
 
 /** The key saved for a provider (for the adapters only: never show or log it). */
@@ -258,7 +265,7 @@ export function setSessionOnly(session: boolean) {
 
 /** Removes every saved key, from both storages. Settings (models, base URLs) stay. */
 export function wipeKeys() {
-  write(storage("local"), KEYS_KEY, null);
+  write(savedKeys(), KEYS_KEY, null);
   write(storage("session"), KEYS_KEY, null);
   if (isCloudMode()) {
     cloudProviders = {};
@@ -351,7 +358,7 @@ const PATTERNS: RegExp[] = [
  */
 export function redact(text: string, extra: (string | undefined)[] = [], { patterns = true }: { patterns?: boolean } = {}): string {
   let out = String(text);
-  const known = [...Object.values(readJson<KeyMap>(storage("local"), KEYS_KEY) ?? {}), ...Object.values(readJson<KeyMap>(storage("session"), KEYS_KEY) ?? {}), ...extra];
+  const known = [...Object.values(readJson<KeyMap>(savedKeys(), KEYS_KEY) ?? {}), ...Object.values(readJson<KeyMap>(storage("session"), KEYS_KEY) ?? {}), ...extra];
   for (const k of known) {
     if (typeof k === "string" && k.length >= 4) out = out.split(k).join("[redacted]");
   }

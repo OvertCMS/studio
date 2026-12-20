@@ -18,6 +18,7 @@ const SPEC: Record<ToolTier, string[]> = {
     ...["load_skill", "list_schema_versions", "list_trash", "list_scheduled", "search_reference_options", "list_webhook_deliveries", "recent_activity"],
     ...["list_translations"],
     ...["list_files", "read_file", "search_files", "get_build_status", "web_fetch"],
+    ...["browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs"],
   ],
   draft: [
     ...["create_page", "create_entry", "update_entry_draft", "update_singleton_draft", "add_block", "update_block", "move_block", "remove_block", "upload_media", "update_media_meta", "create_redirect", "update_visibility", "update_site_details"],
@@ -297,8 +298,9 @@ describe("rights", () => {
     for (const n of ["create_component", "delete_post_type", "create_webhook", "pause_agent_writes", "import_site_ndjson"]) expect(e, n).not.toContain(n);
   });
 
-  it("an owner gets every tool (but the language tools on a one-language site and workspace tools when no workspace is attached); nobody signed in gets none; an unknown role gets none", () => {
-    expect(names(user("owner")).length).toBe(ALL_TOOLS.length - 11);
+  it("an owner gets every tool (but the language tools on a one-language site, workspace tools when no workspace is attached and the browser's tools outside the desktop app); nobody signed in gets none; an unknown role gets none", () => {
+    expect(names(user("owner")).length).toBe(ALL_TOOLS.length - 11 - 14);
+    expect(names(user("owner"))).not.toContain("browser_screenshot");
     expect(names(user("owner"))).not.toContain("translate_entry");
     expect(names(user("owner"))).not.toContain("write_file");
     expect(names(null)).toEqual([]);

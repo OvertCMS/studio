@@ -17,6 +17,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, st
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { deflateRawSync } from "node:zlib";
 import type { Plugin } from "vite";
+import { ALLOWED_PUBLIC_EXT, ALLOWED_SRC_EXT } from "../src/lib/workspaceRules";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", ".astro", "dist", ".preview-dist", ".next"]);
 const MAX_FILE_BYTES = 256 * 1024;
@@ -29,8 +30,6 @@ const MAX_SEARCH_HITS = 80;
 const MAX_READ_LINES = 600;
 const MAX_WEB_FETCH_CHARS = 16_000;
 
-const ALLOWED_SRC_EXT = new Set([".astro", ".css", ".scss", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".json", ".md", ".mdx", ".svg", ".txt", ".html"]);
-const ALLOWED_PUBLIC_EXT = new Set([".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".txt", ".xml", ".json", ".webmanifest", ".css", ".js"]);
 const ALLOWED_OUTPUT_EXT = new Set([".html", ".css", ".js", ".mjs", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"]);
 const SCANNED_CODE_EXT = new Set([".astro", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mdx", ".html"]);
 
@@ -459,6 +458,9 @@ export function workspacePlugin(env: Record<string, string>): Plugin {
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups; default-src 'self' 'unsafe-inline' data: blob: http: https:; connect-src 'none'; form-action 'none'; base-uri 'none'",
+        // The sandbox gives the page an opaque origin ("null"): its module scripts and fonts are
+        // cross-origin requests to this server, allowed for that origin only.
+        "Access-Control-Allow-Origin": "null",
       });
       res.end(readFileSync(file));
     });
@@ -687,10 +689,11 @@ export function workspacePlugin(env: Record<string, string>): Plugin {
         const body = JSON.parse(await readBody(req)) as { commit?: string };
         const sha = (body.commit ?? "").trim();
         if (!/^[0-9a-fA-F]{7,40}$/.test(sha)) return apiErr(res, 400, "invalid_commit", "valid commit SHA required");
-        git(root, ["checkout", sha, "--", "src"]);
-        git(root, ["checkout", sha, "--", "public"]);
-        git(root, ["clean", "-fd", "src"]);
-        if (existsSync(join(root, "public"))) git(root, ["clean", "-fd", "public"]);
+        // src/ and public/ exactly as they were: files made since then go too (a plain checkout keeps them).
+        for (const dir of ["src", "public"]) {
+          git(root, ["restore", "--source", sha, "--staged", "--worktree", "--", dir]);
+          if (existsSync(join(root, dir))) git(root, ["clean", "-fdq", "--", dir]);
+        }
         commitChange(root, `studio: revert to ${sha.slice(0, 7)}`);
         return json(res, 200, { initialized: true, hasPreview: existsSync(join(root, ".preview-dist", "index.html")), previewUrl, headCommit: git(root, ["rev-parse", "HEAD"]) });
       }

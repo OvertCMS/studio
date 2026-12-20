@@ -1,0 +1,135 @@
+//! What the app remembers between launches: its two ports (so the page's own storage, which is
+//! kept per origin, survives a restart) and the connections, one of them active.
+//!
+//! Kept as JSON in the app's config folder. Secrets never go here: AI keys live in the keychain
+//! (see `secrets.rs`) and Core and Cloud sessions are cookies held by the web view.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_PORT: u16 = 47821;
+pub const DEFAULT_PREVIEW_PORT: u16 = 47822;
+pub const CLOUD_API_URL: &str = "https://api.overtcms.com";
+pub const CLOUD_APP_URL: &str = "https://app.overtcms.com";
+/// The origin the managed API knows Studio by; Cloud requests are presented from it.
+pub const CLOUD_STUDIO_ORIGIN: &str = "https://studio.overtcms.com";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionKind {
+    /// An OvertCMS Core at an address the person gives (their own server, or one on this Mac).
+    Core,
+    /// OvertCMS Cloud: the managed account, its projects and sites.
+    Cloud,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    pub id: String,
+    pub kind: ConnectionKind,
+    pub name: String,
+    /// Core's origin, for `core` connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_url: Option<String>,
+    /// The site's code on this computer (an Astro project), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<String>,
+    /// The managed API, for `cloud` connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_app_url: Option<String>,
+    /// Where this Core's admin is (the Canvas's Admin tab), once found or given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_url: Option<String>,
+}
+
+impl Connection {
+    /// OvertCMS Cloud, at its usual addresses.
+    pub fn cloud() -> Self {
+        Self {
+            id: new_id(),
+            kind: ConnectionKind::Cloud,
+            name: "OvertCMS Cloud".into(),
+            core_url: None,
+            workspace_dir: None,
+            cloud_api_url: Some(CLOUD_API_URL.into()),
+            cloud_app_url: Some(CLOUD_APP_URL.into()),
+            admin_url: None,
+        }
+    }
+
+    /// The managed API this Cloud connection talks to.
+    pub fn cloud_api(&self) -> String {
+        self.cloud_api_url.as_deref().unwrap_or(CLOUD_API_URL).trim().trim_end_matches('/').to_string()
+    }
+
+    /// Prefix of the cookies this connection's server sets, so two Cores (or a Core and Cloud)
+    /// never see, or sign out, each other's sessions on the shared 127.0.0.1 host.
+    pub fn cookie_scope(&self) -> String {
+        format!("ovd_{}__", self.id)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_preview_port")]
+    pub preview_port: u16,
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    #[serde(default)]
+    pub active: Option<String>,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+fn default_preview_port() -> u16 {
+    DEFAULT_PREVIEW_PORT
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { port: DEFAULT_PORT, preview_port: DEFAULT_PREVIEW_PORT, connections: vec![], active: None }
+    }
+}
+
+impl Settings {
+    fn file(dir: &Path) -> PathBuf {
+        dir.join("desktop.json")
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        fs::read_to_string(Self::file(dir)).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join("desktop.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
+        fs::rename(tmp, Self::file(dir))
+    }
+
+    pub fn active_connection(&self) -> Option<&Connection> {
+        let id = self.active.as_deref()?;
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// The Cloud account Studio uses: the active connection when it is Cloud, else the saved Cloud
+    /// connection (a site on this computer links, syncs and goes live through it, signed in once).
+    pub fn cloud_connection(&self) -> Option<&Connection> {
+        self.active_connection().filter(|c| c.kind == ConnectionKind::Cloud).or_else(|| self.connections.iter().find(|c| c.kind == ConnectionKind::Cloud))
+    }
+}
+
+/// A short random id for a new connection.
+pub fn new_id() -> String {
+    use rand::Rng;
+    let n: u32 = rand::thread_rng().gen();
+    format!("{n:08x}")
+}

@@ -26,27 +26,30 @@ import { mediaSrc } from "../../lib/api";
 import { variantsOf } from "../../lib/blocks";
 import { variantFields } from "../../lib/model";
 import { isObject } from "../../lib/patch";
-import { localeOfView, pageOf, siteHref, siteRoutes, viewForPath, viewKey, type RouteOption } from "../../lib/routes";
+import { localeOfView, pageOf, siteHref, siteRoutes, viewForPath, viewKey } from "../../lib/routes";
 import { store, useStore, type Store, type View } from "../../lib/store";
 import { asThemePair, parseColor, toHex } from "../../lib/theme";
 import type { Data, Field, VisibilityArtifact } from "../../lib/types";
 import { isWorkspaceAvailable, setWorkspaceFiles, setWorkspacePreviewStatus, useWorkspacePreview, workspaceApi, type WorkspacePreviewState } from "../../lib/workspace";
 import { ARTIFACTS, ArtifactPreview } from "../../pages/settings/Visibility";
-import { Button, Popover, cx } from "../../ui/controls";
+import { Button, FieldShell, Modal, Popover, cx } from "../../ui/controls";
+import { adminAddress, saveAdminAddress } from "../../lib/admin";
 import { Avatar } from "../../ui/Avatar";
 import { Icon } from "../../ui/Icon";
 import { languageOption } from "../../ui/languages";
 import { Select } from "../../ui/Select";
 import { languageLabel } from "../../shell/LocaleTag";
+import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, onDesktopEvent, onReloadCanvases, registerCanvasController, useCanvasState, useDevServer, type DevStatus, type PickedElement } from "../../desktop/browser";
 import type { ChatRuntime } from "../runtime";
 import type { Attachment } from "../types";
 import { ChangesView } from "./Changes";
 import { Markdown } from "./Markdown";
+import { NativeCanvas } from "./NativeCanvas";
+import { CloudPill } from "../../desktop/CloudPill";
 import "../../styles/browser.css";
 import "../../styles/languages.css";
 
 type Mode = "browser" | "changes" | "files";
-type Anchor = { x: number; y: number; w: number; h: number };
 
 /** Zoom is remembered per site, as a browser does. */
 const zoomKey = (site: string) => `studio:zoom:${site}`;
@@ -138,108 +141,113 @@ function useHistory(tab: string, view: View, go: (v: View) => void) {
   return { back: () => step(-1), forward: () => step(1), canBack: here.at > 0, canForward: here.at < here.list.length - 1, drop: (id: string) => void all.current.delete(id) };
 }
 
-// The route switcher ------------------------------------------------------------------------------------
+// The address bar ------------------------------------------------------------------------------------------
 
-function RouteSwitcher({ anchor, current, onClose, onPick, onNewTab, onFile }: { anchor: Anchor; current: View; onClose: () => void; onPick: (v: View) => void; onNewTab: (v: View) => void; onFile: (f: VisibilityArtifact) => void }) {
-  const s = useStore();
-  const [q, setQ] = useState("");
-  const [index, setIndex] = useState(0);
-  const list = useRef<HTMLDivElement>(null);
-  const routes = useMemo(() => siteRoutes(s), [s, s.getTick()]); // eslint-disable-line react-hooks/exhaustive-deps
-  const query = q.trim().toLowerCase();
-  const shown: (RouteOption | { key: string; file: VisibilityArtifact; group: string; label: string; path: string })[] = [
-    ...routes.filter((r) => !query || `${r.label} ${r.path}`.toLowerCase().includes(query)),
-    ...ARTIFACTS.filter((f) => !query || f.includes(query)).map((f) => ({ key: `file:${f}`, file: f, group: "Files", label: f, path: `/${f}` })),
-  ];
-  const here = viewKey(current);
-  useEffect(() => setIndex(0), [q]);
+/** A web address typed without its scheme: a domain (example.com, docs.example.com/guide) or localhost. */
+const BARE_ADDRESS = /^(localhost|127\.0\.0\.1|\[::1\]|[\w-]+(\.[\w-]+)+)(:\d+)?([/?#]\S*)?$/i;
+
+/**
+ * The address bar: an input, as a browser's. It shows where the canvas in front is (the page's path
+ * on the site, the address elsewhere); type a path of the site or any web address and press Return.
+ * Esc puts back what it showed.
+ */
+function AddressBar({ shown, full, address, draft, liveHref, focusKey, onGo }: { shown: string; full: string; address: string; draft: boolean; liveHref: string | null; focusKey: number; onGo: (address: string) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [text, setText] = useState<string | null>(null);
+  const editing = text !== null;
   useEffect(() => {
-    list.current?.querySelector(`[data-index="${index}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [index]);
-  /** A page, in this canvas or (⌘-click, ⌘↵, a middle click) in a new one. */
-  const pick = (i: number, newTab = false) => {
-    const o = shown[i];
-    if (!o) return;
-    if ("file" in o) onFile(o.file);
-    else if (newTab) onNewTab(o.view);
-    else onPick(o.view);
-    onClose();
-  };
-  let group = "";
-  // As wide as the address bar and under it, within 340–560px; centred under a wider bar.
-  const width = Math.round(Math.min(560, Math.max(340, anchor.w)));
+    if (!focusKey) return;
+    input.current?.focus();
+    input.current?.select();
+  }, [focusKey]);
   return (
-    <Popover anchor={anchor} onClose={onClose} className="menu route-switcher" width={width} placement={anchor.w > 560 ? "bottom-center" : "bottom-start"} label="Pages of the site">
-      <div className="route-filter">
-        <Icon name="search" size={15} className="route-filter-icon" />
-        <input
-          autoFocus
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder="Go to a page"
-          aria-label="Go to a page"
-          role="combobox"
-          aria-expanded="true"
-          aria-controls="route-list"
-          aria-activedescendant={shown[index] ? `route-${index}` : undefined}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowDown") {
-              e.preventDefault();
-              setIndex((i) => Math.min(shown.length - 1, i + 1));
-            } else if (e.key === "ArrowUp") {
-              e.preventDefault();
-              setIndex((i) => Math.max(0, i - 1));
-            } else if (e.key === "Enter") {
-              e.preventDefault();
-              pick(index, e.metaKey || e.ctrlKey);
-            }
-          }}
-          data-route-filter=""
-        />
-      </div>
-      <div className="route-list" id="route-list" role="listbox" aria-label="Pages" ref={list} data-route-switcher="">
-        {shown.length === 0 && <p className="route-empty">No page matches “{q.trim()}”</p>}
-        {shown.map((o, i) => {
+    <form
+      className={cx("address-field", liveHref && "with-open", editing && "editing")}
+      onSubmit={(e) => {
+        e.preventDefault();
+        const t = (text ?? full).trim();
+        if (!t) return;
+        setText(null);
+        input.current?.blur();
+        onGo(t);
+      }}
+      data-address-bar=""
+    >
+      <input
+        ref={input}
+        className="address-input"
+        value={text ?? shown}
+        onChange={(e) => setText(e.target.value)}
+        onFocus={(e) => {
+          setText(full);
+          const el = e.currentTarget;
+          requestAnimationFrame(() => el.select());
+        }}
+        onBlur={() => setText(null)}
+        onKeyDown={(e) => {
+          if (e.key !== "Escape") return;
+          e.preventDefault();
+          e.stopPropagation();
+          setText(null);
+          e.currentTarget.blur();
+        }}
+        placeholder="Type a path or a web address"
+        aria-label="Address"
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        autoComplete="off"
+        enterKeyHint="go"
+        data-address={address}
+      />
+      {draft && !editing && <span className="draft-dot" data-tip="Unpublished changes" aria-label="Unpublished changes" />}
+      {liveHref && (
+        <a className="address-open" href={liveHref} target="_blank" rel="noopener" aria-label="Open the live page in a new tab" data-tip="Open live" data-open-live="">
+          <Icon name="external" size={14} />
+        </a>
+      )}
+    </form>
+  );
+}
+
+/** A new canvas, before it goes anywhere: the site's pages and files to start from (the address bar has the focus). */
+function NewTabPage({ onOpen }: { onOpen: (address: string) => void }) {
+  const s = useStore();
+  const routes = useMemo(() => siteRoutes(s), [s, s.getTick()]); // eslint-disable-line react-hooks/exhaustive-deps
+  let group = "";
+  return (
+    <div className="new-tab" data-new-tab="">
+      <div className="new-tab-list">
+        {routes.map((o) => {
           const head = o.group !== group ? o.group : null;
           group = o.group;
-          const on = !("file" in o) && viewKey(o.view) === here;
           return (
             <div key={o.key} role="presentation">
               {head && <p className="menu-label">{head}</p>}
-              <button
-                type="button"
-                role="option"
-                id={`route-${i}`}
-                aria-selected={i === index}
-                data-index={i}
-                className={cx("menu-item", "route-item", i === index && "on")}
-                onMouseEnter={() => setIndex(i)}
-                onClick={(e) => pick(i, e.metaKey || e.ctrlKey || e.shiftKey)}
-                onAuxClick={(e) => {
-                  if (e.button !== 1) return;
-                  e.preventDefault();
-                  pick(i, true);
-                }}
-                data-route-option={o.path}
-                data-draft={"draft" in o && o.draft ? "" : undefined}
-              >
-                <span className="route-label">{o.label}</span>
-                <span className="route-path mono" data-tip={o.path} data-tip-overflow="">
-                  {o.path}
-                </span>
-                {"draft" in o && o.draft && <span className="draft-dot" data-tip="Unpublished changes" aria-label="Unpublished changes" />}
-                {on && <Icon name="check" size={13} className="route-here" />}
+              <button type="button" className="new-tab-row" onClick={() => onOpen(o.path)} data-new-tab-page={o.path}>
+                <span className="new-tab-label">{o.label}</span>
+                <span className="new-tab-path mono">{o.path}</span>
+                {o.draft && <span className="draft-dot" data-tip="Unpublished changes" aria-label="Unpublished changes" />}
               </button>
             </div>
           );
         })}
+        <p className="menu-label">Files</p>
+        {ARTIFACTS.map((f) => (
+          <button key={f} type="button" className="new-tab-row" onClick={() => onOpen(`/${f}`)} data-new-tab-page={`/${f}`}>
+            <span className="new-tab-label">{f}</span>
+            <span className="new-tab-path mono">/{f}</span>
+          </button>
+        ))}
       </div>
-      <p className="route-hint">
-        <kbd>⌘</kbd>-click or <kbd>⌘</kbd>
-        <kbd>↵</kbd> opens a page in a new canvas
-      </p>
-    </Popover>
+    </div>
   );
+}
+
+/** A canvas tab's title: its page's own title in the browser, else the page's name in Studio. */
+function CanvasTabTitle({ viewId, fallback, blank }: { viewId: string | null; fallback: string; blank?: boolean }) {
+  const st = useCanvasState(viewId);
+  return <span className="tab-title">{blank ? "New tab" : st?.title || fallback}</span>;
 }
 
 // The page without a canvas -------------------------------------------------------------------------------
@@ -668,7 +676,7 @@ function DeviceMenu({ mobile, onChange }: { mobile: boolean; onChange: (mobile: 
 }
 
 /** ⋯: zoom (−, the % that resets, +), the site's Light or Dark, Copy link, Open live, Reload. */
-function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport }: { zoom: number; onZoom: (z: number) => void; dark: boolean; onTheme: (dark: boolean) => void; liveHref: string | null; onReload: () => void; onExport?: () => void }) {
+function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, onInspect, onRestartDev }: { zoom: number; onZoom: (z: number) => void; dark: boolean; onTheme: (dark: boolean) => void; liveHref: string | null; onReload: () => void; onExport?: () => void; onInspect?: () => void; onRestartDev?: () => void }) {
   const [at, setAt] = useState<DOMRect | null>(null);
   const close = () => setAt(null);
   return (
@@ -750,6 +758,35 @@ function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport }:
             <Icon name="refresh" size={16} />
             <span>Reload</span>
           </button>
+          {(onInspect || onRestartDev) && <div className="menu-sep" />}
+          {onInspect && (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                close();
+                onInspect();
+              }}
+              data-inspect-menu=""
+            >
+              <Icon name="code" size={16} />
+              <span>Inspect</span>
+            </button>
+          )}
+          {onRestartDev && (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                close();
+                onRestartDev();
+              }}
+              data-restart-dev=""
+            >
+              <Icon name="server" size={16} />
+              <span>Restart dev server</span>
+            </button>
+          )}
           {onExport && (
             <>
               <div className="menu-sep" />
@@ -778,7 +815,52 @@ const MAIN = "canvas";
 /** The most canvases open at once, the main one included: each is the whole site, live. */
 const MAX_CANVASES = 6;
 
-type CanvasTab = { id: string; view: View; reload: number };
+/** A canvas tab: the page it shows; `blank` until it goes somewhere; `url`, the address it first opened (another site's). */
+type CanvasTab = { id: string; view: View; reload: number; blank?: boolean; url?: string };
+
+/** Where the admin is, asked once when Studio cannot find it (a Core whose admin runs elsewhere). */
+function AdminAddressDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (url: string) => void }) {
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      onSaved(await saveAdminAddress(url));
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : "Give an address like http://localhost:5191.");
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title="Where is your admin?"
+      onClose={onClose}
+      width={440}
+      footer={
+        <>
+          <Button kind="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button kind="primary" type="submit" form="admin-address" disabled={busy || !url.trim()} data-admin-address-save="">
+            Open admin
+          </Button>
+        </>
+      }
+    >
+      <form id="admin-address" className="form" onSubmit={save}>
+        <p className="muted" style={{ margin: "0 0 12px" }}>
+          This Core's admin runs at its own address. Studio remembers it for this connection.
+        </p>
+        <FieldShell label="Admin address" htmlFor="admin-address-url" error={error ?? undefined}>
+          <input id="admin-address-url" className="input mono" placeholder="http://localhost:5191" value={url} onChange={(e) => setUrl(e.target.value)} autoFocus data-admin-address="" />
+        </FieldShell>
+      </form>
+    </Modal>
+  );
+}
 
 /** A canvas's name in its tab: the page's own title, else the route's name, else its address. */
 function tabTitle(s: Store, view: View): string {
@@ -1106,7 +1188,84 @@ function LiveSiteFrame({
   );
 }
 
-export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = false, onExpand }: { rt: ChatRuntime | null; site: string; onPoint: (a: Attachment) => void; onAsk?: (text: string) => void; expanded?: boolean; onExpand?: () => void }) {
+/** What the page in front does that Studio follows (the desktop app's native views). */
+interface Native {
+  on: boolean;
+  view: string;
+  point: boolean;
+  mobile: boolean;
+  follow: (url: string) => void;
+  open: (url: string) => void;
+  key: (e: { key: string; code: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean }) => void;
+  picked: (info: PickedElement) => void;
+  reveal: () => void;
+}
+
+const clipText = (t: string, n: number) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+
+/** A "Point to ask" pick, as the chat attaches it: what the model is told about the element. */
+function elementAttachment(info: PickedElement): Attachment {
+  const label = clipText(info.name || info.text || `<${info.tag}>`, 60);
+  const detail = [
+    `Page: ${info.path}${info.title ? ` (“${info.title}”)` : ""}`,
+    `Element: <${info.tag}>${info.role && info.role !== info.tag ? `, role ${info.role}` : ""}; selector \`${info.selector}\``,
+    info.section ? `In the part headed “${info.section}”` : "",
+    info.source.length ? `Rendered by: ${info.source.join(" inside ")}` : "",
+    info.text ? `Text: “${clipText(info.text, 300)}”` : "",
+    `Box: ${info.box.width}×${info.box.height} px at x ${info.box.x}, y ${info.box.y} (page coordinates)`,
+    `Style: color ${info.style.color}; background ${info.style.background}; font ${info.style.font}`,
+    `HTML: ${info.html}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return { kind: "element", id: `${info.path}|${info.selector}`, label, path: info.path.split(/[?#]/)[0] || "/", detail };
+}
+
+/** The dev server starting, or stopped by an error (with its output, Restart and a way out). */
+function DevServerState({ dev, onBuilt, onAsk }: { dev: DevStatus; onBuilt?: () => void; onAsk?: (text: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  if (dev.state !== "error")
+    return (
+      <div className="dev-state" aria-live="polite" data-dev-state={dev.state}>
+        <span className="spinner" />
+        <p className="dev-state-title">Starting the site…</p>
+      </div>
+    );
+  const restart = () => {
+    setBusy(true);
+    void devServer
+      .restart()
+      .catch((err) => store.toast(err instanceof Error ? err.message : "The dev server did not start.", "error"))
+      .finally(() => setBusy(false));
+  };
+  const error = (dev.error ?? "The dev server stopped.").trim();
+  const [first, ...rest] = error.split("\n");
+  return (
+    <div className="dev-state dev-error" role="alert" data-dev-state="error">
+      <Icon name="warning" size={20} />
+      <p className="dev-state-title">The site’s dev server stopped</p>
+      <p className="dev-state-text">{first}</p>
+      {rest.join("\n").trim() && <pre className="dev-state-log mono">{rest.join("\n").trim()}</pre>}
+      <div className="dev-state-actions">
+        <Button size="sm" kind="primary" onClick={restart} disabled={busy} data-dev-restart="">
+          {busy ? "Starting…" : "Restart"}
+        </Button>
+        {onAsk && (
+          <Button size="sm" kind="ghost" onClick={() => onAsk(`The site's dev server stopped with this error:\n\n${clipText(error, 3000)}\n\nFind the cause and fix it.`)} data-dev-ask="">
+            Ask to fix it
+          </Button>
+        )}
+        {onBuilt && (
+          <Button size="sm" kind="ghost" onClick={onBuilt} data-dev-built="">
+            Show the last build
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = false, onExpand, onReveal }: { rt: ChatRuntime | null; site: string; onPoint: (a: Attachment) => void; onAsk?: (text: string) => void; expanded?: boolean; onExpand?: () => void; onReveal?: () => void }) {
   const s = useStore();
   const cloud = useCloud();
   const wsPreview = useWorkspacePreview();
@@ -1125,17 +1284,19 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const [mobile, setMobile] = useState(false);
   const [point, setPoint] = useState(false);
   const [reload, setReload] = useState(0);
-  const [liveDocTitle, setLiveDocTitle] = useState<string | null>(null);
-  const [switcher, setSwitcher] = useState<Anchor | null>(null);
+  const [addressFocus, setAddressFocus] = useState(0);
   const [linkMenu, setLinkMenu] = useState<(LinkMenu & { tab: string }) | null>(null);
   // The canvases opened beside the main one, and which is in front.
   const [tabs, setTabs] = useState<CanvasTab[]>([]);
   const [active, setActive] = useState(MAIN);
+  // The first tab (the one the chat and the AI's tools show pages in) is a tab like the others: it
+  // closes, and comes back when a page is shown in it again.
+  const [mainOpen, setMainOpen] = useState(true);
   const ready = s.ready && s.slug === site;
   useEffect(() => {
     setTabs([]);
     setActive(MAIN);
-    setLiveDocTitle(null);
+    setMainOpen(true);
   }, [site]);
 
   // Authoritative per-site static preview hydration: runs on initial boot, site switch, and project switch.
@@ -1163,7 +1324,8 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             })
             .catch(() => undefined);
         }
-        if (st.initialized && !st.hasPreview && !autoBuiltRef.current.has(expectedSiteKey)) {
+        // (Not for a site on its dev server: the Canvas shows the dev server; a build is for publishing.)
+        if (st.initialized && !st.hasPreview && !(hasNativeCanvas() && hasDevServer() && !isCloudMode()) && !autoBuiltRef.current.has(expectedSiteKey)) {
           autoBuiltRef.current.add(expectedSiteKey);
           void workspaceApi.build("preview").catch(() => undefined);
         }
@@ -1186,7 +1348,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     if (id === MAIN) {
       s.setUi({ view: v });
       rt?.rememberView(v, tabTitle(s, v));
-    } else setTabs((all) => all.map((t) => (t.id === id ? { ...t, view: v } : t)));
+    } else setTabs((all) => all.map((t) => (t.id === id ? { ...t, view: v, blank: false } : t)));
   };
   const history = useHistory(front, view, (v) => showIn(front, v));
 
@@ -1200,26 +1362,89 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     setMode("files");
   };
   const pick = (id: string) => {
+    if (id === MAIN) setMainOpen(true);
     setActive(id);
     setMode("browser");
   };
   /** A new canvas on a page: in front, or behind (⌘-click, a middle click), as a browser opens tabs. */
-  const openTab = (v: View, toFront = true) => {
-    if (tabs.length + 1 >= MAX_CANVASES) {
-      store.toast(`Up to ${MAX_CANVASES} canvases at once. Close one to open another.`, "info");
-      return;
+  const openTab = (v: View, toFront = true, extra?: Partial<CanvasTab>): string | null => {
+    if (tabs.length + (mainOpen ? 1 : 0) >= MAX_CANVASES) {
+      store.toast(`Up to ${MAX_CANVASES} tabs at once. Close one to open another.`, "info");
+      return null;
     }
     const id = `tab-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    setTabs((all) => [...all, { id, view: v, reload: 0 }]);
+    setTabs((all) => [...all, { id, view: v, reload: 0, ...extra }]);
     if (toFront) pick(id);
+    return id;
   };
+  /** A new, empty canvas in front, the address bar ready for an address (as a browser's new tab). */
+  const openBlank = () => {
+    if (openTab(viewForPath(s, s.localePath(s.viewLocale, "/")), true, { blank: true })) setAddressFocus((n) => n + 1);
+  };
+  // The + menu: a browser tab, or the site's admin in a tab of its own.
+  const [plus, setPlus] = useState<DOMRect | null>(null);
+  const plusBtn = useRef<HTMLButtonElement>(null);
+  const [askAdmin, setAskAdmin] = useState(false);
+  const openUrlTab = (url: string) => {
+    if (native) openTab(mainView, true, { url });
+    else window.open(url, "_blank", "noopener");
+  };
+  const openAdmin = async () => {
+    const a = await adminAddress();
+    if ("url" in a) openUrlTab(a.url);
+    else if ("ask" in a) setAskAdmin(true);
+    else store.toast(a.error, "error");
+  };
+  const plusKeys = useRef({ browser: openBlank, admin: openAdmin });
+  plusKeys.current = { browser: openBlank, admin: openAdmin };
+  useEffect(() => {
+    if (!plus) return;
+    // B or A while the menu is open, as its letters show.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k !== "b" && k !== "a") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setPlus(null);
+      if (k === "b") plusKeys.current.browser();
+      else void plusKeys.current.admin();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [plus]);
+  // ⌘T: a new tab, wherever the focus is while the Canvas is open (as in a browser).
+  const newTab = useRef(openBlank);
+  newTab.current = openBlank;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "t" || e.defaultPrevented) return;
+      e.preventDefault();
+      newTab.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const closeTab = (id: string) => {
-    const i = tabs.findIndex((t) => t.id === id);
+    const open = [...(mainOpen ? [MAIN] : []), ...tabs.map((t) => t.id)];
+    const i = open.indexOf(id);
     if (i < 0) return;
-    history.drop(id);
-    setTabs((all) => all.filter((t) => t.id !== id));
+    // The last tab: the Canvas closes, as a browser's window does; it opens again on the chat's page.
+    if (open.length === 1) {
+      for (const t of tabs) history.drop(t.id);
+      setTabs([]);
+      setMainOpen(true);
+      setActive(MAIN);
+      s.setUi({ preview: false });
+      return;
+    }
+    if (id === MAIN) setMainOpen(false);
+    else {
+      history.drop(id);
+      setTabs((all) => all.filter((t) => t.id !== id));
+    }
     // As a browser does: the tab to the right comes to the front, else the one to the left.
-    if (active === id) setActive(tabs[i + 1]?.id ?? tabs[i - 1]?.id ?? MAIN);
+    if (front === id) setActive(open[i + 1] ?? open[i - 1] ?? MAIN);
   };
   const closeFiles = () => {
     setFilesSeen(false);
@@ -1278,10 +1503,68 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   }, [mode]);
   useEffect(() => setPoint(false), [front]);
 
+  // The Canvas as a real browser (the desktop app): each canvas a native browser view, on the
+  // site's dev server when this computer has the site's folder, else on its built preview.
+  const native = hasNativeCanvas();
+  const devOn = native && hasDevServer() && !isCloudMode();
+  const dev = useDevServer(devOn);
+  const [built, setBuilt] = useState(false);
+  useEffect(() => setBuilt(false), [site, dev.generation]);
+  const viewIdOf = (tabId: string) => `${site.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 18) || "site"}-${tabId}`;
+  const frontView = viewIdOf(front);
+  const nat = useCanvasState(native ? frontView : null);
+  const latest = useRef<Native | null>(null);
+  useEffect(() => {
+    if (!native) return;
+    return onDesktopEvent((e) => {
+      const L = latest.current;
+      if (!L?.on || !("canvas" in e) || e.canvas !== L.view) return;
+      if (e.type === "state" || e.type === "page-nav") L.follow(e.url);
+      else if (e.type === "load" && e.finished && L.point) void canvasApi.eval(e.canvas, "window.__overtCanvas && window.__overtCanvas.pick(true)").catch(() => undefined);
+      else if (e.type === "open") L.open(e.url);
+      else if (e.type === "page-key") L.key(e);
+      else if (e.type === "page-point") L.picked(e.info);
+      else if (e.type === "page-point-cancel") setPoint(false);
+    });
+  }, [native]);
+  // The AI's browser tools drive the canvas in front.
+  useEffect(() => {
+    if (!native) return;
+    return registerCanvasController({
+      view: () => (latest.current?.on ? latest.current.view : null),
+      reveal: () => latest.current?.reveal(),
+      mobile: () => Boolean(latest.current?.mobile),
+      setMobile: (m) => setMobile(m),
+    });
+  }, [native]);
+  // Point to ask, in the page itself.
+  useEffect(() => {
+    if (!native || !isViewOpen(frontView)) return;
+    void canvasApi.eval(frontView, `window.__overtCanvas && window.__overtCanvas.pick(${point})`).catch(() => undefined);
+  }, [native, point, frontView]);
+  // Content changed in Core (the AI's turn, an undo): the pages load again to show it.
+  useEffect(() => {
+    if (!native) return;
+    return onReloadCanvases(() => {
+      setReload((n) => n + 1);
+      setTabs((all) => all.map((t) => ({ ...t, reload: t.reload + 1 })));
+    });
+  }, [native]);
+  // A canvas closed, or another site: its views go (the app keeps a view's history while it lives).
+  const openIds = useRef(new Set<string>());
+  const liveIds = [...(mainOpen ? [viewIdOf(MAIN)] : []), ...tabs.map((t) => viewIdOf(t.id))];
+  const liveKey = liveIds.join(" ");
+  useEffect(() => {
+    if (!native) return;
+    for (const id of openIds.current) if (!liveIds.includes(id)) void canvasApi.close(id).catch(() => undefined);
+    openIds.current = new Set(liveIds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [native, liveKey]);
+
   if (!ready)
     return (
       <section className="browser" aria-label="Canvas" data-browser="">
-        <div className="browser-tabs" />
+        <div className="browser-tabs" data-tauri-drag-region="deep" />
         <div className="browser-chrome" />
         <div className="browser-stage">
           <Loading />
@@ -1303,9 +1586,126 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const dark = s.ui.canvasTheme === "dark";
   const publicLiveBase = liveBaseOf(s, wsPreview, expectedSiteKey);
   const liveHref = publicLiveBase ? `${publicLiveBase}${path}` : previewBase ? `${previewBase}${path}` : null;
-  const pageTitle = mode === "files" ? file : (path === "/" ? tabTitle(s, view) : liveDocTitle || tabTitle(s, view));
-  const canvases: CanvasTab[] = [{ id: MAIN, view: mainView, reload }, ...tabs];
+  const canvases: CanvasTab[] = mainOpen ? [{ id: MAIN, view: mainView, reload }, ...tabs] : tabs;
   const onCanvas = mode === "browser";
+
+  // Where the native views load the site from: the dev server (each change shows at once), else the built preview.
+  const useDev = devOn && !built;
+  const nativeBase = useDev ? (dev.state === "ready" ? dev.url : null) : native && live ? previewBase : null;
+  const nativeOn = Boolean(native && nativeBase);
+  const siteBase = nativeBase ?? previewBase;
+  let baseUrl: URL | null = null;
+  try {
+    baseUrl = siteBase ? new URL(siteBase) : null;
+  } catch {
+    baseUrl = null;
+  }
+  /** A page's path on the site, from its address (null for another site). */
+  const sitePathOf = (url: string): string | null => {
+    if (!baseUrl) return null;
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      return null;
+    }
+    const host = (h: string) => h.replace(/^127\.0\.0\.1(?=:|$)/, "localhost");
+    if (u.protocol !== baseUrl.protocol || host(u.host) !== host(baseUrl.host)) return null;
+    const prefix = baseUrl.pathname.replace(/\/+$/, "");
+    let p = u.pathname;
+    if (prefix) {
+      if (p !== prefix && !p.startsWith(`${prefix}/`)) return null;
+      p = p.slice(prefix.length) || "/";
+    }
+    return p.replace(/\/+$/, "") || "/";
+  };
+  const urlOf = (v: View) => (nativeBase ? `${nativeBase.replace(/\/+$/, "")}${pathOfView(s, v)}` : null);
+  /** The page in front is on another site (a link the person followed): the address shows it. */
+  const offsite = nativeOn && onCanvas && nat?.url && /^https?:/i.test(nat.url) && sitePathOf(nat.url) === null ? nat.url : null;
+  const blank = Boolean(tab?.blank) && onCanvas;
+  /** The page's path on the site, for scripts and tests ("" on a new tab, the address on another site). */
+  const sitePath = mode === "files" ? `/${file}` : blank ? "" : offsite ? offsite : nativeOn && nat?.url && sitePathOf(nat.url) !== null ? sitePathOf(nat.url)! + (nat.url.match(/[?#].*$/)?.[0] ?? "") : path;
+  /** The page's whole address, as a browser has it: the one loaded in front, else the site's address and the path. */
+  const fullAddress = blank ? "" : offsite ? offsite : mode === "browser" && nativeOn && nat?.url && /^https?:/i.test(nat.url) ? nat.url : siteBase ? `${siteBase.replace(/\/+$/, "")}${sitePath}` : sitePath;
+  /** What the address bar shows while not typed in: the address without its scheme, or a trailing slash. */
+  const shownAddress = fullAddress.replace(/^https?:\/\//i, "").replace(/\/(?=$|[?#])/, "");
+  const focusAddress = () => setAddressFocus((n) => n + 1);
+  latest.current = {
+    on: nativeOn,
+    view: frontView,
+    point,
+    mobile,
+    follow: (url) => {
+      const p = sitePathOf(url);
+      if (p === null) return;
+      const cur = pathOfView(s, view).replace(/\/+$/, "") || "/";
+      if (p !== cur) showIn(front, viewForPath(s, p));
+    },
+    open: (url) => {
+      const p = sitePathOf(url);
+      if (p !== null) openTab(viewForPath(s, p));
+      else if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener");
+    },
+    // Studio's shortcuts pressed in the page: the browser's own here, the rest as if pressed in Studio.
+    key: (e) => {
+      const mod = (e.meta || e.ctrl) && !e.alt;
+      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (mod && (k === "-" || k === "_")) return setZoom(zoomStep(zoom, -1));
+      if (mod && (k === "=" || k === "+")) return setZoom(zoomStep(zoom, 1));
+      if (mod && k === "0") return setZoom(1);
+      if (mod && k === "r") return void canvasApi.reload(frontView, e.shift).catch(() => undefined);
+      if (mod && k === "[") return void canvasApi.back(frontView).catch(() => undefined);
+      if (mod && k === "]") return void canvasApi.forward(frontView).catch(() => undefined);
+      void focusStudio().then(() => {
+        if (mod && k === "l") return focusAddress();
+        if (mod && k === "t") return openBlank();
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: e.key, code: e.code, metaKey: e.meta, ctrlKey: e.ctrl, shiftKey: e.shift, altKey: e.alt, bubbles: true, cancelable: true }));
+      });
+    },
+    picked: (info) => {
+      setPoint(false);
+      void focusStudio().then(() => _onPoint(elementAttachment(info)));
+    },
+    reveal: () => {
+      setMode("browser");
+      onReveal?.();
+    },
+  };
+  /**
+   * An address typed in the address bar: a path of the site (`/about`), any web address
+   * (`https://…`, `example.com`), or a page's name (`About`). A file of the site opens in Files.
+   */
+  const goTo = (typed: string) => {
+    const t = typed.trim();
+    setMode("browser");
+    const file = ARTIFACTS.find((f) => t === `/${f}` || t === f);
+    if (file) return showFile(file);
+    let full: string | null = null;
+    if (/^https?:\/\//i.test(t)) full = t;
+    else if (t.startsWith("/")) full = siteBase ? `${siteBase.replace(/\/+$/, "")}${t}` : null;
+    else if (BARE_ADDRESS.test(t)) full = `${/^(localhost|127\.0\.0\.1|\[::1\])/i.test(t) ? "http" : "https"}://${t}`;
+    else {
+      // Words: a page of the site by its name.
+      const q = t.toLowerCase();
+      const routes = siteRoutes(s);
+      const r = routes.find((o) => o.label.toLowerCase() === q) ?? routes.find((o) => o.label.toLowerCase().includes(q));
+      if (r) full = siteBase ? `${siteBase.replace(/\/+$/, "")}${r.path}` : null;
+      if (!r) return store.toast("Type a path like /about, or a web address.", "info");
+      if (!full) return showIn(front, r.view);
+    }
+    if (!full) return showIn(front, viewForPath(s, t.replace(/[?#].*$/, "") || "/"));
+    const onSite = sitePathOf(full);
+    if (nativeOn) {
+      // A new tab opens where it was told; an open one goes there, as a browser does.
+      if (tab?.blank) setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, blank: false, url: full!, view: onSite !== null ? viewForPath(s, onSite) : x.view } : x)));
+      else void canvasApi.navigate(frontView, full).catch((err) => store.toast(err instanceof Error ? err.message : "Could not open that address.", "error"));
+      return;
+    }
+    // The built preview in a frame shows the site's own pages; another site opens in the web browser.
+    if (onSite !== null) showIn(front, viewForPath(s, onSite));
+    else window.open(full, "_blank", "noopener");
+  };
+  const loading = nativeOn && onCanvas && Boolean(nat?.loading);
 
   const reloadPage = () => {
     setMode("browser");
@@ -1316,6 +1716,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   // browser does.
   const onKeys = (e: React.KeyboardEvent) => {
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+    if (e.key.toLowerCase() === "l") {
+      e.preventDefault();
+      return focusAddress();
+    }
     const next = e.key === "-" || e.key === "_" ? zoomStep(zoom, -1) : e.key === "=" || e.key === "+" ? zoomStep(zoom, 1) : e.key === "0" ? 1 : null;
     if (next === null) return;
     e.preventDefault();
@@ -1333,15 +1737,11 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   return (
     <section className={cx("browser", expanded && "expanded")} aria-label="Canvas" data-browser={mode} data-preview-mode={live ? "canvas" : "fallback"} data-canvases={canvases.length} onKeyDown={onKeys}>
       {/* Row one, level with the chat's head: the canvases (and Files) at the left; who else is here, Expand, Changes and Publish at the right. */}
-      <div className="browser-tabs">
-        <div className="view-switch canvas-tabs" role="tablist" aria-label="Canvases">
-          <button type="button" role="tab" aria-selected={onCanvas && !tab} className={cx(onCanvas && !tab && "on")} onClick={() => pick(MAIN)} data-tip={`Canvas · ${tabTitle(s, mainView)}`} data-browser-view="browser" data-canvas-tab={MAIN}>
-            <Icon name="layers" size={16} />
-            Canvas
-          </button>
-          {tabs.map((t) => {
-            const on = onCanvas && tab?.id === t.id;
-            const title = tabTitle(s, t.view);
+      <div className="browser-tabs" data-tauri-drag-region="deep">
+        <div className="view-switch canvas-tabs" role="tablist" aria-label="Tabs">
+          {canvases.map((t, i) => {
+            const on = onCanvas && t.id === front;
+            const title = t.blank ? "New tab" : tabTitle(s, t.view);
             return (
               <div
                 key={t.id}
@@ -1352,9 +1752,9 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                   closeTab(t.id);
                 }}
               >
-                <button type="button" role="tab" aria-selected={on} className={cx(on && "on")} onClick={() => pick(t.id)} data-tip={`${title} · ${pathOfView(s, t.view)}`} data-canvas-tab={t.id}>
-                  <Icon name="file" size={14} />
-                  <span className="tab-title">{title}</span>
+                <button type="button" role="tab" aria-selected={on} className={cx(on && "on")} onClick={() => pick(t.id)} data-tip={t.blank ? "New tab" : `${title} · ${pathOfView(s, t.view)}`} data-canvas-tab={t.id} {...(i === 0 ? { "data-browser-view": "browser" } : {})}>
+                  <Icon name="globe" size={14} />
+                  <CanvasTabTitle viewId={nativeOn && !t.blank ? viewIdOf(t.id) : null} fallback={title} blank={t.blank} />
                 </button>
                 <button type="button" className="tab-close" aria-label={`Close ${title}`} onClick={() => closeTab(t.id)} data-close-canvas={t.id}>
                   <Icon name="x" size={12} />
@@ -1374,9 +1774,62 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             </div>
           )}
         </div>
-        <button type="button" className="chrome-btn new-canvas" aria-label="New canvas" data-tip="New canvas" onClick={() => openTab(viewForPath(s, s.localePath(s.viewLocale, "/")))} data-new-canvas="">
+        <button
+          ref={plusBtn}
+          type="button"
+          className={cx("chrome-btn", "new-canvas", plus && "on")}
+          aria-label="New tab"
+          aria-haspopup="menu"
+          aria-expanded={Boolean(plus)}
+          data-tip={plus ? undefined : "New tab"}
+          data-tip-kbd={plus ? undefined : "⌘T"}
+          onClick={(e) => setPlus(plus ? null : e.currentTarget.getBoundingClientRect())}
+          data-new-canvas=""
+        >
           <Icon name="plus" size={16} />
         </button>
+        {plus && (
+          <Popover anchor={{ x: plus.left, y: plus.top, w: plus.width, h: plus.height }} onClose={() => setPlus(null)} placement="bottom-start" className="menu new-tab-menu" label="New tab" within={plusBtn}>
+            <button
+              type="button"
+              className="menu-item"
+              role="menuitem"
+              autoFocus
+              onClick={() => {
+                setPlus(null);
+                openBlank();
+              }}
+              data-new-tab-kind="browser"
+            >
+              <Icon name="globe" size={14} />
+              <span>Browser</span>
+              <kbd>B</kbd>
+            </button>
+            <button
+              type="button"
+              className="menu-item"
+              role="menuitem"
+              onClick={() => {
+                setPlus(null);
+                void openAdmin();
+              }}
+              data-new-tab-kind="admin"
+            >
+              <Icon name="layers" size={14} />
+              <span>Admin</span>
+              <kbd>A</kbd>
+            </button>
+          </Popover>
+        )}
+        {askAdmin && (
+          <AdminAddressDialog
+            onClose={() => setAskAdmin(false)}
+            onSaved={(url) => {
+              setAskAdmin(false);
+              openUrlTab(url);
+            }}
+          />
+        )}
         <span className="fill" />
         <Presence view={view} />
         {onExpand && (
@@ -1397,48 +1850,36 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
           <Icon name="history" size={16} />
           {changes > 0 && <span className="draft-dot changes-dot" aria-hidden="true" />}
         </button>
+        <CloudPill />
         <PublishPill />
       </div>
       {/* Row two: where (Back, Forward, Reload, the address with Open live in it), then how the page shows. */}
       <div className="browser-chrome">
         <div className="chrome-nav">
-          <button type="button" className="chrome-btn" onClick={history.back} disabled={!history.canBack || !onCanvas} data-tip="Back" aria-label="Back" data-browser-back="">
+          <button type="button" className="chrome-btn" onClick={nativeOn ? () => void canvasApi.back(frontView).catch(() => undefined) : history.back} disabled={!(nativeOn ? nat?.canBack : history.canBack) || !onCanvas} data-tip="Back" aria-label="Back" data-browser-back="">
             <Icon name="arrow-left" size={16} />
           </button>
-          <button type="button" className="chrome-btn" onClick={history.forward} disabled={!history.canForward || !onCanvas} data-tip="Forward" aria-label="Forward" data-browser-forward="">
+          <button type="button" className="chrome-btn" onClick={nativeOn ? () => void canvasApi.forward(frontView).catch(() => undefined) : history.forward} disabled={!(nativeOn ? nat?.canForward : history.canForward) || !onCanvas} data-tip="Forward" aria-label="Forward" data-browser-forward="">
             <Icon name="arrow-right" size={16} />
           </button>
-          <button type="button" className="chrome-btn" onClick={reloadPage} data-tip="Reload" aria-label="Reload" data-browser-reload="">
-            <Icon name="refresh" size={16} />
-          </button>
-        </div>
-        <div className={cx("address-field", switcher && "open", liveHref && "with-open")}>
-          <button
-            type="button"
-            className="address"
-            onClick={(e) => {
-              // The whole bar (with its Open live button), so the list lines up with it.
-              const r = (e.currentTarget.parentElement ?? e.currentTarget).getBoundingClientRect();
-              setSwitcher({ x: r.left, y: r.top, w: r.width, h: r.height });
-            }}
-            aria-haspopup="listbox"
-            aria-expanded={Boolean(switcher)}
-            aria-label={`Page: ${pageTitle}${mode === "files" ? "" : ` (${path})`} — go to a page of the site`}
-            data-address={path}
-          >
-            <span className="address-title">{pageTitle}</span>
-            {mode !== "files" && path !== "/" && <span className="address-path">{path}</span>}
-            {mode !== "files" && s.pending.some((p) => viewKey(view) === `${view.kind}:${p.entry.id}`) && <span className="draft-dot" data-tip="Unpublished changes" aria-label="Unpublished changes" />}
-            <Icon name="chevron-down" size={12} className="address-chev" />
-          </button>
-          {liveHref && (
-            <a className="address-open" href={liveHref} target="_blank" rel="noopener" aria-label="Open the live page in a new tab" data-tip="Open live" data-open-live="">
-              <Icon name="external" size={14} />
-            </a>
+          {loading ? (
+            <button type="button" className="chrome-btn" onClick={() => void canvasApi.stop(frontView).catch(() => undefined)} data-tip="Stop loading" aria-label="Stop loading" data-browser-stop="">
+              <Icon name="x" size={16} />
+            </button>
+          ) : (
+            <button type="button" className="chrome-btn" onClick={reloadPage} data-tip="Reload" aria-label="Reload" data-browser-reload="">
+              <Icon name="refresh" size={16} />
+            </button>
           )}
         </div>
+        <AddressBar shown={shownAddress} full={fullAddress} address={sitePath} draft={onCanvas && !blank && !offsite && s.pending.some((p) => viewKey(view) === `${view.kind}:${p.entry.id}`)} liveHref={blank ? null : liveHref} focusKey={addressFocus} onGo={goTo} />
         <div className="chrome-tools">
           {onCanvas && <LanguageSwitch view={view} onShow={show} />}
+          {nativeOn && onCanvas && (
+            <button type="button" className={cx("chrome-btn", point && "on")} aria-pressed={point} aria-label="Point to ask" data-tip={point ? "Stop pointing" : "Point to ask"} data-tip-kbd={point ? "Esc" : undefined} onClick={() => setPoint((p) => !p)} data-point-to-ask="">
+              <Icon name="crosshair" size={16} />
+            </button>
+          )}
           <DeviceMenu mobile={mobile} onChange={setMobile} />
           <MoreMenu
             zoom={zoom}
@@ -1447,6 +1888,8 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             onTheme={(d) => s.setUi({ canvasTheme: d ? "dark" : "light" })}
             liveHref={liveHref}
             onReload={reloadPage}
+            onInspect={nativeOn ? () => void canvasApi.devtools(frontView).catch(() => undefined) : undefined}
+            onRestartDev={devOn ? () => void devServer.restart().catch((err) => store.toast(err instanceof Error ? err.message : "The dev server did not start.", "error")) : undefined}
             onExport={
               isWorkspaceAvailable()
                 ? () => {
@@ -1459,10 +1902,27 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             }
           />
         </div>
+        {loading && <span className="load-bar" style={{ transform: `scaleX(${Math.max(0.1, Math.min(1, nat?.progress ?? 0))})` }} aria-hidden="true" data-load-bar="" />}
       </div>
       <div className={cx("browser-stage", mobile && "device-mobile")} data-device-frame={mobile ? "mobile" : "desktop"} data-site-theme={dark ? "dark" : "light"}>
         <div className={cx("browser-page", !onCanvas && "behind")} aria-hidden={!onCanvas || undefined}>
-          {waitingForStaticPreview ? (
+          {useDev && !nativeBase ? (
+            <DevServerState dev={dev} onBuilt={dev.state === "error" && previewBase ? () => setBuilt(true) : undefined} onAsk={onAsk} />
+          ) : nativeOn ? (
+            // The site in real browser views: links, scripts, forms and the dev server's reloads, as in a browser.
+            canvases.map((t) => {
+              const on = t.id === front;
+              return (
+                <div key={`${site}:${t.id}`} className={cx("page-tab", !on && "behind")} aria-hidden={!on || undefined} inert={!on || undefined} data-canvas-page={t.id}>
+                  {t.blank ? (
+                    <NewTabPage onOpen={goTo} />
+                  ) : (
+                    <NativeCanvas id={viewIdOf(t.id)} url={t.url ?? urlOf(t.view)} front={on && onCanvas} device={mobile ? PHONE.w : "fill"} zoom={zoom} mobile={mobile} theme={s.ui.canvasTheme} reloadKey={(useDev ? dev.generation : wsPreview.revision) + t.reload} />
+                  )}
+                </div>
+              );
+            })
+          ) : waitingForStaticPreview ? (
             <Loading />
           ) : live && previewBase ? (
             // Direct interactive live preview of the real built static site (no canvas bridge required).
@@ -1470,29 +1930,34 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
               const on = t.id === front;
               return (
                 <div key={`${site}:${t.id}`} className={cx("page-tab", !on && "behind")} aria-hidden={!on || undefined} inert={!on || undefined} data-canvas-page={t.id}>
-                  <LiveSiteFrame
-                    baseUrl={previewBase}
-                    path={pathOfView(s, t.view)}
-                    revision={wsPreview.revision + t.reload}
-                    device={mobile ? PHONE.w : "fill"}
-                    zoom={zoom}
-                    theme={s.ui.canvasTheme}
-                    onPathChange={(nextPath, docTitle) => {
-                      if (!on) return;
-                      if (docTitle) setLiveDocTitle(docTitle);
-                      const curPath = pathOfView(s, t.view).replace(/\/+$/, "") || "/";
-                      if (nextPath !== curPath) {
-                        showIn(t.id, viewForPath(s, nextPath));
-                      }
-                    }}
-                    onZoomKey={(key) => {
-                      const next = key === "-" || key === "_" ? zoomStep(zoom, -1) : key === "=" || key === "+" ? zoomStep(zoom, 1) : key === "0" ? 1 : null;
-                      if (next !== null) setZoom(next);
-                    }}
-                  />
+                  {t.blank ? (
+                    <NewTabPage onOpen={goTo} />
+                  ) : (
+                    <LiveSiteFrame
+                      baseUrl={previewBase}
+                      path={pathOfView(s, t.view)}
+                      revision={wsPreview.revision + t.reload}
+                      device={mobile ? PHONE.w : "fill"}
+                      zoom={zoom}
+                      theme={s.ui.canvasTheme}
+                      onPathChange={(nextPath) => {
+                        if (!on) return;
+                        const curPath = pathOfView(s, t.view).replace(/\/+$/, "") || "/";
+                        if (nextPath !== curPath) {
+                          showIn(t.id, viewForPath(s, nextPath));
+                        }
+                      }}
+                      onZoomKey={(key) => {
+                        const next = key === "-" || key === "_" ? zoomStep(zoom, -1) : key === "=" || key === "+" ? zoomStep(zoom, 1) : key === "0" ? 1 : null;
+                        if (next !== null) setZoom(next);
+                      }}
+                    />
+                  )}
                 </div>
               );
             })
+          ) : blank ? (
+            <NewTabPage onOpen={goTo} />
           ) : (
             <div className="fallback-frame" key={`${front}:${tab ? tab.reload : reload}`}>
               <div className="fallback-scroll" style={zoom === 1 ? undefined : { zoom }} data-zoom={Math.round(zoom * 100)}>
@@ -1511,7 +1976,6 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
           </div>
         )}
       </div>
-      {switcher && <RouteSwitcher anchor={switcher} current={view} onClose={() => setSwitcher(null)} onPick={show} onNewTab={(v) => openTab(v)} onFile={showFile} />}
       {linkMenu && (
         <LinkMenuPopover
           menu={linkMenu}

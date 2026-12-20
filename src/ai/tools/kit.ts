@@ -36,6 +36,8 @@ export interface ToolOutcome {
   tab?: ArtifactTab;
   /** A secret Core shows once: shown to the person, never sent to the model or stored. */
   secret?: { label: string; value: string };
+  /** Pictures for the model (the Canvas's screenshot). */
+  images?: { mediaType: string; data: string }[];
 }
 
 export interface Prepared {

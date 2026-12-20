@@ -6,6 +6,7 @@
  * truncated label adds `data-tip-overflow` to show its full text only when it is cut short. A tip
  * never takes the pointer, and goes on a click, a scroll, Escape or when the control leaves.
  */
+import { viewRects } from "../desktop/browser";
 import { useEffect, useRef, useState } from "react";
 
 const DELAY = 400;
@@ -37,7 +38,11 @@ export function Tooltips() {
       // `data-tip-overflow`: the tip is the text itself, shown only when an ellipsis cut it short.
       if (el.dataset.tipOverflow !== undefined && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight) return;
       const r = el.getBoundingClientRect();
-      const above = r.bottom + 34 > window.innerHeight;
+      // Above when there is no room below, or when below is the Canvas's browser (nothing draws over it).
+      const cx0 = r.left + r.width / 2;
+      const under = { left: cx0 - 120, right: cx0 + 120, top: r.bottom + GAP, bottom: r.bottom + GAP + 30 };
+      const overView = viewRects().some((v) => under.left < v.right && under.right > v.left && under.top < v.bottom && under.bottom > v.top);
+      const above = r.bottom + 34 > window.innerHeight || overView;
       setShift(0);
       setTip({ text, kbd: el.dataset.tipKbd, x: r.left + r.width / 2, y: above ? r.top - GAP : r.bottom + GAP, above });
     };

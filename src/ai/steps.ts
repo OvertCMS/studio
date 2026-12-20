@@ -130,26 +130,15 @@ export function formatWorkedDuration(ms: number): string {
 }
 
 /**
- * Concise collapsed label for a finished run of tool calls: "Worked for 8s · 6 steps"
- * (or "Worked · 6 steps" for older threads saved without timestamps). Click opens the step list.
+ * The collapsed line of a finished run of tool calls: only how long it worked, "Worked for 8s"
+ * ("Worked" for older threads saved without timestamps). Click opens the step list.
  */
 export function workedLabel(items: StepItem[]): string {
   if (items.length === 0) return "";
   const starts = items.map((i) => i.startedAt).filter((n): n is number => typeof n === "number" && Number.isFinite(n));
   const ends = items.map((i) => i.endedAt).filter((n): n is number => typeof n === "number" && Number.isFinite(n));
-  const failedCount = items.filter((i) => i.status === "error").length;
-  const stepWord = `${items.length} ${items.length === 1 ? "step" : "steps"}`;
-  let base: string;
-  if (starts.length > 0 && ends.length > 0) {
-    const span = Math.max(0, Math.max(...ends) - Math.min(...starts));
-    base = `Worked for ${formatWorkedDuration(span)} · ${stepWord}`;
-  } else {
-    base = `Worked · ${stepWord}`;
-  }
-  if (failedCount > 0) {
-    return `${base} · ${failedCount} ${failedCount === 1 ? "issue" : "issues"}`;
-  }
-  return base;
+  if (starts.length === 0 || ends.length === 0) return "Worked";
+  return `Worked for ${formatWorkedDuration(Math.max(0, Math.max(...ends) - Math.min(...starts)))}`;
 }
 
 /** The run's line while it works: the step at work, or a wait for the person. */

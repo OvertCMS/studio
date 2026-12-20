@@ -4,23 +4,22 @@
  * invitation, and the authenticator enrolment an organisation can require. One quiet column, in
  * the site's colours.
  */
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, auth, type AuthResult, type AuthStatus } from "../lib/api";
-import { CloudApiError, cloudState, fetchCloudOAuthProviders, loginCloud, logoutCloud, startCloudOAuth, type CloudOAuthProvider, type CloudOAuthProviders } from "../lib/cloud";
+import { CloudApiError, cloudState, completeDesktopCloudOAuth, fetchCloudOAuthProviders, loginCloud, logoutCloud, startCloudOAuth, type CloudOAuthProvider, type CloudOAuthProviders } from "../lib/cloud";
+import { cloudAuth, isDesktop } from "../desktop/desktop";
+import { SwitchConnectionLink } from "../desktop/Connect";
 import { signChallenge } from "../lib/webauthn";
 import type { User } from "../lib/types";
 import { Button, FieldShell, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { QrCode } from "../ui/QrCode";
 
-function Frame({ siteName, title, lead, children }: { siteName: string; title: string; lead: string; children: React.ReactNode }) {
-  const letter = (siteName.trim()[0] ?? "S").toUpperCase();
+// The sign-in screens are one quiet, centred column: a title, a line, the form. No logo.
+function Frame({ title, lead, children }: { siteName: string; title: string; lead: string; children: React.ReactNode }) {
   return (
     <main className="auth">
       <div className="auth-card">
-        <span className="auth-mark" aria-hidden="true">
-          {letter}
-        </span>
         <h1 className="auth-title">{title}</h1>
         <p className="auth-lead">{lead}</p>
         {children}
@@ -48,7 +47,7 @@ function ErrorLine({ error }: { error: string | null }) {
 // base64url <-> bytes, for security keys.
 export { fromB64, toB64 } from "../lib/webauthn";
 
-export function SignIn({ siteName, status, onDone, onForgot }: { siteName: string; status: AuthStatus | null; onDone: (user: User | undefined, res?: AuthResult) => void; onForgot: () => void }) {
+export function SignIn({ siteName, status, onDone, onForgot, onSwitch }: { siteName: string; status: AuthStatus | null; onDone: (user: User | undefined, res?: AuthResult) => void; onForgot: () => void; onSwitch?: () => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(() => {
@@ -104,7 +103,7 @@ export function SignIn({ siteName, status, onDone, onForgot }: { siteName: strin
         <Button kind="primary" type="submit" disabled={busy} className="auth-submit">
           {busy ? "Signing in…" : "Sign in"}
         </Button>
-        {status?.oidcEnabled && (
+        {status?.oidcEnabled && !isDesktop() && (
           <Button kind="outline" disabled={busy} className="auth-submit" onClick={() => void sso()} data-sso>
             Sign in with single sign-on
           </Button>
@@ -115,11 +114,12 @@ export function SignIn({ siteName, status, onDone, onForgot }: { siteName: strin
               Forgot your password?
             </button>
           )}
-          {status?.managed?.dashboardUrl && /^https:\/\//.test(status.managed.dashboardUrl) && (
+          {status?.managed?.dashboardUrl && /^https:\/\//.test(status.managed.dashboardUrl) && !isDesktop() && (
             <a className="link-btn" href={status.managed.dashboardUrl}>
               Open from your dashboard
             </a>
           )}
+          {onSwitch && <SwitchConnectionLink onSwitch={onSwitch} />}
         </div>
       </form>
     </Frame>
@@ -454,7 +454,7 @@ export function AcceptInvite({ siteName, token, onDone }: { siteName: string; to
   );
 }
 
-export function Unreachable({ message: text, onRetry }: { message: string; onRetry: () => void }) {
+export function Unreachable({ message: text, onRetry, onSwitch }: { message: string; onRetry: () => void; onSwitch?: () => void }) {
   // The usual "not reachable" says nothing the title does not; anything more specific is shown.
   const plain = /^OvertCMS is not reachable/.test(text);
   return (
@@ -463,50 +463,12 @@ export function Unreachable({ message: text, onRetry }: { message: string; onRet
       <Button kind="primary" onClick={onRetry} className="auth-submit">
         Try again
       </Button>
+      {onSwitch && (
+        <div className="auth-links">
+          <SwitchConnectionLink onSwitch={onSwitch} />
+        </div>
+      )}
     </Frame>
-  );
-}
-
-function OvertLogo({ size = 36 }: { size?: number }) {
-  const uid = useId().replace(/:/g, "");
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 64 64" fill="none" className="auth-logo" aria-hidden="true">
-      <defs>
-        <linearGradient id={`${uid}-body`} x1="0" y1="4" x2="0" y2="51" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#ff6e38" />
-          <stop offset="1" stopColor="#ff5a1f" />
-        </linearGradient>
-        <linearGradient id={`${uid}-spec`} x1="0" y1="4" x2="0" y2="14" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#fff" stopOpacity=".45" />
-          <stop offset="1" stopColor="#fff" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id={`${uid}-stud`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor="#ff8c5e" />
-          <stop offset="1" stopColor="#ff6a33" />
-        </linearGradient>
-        <clipPath id={`${uid}-clip`}>
-          <rect x="4" y="4" width="56" height="56" rx="13" />
-        </clipPath>
-      </defs>
-      <rect x="4" y="4" width="56" height="56" rx="13" fill={`url(#${uid}-body)`} />
-      <g clipPath={`url(#${uid}-clip)`}>
-        <rect x="0" y="51" width="64" height="13" fill="#e2470f" />
-        <rect x="0" y="50.5" width="64" height=".9" fill="#fff" fillOpacity=".3" />
-      </g>
-      <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="12.25" fill="none" stroke={`url(#${uid}-spec)`} strokeWidth="1.5" />
-      <circle cx="20.5" cy="20.5" r="8.4" fill="#c63a07" />
-      <circle cx="20.5" cy="18" r="8.4" fill={`url(#${uid}-stud)`} />
-      <circle cx="20.5" cy="18" r="6.5" fill="#fff" />
-      <circle cx="43.5" cy="20.5" r="8.4" fill="#c63a07" />
-      <circle cx="43.5" cy="18" r="8.4" fill={`url(#${uid}-stud)`} />
-      <circle cx="43.5" cy="18" r="6.5" fill="#fff" />
-      <circle cx="20.5" cy="40" r="8.4" fill="#c63a07" />
-      <circle cx="20.5" cy="37.5" r="8.4" fill={`url(#${uid}-stud)`} />
-      <circle cx="20.5" cy="37.5" r="6.5" fill="#fff" />
-      <circle cx="43.5" cy="40" r="8.4" fill="#c63a07" />
-      <circle cx="43.5" cy="37.5" r="8.4" fill={`url(#${uid}-stud)`} />
-      <circle cx="43.5" cy="37.5" r="6.5" fill="#fff" />
-    </svg>
   );
 }
 
@@ -533,7 +495,6 @@ function CloudFrame({ title, lead, children }: { title: string; lead?: string; c
   return (
     <main className="auth">
       <div className="auth-card">
-        <OvertLogo size={36} />
         <h1 className={cx("auth-title", !lead && "auth-title-solo")}>{title}</h1>
         {lead && <p className="auth-lead">{lead}</p>}
         {children}
@@ -542,24 +503,124 @@ function CloudFrame({ title, lead, children }: { title: string; lead?: string; c
   );
 }
 
-export function CloudSignIn({ onDone }: { onDone: () => void }) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [oauthBusy, setOauthBusy] = useState<CloudOAuthProvider | null>(null);
+const PROVIDER_NAME: Record<CloudOAuthProvider, string> = { google: "Google", github: "GitHub" };
+
+/**
+ * Continue with Google, then GitHub: the two ways into OvertCMS Cloud besides a password. Shown
+ * first on every Cloud sign-in (the screen, and linking a site on this computer to Cloud).
+ */
+export function OAuthButtons({ busy, pending, disabled, onPick }: { busy?: CloudOAuthProvider | null; pending?: boolean; disabled?: boolean; onPick: (p: CloudOAuthProvider) => void }) {
+  return (
+    <div className="auth-oauth">
+      {(["google", "github"] as const).map((p) => (
+        <Button key={p} kind="outline" type="button" disabled={disabled} className="auth-oauth-btn" onClick={() => onPick(p)} data-cloud-oauth={p}>
+          {p === "google" ? <GoogleIcon /> : <GitHubIcon />}
+          <span>{busy === p ? (pending ? "Waiting for your browser…" : `Continuing with ${PROVIDER_NAME[p]}…`) : `Continue with ${PROVIDER_NAME[p]}`}</span>
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Google or GitHub in the desktop app: the person's own browser signs them in and comes back to the
+ * app's address on this computer, which takes a one-time code (RFC 8252, with PKCE). The web goes
+ * straight to the provider and back to Studio's page.
+ */
+export function useCloudOAuth(
+  onDone: () => void,
+  setError: (e: string | null) => void,
+  // A site on this computer signs in to Cloud through its own session (src/lib/sync/cloudLink.ts).
+  via: { providers: () => Promise<CloudOAuthProviders>; complete: (code: string, verifier: string, redirectUri: string) => Promise<unknown> } = { providers: () => fetchCloudOAuthProviders(), complete: completeDesktopCloudOAuth },
+) {
+  const [busy, setBusy] = useState<CloudOAuthProvider | null>(null);
+  const [pending, setPending] = useState(false);
   const [providers, setProviders] = useState<CloudOAuthProviders | null>(null);
-  const appUrl = cloudState().appUrl;
 
   useEffect(() => {
     let alive = true;
-    void fetchCloudOAuthProviders().then((p) => {
+    void via.providers().then((p) => {
       if (alive) setProviders(p);
     });
     return () => {
       alive = false;
     };
+    // Once, for the screen's life.
   }, []);
+
+  // In the app: wait for the browser to come back, then trade its code for a session.
+  useEffect(() => {
+    if (!pending) return;
+    let stop = false;
+    const tick = async () => {
+      while (!stop) {
+        await new Promise((r) => setTimeout(r, 1000));
+        if (stop) return;
+        const res = await cloudAuth.result().catch(() => null);
+        if (stop || !res || res.status === "pending") continue;
+        setPending(false);
+        if (res.status === "done" && res.code && res.codeVerifier && res.redirectUri) {
+          try {
+            await via.complete(res.code, res.codeVerifier, res.redirectUri);
+            onDone();
+          } catch (err) {
+            setError(message(err, "Could not finish signing in."));
+          }
+        } else {
+          setError(res.message || (res.status === "expired" ? "That sign-in took too long. Try again." : "Signing in did not finish."));
+        }
+        setBusy(null);
+        return;
+      }
+    };
+    void tick();
+    return () => {
+      stop = true;
+    };
+  }, [pending, onDone, setError]);
+
+  const begin = async (provider: CloudOAuthProvider) => {
+    setError(null);
+    if (providers && !providers[provider].enabled) {
+      setError(`Signing in with ${PROVIDER_NAME[provider]} is not switched on for OvertCMS Cloud yet. Use your email and password for now.`);
+      return;
+    }
+    setBusy(provider);
+    try {
+      if (isDesktop()) {
+        if (!providers?.desktop) {
+          setError(`Signing in with ${PROVIDER_NAME[provider]} from the app is not switched on yet. Use your email and password for now.`);
+          setBusy(null);
+          return;
+        }
+        await cloudAuth.start(provider);
+        setPending(true);
+        return;
+      }
+      const nextUrl = typeof window !== "undefined" ? window.location.href : undefined;
+      window.location.assign(await startCloudOAuth(provider, nextUrl));
+    } catch (err) {
+      setError(message(err, `Could not start ${PROVIDER_NAME[provider]} sign-in.`));
+      setBusy(null);
+    }
+  };
+
+  const cancel = () => {
+    setPending(false);
+    setBusy(null);
+    void cloudAuth.cancel().catch(() => undefined);
+  };
+
+  return { busy, pending, providers, begin, cancel };
+}
+
+export function CloudSignIn({ onDone, onSwitch }: { onDone: () => void; onSwitch?: () => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const oauth = useCloudOAuth(onDone, setError);
+  const appUrl = cloudState().appUrl;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -575,40 +636,24 @@ export function CloudSignIn({ onDone }: { onDone: () => void }) {
     }
   };
 
-  const beginOAuth = async (provider: CloudOAuthProvider) => {
-    setOauthBusy(provider);
-    setError(null);
-    try {
-      const nextUrl = typeof window !== "undefined" ? window.location.href : undefined;
-      const authorizeUrl = await startCloudOAuth(provider, nextUrl);
-      window.location.assign(authorizeUrl);
-    } catch (err) {
-      setError(message(err, `Could not start ${provider === "google" ? "Google" : "GitHub"} sign-in.`));
-      setOauthBusy(null);
-    }
-  };
-
-  const hasOAuth = Boolean(providers?.google.enabled || providers?.github.enabled);
-  const disabled = busy || oauthBusy !== null;
+  // The web shows the providers Cloud has switched on; the app always shows both, and says so when
+  // one cannot be used from the app yet.
+  const showOAuth = isDesktop() || Boolean(oauth.providers?.google.enabled || oauth.providers?.github.enabled);
+  const disabled = busy || oauth.busy !== null;
 
   return (
     <CloudFrame title="OvertCMS Studio">
-      {hasOAuth && (
+      {showOAuth && (
         <>
-          <div className="auth-oauth">
-            {providers?.google.enabled && (
-              <Button kind="outline" type="button" disabled={disabled} className="auth-oauth-btn" onClick={() => void beginOAuth("google")} data-cloud-oauth="google">
-                <GoogleIcon />
-                <span>{oauthBusy === "google" ? "Continuing with Google…" : "Continue with Google"}</span>
-              </Button>
-            )}
-            {providers?.github.enabled && (
-              <Button kind="outline" type="button" disabled={disabled} className="auth-oauth-btn" onClick={() => void beginOAuth("github")} data-cloud-oauth="github">
-                <GitHubIcon />
-                <span>{oauthBusy === "github" ? "Continuing with GitHub…" : "Continue with GitHub"}</span>
-              </Button>
-            )}
-          </div>
+          <OAuthButtons busy={oauth.busy} pending={oauth.pending} disabled={disabled} onPick={(p) => void oauth.begin(p)} />
+          {oauth.pending && (
+            <p className="auth-pending" role="status" data-cloud-oauth-pending="">
+              Finish signing in in your browser, then come back here.{" "}
+              <button type="button" className="link-btn" onClick={oauth.cancel}>
+                Cancel
+              </button>
+            </p>
+          )}
           <div className="auth-divider" aria-hidden="true">
             <span>or</span>
           </div>
@@ -616,7 +661,7 @@ export function CloudSignIn({ onDone }: { onDone: () => void }) {
       )}
       <form className={cx("form", disabled && "busy")} onSubmit={submit} data-cloud-sign-in>
         <FieldShell label="Email" htmlFor="cloud-email">
-          <input id="cloud-email" name="email" className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
+          <input id="cloud-email" name="email" className="input" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
         </FieldShell>
         <FieldShell label="Password" htmlFor="cloud-password">
           <input id="cloud-password" name="password" className="input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
@@ -632,6 +677,7 @@ export function CloudSignIn({ onDone }: { onDone: () => void }) {
           <a className="link-btn" href={`${appUrl}/forgot-password`}>
             Forgot password?
           </a>
+          {onSwitch && <SwitchConnectionLink onSwitch={onSwitch} />}
         </div>
       </form>
     </CloudFrame>

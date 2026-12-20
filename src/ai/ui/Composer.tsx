@@ -14,6 +14,7 @@ import { Popover, SearchBox, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { activeConfig, configuredProviders, keysVersion, modelLabel, providerInfo, readSettings, subscribeKeys, writeSettings } from "../keys";
 import type { Attachment } from "../types";
+import { agentsAvailable } from "../agents";
 
 /** The AI provider and model in use, live. */
 export function useActiveConfig() {
@@ -42,8 +43,8 @@ export function ModelSelect({ onConnect }: { onConnect: () => void }) {
   if (!cfg)
     return (
       <button type="button" className="ghost-pill" onClick={onConnect} data-connect-ai="">
-        <Icon name="key" size={14} />
-        <span>Connect AI key</span>
+        <Icon name={agentsAvailable() ? "plug" : "key"} size={14} />
+        <span>{agentsAvailable() ? "Connect AI" : "Connect AI key"}</span>
       </button>
     );
   const settings = readSettings();
@@ -89,8 +90,8 @@ export function ModelSelect({ onConnect }: { onConnect: () => void }) {
               onConnect();
             }}
           >
-            <Icon name="key" size={16} />
-            <span>Connect another key</span>
+            <Icon name={agentsAvailable() ? "plug" : "key"} size={16} />
+            <span>{agentsAvailable() ? "Connect another AI" : "Connect another key"}</span>
           </button>
           <a className="menu-item" href="/settings/ai" onClick={follow}>
             <Icon name="settings" size={16} />
@@ -202,7 +203,7 @@ function AttachButton({ site, onPick, onFiles, canUpload }: { site: string; onPi
 
 // The composer ---------------------------------------------------------------------------------------
 
-const chipIcon = (a: Attachment) => (a.kind === "media" ? "image" : a.kind === "component" ? "component" : a.kind === "block" ? "cursor" : "file");
+const chipIcon = (a: Attachment) => (a.kind === "media" ? "image" : a.kind === "component" ? "component" : a.kind === "block" ? "cursor" : a.kind === "element" ? "crosshair" : "file");
 const sameAttachment = (a: Attachment, b: Attachment) => a.kind === b.kind && a.id === b.id && a.path === b.path;
 
 /** Adds `a` to `list` unless it is there already. */

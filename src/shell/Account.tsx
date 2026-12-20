@@ -5,6 +5,7 @@
  * everywhere live in Settings › Account.
  */
 import { useEffect, useState } from "react";
+import { isDesktop, showConnect } from "../desktop/desktop";
 import { auth, ApiError, type WebAuthnCredential } from "../lib/api";
 import { isCloudMode, logoutCloud, useCloud } from "../lib/cloud";
 import { ROLES } from "../lib/permissions";
@@ -151,6 +152,20 @@ export function AccountMenu() {
             </a>
           )}
           <div className="menu-sep" />
+          {isDesktop() && (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                close();
+                void store.flush().catch(() => undefined).then(showConnect);
+              }}
+              data-switch-connection=""
+            >
+              <Icon name="swap" size={16} />
+              <span>Switch connection…</span>
+            </button>
+          )}
           <button type="button" className="menu-item" onClick={() => void signOut()} data-sign-out>
             <Icon name="logout" size={16} />
             <span>Sign out</span>

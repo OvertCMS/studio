@@ -16,6 +16,11 @@
   min-height: 100%;
   padding: 48px 32px 14vh;
 }
+.home-drag {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--header);
+}
 .home-actions {
   position: absolute;
   top: 7px;
@@ -1133,6 +1138,111 @@
 }
 .ai-provider .ai-form {
   padding: 0 0 16px 18px;
+}
+
+/* Your AI accounts: the agents signed in on this computer (src/ai/ui/Agents.tsx). */
+.ai-accounts {
+  display: grid;
+  gap: 2px;
+}
+.ai-accounts-head {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+.ai-accounts > p {
+  margin: 0 0 6px;
+  text-wrap: pretty;
+}
+.agent-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.agent {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.agent:last-child {
+  border-bottom: 0;
+}
+.agent-row {
+  display: grid;
+  grid-template-columns: 6px minmax(150px, 220px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 40px;
+  padding: 4px 0;
+}
+.agents-compact .agent-row {
+  grid-template-columns: 6px minmax(120px, 170px) minmax(0, 1fr) auto;
+  min-height: 36px;
+}
+.agent-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.agent-name strong {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-name .small {
+  flex-shrink: 0;
+}
+.agents-compact .agent-name .small {
+  display: none;
+}
+.agent-status {
+  min-width: 0;
+  color: var(--ink-secondary);
+}
+.agent.off .agent-name strong {
+  color: var(--ink-secondary);
+}
+.agent-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.agent-flow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -2px 0 8px 18px;
+}
+.agent-flow .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-foot {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding-top: 6px;
+}
+.agent-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+.agent-refresh .spinner {
+  width: 11px;
+  height: 11px;
+}
+.agent-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+}
+.agent-none {
+  margin: 0;
+  padding: 6px 0;
 }
 .ai-dot {
   flex-shrink: 0;

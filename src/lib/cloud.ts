@@ -275,7 +275,7 @@ export class CloudApiError extends Error {
   }
 }
 
-async function parseError(res: Response): Promise<CloudApiError> {
+export async function parseError(res: Response): Promise<CloudApiError> {
   try {
     const j = (await res.json()) as { error?: { code?: string; message?: string } };
     return new CloudApiError(j.error?.message || `Request failed (${res.status})`, res.status, j.error?.code);
@@ -319,20 +319,52 @@ export type CloudOAuthProvider = "google" | "github";
 export interface CloudOAuthProviders {
   google: { enabled: boolean };
   github: { enabled: boolean };
+  /**
+   * Cloud can send Google and GitHub sign-ins back to the desktop app (`desktop.loopback` in the
+   * answer): the app's address on 127.0.0.1, then a one-time code traded for a session. Until it
+   * says so, the app shows the buttons and asks for email and password instead.
+   */
+  desktop: boolean;
 }
 
-export async function fetchCloudOAuthProviders(): Promise<CloudOAuthProviders> {
-  if (!state.apiUrl) return { google: { enabled: false }, github: { enabled: false } };
-  const res = await fetch(`${state.apiUrl}/v1/auth/oauth/providers`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
+const NO_PROVIDERS: CloudOAuthProviders = { google: { enabled: false }, github: { enabled: false }, desktop: false };
+
+/** Which ways into Cloud are switched on. `apiUrl` reaches Cloud from a site on this computer. */
+export async function fetchCloudOAuthProviders(apiUrl = state.apiUrl): Promise<CloudOAuthProviders> {
+  if (!apiUrl) return NO_PROVIDERS;
+  try {
+    const res = await fetch(`${apiUrl}/v1/auth/oauth/providers`, { method: "GET", headers: { Accept: "application/json" } });
+    if (!res.ok) return NO_PROVIDERS;
+    const data = (await res.json()) as { providers?: Partial<CloudOAuthProviders>; desktop?: { loopback?: boolean } };
+    return {
+      google: { enabled: data.providers?.google?.enabled === true },
+      github: { enabled: data.providers?.github?.enabled === true },
+      desktop: data.desktop?.loopback === true,
+    };
+  } catch {
+    return NO_PROVIDERS;
+  }
+}
+
+/**
+ * The desktop app's Google or GitHub sign-in, last step: the code the browser brought back to the
+ * app, with the PKCE verifier only the app holds, becomes a session (an access token, and the
+ * refresh cookie the app keeps for this connection). `apiUrl` as for the providers.
+ */
+export async function completeDesktopCloudOAuth(code: string, codeVerifier: string, redirectUri: string, apiUrl = state.apiUrl): Promise<{ user: CloudUser; accessToken: string }> {
+  const res = await fetch(`${apiUrl}/v1/auth/oauth/desktop/exchange`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ code, codeVerifier, redirectUri }),
   });
-  if (!res.ok) return { google: { enabled: false }, github: { enabled: false } };
-  const data = (await res.json()) as { providers?: Partial<CloudOAuthProviders> };
-  return {
-    google: { enabled: data.providers?.google?.enabled === true },
-    github: { enabled: data.providers?.github?.enabled === true },
-  };
+  if (!res.ok) throw await parseError(res);
+  const data = (await res.json()) as { accessToken: string; user: CloudUser };
+  if (apiUrl === state.apiUrl) {
+    state = { ...state, accessToken: data.accessToken, user: data.user };
+    emit();
+  }
+  return { user: data.user, accessToken: data.accessToken };
 }
 
 export async function startCloudOAuth(provider: CloudOAuthProvider, nextUrl?: string): Promise<string> {

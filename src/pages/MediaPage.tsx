@@ -397,7 +397,7 @@ export default function MediaPage() {
         if (e.dataTransfer.files.length) void uploadAll(e.dataTransfer.files);
       }}
     >
-      <header className="page-bar media-bar">
+      <header className="page-bar media-bar" data-tauri-drag-region="deep">
         <h1>Media</h1>
         {s.ready && <span className="page-bar-meta num">{n === 1 ? "1 file" : `${n} files`}</span>}
         <span className="page-bar-fill" />

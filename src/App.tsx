@@ -9,6 +9,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { offerDemo } from "./ai/keys";
 import { syncCloudThreads } from "./ai/threads";
+import { Connect } from "./desktop/Connect";
+import { isDesktop, onShowConnect, startDesktop } from "./desktop/desktop";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
 import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, loadCloudStudioSites, onCloudSignedOut, pickInitialCloudStudioSite, refreshCloudSession, useCloud, type CloudStudioSite } from "./lib/cloud";
 import { onKeyDown } from "./lib/shortcuts";
@@ -24,6 +26,7 @@ import { Sidebar } from "./shell/Sidebar";
 import { preferSite, useActiveSite } from "./shell/site";
 import { StepUpModal } from "./shell/StepUpModal";
 import { Toasts } from "./shell/Toasts";
+import { CloudSyncDialog } from "./desktop/CloudSync";
 import { Empty, cx } from "./ui/controls";
 import { Icon } from "./ui/Icon";
 import { Tooltips } from "./ui/Tooltip";
@@ -35,6 +38,7 @@ const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
 type Phase =
   | { kind: "boot" }
+  | { kind: "connect" }
   | { kind: "cloud-signin" }
   | { kind: "cloud-empty" }
   | { kind: "cloud-private-preview" }
@@ -91,6 +95,8 @@ function Redirect({ to, site }: { to: string; site?: string }) {
 const COLLAPSED_KEY = "studio:sidebar";
 const SIDEBAR_WIDTH_KEY = "studio:sidebar-width";
 const SIDEBAR_DEFAULT = 220;
+/** On a Mac the desktop app's traffic lights share the sidebar's head: it starts at the spec's widest (260). */
+const sidebarDefault = () => (document.documentElement.classList.contains("desktop-mac") ? 260 : SIDEBAR_DEFAULT);
 const SIDEBAR_MIN = 180;
 const SIDEBAR_MAX = 380;
 const SIDEBAR_COLLAPSE_AT = 135;
@@ -110,7 +116,7 @@ const readSidebarWidth = () => {
   } catch {
     // Use default.
   }
-  return SIDEBAR_DEFAULT;
+  return sidebarDefault();
 };
 
 /** Below 900px the sidebar slides over the page instead of sitting beside it. */
@@ -218,9 +224,9 @@ function Shell() {
   );
 
   const resetSidebarWidth = useCallback(() => {
-    setSidebarWidth(SIDEBAR_DEFAULT);
+    setSidebarWidth(sidebarDefault());
     try {
-      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT));
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarDefault()));
     } catch {
       // Not remembered.
     }
@@ -307,6 +313,7 @@ function Shell() {
       <CommandPalette />
       <HelpSheet />
       <PublishDialog />
+      {isDesktop() && <CloudSyncDialog />}
       <Toasts />
       <Tooltips />
     </div>
@@ -367,6 +374,11 @@ export function App() {
   const boot = useCallback(async () => {
     setPhase({ kind: "boot" });
     store.config = await loadConfig();
+    // The desktop app: no connection yet means its first screen, where the person picks one.
+    if ((await startDesktop(store.config)) && !store.config.desktop?.connection) {
+      setPhase({ kind: "connect" });
+      return;
+    }
     configureCloud(store.config.cloudApiUrl, store.config.cloudAppUrl);
     if (store.config.demo) offerDemo();
     store.emit();
@@ -449,9 +461,11 @@ export function App() {
       store.ready = false;
       setPhase({ kind: "cloud-signin" });
     });
+    const offConnect = onShowConnect(() => setPhase({ kind: "connect" }));
     return () => {
       offCore();
       offCloud();
+      offConnect();
     };
   }, [boot]);
 
@@ -468,13 +482,18 @@ export function App() {
     if (phase.kind === "ready" && s.loadError && /enrol|2fa|mfa/i.test(s.loadError)) setPhase({ kind: "enroll" });
   }, [phase.kind, s.loadError]);
 
+  // In the desktop app the screens before Studio opens offer the connections screen too.
+  const onSwitch = isDesktop() ? () => setPhase({ kind: "connect" }) : undefined;
   let body: React.ReactNode;
   switch (phase.kind) {
     case "boot":
       body = <Spinner />;
       break;
+    case "connect":
+      body = <Connect />;
+      break;
     case "cloud-signin":
-      body = <CloudSignIn onDone={() => void boot()} />;
+      body = <CloudSignIn onDone={() => void boot()} onSwitch={onSwitch} />;
       break;
     case "cloud-empty":
       body = <CloudNoProjects onRetry={() => void boot()} onSignedOut={() => setPhase({ kind: "cloud-signin" })} />;
@@ -483,7 +502,7 @@ export function App() {
       body = <CloudPrivatePreview onSignedOut={() => setPhase({ kind: "cloud-signin" })} />;
       break;
     case "signin":
-      body = <SignIn siteName={siteName} status={status} onDone={(user, res) => void enter(user, res)} onForgot={() => setPhase({ kind: "forgot" })} />;
+      body = <SignIn siteName={siteName} status={status} onDone={(user, res) => void enter(user, res)} onForgot={() => setPhase({ kind: "forgot" })} onSwitch={onSwitch} />;
       break;
     case "forgot":
       body = (
@@ -518,7 +537,7 @@ export function App() {
       body = <EnrollTotp siteName={siteName} onDone={() => void enter()} />;
       break;
     case "error":
-      body = <Unreachable message={phase.message} onRetry={() => void boot()} />;
+      body = <Unreachable message={phase.message} onRetry={() => void boot()} onSwitch={onSwitch} />;
       break;
     case "ready":
       body = <Shell />;
@@ -526,6 +545,8 @@ export function App() {
   }
   return (
     <>
+      {/* The desktop app's window has no title bar: the empty top of these screens moves it. */}
+      {isDesktop() && phase.kind !== "ready" && <div className="desktop-drag" data-tauri-drag-region="" aria-hidden="true" />}
       {body}
       {phase.kind === "ready" && <StepUpModal />}
     </>

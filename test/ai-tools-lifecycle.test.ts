@@ -47,7 +47,7 @@ describe("tiers and rights", () => {
   it("every new tool is in the table with its tier", () => {
     const tier = (n: string) => Object.entries(TOOL_TABLE).find(([, list]) => list.includes(n))?.[0];
     for (const n of NEW) expect(tier(n), n).toBe(toolNamed(n)?.tier);
-    expect(Object.fromEntries(Object.entries(TOOL_TABLE).map(([k, v]) => [k, v.length]))).toEqual({ read: 26, draft: 30, schema: 4, high: 11 });
+    expect(Object.fromEntries(Object.entries(TOOL_TABLE).map(([k, v]) => [k, v.length]))).toEqual({ read: 40, draft: 30, schema: 4, high: 11 });
   });
 
   it("a viewer reads trash, schedules and reference options, never deliveries, activity or writes", () => {

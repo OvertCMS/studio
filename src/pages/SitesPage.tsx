@@ -206,7 +206,7 @@ export default function SitesPage() {
 
   return (
     <div className="sites-page" data-page="sites">
-      <header className="page-bar">
+      <header className="page-bar" data-tauri-drag-region="deep">
         <h1>All sites</h1>
         {!waiting && <span className="page-bar-meta num">{n === 1 ? "1 site" : `${n} sites`}</span>}
         <span className="page-bar-fill" />

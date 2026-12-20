@@ -1,26 +1,26 @@
 /**
- * Settings → Audit & operations: Core's audit log, filtered by site, action, kind of record and
- * who did it, a page at a time, and exported as CSV, JSON or NDJSON with the same filters; and what a write
+ * Settings → Audit & operations: Core's audit log, filtered by site, kind of record, action and
+ * who did it (each menu applies at once), a page at a time, in plain words ("Entry published", not
+ * entry.published), and exported as CSV, JSON or NDJSON with the same filters; and what a write
  * with a given idempotency key did (for checking a retried request).
  */
 import { Fragment, useEffect, useState } from "react";
-import { audit, saveFile, siteApi } from "../../lib/api";
+import { actionLabel, AUDIT_ACTIONS, RECORD_TYPES, recordLabel } from "../../lib/actions";
+import { audit, people, saveFile, siteApi } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
-import type { AuditLog, AuditQuery, Operation } from "../../lib/types";
+import type { AuditLog, AuditQuery, Operation, User } from "../../lib/types";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { auditFile, type AuditFormat } from "../../lib/auditExport";
 import { Button, MenuButton, TextInput } from "../../ui/controls";
 import { Select } from "../../ui/Select";
 import { Facts, Loading, Section, Time, cancelled, errorText } from "./kit";
 
-const RESOURCE_TYPES = ["entry", "post_type", "component", "media_asset", "site", "redirect", "webhook", "webhook_delivery", "api_key", "user", "user_invitation", "session", "webauthn_credential", "organization", "system"];
-
 const PAGE = 50;
 
 function AuditLogSection() {
   const s = useStore();
   const [filters, setFilters] = useState<AuditQuery>({});
-  const [draft, setDraft] = useState<AuditQuery>({});
+  const [team, setTeam] = useState<User[]>([]);
   const [logs, setLogs] = useState<AuditLog[] | null>(null);
   const [cursor, setCursor] = useState<string | undefined>();
   const [more, setMore] = useState(false);
@@ -46,6 +46,13 @@ function AuditLogSection() {
     void load(filters);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filters]);
+  // Who did it, by name: the team, when this person may see it (else the menu is left out).
+  useEffect(() => {
+    people.list().then(
+      (r) => setTeam(r.users),
+      () => setTeam([]),
+    );
+  }, []);
   const sites = s.sites;
   const exportLog = async (format: AuditFormat) => {
     try {
@@ -56,7 +63,7 @@ function AuditLogSection() {
       if (!cancelled(err)) store.toast(errorText(err), "error");
     }
   };
-  const set = (k: keyof AuditQuery, v: string | undefined) => setDraft((d) => ({ ...d, [k]: v ?? "" }));
+  const set = (k: keyof AuditQuery, v: string | undefined) => setFilters((d) => ({ ...d, [k]: v ?? "" }));
   return (
     <Section
       title="Audit log"
@@ -75,24 +82,16 @@ function AuditLogSection() {
         />
       }
     >
-      <form
-        className="filter-bar"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setFilters(draft);
-        }}
-        data-audit-filters
-      >
+      <div className="filter-bar audit-filters" data-audit-filters>
         {sites.length > 1 && (
-          <Select<string> label="Site" value={draft.siteId ?? ""} options={[{ value: "", label: "Every site" }, "-", ...sites.map((x) => ({ value: x.id ?? "", label: x.name }))]} onChange={(v) => set("siteId", v)} data-audit-site="" />
+          <Select<string> size="sm" label="Site" value={filters.siteId ?? ""} options={[{ value: "", label: "Every site" }, "-", ...sites.map((x) => ({ value: x.id ?? "", label: x.name }))]} onChange={(v) => set("siteId", v)} data-audit-site="" />
         )}
-        <Select<string> label="Kind of record" value={draft.resourceType ?? ""} options={[{ value: "", label: "Every kind" }, "-", ...RESOURCE_TYPES.map((t) => ({ value: t, label: t[0]!.toUpperCase() + t.slice(1).replace(/_/g, " ") }))]} search={false} onChange={(v) => set("resourceType", v)} data-audit-type="" />
-        <TextInput value={draft.action} onChange={(v) => set("action", v)} placeholder="Action, e.g. entry.published" />
-        <TextInput value={draft.actorId} onChange={(v) => set("actorId", v)} placeholder="Actor id" />
-        <Button type="submit" size="md" kind="outline" disabled={busy}>
-          Filter
-        </Button>
-      </form>
+        <Select<string> size="sm" label="Kind of record" value={filters.resourceType ?? ""} options={[{ value: "", label: "Every kind of record" }, "-", ...RECORD_TYPES.map((t) => ({ value: t, label: recordLabel(t) }))]} search={false} onChange={(v) => set("resourceType", v)} data-audit-type="" />
+        <Select<string> size="sm" label="Action" value={filters.action ?? ""} options={[{ value: "", label: "Every action" }, "-", ...AUDIT_ACTIONS.map((a) => ({ value: a, label: actionLabel(a) }))]} search searchPlaceholder="Find an action" onChange={(v) => set("action", v)} data-audit-action="" />
+        {team.length > 0 && (
+          <Select<string> size="sm" label="Who" value={filters.actorId ?? ""} options={[{ value: "", label: "Everyone" }, "-", ...team.map((u) => ({ value: u.id, label: u.displayName || u.email }))]} search={team.length > 8} onChange={(v) => set("actorId", v)} data-audit-actor="" />
+        )}
+      </div>
       {error && <p className="field-error">{error}</p>}
       {logs === null ? (
         <Loading />
@@ -103,34 +102,40 @@ function AuditLogSection() {
           <table className="htable audit-table" data-audit-log>
             <thead>
               <tr>
-                <th scope="col">Time</th>
+                <th scope="col" className="audit-time">
+                  Time
+                </th>
                 <th scope="col">Action</th>
                 <th scope="col" className="hide-narrow">
                   Record
                 </th>
-                <th scope="col">Who</th>
+                <th scope="col" className="audit-who">
+                  Who
+                </th>
               </tr>
             </thead>
             <tbody>
               {logs.map((l) => (
                 <Fragment key={l.id}>
                   <tr className="clickable" onClick={() => setOpen(open === l.id ? null : l.id)} aria-expanded={open === l.id} data-audit-row={l.action}>
-                    <td className="nowrap">
+                    <td className="nowrap audit-time">
                       <Time iso={l.createdAt} />
                     </td>
-                    <td>{l.action}</td>
-                    <td className="hide-narrow">
-                      <span className="cell-2">
-                        <span>{l.resourceType.replace(/_/g, " ")}</span>
-                        {l.resourceId && <small className="mono muted ellipsis">{l.resourceId}</small>}
-                      </span>
+                    <td className="audit-action">{actionLabel(l.action)}</td>
+                    <td className="hide-narrow audit-record">
+                      <span>{recordLabel(l.resourceType)}</span>
+                      {l.resourceId && (
+                        <span className="mono muted" data-tip={l.resourceId}>
+                          {l.resourceId.slice(0, 8)}
+                        </span>
+                      )}
                     </td>
-                    <td className="ellipsis">{l.actorName || l.actorKind}</td>
+                    <td className="ellipsis audit-who">{l.actorName || recordLabel(l.actorKind)}</td>
                   </tr>
                   {open === l.id && (
                     <tr className="detail-row">
                       <td colSpan={4}>
-                        <CodeViewer label="Details" text={JSON.stringify({ resourceType: l.resourceType, resourceId: l.resourceId, siteId: l.siteId, actorId: l.actorId, ipAddress: l.ipAddress, idempotencyKey: l.idempotencyKey, diff: l.diffSummary }, null, 2)} maxHeight={220} />
+                        <CodeViewer label="Details" text={JSON.stringify({ action: l.action, resourceType: l.resourceType, resourceId: l.resourceId, siteId: l.siteId, actorId: l.actorId, ipAddress: l.ipAddress, idempotencyKey: l.idempotencyKey, diff: l.diffSummary }, null, 2)} maxHeight={220} />
                       </td>
                     </tr>
                   )}

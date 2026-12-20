@@ -1,0 +1,184 @@
+/**
+ * OvertCMS Cloud, seen from a site on this computer (the desktop app with a Core and the site's
+ * folder). Studio is not in Cloud mode then, so this keeps its own small Cloud session: the app
+ * sends `/cloud-api` to the saved Cloud connection, whose refresh cookie it keeps, so a person who
+ * signed in to Cloud once in the app is already signed in here.
+ *
+ * What a sync needs from Cloud, all on Cloud's existing Studio API except where noted:
+ * - the projects and Studio sites, and a new site in a project (`POST /v1/studio/projects/{id}/sites`)
+ * - the site's code: its export (a .zip), writing and removing a file, publishing (`/workspace/build`)
+ * - the site's content: Core's import, through Cloud's Core proxy (with a dry run first)
+ * - binary files (`PUT /workspace/raw`) and the capability list (`GET /v1/studio/capabilities`):
+ *   not on Cloud yet. Until they are, binary files wait, and the sync says so.
+ */
+import { CloudApiError, completeDesktopCloudOAuth, fetchCloudOAuthProviders, parseError, type CloudProject, type CloudStudioSite, type CloudUser } from "../cloud";
+import { desktopInfo } from "../../desktop/desktop";
+
+export interface CloudCapabilities {
+  /** `PUT /v1/studio/projects/{id}/workspace/raw?site=&path=` takes a file's bytes (images, fonts). */
+  workspaceRawUpload: boolean;
+  /** Media files travel with the content (`POST …/sync/media`). */
+  mediaSync: boolean;
+}
+
+export interface CloudBuildResult {
+  ok: boolean;
+  liveUrl?: string;
+  previewUrl?: string;
+  output?: string;
+  error?: string;
+}
+
+export interface ContentImportResult {
+  dryRun: boolean;
+  siteSlug: string;
+  components: number;
+  postTypes: number;
+  media: number;
+  entries: number;
+  redirects: number;
+  warnings?: string[];
+  errors?: string[];
+}
+
+let token: string | null = null;
+let user: CloudUser | null = null;
+let refreshing: Promise<boolean> | null = null;
+
+const base = () => {
+  const c = desktopInfo()?.cloud;
+  if (!c) throw new CloudApiError("OvertCMS Cloud is not in reach from this site.", 0, "no_cloud");
+  return c.apiUrl.replace(/\/+$/, "");
+};
+
+/** Cloud can be reached from this site (the desktop app, with the site's folder here). */
+export const cloudLinkAvailable = () => Boolean(desktopInfo()?.cloud);
+export const cloudLinkAppUrl = () => desktopInfo()?.cloud?.appUrl ?? "https://app.overtcms.com";
+export const cloudLinkUser = () => user;
+
+async function refresh(): Promise<boolean> {
+  refreshing ??= (async () => {
+    try {
+      const res = await fetch(`${base()}/v1/auth/refresh`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: "{}" });
+      if (!res.ok) {
+        token = null;
+        user = null;
+        return false;
+      }
+      const data = (await res.json()) as { accessToken?: string; user?: CloudUser };
+      token = data.accessToken ?? null;
+      user = data.user ?? user;
+      return Boolean(token);
+    } catch {
+      return false;
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
+}
+
+async function request(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+  const go = () => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("Accept")) headers.set("Accept", "application/json");
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    return fetch(`${base()}${path}`, { ...init, credentials: "include", headers });
+  };
+  let res = await go();
+  if (res.status === 401 && retry && (await refresh())) res = await go();
+  // Cloud's rate limits: wait as long as it asks (briefly), once.
+  if (res.status === 429 && retry) {
+    const wait = Math.min(10, Number(res.headers.get("Retry-After")) || 2);
+    await new Promise((r) => setTimeout(r, wait * 1000));
+    res = await request(path, init, false);
+  }
+  return res;
+}
+
+async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await request(path, init);
+  if (!res.ok) throw await parseError(res);
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+const ws = (projectId: string, site: string, sub: string, extra: Record<string, string> = {}) => {
+  const q = new URLSearchParams({ site, ...extra });
+  return `/v1/studio/projects/${encodeURIComponent(projectId)}/workspace${sub}?${q.toString()}`;
+};
+
+export const cloudLink = {
+  /** The signed-in Cloud account, or null. */
+  async session(): Promise<CloudUser | null> {
+    if (!token && !(await refresh())) return null;
+    try {
+      const res = await json<{ user: CloudUser }>("/v1/auth/me");
+      user = res.user;
+      return user;
+    } catch {
+      return null;
+    }
+  },
+  async login(email: string, password: string): Promise<CloudUser> {
+    const res = await fetch(`${base()}/v1/auth/login`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ email: email.trim(), password }),
+    });
+    if (!res.ok) throw await parseError(res);
+    const data = (await res.json()) as { accessToken: string; user: CloudUser };
+    token = data.accessToken;
+    user = data.user;
+    return user;
+  },
+  async completeOAuth(code: string, verifier: string, redirectUri: string): Promise<CloudUser> {
+    const res = await completeDesktopCloudOAuth(code, verifier, redirectUri, base());
+    token = res.accessToken;
+    user = res.user;
+    return user;
+  },
+  providers: () => fetchCloudOAuthProviders(base()),
+  async capabilities(): Promise<CloudCapabilities> {
+    const res = await request("/v1/studio/capabilities").catch(() => null);
+    if (!res?.ok) return { workspaceRawUpload: false, mediaSync: false };
+    const data = (await res.json().catch(() => ({}))) as Partial<CloudCapabilities>;
+    return { workspaceRawUpload: data.workspaceRawUpload === true, mediaSync: data.mediaSync === true };
+  },
+
+  projects: () => json<{ projects: CloudProject[] }>("/v1/studio/projects").then((r) => r.projects ?? []),
+  sites: () => json<{ sites: CloudStudioSite[] }>("/v1/studio/sites").then((r) => r.sites ?? []),
+  createSite: (projectId: string, input: { name: string; slug: string }) =>
+    json<{ site: Record<string, unknown> }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/sites`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...input, starterBlueprint: "blank" }),
+    }),
+
+  /** The site's code as Cloud has it. */
+  async exportZip(projectId: string, site: string): Promise<Blob> {
+    const res = await request(ws(projectId, site, "/export"), { headers: { Accept: "application/zip" } });
+    if (!res.ok) throw await parseError(res);
+    return res.blob();
+  },
+  writeFile: (projectId: string, site: string, path: string, content: string) =>
+    json<{ path: string }>(ws(projectId, site, "/file"), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, content }) }),
+  /** A binary file (an image, a font): needs Cloud's raw upload (see `capabilities`). */
+  writeRaw: (projectId: string, site: string, path: string, bytes: Blob) =>
+    json<{ path: string }>(ws(projectId, site, "/raw", { path }), { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: bytes }),
+  removeFile: (projectId: string, site: string, path: string) => json<{ path: string }>(ws(projectId, site, "/file", { path }), { method: "DELETE" }),
+  publish: (projectId: string, site: string) =>
+    json<CloudBuildResult>(ws(projectId, site, "/build"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "publish" }) }),
+
+  /** The site's content into Cloud's Core (an NDJSON export from this computer's Core). */
+  importContent: (projectId: string, site: string, ndjson: Blob, dryRun: boolean) =>
+    json<ContentImportResult>(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/import${dryRun ? "?dryRun=true" : ""}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-ndjson" },
+      body: ndjson,
+    }),
+
+  /** Signed in to the admin of a Cloud project (a one-minute link). */
+  adminSignIn: (orgId: string, projectId: string) => json<{ url: string; expiresIn: number }>(`/v1/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}/admin-sso`, { method: "POST" }),
+};

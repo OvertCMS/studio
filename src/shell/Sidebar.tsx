@@ -17,7 +17,7 @@ import { Icon } from "../ui/Icon";
 import { AccountMenu } from "./Account";
 import { openCloudStudioSite } from "./cloudSession";
 import { NewSiteDialog } from "./NewSite";
-import { mark, siteState, switchSite } from "./site";
+import { siteState, switchSite } from "./site";
 
 function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => void }) {
   const s = useStore();
@@ -32,13 +32,11 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
     ? runningStudioSites.find((x) => x.projectId === cloud.activeProjectId && (!s.slug || x.siteSlug === s.slug)) ?? null
     : null;
   const labelName = cur?.name || cur?.slug || activeCloudSite?.name || (cloudMode ? "All sites" : (s.slug ?? "…"));
-  const labelLetter = cur ? mark(cur) : activeCloudSite ? (activeCloudSite.name || activeCloudSite.siteSlug).slice(0, 1).toUpperCase() : cloudMode ? "O" : "";
   return (
     <>
       <button type="button" className="site-switcher" aria-haspopup="dialog" aria-expanded={Boolean(at)} aria-label={`Site: ${cur?.name || cur?.slug || "none"}. Switch site`} onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} data-site-switcher={s.slug ?? ""}>
-        <span className="site-mark" aria-hidden="true">
-          {labelLetter}
-        </span>
+        {/* The site's globe, as under the composer. */}
+        <Icon name="globe" size={16} className="site-switcher-globe" />
         <span className="site-switcher-name">{labelName}</span>
         {state && <span className={cx("status-dot", `status-${state.tone}`)} data-tip={state.text} aria-hidden="true" data-site-state={state.tone} />}
         <Icon name="chevron-down" size={14} className="site-switcher-chev" />
@@ -80,9 +78,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
                         }}
                         data-pick-site={site.siteSlug}
                       >
-                        <span className="site-mark" aria-hidden="true">
-                          {(site.name || site.siteSlug).slice(0, 1).toUpperCase()}
-                        </span>
+                        <Icon name="globe" size={16} />
                         <span className="site-row-name">{site.name || site.siteSlug}</span>
                         <span className="site-row-host">{host}</span>
                         <span className="site-row-check" aria-hidden="true">
@@ -115,9 +111,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
                         }}
                         data-pick-site={site.slug}
                       >
-                        <span className="site-mark" aria-hidden="true">
-                          {mark(site)}
-                        </span>
+                        <Icon name="globe" size={16} />
                         <span className="site-row-name">{site.name || site.slug}</span>
                         <span className="site-row-host">{site.baseUrl ? site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : site.slug}</span>
                         <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
@@ -338,7 +332,7 @@ export function Sidebar({
   const noAi = !activeConfig();
   return (
     <aside className={cx("sidebar", open && "open")} aria-label="Sidebar" data-sidebar="">
-      <div className="sidebar-head">
+      <div className="sidebar-head" data-tauri-drag-region="deep">
         <button type="button" className="icon-btn" data-tip="Hide sidebar" data-tip-kbd="⌘\" aria-label="Hide sidebar" onClick={onCollapse} data-collapse-sidebar="">
           <Icon name="sidebar" size={16} />
         </button>

@@ -9,6 +9,7 @@
  */
 import type { AssistantTurn, ChatMessage, ProviderConfig, ProviderRequest, StopReason, StreamEvent, ToolCall } from "../types";
 import { ProviderError } from "../types";
+import { imagesToSend } from "./images";
 import { parseArguments, readSse, request, tryJson, type SseEvent } from "./sse";
 
 export const ANTHROPIC_URL = "https://api.anthropic.com/v1";
@@ -20,7 +21,7 @@ type Block =
   | { type: "thinking"; thinking: string; signature?: string }
   | { type: "redacted_thinking"; data: string }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
+  | { type: "tool_result"; tool_use_id: string; content: string | ({ type: "text"; text: string } | { type: "image"; source: { type: "base64"; media_type: string; data: string } })[]; is_error?: boolean };
 
 export function anthropicHeaders(cfg: ProviderConfig): Record<string, string> {
   return {
@@ -35,6 +36,7 @@ export function anthropicHeaders(cfg: ProviderConfig): Record<string, string> {
 export function toAnthropicMessages(messages: ChatMessage[]): { role: "user" | "assistant"; content: string | Block[] }[] {
   const out: { role: "user" | "assistant"; content: string | Block[] }[] = [];
   const blocks = (c: string | Block[]): Block[] => (typeof c === "string" ? [{ type: "text", text: c }] : c);
+  const images = imagesToSend(messages);
   for (const m of messages) {
     if (m.role === "user") out.push({ role: "user", content: m.text });
     else if (m.role === "assistant") {
@@ -47,7 +49,14 @@ export function toAnthropicMessages(messages: ChatMessage[]): { role: "user" | "
       for (const c of m.toolCalls) blocks.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
       if (blocks.length) out.push({ role: "assistant", content: blocks });
     } else {
-      out.push({ role: "user", content: m.results.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: r.content, ...(r.isError ? { is_error: true } : {}) })) });
+      out.push({
+        role: "user",
+        content: m.results.map((r) => {
+          const pics = images(r);
+          const content = pics.length ? [{ type: "text" as const, text: r.content }, ...pics.map((p) => ({ type: "image" as const, source: { type: "base64" as const, media_type: p.mediaType, data: p.data } }))] : r.content;
+          return { type: "tool_result", tool_use_id: r.id, content, ...(r.isError ? { is_error: true } : {}) };
+        }),
+      });
     }
   }
   // Two messages of the same role in a row (a reply stopped before it began) become one.

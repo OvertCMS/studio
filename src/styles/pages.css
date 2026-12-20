@@ -75,6 +75,14 @@
 .htable tr.clickable:hover {
   background: var(--bg-hover);
 }
+/* A table whose rows open: the first and last cells keep 8px inside, so a hovered row's text never
+   touches its edge (the header the same, so the columns stay in line). */
+.htable:has(tr.clickable) :is(th, td):first-child {
+  padding-left: 8px;
+}
+.htable:has(tr.clickable) :is(th, td):last-child {
+  padding-right: 8px;
+}
 .htable tr.dim td {
   color: var(--muted-fg);
 }
@@ -588,6 +596,38 @@
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
+/* A title with its line under it, the actions at the right, centred on both: the line never runs under them. */
+.set-head.with-desc {
+  gap: 24px;
+  margin-bottom: 8px;
+}
+.set-head-text {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+.set-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+.set-head-desc {
+  max-width: 640px;
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.set-head.with-desc .set-actions {
+  flex-shrink: 0;
+}
+/* Filters right under a section's title: a breath between them. */
+.set-head + .filter-bar {
+  margin-top: 8px;
+}
 .set-actions {
   display: flex;
   gap: 6px;
@@ -669,8 +709,29 @@
 .set-section .facts div {
   padding: 4px 0;
 }
-.audit-table td:first-child {
-  width: 1%;
+/* The audit log: filters as three menus of one size; rows of one line (the time, the action in
+   words, the kind of record and its short id, who). */
+.audit-filters > .select-trigger {
+  flex: 1 1 0;
+}
+.audit-table .audit-time {
+  width: 128px;
+  white-space: nowrap;
+}
+.audit-table .audit-action {
+  color: var(--ink);
+}
+.audit-table .audit-record {
+  white-space: nowrap;
+}
+.audit-table .audit-record .mono {
+  margin-left: 8px;
+  font-size: 12px;
+}
+.audit-table .audit-who {
+  width: 24%;
+  max-width: 0;
+  color: var(--ink-secondary);
 }
 .set-section-page {
   padding-top: 0;
@@ -937,20 +998,31 @@ button.set-avatar:hover .avatar {
 }
 
 /* Webhooks. */
+/*
+ * Webhooks: a row each (the chevron, the name over its address, how many events, on/off), hovered
+ * as a row; open, a quiet panel under the name: the events it sends on, as chips, then its
+ * deliveries with the actions at the right of their header.
+ */
 .hook-list {
-  margin: 0;
+  margin: 4px 0 0;
   padding: 0;
   list-style: none;
-  border-top: 1px solid var(--border-subtle);
 }
-.hook {
-  border-bottom: 1px solid var(--border-subtle);
+.hook + .hook {
+  border-top: 1px solid var(--border-subtle);
 }
 .hook-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: 48px;
+  gap: 16px;
+  min-height: 52px;
+  padding: 0 8px 0 4px;
+  border-radius: var(--r-row);
+  transition: background var(--dur) var(--ease);
+}
+.hook-row:hover,
+.hook.open .hook-row {
+  background: var(--bg-hover);
 }
 .hook-main {
   display: flex;
@@ -958,24 +1030,92 @@ button.set-avatar:hover .avatar {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  min-height: 40px;
+  min-height: 44px;
   text-align: left;
+}
+.hook-main .cell-2 {
+  gap: 2px;
 }
 .hook-main .cell-2 small {
   overflow: hidden;
+  color: var(--ink-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .hook-chevron {
   flex-shrink: 0;
-  color: var(--muted-fg);
+  width: 16px;
+  color: var(--ink-muted);
   transition: transform var(--dur) var(--ease);
 }
 .hook.open .hook-chevron {
   transform: rotate(90deg);
 }
+.hook-count {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
 .webhook-detail {
-  padding: 4px 0 16px 20px;
+  display: grid;
+  gap: 12px;
+  margin: 8px 0 16px 28px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pop);
+  background: var(--bg-subtle);
+}
+.hook-label {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+}
+.hook-events {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+}
+.hook-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.hook-chip {
+  padding: 1px 8px;
+  border-radius: var(--r-badge);
+  background: var(--bg-chip);
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.hook-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.hook-bar .hook-label {
+  width: 80px;
+}
+.hook-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.hook-empty {
+  margin: 0;
+  padding: 10px 0 2px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+}
+.webhook-detail .deliveries {
+  margin-top: -4px;
 }
 .deliveries td:first-child {
   width: 1%;

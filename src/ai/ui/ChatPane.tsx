@@ -691,7 +691,7 @@ function ChatPane({
   };
   return (
     <section className="chat-pane" aria-label="Chat" data-chat-pane="">
-      <header className="chat-head">
+      <header className="chat-head" data-tauri-drag-region="deep">
         <ChatTitle rt={rt} site={site} />
         <span className="chat-head-fill" />
         {rt ? (
@@ -961,7 +961,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
           data-split-handle=""
         />
       )}
-      <PreviewBrowser rt={rt} site={site} onPoint={onPoint} onAsk={onAsk} expanded={!narrow && expanded} onExpand={narrow ? undefined : () => setExpanded((x) => !x)} />
+      <PreviewBrowser rt={rt} site={site} onPoint={onPoint} onAsk={onAsk} expanded={!narrow && expanded} onExpand={narrow ? undefined : () => setExpanded((x) => !x)} onReveal={() => narrow && setView("browser")} />
     </div>
   );
 }

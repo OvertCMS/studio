@@ -6,6 +6,7 @@
  * is shown once, when the hook is made (or its secret replaced).
  */
 import { useEffect, useState } from "react";
+import { actionLabel } from "../../lib/actions";
 import { ApiError, webhooks as api } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import { WEBHOOK_EVENTS, type Webhook, type WebhookDelivery } from "../../lib/types";
@@ -49,8 +50,6 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
   },
   { id: "custom", label: "Custom", name: "", url: "https://example.com/hooks/overtcms", events: ["*"], help: "Any address that accepts a POST with a JSON body." },
 ];
-
-const EVENT_LABEL: Record<string, string> = { "*": "Every event" };
 
 function statusTone(status: string): "live" | "draft" | "danger" | undefined {
   return status === "delivered" ? "live" : status === "failed" || status === "dead_letter" ? "danger" : status === "pending" || status === "delivering" ? "draft" : undefined;
@@ -149,7 +148,7 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
             {WEBHOOK_EVENTS.map((ev) => (
               <label key={ev} className={cx("opt", ev === "*" && "opt-all")}>
                 <input type="checkbox" checked={ev === "*" ? all : all || events.includes(ev)} disabled={ev !== "*" && all} onChange={(e) => toggle(ev, e.target.checked)} data-event={ev} />
-                <span className={ev === "*" ? undefined : "mono"}>{EVENT_LABEL[ev] ?? ev}</span>
+                <span>{actionLabel(ev)}</span>
               </label>
             ))}
           </div>
@@ -225,7 +224,12 @@ function Deliveries({ hook, version, onReplayed }: { hook: Webhook; version: num
   }, [live, value, reload]);
   if (error) return <p className="field-error">{error}</p>;
   if (!value) return <Loading />;
-  if (value.items.length === 0) return <p className="muted set-empty">No deliveries yet</p>;
+  if (value.items.length === 0)
+    return (
+      <p className="hook-empty" data-deliveries-empty="">
+        No deliveries yet. {hook.enabled ? "Send a test to check the address." : "Turn the webhook on to send one."}
+      </p>
+    );
   const replay = async (d: WebhookDelivery) => {
     setBusy(d.id);
     try {
@@ -284,7 +288,7 @@ function DeliveryRow({ d, open, onToggle, took, busy, onReplay }: { d: WebhookDe
         <td>
           <Badge tone={statusTone(d.status)}>{statusLabel(d.status)}</Badge>
         </td>
-        <td className="mono ellipsis">{d.eventType}</td>
+        <td className="ellipsis">{actionLabel(d.eventType)}</td>
         <td className="num-col num">{d.httpStatus || "—"}</td>
         <td className="num-col num hide-narrow">{duration(took)}</td>
         <td className="nowrap">
@@ -344,29 +348,39 @@ function WebhookDetail({ hook, onEdit, onDelete }: { hook: Webhook; onEdit: () =
       setTesting(false);
     }
   };
+  const events = hook.events.includes("*") ? ["*"] : hook.events;
   return (
     <div className="webhook-detail" data-webhook-detail={hook.name}>
-      <div className="set-buttons start">
-        {can && (
-          <Button size="sm" kind="outline" icon="bolt" disabled={testing || !hook.enabled} onClick={() => void test()} data-webhook-test="">
-            {testing ? "Sending…" : "Send test"}
-          </Button>
-        )}
-        {can && (
-          <Button size="sm" kind="ghost" icon="pen" onClick={onEdit} data-webhook-edit="">
-            Edit
-          </Button>
-        )}
-        {can && (
-          <Button size="sm" kind="ghost" icon="trash" onClick={onDelete} data-webhook-delete="">
-            Delete
-          </Button>
-        )}
+      <div className="hook-events" data-webhook-events-list="">
+        <span className="hook-label">Sends on</span>
+        <span className="hook-chips">
+          {events.map((ev) => (
+            <span key={ev} className="hook-chip">
+              {actionLabel(ev)}
+            </span>
+          ))}
+        </span>
+      </div>
+      <div className="hook-bar">
+        <span className="hook-label">Deliveries</span>
         {last && (
           <span className={cx("check-result inline", last.status === "delivered" ? "ok" : "bad")} data-webhook-test-result={last.status}>
             <Icon name={last.status === "delivered" ? "check" : "warning"} size={14} />
             {last.status === "delivered" ? `Delivered · ${last.httpStatus}` : `Failed${last.httpStatus ? ` · ${last.httpStatus}` : ""}`}
           </span>
+        )}
+        {can && (
+          <div className="hook-actions">
+            <Button size="sm" kind="ghost" icon="pen" onClick={onEdit} data-webhook-edit="">
+              Edit
+            </Button>
+            <Button size="sm" kind="ghost" icon="trash" onClick={onDelete} data-webhook-delete="">
+              Delete
+            </Button>
+            <Button size="sm" kind="outline" icon="bolt" disabled={testing || !hook.enabled} onClick={() => void test()} data-webhook-test="">
+              {testing ? "Sending…" : "Send test"}
+            </Button>
+          </div>
         )}
       </div>
       <Deliveries hook={hook} version={version} onReplayed={() => setVersion((v) => v + 1)} />
@@ -423,10 +437,12 @@ export function WebhookSettings() {
                     <Icon name="chevron" size={12} className="hook-chevron" />
                     <span className="cell-2">
                       <strong>{h.name}</strong>
-                      <small className="mono muted ellipsis">{h.url}</small>
+                      <small className="mono ellipsis">{h.url}</small>
                     </span>
                   </button>
-                  <span className="muted small hide-narrow">{h.events.includes("*") ? "Every event" : `${h.events.length} events`}</span>
+                  <span className="hook-count hide-narrow" data-tip={h.events.includes("*") ? undefined : h.events.map(actionLabel).join(", ")}>
+                    {h.events.includes("*") ? "Every event" : `${h.events.length} ${h.events.length === 1 ? "event" : "events"}`}
+                  </span>
                   <Switch checked={h.enabled} onChange={(v) => void toggleEnabled(h, v)} label={`${h.name} on`} disabled={!can} />
                 </div>
                 {open === h.id && <WebhookDetail hook={h} onEdit={() => setEditing(h)} onDelete={() => setDeleting(h)} />}

@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "studio-window",
+  "description": "Studio is served by the app's own server on 127.0.0.1. Its page may only move and zoom its window (the title bar) and ask whether it is full screen; everything else goes through that server. The Canvas's browser views (canvas-*) share the window but get nothing: this names Studio's own view only.",
+  "webviews": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-fullscreen"
+  ]
+}

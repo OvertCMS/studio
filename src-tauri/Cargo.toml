@@ -1,0 +1,59 @@
+[package]
+name = "overtcms-studio"
+version = "0.1.0"
+description = "OvertCMS Studio for the desktop: chat with your site, watch it change beside you, publish."
+license = "Apache-2.0"
+edition = "2021"
+rust-version = "1.82"
+
+[lib]
+name = "studio_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable", "devtools"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+globset = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+rust-embed = "8"
+mime_guess = "2"
+rand = "0.8"
+hex = "0.4"
+url = "2"
+percent-encoding = "2"
+bytes = "1"
+http-body-util = "0.1"
+libc = "0.2"
+base64 = "0.22"
+# Already in the build (rustls uses it): SHA-256 for sync manifests and the sign-in PKCE challenge.
+ring = "0.17"
+
+# The Canvas's browser on macOS: WebKit's own calls for what Tauri does not offer (pictures of the
+# page, back and forward, the device's user agent, light or dark).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSData", "NSError", "NSDictionary", "NSValue", "NSGeometry", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAppearance", "NSView", "NSResponder", "NSGraphics", "NSWindow"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

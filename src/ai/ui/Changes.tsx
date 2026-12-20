@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { entryDiff } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
 import { store, useStore, type Entry, type PublishItem, type View } from "../../lib/store";
-import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi } from "../../lib/workspace";
+import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { Button, Empty, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -253,7 +253,7 @@ function revert(e: Entry, kind: PublishItem["kind"]) {
       .flush()
       .catch(() => false)
       .finally(() => {
-        void workspaceApi.build("preview").catch(() => undefined);
+        void refreshPreview();
       });
   }
 }

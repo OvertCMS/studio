@@ -10,6 +10,7 @@
  *   handler (`shell/StepUpModal.tsx`) for one and retries once. Cancelling rejects the request
  *   with an `ApiError` whose `cancelled` is true.
  */
+import { isDesktop, readDesktopInfo, saveDownload, type DesktopInfo } from "../desktop/desktop";
 import { isCloudMode } from "./cloud";
 import { endpoint, methodOf, type EndpointName, type EndpointParams } from "./endpoints";
 import type {
@@ -267,6 +268,11 @@ export async function download<N extends EndpointName>(name: N, params: Endpoint
 
 /** Saves a downloaded file through the browser. */
 export function saveFile({ blob, filename }: { blob: Blob; filename: string }) {
+  // The desktop app has no download bar: the file goes to Downloads and shows in the Finder.
+  if (isDesktop()) {
+    void saveDownload(blob, filename).catch(() => undefined);
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -667,6 +673,8 @@ export interface StudioConfig {
   cloudApiUrl?: string;
   /** Managed Cloud Dashboard origin (e.g. `https://app.overtcms.com`). */
   cloudAppUrl?: string;
+  /** Set when the desktop app serves Studio (src-tauri/): its version and the active connection. */
+  desktop?: DesktopInfo;
 }
 
 /** `/studio-config.json`, written from the environment by nginx (or the Vite servers) at start. */
@@ -694,6 +702,7 @@ export async function loadConfig(): Promise<StudioConfig> {
       demo,
       cloudApiUrl: str(raw.cloudApiUrl),
       cloudAppUrl: str(raw.cloudAppUrl),
+      desktop: readDesktopInfo(raw),
     };
   } catch {
     return {};

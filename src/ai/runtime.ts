@@ -13,7 +13,7 @@
 import { siteApi } from "../lib/api";
 import { looseEqual } from "../lib/patch";
 import { store } from "../lib/store";
-import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
+import { isWorkspaceAvailable, workspaceApi, refreshPreview } from "../lib/workspace";
 import { digestOf, systemPrompt } from "./context";
 import { activeConfig, readSettings, redact } from "./keys";
 import { entryWords } from "./steps";
@@ -67,6 +67,8 @@ interface Turn {
   changes: number;
   /** True when a draft or workspace edit landed after the last build_preview so we refresh the live canvas cleanly. */
   needsPreviewRebuild?: boolean;
+  /** Content or schema in Core changed (not only the site's code): the Canvas loads its page again. */
+  contentChanged?: boolean;
   /** The turn's "Edited …" card, hidden once the turn is undone. */
   edits?: string;
 }
@@ -258,7 +260,7 @@ export class ChatRuntime {
         .flush()
         .catch(() => false)
         .finally(() => {
-          void workspaceApi.build("preview").catch(() => undefined);
+          void refreshPreview();
         });
     }
   }
@@ -283,7 +285,8 @@ export class ChatRuntime {
     this.push({ kind: "user", id: uid(), text: prompt, context: attachments.length ? attachments.map((a) => a.label) : undefined });
     // Immediate fallback title while the first turn runs (replaced by an AI title once it finishes).
     if (isFirstTurn) this.thread.title = short(prompt, 48);
-    const context = attachments.length ? `\n\nAttached context: ${attachments.map((a) => `${a.kind} "${a.label}" (${a.path ? `entry id ${a.id}, at ${a.path}` : `id ${a.id}`})`).join("; ")}.` : "";
+    const described = (a: Attachment) => (a.kind === "element" ? `an element picked in the Canvas, "${a.label}" on ${a.path ?? "the page"}:\n${a.detail ?? ""}` : `${a.kind} "${a.label}" (${a.path ? `entry id ${a.id}, at ${a.path}` : `id ${a.id}`})`);
+    const context = attachments.length ? `\n\nAttached context: ${attachments.map(described).join("; ")}.` : "";
     const note = this.note ? `(${this.note})\n\n` : "";
     this.note = null;
     this.thread.messages = [...this.thread.messages, { role: "user", text: `${note}${prompt}${context}` }];
@@ -315,7 +318,7 @@ export class ChatRuntime {
       if (turn.stepId || turn.compensations.length) this.lastTurn = turn;
       // Keep the static live canvas immediately synced whenever CMS content or code changed without a rebuild.
       if (turn.needsPreviewRebuild && isWorkspaceAvailable()) {
-        void workspaceApi.build("preview").catch(() => undefined);
+        void refreshPreview({ content: Boolean(turn.contentChanged) });
       }
       this.abort = null;
       this.approvals.clear();
@@ -436,6 +439,7 @@ export class ChatRuntime {
         turn.changes++;
         if (c.name === "build_preview") turn.needsPreviewRebuild = false;
         else turn.needsPreviewRebuild = true;
+        if (!["write_file", "edit_file", "delete_file", "build_preview"].includes(c.name)) turn.contentChanged = true;
       }
       if (o.secret) this.secrets.set(id, o.secret);
       if (o.tab) this.openTab(o.tab);
@@ -454,7 +458,7 @@ export class ChatRuntime {
         return added || removed ? { added, removed } : undefined;
       }, undefined);
       this.patch(id, (i) => ({ ...i, status: "done", label: o.summary, output, tab: o.tab?.id, endedAt: Date.now(), ...(subject ? { subject } : {}), ...(words ? { words } : {}) }) as TranscriptItem);
-      return { id: c.id, name: c.name, content: asData(`tool:${c.name}`, o.output ?? null) };
+      return { id: c.id, name: c.name, content: asData(`tool:${c.name}`, o.output ?? null), ...(o.images?.length ? { images: o.images } : {}) };
     }
     const error = redact(outcome.error);
     this.patch(id, (i) => ({ ...i, status: outcome.cancelled ? "cancelled" : "error", output: error, endedAt: Date.now() }) as TranscriptItem);

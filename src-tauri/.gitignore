@@ -1,0 +1,5 @@
+# Built by Cargo and the Tauri CLI
+/target/
+/gen/schemas
+# The bundled Node runtime is copied in per platform (scripts/desktop-node.mjs), not committed
+/binaries/

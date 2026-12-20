@@ -49,12 +49,20 @@ export interface ToolCall {
   invalid?: string;
 }
 
+/** A picture a tool returns (the Canvas's screenshot), base64. */
+export interface ToolImage {
+  mediaType: string;
+  data: string;
+}
+
 export interface ToolResult {
   id: string;
   name: string;
   /** Sent to the model as data, inside delimiters (runtime.ts). */
   content: string;
   isError?: boolean;
+  /** Pictures for models that see them (only the latest few are sent; never saved with the chat). */
+  images?: ToolImage[];
 }
 
 /** Why a model stopped. */
@@ -200,8 +208,10 @@ export interface Thread {
  * it is in that entry, "blocks.2").
  */
 export interface Attachment {
-  kind: "entry" | "component" | "media" | "block";
+  kind: "entry" | "component" | "media" | "block" | "element";
   id: string;
   label: string;
   path?: string;
+  /** An element picked in the Canvas's browser: what the model is told about it (its code, its HTML). */
+  detail?: string;
 }

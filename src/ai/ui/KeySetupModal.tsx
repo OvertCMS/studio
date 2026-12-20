@@ -11,6 +11,8 @@ import { Combobox } from "../../ui/Select";
 import { isCloudMode } from "../../lib/cloud";
 import { PROVIDERS, configuredProviders, getKey, hasKey, keyHintOf, keysVersion, providerInfo, readSettings, removeKey, saveKey, setProviderSettings, setSessionOnly, startDemo, stopDemo, subscribeKeys, wipeKeys, writeSettings } from "../keys";
 import { testConnection } from "../providers";
+import { agentsAvailable } from "../agents";
+import { AgentList } from "./Agents";
 import type { ProviderConfig, ProviderId } from "../types";
 import "../../styles/chat.css";
 
@@ -206,10 +208,22 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
   const [provider, setProvider] = useState<ProviderId>(initial ?? settings.active ?? "anthropic");
   const cloud = isCloudMode();
   return (
-    <Modal title="Connect AI" onClose={onClose} width={480}>
+    <Modal title="Connect AI" onClose={onClose} width={agentsAvailable() ? 520 : 480}>
       <div className="ai-modal" data-key-modal="">
+        {agentsAvailable() && (
+          <>
+            <section className="ai-accounts" data-ai-accounts="">
+              <div className="ai-accounts-head">Use an account you already have</div>
+              <p className="muted small">Claude, ChatGPT, Gemini and others, signed in on this computer. Your plan pays; no key needed.</p>
+              <AgentList compact />
+            </section>
+            <div className="auth-divider" aria-hidden="true">
+              <span>or use an API key</span>
+            </div>
+          </>
+        )}
         <div className="ai-modal-intro">
-          <p>{cloud ? "Encrypted in your OvertCMS Cloud vault." : "Your key stays in this browser."}</p>
+          <p>{cloud ? "Encrypted in your OvertCMS Cloud vault." : agentsAvailable() ? "Your key stays on this computer." : "Your key stays in this browser."}</p>
           <Button
             kind="quiet"
             size="sm"
@@ -256,9 +270,31 @@ export function AiSettings() {
   const savedKeyCount = PROVIDERS.filter((p) => p.id !== "demo" && hasKey(p.id)).length;
   return (
     <div className="ai-settings" data-ai-settings="">
+      {agentsAvailable() && (
+        <section className="set-section" data-set-section="ai-accounts">
+          <header className="set-head with-desc">
+            <div className="set-head-text">
+              <div className="set-head-title">
+                <h3>Your AI accounts</h3>
+              </div>
+              <p className="set-head-desc">The coding agents signed in on this computer. Studio uses your own plan through them: no key, nothing to pay twice.</p>
+            </div>
+          </header>
+          <AgentList />
+        </section>
+      )}
       <section className="set-section" data-set-section="providers">
-        <header className="set-head">
-          <h3>Providers</h3>
+        <header className={cx("set-head", agentsAvailable() && "with-desc")}>
+          {agentsAvailable() ? (
+            <div className="set-head-text">
+              <div className="set-head-title">
+                <h3>API keys</h3>
+              </div>
+              <p className="set-head-desc">Or connect a provider with a key.</p>
+            </div>
+          ) : (
+            <h3>Providers</h3>
+          )}
         </header>
         <ul className="ai-providers">
           {PROVIDERS.map((p) => {

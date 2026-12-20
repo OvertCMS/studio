@@ -5,6 +5,8 @@
  * - OvertCMS Cloud mode (`https://api.overtcms.com/v1/studio/projects/{id}/workspace/*` & `/v1/studio/web/fetch`)
  * - Local dev/preview mode (`/workspace-api/v1/*` served by `scripts/workspace-middleware.ts`)
  */
+import { hasDevServer, reloadCanvases } from "../desktop/browser";
+import { isDesktop, saveDownload } from "../desktop/desktop";
 import { useSyncExternalStore } from "react";
 import { currentSite } from "./api";
 import { activeCloudProject, cloudJson, cloudRequest, isCloudMode } from "./cloud";
@@ -182,7 +184,12 @@ export function setWorkspaceFiles(siteKey: string, files: string[]) {
   emit();
 }
 
+let lastCodeChange = 0;
+/** When the site's code last changed through Studio (a write, an edit, a delete, an undo): the dev server reloads the Canvas just after. */
+export const lastWorkspaceCodeChange = () => lastCodeChange;
+
 export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: string; edited?: string }) {
+  lastCodeChange = Date.now();
   let nextFiles = previewState.files;
   if (changedPath?.add && !nextFiles.includes(changedPath.add)) {
     nextFiles = [...nextFiles, changedPath.add].sort();
@@ -333,6 +340,7 @@ export const workspaceApi = {
       method: "POST",
       body: JSON.stringify({ commit }),
     }).then((st) => {
+      lastCodeChange = Date.now();
       previewState = {
         ...previewState,
         hasUnpublishedCode: Boolean(st.hasUnpublishedCode),
@@ -412,6 +420,8 @@ export const workspaceApi = {
     const match = /filename="([^"]+)"/.exec(cd);
     const filename = match?.[1] || `${fallbackSlug}-site.zip`;
     const blob = await response.blob();
+    // The desktop app saves it to Downloads and shows it in the Finder.
+    if (isDesktop()) return saveDownload(blob, filename);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -423,3 +433,16 @@ export const workspaceApi = {
     return filename;
   },
 };
+
+/**
+ * After a change, the Canvas catches up: the static preview builds again, unless the Canvas shows
+ * the site's dev server (the desktop app with the site's folder), which has already reloaded the page.
+ */
+export function refreshPreview(opts: { content?: boolean } = {}): Promise<unknown> {
+  if (hasDevServer() && !isCloudMode()) {
+    // Code changes reload by themselves; content from Core shows on the next load of the page.
+    if (opts.content !== false) reloadCanvases();
+    return Promise.resolve();
+  }
+  return workspaceApi.build("preview").catch(() => undefined);
+}

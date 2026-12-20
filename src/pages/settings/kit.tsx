@@ -12,18 +12,32 @@ export const cancelled = (err: unknown) => err instanceof ApiError && err.cancel
 
 /**
  * A titled part of a settings page. The title is a title; dynamic facts may sit beside it. A
- * `page` section is the whole page: its title is the page's title (an h1), so it is never said
- * twice.
+ * `desc` is the muted line under the title, in the same column: the actions stay at the right,
+ * centred on the title and its line together, never with the line running under them. A `page`
+ * section is the whole page: its title is the page's title (an h1), so it is never said twice.
  */
-export function Section({ title, meta, actions, children, id, className, page = false }: { title: string; meta?: ReactNode; actions?: ReactNode; children: ReactNode; id?: string; className?: string; page?: boolean }) {
+export function Section({ title, meta, desc, actions, children, id, className, page = false }: { title: string; meta?: ReactNode; desc?: ReactNode; actions?: ReactNode; children?: ReactNode; id?: string; className?: string; page?: boolean }) {
   const Heading = page ? "h2" : "h3";
   return (
     <section className={cx("set-section", page && "set-section-page", className)} data-set-section={id}>
-      <header className={page ? "set-page-head" : "set-head"}>
-        <Heading>{title}</Heading>
-        {meta && <span className="set-meta">{meta}</span>}
-        {actions && <div className="set-actions">{actions}</div>}
-      </header>
+      {desc && !page ? (
+        <header className="set-head with-desc">
+          <div className="set-head-text">
+            <div className="set-head-title">
+              <Heading>{title}</Heading>
+              {meta && <span className="set-meta">{meta}</span>}
+            </div>
+            <p className="set-head-desc">{desc}</p>
+          </div>
+          {actions && <div className="set-actions">{actions}</div>}
+        </header>
+      ) : (
+        <header className={page ? "set-page-head" : "set-head"}>
+          <Heading>{title}</Heading>
+          {meta && <span className="set-meta">{meta}</span>}
+          {actions && <div className="set-actions">{actions}</div>}
+        </header>
+      )}
       {children}
     </section>
   );

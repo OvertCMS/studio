@@ -18,6 +18,7 @@
  *   (`aborted`) is an error to retry, so no tool of a half-finished reply runs.
  */
 import type { AssistantTurn, ChatMessage, ProviderConfig, ProviderId, ProviderRequest, StopReason, StreamEvent, ToolCall } from "../types";
+import { imagesToSend } from "./images";
 import { ProviderError } from "../types";
 import { parseArguments, readSse, request, tryJson, type SseEvent } from "./sse";
 
@@ -51,6 +52,7 @@ export function openaiHeaders(cfg: ProviderConfig, json = true): Record<string, 
 
 type OaMessage =
   | { role: "system" | "user"; content: string }
+  | { role: "user"; content: ({ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } })[] }
   | { role: "assistant"; content: string | null; reasoning_content?: string; tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
@@ -73,8 +75,9 @@ export function reasoningOf(m: AssistantMessage): string {
  * assistant message also carries its reasoning: the one kept, or an empty one for a turn that has
  * none (another provider's, or a reply stopped before it finished).
  */
-export function toOpenAiMessages(system: string, messages: ChatMessage[], reasoning?: (m: AssistantMessage) => string): OaMessage[] {
+export function toOpenAiMessages(system: string, messages: ChatMessage[], reasoning?: (m: AssistantMessage) => string, vision = false): OaMessage[] {
   const out: OaMessage[] = [{ role: "system", content: system }];
+  const images = imagesToSend(messages);
   for (const m of messages) {
     if (m.role === "user") out.push({ role: "user", content: m.text });
     else if (m.role === "assistant") {
@@ -84,7 +87,12 @@ export function toOpenAiMessages(system: string, messages: ChatMessage[], reason
         ...(reasoning ? { reasoning_content: reasoning(m) } : {}),
         ...(m.toolCalls.length ? { tool_calls: m.toolCalls.map((c) => ({ id: c.id, type: "function" as const, function: { name: c.name, arguments: JSON.stringify(c.input) } })) } : {}),
       });
-    } else for (const r of m.results) out.push({ role: "tool", tool_call_id: r.id, content: r.isError ? `ERROR: ${r.content}` : r.content });
+    } else {
+      for (const r of m.results) out.push({ role: "tool", tool_call_id: r.id, content: r.isError ? `ERROR: ${r.content}` : r.content });
+      // Chat Completions takes no pictures in a tool message: they follow, in a user message.
+      const pics = vision ? m.results.flatMap((r) => images(r).map((p) => ({ name: r.name, p }))) : [];
+      if (pics.length) out.push({ role: "user", content: [{ type: "text", text: `The picture${pics.length > 1 ? "s" : ""} from ${[...new Set(pics.map((x) => x.name))].join(", ")}:` }, ...pics.map((x) => ({ type: "image_url" as const, image_url: { url: `data:${x.p.mediaType};base64,${x.p.data}` } }))] });
+    }
   }
   return out;
 }
@@ -95,7 +103,8 @@ export function buildOpenAiRequest(cfg: ProviderConfig, req: ProviderRequest): {
   const body = {
     model: cfg.model,
     stream: true,
-    messages: toOpenAiMessages(req.system, req.messages, deepseek && tools ? reasoningOf : undefined),
+    // Pictures go to OpenAI's own models (all of them see); other servers get the text only.
+    messages: toOpenAiMessages(req.system, req.messages, deepseek && tools ? reasoningOf : undefined, cfg.provider === "openai"),
     ...(tools ? { tools: req.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.input_schema } })) } : {}),
     ...(cfg.provider === "openrouter" && cfg.webSearch ? { plugins: [{ id: "web", max_results: 5 }] } : {}),
     ...(deepseek && req.maxTokens ? { max_tokens: Math.min(DEEPSEEK_MAX_TOKENS, Math.max(1, Math.floor(req.maxTokens))) } : {}),

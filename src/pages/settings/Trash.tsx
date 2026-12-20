@@ -77,15 +77,13 @@ export function TrashSettings() {
         title="Deleted sites"
         id="trash"
         meta={sites?.length ? <span className="num">{sites.length}</span> : undefined}
+        desc={`Sites moved to Trash are immediately taken offline (live address, Delivery API, and Agent API disabled) and permanently deleted after ${retentionDays} days. Other sites in the same project stay untouched.`}
         actions={
           <Button size="sm" kind="ghost" icon="refresh" onClick={reload} data-trash-refresh="">
             Refresh
           </Button>
         }
       >
-        <p className="set-row-desc">
-          Sites moved to Trash are immediately taken offline (live address, Delivery API, and Agent API disabled) and permanently deleted after {retentionDays} days. Other sites in the same project stay untouched.
-        </p>
         {error && <p className="field-error">{error}</p>}
         {sites === null ? (
           <Loading />

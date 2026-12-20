@@ -661,19 +661,19 @@ async function shellSuite(browser) {
       await page.click("[data-send]");
       await page.waitForSelector('[data-chat][data-chat-status="idle"]', { timeout: 30000 });
       await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
-      // The route switcher: every page and route, keyboard first.
-      await page.click("[data-address]");
-      await page.waitForSelector("[data-route-switcher]");
-      const routes = await page.locator("[data-route-option]").evaluateAll((els) => els.map((e) => e.dataset.routeOption));
+      // A new tab lists every page and file to start from; the address bar is an input, as a browser's.
+      await page.click("[data-new-canvas]");
+      await page.waitForSelector("[data-new-tab]");
+      const routes = await page.locator("[data-new-tab-page]").evaluateAll((els) => els.map((e) => e.dataset.newTabPage));
       expect(routes.includes("/") && routes.length >= 4 && routes.includes("/llms.txt"), `routes: ${routes.join(", ")}`);
-      expect((await page.locator('[data-route-option="/"][data-draft]').count()) === 1, "Home has no draft dot");
+      expect((await page.locator('[data-new-tab-page="/"] .draft-dot').count()) === 1, "Home has no draft dot");
+      await page.locator(".canvas-tab").last().hover();
+      await page.locator("[data-close-canvas]").last().click();
+      await page.waitForSelector("[data-new-tab]", { state: "detached" });
       const target = routes.find((r) => r !== "/" && !r.endsWith(".txt") && !r.endsWith(".xml"));
-      await page.fill("[data-route-filter]", target);
-      await page.keyboard.press("ArrowDown");
-      await page.keyboard.press("ArrowUp");
-      await page.keyboard.press("Enter");
+      await page.fill("[data-address]", target);
+      await page.press("[data-address]", "Enter");
       await page.waitForSelector(`[data-address="${target}"]`, { timeout: 10000 });
-      await page.waitForSelector("[data-route-switcher]", { state: "detached" });
       await page.click("[data-browser-back]");
       await page.waitForSelector('[data-address="/"]', { timeout: 10000 });
       await page.click("[data-browser-forward]");
@@ -711,9 +711,9 @@ async function shellSuite(browser) {
       expect(fields.length > 0 && fields.every((f) => !/blocks|\b\d+ · /i.test(f)), `the changes are labelled ${fields.join(", ")}`);
       await page.waitForSelector(`[data-revert="${HOME_ID}"]`);
       await page.waitForSelector("[data-changes-undo]:not([disabled])");
-      // Files: llms.txt as Core serves it.
-      await page.click("[data-address]");
-      await page.click('[data-route-option="/llms.txt"]');
+      // Files: llms.txt as Core serves it, typed in the address bar.
+      await page.fill("[data-address]", "/llms.txt");
+      await page.press("[data-address]", "Enter");
       await page.waitForSelector('[data-files="llms.txt"] [data-artifact-state="on"]', { timeout: 15000 });
       const llms = await page.locator('[data-files="llms.txt"] .code-t').allInnerTexts();
       expect(llms.some((l) => l.startsWith("# ")), "llms.txt has no title line");
@@ -882,7 +882,7 @@ async function shellSuite(browser) {
       return `${versions.length} versions of Home; Scheduled and Trash load`;
     });
 
-    await check(1, "Canvases: the main one stays; + and links open more (⌘-click behind, the link menu in front), each with its own history; × and a middle click close them; Expand, Changes and Publish at the right", async () => {
+    await check(1, "Tabs: every tab alike (titled by its page, each closable); + and links open more (⌘-click behind, the link menu in front), each with its own history; × and a middle click close them; Expand, Changes and Publish at the right", async () => {
       await page.waitForSelector('[data-browser="browser"] [data-canvas-page="canvas"] [data-canvas-state="ready"]', { timeout: 30000 });
       const order = await page.evaluate(() => {
         const row = [...document.querySelector(".browser-tabs").children];
@@ -890,7 +890,7 @@ async function shellSuite(browser) {
         return { tabs: at("[data-canvas-tab]"), plus: at("[data-new-canvas]"), expand: at("[data-expand-browser]"), changes: at('[data-browser-view="changes"]'), publish: at("[data-publish-pill]"), count: row.length };
       });
       expect(order.tabs === 0 && order.plus === 1 && order.expand < order.changes && order.changes < order.publish && order.publish === order.count - 1, `the row: ${JSON.stringify(order)}`);
-      expect((await page.locator('[data-close-canvas="canvas"]').count()) === 0, "the main canvas can be closed");
+      expect((await page.locator('[data-close-canvas="canvas"]').count()) === 1, "the first tab has no ×");
       const tabs = () => page.locator("[data-canvas-tab]").evaluateAll((els) => els.map((e) => `${e.textContent.trim()}${e.getAttribute("aria-selected") === "true" ? " *" : ""}`));
       const address = () => page.getAttribute("[data-address]", "data-address");
       const before = await address();
@@ -901,7 +901,7 @@ async function shellSuite(browser) {
       await link.click({ modifiers: ["ControlOrMeta"] });
       await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 2);
       let t = await tabs();
-      expect(t[0] === "Canvas *" && !t[1].endsWith("*") && (await address()) === before, `after ⌘-click: ${t.join(" | ")} at ${await address()}`);
+      expect(t[0].endsWith("*") && t[0] !== "Canvas *" && !t[1].endsWith("*") && (await address()) === before, `after ⌘-click: ${t.join(" | ")} at ${await address()}`);
       // Right-click it: Studio's own menu; Open in new canvas brings that canvas to the front.
       await link.click({ button: "right" });
       await page.waitForSelector("[data-link-new-tab]");
@@ -935,11 +935,12 @@ async function shellSuite(browser) {
       await page.click('[data-canvas-tab="canvas"]');
       expect((await address()) === before, `Open here in a new canvas moved the main one to ${await address()}`);
       await page.locator("[data-canvas-tab]").nth(2).click();
-      // + opens the home page; Back in it has nowhere to go, while the canvas before keeps its own.
+      // + opens a new, empty tab, the address bar ready to type in; Back in it has nowhere to go.
       await page.click("[data-new-canvas]");
       await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 4);
-      expect((await address()) === "/" && (await page.isDisabled("[data-browser-back]")), `a new canvas is at ${await address()}`);
-      expect((await page.locator("iframe.canvas-frame").count()) === 4, "every canvas is not kept loaded");
+      await page.waitForSelector("[data-new-tab]");
+      expect((await address()) === "" && (await page.isDisabled("[data-browser-back]")) && (await page.evaluate(() => document.activeElement?.matches("[data-address]"))), `a new canvas is at ${await address()}`);
+      expect((await page.locator("iframe.canvas-frame").count()) === 3, "every canvas is not kept loaded");
       // The main canvas, then Changes and back: the same page as before.
       await page.click('[data-canvas-tab="canvas"]');
       expect((await address()) === before, `the main canvas moved to ${await address()}`);
@@ -947,22 +948,22 @@ async function shellSuite(browser) {
       await page.waitForSelector('[data-browser-view="changes"][aria-pressed="true"]');
       await page.click('[data-browser-view="changes"]');
       await page.waitForSelector('[data-browser="browser"]');
-      // Close them: a middle click on one, × on the others. The main canvas stays.
-      await page.locator(".canvas-tab").first().click({ button: "middle" });
+      // Close them: a middle click on one, × on the others, down to the first tab.
+      await page.locator(".canvas-tab").last().click({ button: "middle" });
       await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 3);
-      while ((await page.locator("[data-close-canvas]").count()) > 0) {
-        await page.locator(".canvas-tab").first().hover();
-        await page.locator("[data-close-canvas]").first().click();
+      while ((await page.locator("[data-close-canvas]").count()) > 1) {
+        await page.locator(".canvas-tab").last().hover();
+        await page.locator("[data-close-canvas]").last().click();
       }
       t = await tabs();
-      expect(t.length === 1 && t[0] === "Canvas *" && (await page.locator("iframe.canvas-frame").count()) === 1, `after closing: ${t.join(" | ")}`);
+      expect(t.length === 1 && t[0].endsWith("*") && (await page.locator("iframe.canvas-frame").count()) === 1, `after closing: ${t.join(" | ")}`);
       // Changes is an icon: a dot while anything is unpublished, never a count.
       const dot = await page.evaluate(() => {
         const b = document.querySelector('[data-browser-view="changes"]');
         return { text: b.textContent.trim(), dot: Boolean(b.querySelector(".changes-dot")), pending: Boolean(document.querySelector('[data-publish-pill="drafts"]')), label: b.getAttribute("aria-label") };
       });
       expect(dot.text === "" && dot.dot === dot.pending && /^Changes/.test(dot.label), `Changes: ${JSON.stringify(dot)}`);
-      return `the row in order; ⌘-click behind, Open in new canvas in front (${href}); Open live ${liveHref}, Copy link, Open here; + at /; four canvases loaded; closed back to one; Changes an icon (${dot.dot ? "dot" : "no dot"})`;
+      return `the row in order; ⌘-click behind, Open in new canvas in front (${href}); Open live ${liveHref}, Copy link, Open here; + an empty tab; the canvases kept loaded; closed back to one; Changes an icon (${dot.dot ? "dot" : "no dot"})`;
     });
 
     await check(1, "Settings › AI models › Skills: Studio's skills and the site template's own, read only; Search finds them", async () => {
@@ -1140,15 +1141,13 @@ async function shellSuite(browser) {
                 await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
                 await away();
               });
-            await screen("route-switcher", async () => {
+            await screen("address-typing", async () => {
               await show("browser");
               await p.click("[data-address]");
-              await p.waitForSelector("[data-route-switcher]");
-              await p.keyboard.press("ArrowDown");
+              await p.keyboard.type("/writing");
             });
             await p.keyboard.press("Escape");
             await screen("point-hover", async () => {
-              await p.waitForSelector("[data-route-switcher]", { state: "detached" });
               await p.click("[data-point-to-ask]");
               const hero = await heroPoint(p);
               await p.mouse.move(hero.x, hero.y);
@@ -1171,8 +1170,8 @@ async function shellSuite(browser) {
               await away();
             });
             await screen("files", async () => {
-              await p.click("[data-address]");
-              await p.click('[data-route-option="/llms.txt"]');
+              await p.fill("[data-address]", "/llms.txt");
+              await p.press("[data-address]", "Enter");
               await p.waitForSelector('[data-files="llms.txt"] [data-artifact-state="on"]', { timeout: 15000 });
               await away();
             });
@@ -2647,8 +2646,8 @@ async function aiSuite(browser) {
               await screen(`browser-${view}`, async () => {
                 if (width < 900) await p.locator(".split-switch [role=radio]", { hasText: "Canvas" }).click();
                 if (view === "files") {
-                  await p.click("[data-address]");
-                  await p.click('[data-route-option="/llms.txt"]');
+                  await p.fill("[data-address]", "/llms.txt");
+                  await p.press("[data-address]", "Enter");
                 } else await p.click(`[data-browser-view="${view}"]`);
                 await p.waitForSelector(ready, { timeout: 20000 });
               });
@@ -3141,17 +3140,16 @@ async function auditSuite(browser) {
       }),
     );
 
-    await check(10, "Keyboard: the browser's chrome (Back, the address and its page list, the viewport, Changes, Publish) and the Publish dialog's trap", async () =>
+    await check(10, "Keyboard: the browser's chrome (Back, the address bar, the viewport, Changes, Publish) and the Publish dialog's trap", async () =>
       keyboard(1440, async (p) => {
         await p.goto(`${APP}${dock.thread}`);
         await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
         await tabTo(p, "[data-address]");
-        await p.keyboard.press("Enter");
-        await p.waitForSelector("[data-route-switcher]");
-        expect(await focused(p, "[data-route-filter]"), "the page list did not focus its filter");
+        expect(await focused(p, "[data-address]"), "the address bar did not take the focus");
+        const was = await p.getAttribute("[data-address]", "data-address");
+        await p.keyboard.type("/nowhere");
         await p.keyboard.press("Escape");
-        await p.waitForSelector("[data-route-switcher]", { state: "detached" });
-        expect(await focused(p, "[data-address]"), "focus did not return to the address");
+        expect((await p.inputValue("[data-address]")) === was, "Esc did not put the address back");
         // The viewport: one button, its menu focused on open; Enter picks; focus comes back.
         await tabTo(p, "[data-device-menu]");
         await p.keyboard.press("Enter");
@@ -3348,12 +3346,14 @@ async function languagesSuite(browser) {
     await page.click(`[role="option"][data-value="${code}"]`);
     await page.waitForSelector(`[data-language-switch="${code}"]`, { timeout: 10000 });
   };
+  // The pages a new tab offers (in the language shown), then the tab closed again.
   const routeOptions = async () => {
-    await page.click("[data-address]");
-    await page.waitForSelector("[data-route-switcher]");
-    const routes = await page.locator("[data-route-option]").evaluateAll((els) => els.map((e) => e.dataset.routeOption));
-    await page.keyboard.press("Escape");
-    await page.waitForSelector("[data-route-switcher]", { state: "detached" });
+    await page.click("[data-new-canvas]");
+    await page.waitForSelector("[data-new-tab]");
+    const routes = await page.locator("[data-new-tab-page]").evaluateAll((els) => els.map((e) => e.dataset.newTabPage));
+    await page.locator(".canvas-tab").last().hover();
+    await page.locator("[data-close-canvas]").last().click();
+    await page.waitForSelector("[data-new-tab]", { state: "detached" });
     return routes;
   };
   const frenchHome = async () => {
@@ -3396,8 +3396,8 @@ async function languagesSuite(browser) {
       await waitLang("en");
       const english = await routeOptions();
       expect(english.includes("/projects") && !english.some((r) => r.startsWith("/fr")), `English routes: ${english.join(", ")}`);
-      await page.click("[data-address]");
-      await page.click('[data-route-option="/projects"]');
+      await page.fill("[data-address]", "/projects");
+      await page.press("[data-address]", "Enter");
       await page.waitForSelector('[data-address="/projects"]', { timeout: 10000 });
       await pickLanguage("fr");
       await page.waitForSelector('[data-translation-missing="fr"]', { timeout: 10000 });

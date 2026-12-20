@@ -1,0 +1,275 @@
+//! Syncing a site on this computer with OvertCMS Cloud: the local half.
+//!
+//! Studio (`src/lib/sync/`) runs a sync as a three-way comparison: the files here, Cloud's files,
+//! and what both had at the last sync (the "base", kept in the link). This module answers for this
+//! computer, with the same path rules, limits and Undo history as the rest of the site's folder
+//! (`workspace.rs`):
+//!
+//! - `GET  /workspace-api/v1/sync/manifest`   every file of the site, with its SHA-256
+//! - `GET  /workspace-api/v1/sync/raw?path=`  one file's bytes, to send to Cloud
+//! - `POST /workspace-api/v1/sync/remote`     Cloud's copy of the site (its export, a .zip): unpacked
+//!                                            to a temporary folder, answered with its files' SHA-256
+//! - `POST /workspace-api/v1/sync/pull`       take files from that copy (and remove others), as one
+//!                                            Undo step
+//! - `GET|PUT|DELETE /desktop-api/v1/cloud-link`  which Cloud project and site this folder syncs
+//!                                            with, and the base; kept in the app's settings folder
+//!
+//! Nothing here talks to Cloud: Studio does, through `/cloud-api` and the person's Cloud session.
+
+use super::workspace::{check_quota, fail, safe_path, validate_source, validate_writable, walk_files, Fail, Snapshots, MAX_FILE_BYTES};
+use super::{error, json_response};
+use crate::state::Shared;
+use axum::body::Body;
+use axum::http::{header, HeaderValue, Method, Request, StatusCode};
+use axum::response::Response;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Cloud's copy of a site arrives as its export; a site's code is far smaller than this.
+const MAX_REMOTE_ZIP: usize = 64 * 1024 * 1024;
+/// The link holds the base (a path and a SHA-256 per file): a few hundred files at most.
+const MAX_LINK_BYTES: usize = 4 * 1024 * 1024;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+
+/// Text Cloud takes as a source file: UTF-8 without NUL bytes.
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+fn describe(root: &Path, files: Vec<super::workspace::FileEntry>) -> Vec<Value> {
+    files
+        .into_iter()
+        .filter_map(|f| {
+            let bytes = fs::read(root.join(&f.path)).ok()?;
+            Some(json!({ "path": f.path, "bytes": bytes.len(), "sha256": sha256_hex(&bytes), "binary": !is_text(&bytes) }))
+        })
+        .collect()
+}
+
+/// The temporary folder for Cloud's copy (one at a time: a new one replaces the last).
+fn remote_dir(st: &Shared) -> PathBuf {
+    std::env::temp_dir().join(format!("overtcms-studio-sync-{}", st.port()))
+}
+
+fn snapshot_path(st: &Shared, id: &str) -> Result<PathBuf, Fail> {
+    if id.len() != 16 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_snapshot", "Compare with Cloud again first."));
+    }
+    let dir = remote_dir(st).join(id);
+    if dir.is_dir() {
+        Ok(dir)
+    } else {
+        Err(fail(StatusCode::GONE, "snapshot_expired", "Cloud's copy is no longer here. Compare with Cloud again."))
+    }
+}
+
+/// Unpacks a site's export. Entries that would leave the folder, links, hidden and build folders
+/// are skipped; a single top folder (`my-site/…`) is taken off.
+fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| format!("Cloud's copy is not a readable .zip: {e}"))?;
+    let mut names: Vec<(usize, PathBuf)> = vec![];
+    for i in 0..archive.len() {
+        let f = archive.by_index(i).map_err(|e| e.to_string())?;
+        let is_link = f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000);
+        if f.is_dir() || is_link {
+            continue;
+        }
+        if let Some(p) = f.enclosed_name() {
+            names.push((i, p));
+        }
+    }
+    // One folder around everything: strip it.
+    let top = names.first().and_then(|(_, p)| p.components().next()).map(|c| c.as_os_str().to_owned());
+    let strip = top.filter(|t| names.len() > 0 && names.iter().all(|(_, p)| p.components().count() > 1 && p.components().next().map(|c| c.as_os_str()) == Some(t.as_os_str())));
+    let mut total = 0usize;
+    for (i, p) in names {
+        let rel: PathBuf = match &strip {
+            Some(t) => p.strip_prefix(t).map(Path::to_path_buf).unwrap_or(p),
+            None => p,
+        };
+        let skip = rel.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s.starts_with('.') || ["node_modules", "dist"].contains(&s.as_ref())
+        });
+        if skip || rel.as_os_str().is_empty() {
+            continue;
+        }
+        let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(f.size().min(MAX_FILE_BYTES as u64 * 4) as usize);
+        f.by_ref().take(MAX_REMOTE_ZIP as u64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        total += buf.len();
+        if total > MAX_REMOTE_ZIP {
+            return Err("Cloud's copy of the site is too large to compare here.".into());
+        }
+        let out = dest.join(&rel);
+        if let Some(d) = out.parent() {
+            fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        fs::write(&out, &buf).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PullBody {
+    snapshot: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Method, rest: &str, req: Request<Body>) -> Result<Response, Fail> {
+    match (method.clone(), rest) {
+        (Method::GET, "manifest") => Ok(json_response(StatusCode::OK, json!({ "files": describe(root, walk_files(root, root)) }))),
+
+        (Method::GET, "raw") => {
+            let q: std::collections::HashMap<String, String> = req.uri().query().map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
+            let (full, clean) = safe_path(root, q.get("path").map(String::as_str).unwrap_or(""))?;
+            if !full.is_file() {
+                return Err(fail(StatusCode::NOT_FOUND, "file_not_found", format!("File \"{clean}\" does not exist.")));
+            }
+            let bytes = fs::read(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
+            let mut res = Response::new(Body::from(bytes));
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(res)
+        }
+
+        (Method::POST, "remote") => {
+            let bytes = axum::body::to_bytes(req.into_body(), MAX_REMOTE_ZIP).await.map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Cloud's copy of the site is too large."))?;
+            let base = remote_dir(st);
+            let _ = fs::remove_dir_all(&base);
+            let id = {
+                use rand::RngCore;
+                let mut b = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut b);
+                hex::encode(b)
+            };
+            let dir = base.join(&id);
+            fs::create_dir_all(&dir).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
+            let (zip, d) = (bytes.to_vec(), dir.clone());
+            tokio::task::spawn_blocking(move || unpack(&zip, &d))
+                .await
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?
+                .map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, "remote_unreadable", e))?;
+            let files = describe(&dir, walk_files(&dir, &dir));
+            Ok(json_response(StatusCode::OK, json!({ "snapshot": id, "files": files })))
+        }
+
+        (Method::POST, "pull") => {
+            let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "Request body too large"))?;
+            let body: PullBody = serde_json::from_slice(&bytes).map_err(|e| fail(StatusCode::BAD_REQUEST, "invalid_json", e.to_string()))?;
+            let snap = snapshot_path(st, &body.snapshot)?;
+            let mut written = vec![];
+            let mut removed = vec![];
+            let mut skipped = vec![];
+            for p in &body.paths {
+                let step = (|| -> Result<String, String> {
+                    let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
+                    if let Some(e) = validate_writable(&clean) {
+                        return Err(e);
+                    }
+                    let data = fs::read(snap.join(&clean)).map_err(|_| "Cloud's copy has no such file.".to_string())?;
+                    if data.len() > MAX_FILE_BYTES * 4 {
+                        return Err("The file is too large.".into());
+                    }
+                    if is_text(&data) {
+                        if let Some(e) = validate_source(&clean, &String::from_utf8_lossy(&data)) {
+                            return Err(e);
+                        }
+                    }
+                    if let Some(e) = check_quota(root, &clean, data.len() as u64) {
+                        return Err(e);
+                    }
+                    if let Some(d) = full.parent() {
+                        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(&full, &data).map_err(|e| e.to_string())?;
+                    Ok(clean)
+                })();
+                match step {
+                    Ok(c) => written.push(c),
+                    Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
+                }
+            }
+            for p in &body.remove {
+                let step = (|| -> Result<String, String> {
+                    let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
+                    if let Some(e) = validate_writable(&clean) {
+                        return Err(e);
+                    }
+                    if full.is_file() {
+                        fs::remove_file(&full).map_err(|e| e.to_string())?;
+                    }
+                    Ok(clean)
+                })();
+                match step {
+                    Ok(c) => removed.push(c),
+                    Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
+                }
+            }
+            let message = body.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "studio: sync from OvertCMS Cloud".into());
+            let (prev, head) = if written.is_empty() && removed.is_empty() { (String::new(), String::new()) } else { repo.commit(&message) };
+            Ok(json_response(StatusCode::OK, json!({ "written": written, "removed": removed, "skipped": skipped, "commit": head, "prevCommit": prev })))
+        }
+
+        _ => Err(fail(StatusCode::NOT_FOUND, "not_found", "Unknown sync route")),
+    }
+}
+
+// The link -------------------------------------------------------------------------------------
+
+fn link_file(st: &Shared, connection_id: &str) -> PathBuf {
+    let safe: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    st.config_dir.join("links").join(format!("{safe}.json"))
+}
+
+/// Forgets a connection's link (when the connection itself is forgotten).
+pub fn forget_link(st: &Shared, connection_id: &str) {
+    let _ = fs::remove_file(link_file(st, connection_id));
+}
+
+pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response {
+    let Some(conn) = st.active() else { return error(StatusCode::NOT_FOUND, "no_connection", "Studio is not connected to a site yet.") };
+    if conn.workspace_dir.is_none() {
+        return error(StatusCode::NOT_FOUND, "no_folder", "Only a site whose code is on this computer syncs with Cloud.");
+    }
+    let file = link_file(st, &conn.id);
+    match *method {
+        Method::GET => {
+            let link = fs::read_to_string(&file).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
+            json_response(StatusCode::OK, json!({ "link": link }))
+        }
+        Method::PUT => {
+            let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_LINK_BYTES).await else {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The link is too large.");
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return error(StatusCode::BAD_REQUEST, "invalid_json", "The link is not JSON.") };
+            let ok = v.get("projectId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) && v.get("siteSlug").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if !ok {
+                return error(StatusCode::BAD_REQUEST, "invalid_link", "A link names a Cloud project and site.");
+            }
+            let tmp = file.with_extension("json.tmp");
+            let saved = fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default())).and_then(|_| fs::rename(&tmp, &file));
+            match saved {
+                Ok(()) => json_response(StatusCode::OK, json!({ "link": v })),
+                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", &e.to_string()),
+            }
+        }
+        Method::DELETE => {
+            let _ = fs::remove_file(&file);
+            json_response(StatusCode::OK, json!({ "link": Value::Null }))
+        }
+        _ => error(StatusCode::METHOD_NOT_ALLOWED, "method", "Method not allowed"),
+    }
+}

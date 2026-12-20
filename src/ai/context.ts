@@ -9,6 +9,7 @@
  * (first sentence, then fewer words) and marked "…", and get_schema returns them whole.
  */
 import { store, type Store } from "../lib/store";
+import { hasDevServer, hasNativeCanvas } from "../desktop/browser";
 import { isWorkspaceAvailable, workspacePreviewState } from "../lib/workspace";
 import { skillIndex, skillsFor, type TemplateSkillSource } from "./skills";
 import { languageName } from "./tools/kit";
@@ -215,7 +216,19 @@ function render({ site, schema, canvas, current, showing }: DigestInput, instr: 
       const shown = editableFiles.slice(0, 80);
       lines.push(`Editable files (${editableFiles.length}): ${shown.join(", ")}${editableFiles.length > shown.length ? `, … (+${editableFiles.length - shown.length} more)` : ""}`);
     }
-  } else if (canvas) {
+  }
+  if (hasNativeCanvas()) {
+    lines.push(
+      "",
+      "## The Canvas is a real browser",
+      hasDevServer()
+        ? "The Canvas beside the chat runs the site on its dev server on this computer: every code edit (write_file, edit_file, delete_file) shows there within a second or two, without a build. Where these rules or a skill say to run build_preview after an edit, check the live Canvas instead: browser_screenshot to see it, browser_console and dev_server_logs for errors (a broken component shows an error overlay, which the browser tools report). Run build_preview once at the end of larger code work, as the production build check (the static build is stricter than the dev server), not after each edit."
+        : "The Canvas beside the chat is a real browser showing the site.",
+      "Use the browser tools to see and use the site as a visitor would: browser_screenshot (look), browser_snapshot (read the page as text; each element has a ref and, on the dev server, the file and line that rendered it, which tells you where to edit), browser_click, browser_type, browser_press_key, browser_scroll, browser_hover, browser_navigate, browser_wait, browser_device (Mobile or Desktop), browser_console, browser_network, browser_eval. After a visual change, look at it with browser_screenshot before you say it is done; check Mobile too when the change affects layout.",
+      "An element the person points at in the Canvas (Point to ask) arrives with its page, CSS selector, HTML and source file: start from that file.",
+    );
+  }
+  if (!isWorkspaceAvailable() && canvas) {
     const caps = Object.entries(canvas.capabilities)
       .filter(([, on]) => on)
       .map(([k]) => k);

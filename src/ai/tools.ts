@@ -34,6 +34,7 @@ import { archiveEntry, cancelSchedule, listScheduled, listTrash, purgeEntry, res
 import { deleteMedia, importMediaFromUrl } from "./tools/media";
 import { listTranslations, translateEntry } from "./tools/languages";
 import { listWebhookDeliveries, replayWebhookDelivery, updateWebhook } from "./tools/webhooks";
+import { BROWSER_TOOLS } from "./tools/browser";
 import { WORKSPACE_TOOLS } from "./tools/workspace";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import {
@@ -95,6 +96,7 @@ export const TOOL_TABLE: Record<ToolTier, readonly string[]> = {
     "load_skill", "list_schema_versions", "list_trash", "list_scheduled", "search_reference_options", "list_webhook_deliveries", "recent_activity",
     "list_translations",
     "list_files", "read_file", "search_files", "get_build_status", "web_fetch",
+    "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs",
   ],
   draft: [
     "create_page", "create_entry", "update_entry_draft", "update_singleton_draft", "add_block", "update_block", "move_block", "remove_block", "upload_media", "update_media_meta", "create_redirect", "update_visibility", "update_site_details",
@@ -1389,6 +1391,7 @@ const TOOLS: ToolDef[] = [
   replayWebhookDelivery,
   updateWebhook,
   ...WORKSPACE_TOOLS,
+  ...BROWSER_TOOLS,
 ];
 
 // Lookup, filtering and running ---------------------------------------------------------------------

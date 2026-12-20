@@ -152,8 +152,9 @@
   gap: 1px;
 }
 
-/* The address: the whole width (#222, radius 8, 26px), the domain muted and the path in ink,
-   centred; opens the Route Switcher. Open live ↗ sits inside it at the right end, as Claude's. */
+/* The address: an input as a browser's, the whole width (#222, radius 8, 26px): the page's path
+   (or another site's address) centred; to the left as it is typed. Open live ↗ sits inside it at
+   the right end, as Claude's. */
 .address-field {
   position: relative;
   display: flex;
@@ -161,29 +162,51 @@
   align-items: center;
   min-width: 0;
   height: 26px;
+  margin: 0;
   border: 1px solid transparent;
   border-radius: var(--r-field);
   background: var(--bg-address);
   transition: border-color var(--dur) var(--ease);
 }
-.address-field:hover,
-.address-field.open {
+.address-field:hover {
   border-color: var(--border);
 }
-.address {
-  display: flex;
+.address-field.editing {
+  border-color: var(--border-focus);
+}
+.address-input {
   flex: 1;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
   min-width: 0;
   height: 100%;
   padding: 0 10px;
+  border: 0;
   border-radius: var(--r-field);
-  font-size: var(--fs-prose);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-ui);
+  text-align: center;
+  text-overflow: ellipsis;
+  outline: none;
 }
-.address-field.with-open .address {
+.address-field.editing .address-input {
+  text-align: left;
+}
+.address-input::placeholder {
+  color: var(--ink-muted);
+}
+.address-field.with-open .address-input {
   padding: 0 30px;
+}
+.address-field > .draft-dot {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.address-field.with-open > .draft-dot {
+  right: 32px;
 }
 .address-open {
   position: absolute;
@@ -204,37 +227,6 @@
 .address-open:hover {
   background: var(--bg-hover);
   color: var(--ink);
-}
-/* Page switcher label: current page title in ink, quiet route path beside it, and a small chevron. */
-.address-title {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ink);
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.address-path {
-  flex-shrink: 1000;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ink-muted);
-  font-size: var(--fs-small);
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.address-chev {
-  flex-shrink: 0;
-  color: var(--ink-muted);
-  transition: transform var(--dur) var(--ease);
-}
-.address-field.open .address-chev {
-  transform: rotate(180deg);
-}
-.address .draft-dot {
-  margin-left: 2px;
 }
 
 /* Browser | Changes (N) | Files: tabs, 29px, radius 8; the one in front on a grey fill. */
@@ -350,19 +342,6 @@
 .page-tab.behind {
   visibility: hidden;
 }
-.route-hint {
-  flex-shrink: 0;
-  margin: 0;
-  padding: 6px 13px 7px;
-  border-top: 1px solid var(--border);
-  color: var(--ink-muted);
-  font-size: var(--fs-label);
-}
-.route-hint kbd {
-  padding: 0 1px;
-  color: var(--ink-secondary);
-  font-family: inherit;
-}
 .link-menu-path {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -467,75 +446,102 @@
   width: 12px;
   height: 12px;
 }
-
-/* ------------------------------------------------------------------ The route switcher */
-
-/* Under the address bar and as wide as it: a search field, the site's pages by kind, a quiet hint. */
-.route-switcher {
-  display: flex;
-  flex-direction: column;
-  max-height: min(480px, 64vh);
-  padding: 0;
-  border-color: var(--border-elevated);
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-pop);
+/* The + menu: a browser tab or the admin, each with its letter. */
+.new-tab-menu {
+  min-width: 176px;
 }
-.route-filter {
-  display: flex;
+/* Go live / the sync with OvertCMS Cloud, beside Publish: quiet until there is something to do. */
+.cloud-pill {
+  display: inline-flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 9px;
-  height: 40px;
-  padding: 0 12px 0 13px;
-  border-bottom: 1px solid var(--border);
+  gap: 5px;
+  height: 26px;
+  margin-left: 4px;
+  padding: 0 9px 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-row);
+  color: var(--ink);
+  font-size: var(--fs-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease);
 }
-.route-filter-icon {
-  flex-shrink: 0;
-  color: var(--ink-muted);
+.cloud-pill:hover {
+  background: var(--bg-hover);
 }
-.route-filter input {
+.cloud-pill svg {
+  color: var(--ink-secondary);
+}
+.cloud-pill .num {
+  color: var(--ink-secondary);
+  font-weight: 400;
+}
+.cloud-pill .spinner {
+  width: 12px;
+  height: 12px;
+}
+.cloud-pill-ok {
+  border-color: transparent;
+  color: var(--ink-secondary);
+  font-weight: 400;
+}
+.cloud-pill-warn svg {
+  color: var(--amber);
+}
+
+/* ------------------------------------------------------------------ A new tab */
+
+/* Before it goes anywhere: the site's pages and files, as a list to start from (the address bar has the focus). */
+.new-tab {
+  display: flex;
   flex: 1;
+  justify-content: center;
   min-width: 0;
   height: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  font-size: var(--fs-ui);
-  outline: none;
-}
-.route-filter input::placeholder {
-  color: var(--ink-muted);
-}
-.route-list {
-  padding: 4px 6px 6px;
+  padding: 40px 24px;
   overflow: auto;
-  overscroll-behavior: contain;
+  background: var(--bg-canvas);
 }
-.route-list .menu-label {
-  padding: 8px 8px 3px;
+.new-tab-list {
+  width: min(520px, 100%);
+}
+.new-tab .menu-label {
+  margin: 0;
+  padding: 12px 8px 4px;
   color: var(--ink-muted);
   font-size: var(--fs-label);
   font-weight: 500;
 }
-.route-list > :first-child .menu-label {
-  padding-top: 5px;
+.new-tab-list > :first-child .menu-label {
+  padding-top: 0;
 }
-/* A row: the title at the left, its path muted at the right; each gives way with an ellipsis. */
-.menu-item.route-item {
+.new-tab-row {
+  display: flex;
+  align-items: center;
   gap: 16px;
+  width: 100%;
   min-height: 30px;
   padding: 4px 8px;
+  border: 0;
+  border-radius: var(--r-row);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  text-align: left;
 }
-.route-item .route-label {
+.new-tab-row:hover {
+  background: var(--bg-hover);
+}
+.new-tab-label {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.route-item .route-path {
+.new-tab-path {
   flex: 0 1 auto;
-  min-width: 0;
   max-width: 50%;
   overflow: hidden;
   color: var(--ink-muted);
@@ -543,23 +549,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.route-item.on .route-path {
-  color: var(--ink-secondary-on-active);
-}
-.route-item .draft-dot {
+.new-tab-row .draft-dot {
   flex: none;
   margin-left: -8px;
-}
-.route-item .route-here {
-  flex-shrink: 0;
-  margin-left: -6px;
-  color: var(--ink-secondary);
-}
-.route-empty {
-  padding: 14px 8px;
-  color: var(--ink-muted);
-  font-size: var(--fs-ui);
-  text-align: center;
 }
 
 /* ------------------------------------------------------------------ The page */
@@ -1199,9 +1191,8 @@ h1.sp-heading {
   .browser-chrome {
     gap: 4px;
   }
-  .address {
+  .address-input {
     padding: 0 8px;
-    font-size: var(--fs-ui);
   }
   .view-switch button {
     padding: 0 8px 0 6px;
@@ -1214,11 +1205,8 @@ h1.sp-heading {
     padding: 0 9px;
   }
 }
-/* On a narrow canvas, keep the page title clean and hide the route path. */
+/* On a narrow canvas, the tabs drop their icons. */
 @container (max-width: 480px) {
-  .address-path {
-    display: none;
-  }
   .view-switch button svg {
     display: none;
   }
@@ -1240,4 +1228,78 @@ h1.sp-heading {
   .chg-body {
     padding-left: 10px;
   }
+}
+
+/* ------------------------------------------------------------------ The Canvas as a real browser (desktop app) */
+/* The app lays a native browser view over .stage; Studio draws nothing over it. */
+.browser-chrome {
+  position: relative;
+}
+.load-bar {
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  z-index: 1;
+  height: 2px;
+  background: var(--blue);
+  transform-origin: 0 50%;
+  transition: transform 240ms var(--ease);
+  pointer-events: none;
+}
+/* Under a menu or dialog of Studio's: a picture of the page while the view steps aside. */
+.native-cover {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  pointer-events: none;
+}
+.dev-state {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 32px;
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: var(--fs-ui);
+  text-align: center;
+}
+.dev-state > svg {
+  color: var(--danger);
+}
+.dev-state-title {
+  margin: 0;
+  color: var(--ink);
+  font-weight: 500;
+}
+.dev-state-text {
+  max-width: 520px;
+  margin: 0;
+}
+.dev-state-log {
+  width: min(720px, 100%);
+  max-height: 260px;
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dev-state-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
 }

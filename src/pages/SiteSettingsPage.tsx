@@ -12,6 +12,9 @@ import { navigate } from "../router";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
+import { cloudLinkAvailable } from "../lib/sync/cloudLink";
+import { useSyncStatus } from "../lib/sync/engine";
+import { desktop } from "../desktop/desktop";
 import { Badge, Button, Empty, FieldShell, HelpTip, Modal, TextInput, cx } from "../ui/controls";
 import { TimeZoneSelect } from "../ui/TimeZoneSelect";
 import { Icon } from "../ui/Icon";
@@ -140,11 +143,17 @@ function General() {
         />
       </Section>
       {isWorkspaceAvailable() && <SiteCode slug={site.slug} />}
+      <CloudLink />
       {isCloudMode() && can && cloud.activeProject && site.slug !== "default" && (
         <>
           <Section
             title="Move site to trash"
             id="danger"
+            desc={
+              <>
+                Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
+              </>
+            }
             actions={
               <Button
                 size="sm"
@@ -160,11 +169,7 @@ function General() {
                 Move to trash
               </Button>
             }
-          >
-            <p className="set-row-desc">
-              Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
-            </p>
-          </Section>
+          />
           {trashStep === "warn" && (
             <Modal
               title={`Move ${site.name} to trash?`}
@@ -293,14 +298,45 @@ function SiteCode({ slug }: { slug: string }) {
     <Section
       title="Site code"
       id="code"
+      desc="The site's templates, styles and build setup, ready to run or host anywhere. Content stays in OvertCMS."
       actions={
         <Button size="sm" kind="outline" icon="download" disabled={busy} onClick={() => void download()} data-export-code="">
           {busy ? "Preparing…" : "Export .zip"}
         </Button>
       }
-    >
-      <p className="set-row-desc">The site's templates, styles and build setup, ready to run or host anywhere. Content stays in OvertCMS.</p>
-    </Section>
+    />
+  );
+}
+
+/** A site on this computer: which Cloud site it goes live on and syncs with (src/desktop/CloudSync.tsx). */
+function CloudLink() {
+  const s = useStore();
+  const st = useSyncStatus();
+  if (!cloudLinkAvailable() || st.phase === "unavailable") return null;
+  const link = st.link;
+  const when = link?.lastSyncAt ? new Date(link.lastSyncAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : null;
+  return (
+    <Section
+      title="OvertCMS Cloud"
+      id="cloud"
+      desc={
+        link
+          ? `Linked to ${link.siteName} in ${link.projectName}. ${when ? `Last synced ${when}.` : "Not synced yet."}`
+          : "This site's code and content are on this computer. Put it on OvertCMS Cloud to give it an address, keep it live and edit it anywhere."
+      }
+      actions={
+        <>
+          {link?.liveUrl && (
+            <Button size="sm" kind="ghost" icon="external" onClick={() => void desktop.openExternal(link.liveUrl!)}>
+              Open live site
+            </Button>
+          )}
+          <Button size="sm" kind="outline" icon={link ? "refresh" : "cloud"} onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
+            {link ? "Sync…" : "Go live…"}
+          </Button>
+        </>
+      }
+    />
   );
 }
 

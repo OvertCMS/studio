@@ -7,13 +7,14 @@
  * function calling with thinking models.
  */
 import type { AssistantTurn, ChatMessage, JsonSchema, ProviderConfig, ProviderRequest, StopReason, StreamEvent, ToolCall } from "../types";
+import { imagesToSend } from "./images";
 import { ProviderError } from "../types";
 import { readSse, request, tryJson, type SseEvent } from "./sse";
 
 export const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta";
 const NAME = "Gemini";
 
-type Part = { text?: string; thought?: boolean; thoughtSignature?: string; functionCall?: { id?: string; name: string; args?: Record<string, unknown> }; functionResponse?: { id?: string; name: string; response: Record<string, unknown> } };
+type Part = { text?: string; inlineData?: { mimeType: string; data: string }; thought?: boolean; thoughtSignature?: string; functionCall?: { id?: string; name: string; args?: Record<string, unknown> }; functionResponse?: { id?: string; name: string; response: Record<string, unknown> } };
 type Content = { role: "user" | "model"; parts: Part[] };
 
 export function geminiHeaders(cfg: ProviderConfig, json = true): Record<string, string> {
@@ -37,6 +38,7 @@ function cleanSchema(s: JsonSchema): JsonSchema {
 
 export function toGeminiContents(messages: ChatMessage[]): Content[] {
   const out: Content[] = [];
+  const images = imagesToSend(messages);
   for (const m of messages) {
     if (m.role === "user") out.push({ role: "user", parts: [{ text: m.text }] });
     else if (m.role === "assistant") {
@@ -51,7 +53,10 @@ export function toGeminiContents(messages: ChatMessage[]): Content[] {
     } else {
       out.push({
         role: "user",
-        parts: m.results.map((r) => ({ functionResponse: { ...(r.id.startsWith("gemini_") ? {} : { id: r.id }), name: r.name, response: r.isError ? { error: r.content } : { result: r.content } } })),
+        parts: [
+          ...m.results.map((r) => ({ functionResponse: { ...(r.id.startsWith("gemini_") ? {} : { id: r.id }), name: r.name, response: r.isError ? { error: r.content } : { result: r.content } } })),
+          ...m.results.flatMap((r) => images(r).map((p) => ({ inlineData: { mimeType: p.mediaType, data: p.data } }))),
+        ],
       });
     }
   }

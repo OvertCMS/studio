@@ -266,10 +266,11 @@ export function newThread(site: string): Thread {
 
 // Writing --------------------------------------------------------------------------------------------
 
-/** A thread as stored: long tool outputs shortened, and no saved key in it, ever. */
+/** A thread as stored: long tool outputs shortened, pictures left out, and no saved key in it, ever. */
 function storable(t: Thread): Thread {
   return {
     ...t,
+    messages: t.messages.map((m) => (m.role === "tool" && m.results.some((r) => r.images) ? { ...m, results: m.results.map(({ images: _images, ...r }) => r) } : m)),
     items: t.items.map((i) => (i.kind === "tool" && i.output && i.output.length > MAX_OUTPUT ? { ...i, output: `${i.output.slice(0, MAX_OUTPUT)}…` } : i)),
   };
 }

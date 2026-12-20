@@ -243,6 +243,10 @@
   border-radius: 5px;
   font-size: 10px;
 }
+.site-switcher-globe {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
 .site-switcher-name {
   overflow: hidden;
   font-weight: 500;
@@ -1960,7 +1964,8 @@ textarea.input {
 .toasts {
   position: fixed;
   bottom: 20px;
-  left: 50%;
+  /* Over the chat, beside the Canvas's browser view when there is room (ai/ui/NativeCanvas.tsx). */
+  left: var(--toasts-left, 50%);
   z-index: 95;
   display: grid;
   justify-items: center;
@@ -2029,36 +2034,29 @@ textarea.input {
   width: 100%;
   max-width: 340px;
 }
-.auth-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  margin-bottom: 20px;
-  border-radius: var(--r-pop);
-  background: var(--bg-btn);
-  color: var(--ink);
-  font-size: 17px;
-  font-weight: 600;
-}
-.auth-logo {
-  display: block;
-  margin-bottom: 16px;
-}
+/* The title and its line are centred over the column; the form below keeps its labels left. */
 .auth-title {
   font-size: 22px;
   font-weight: 500;
   line-height: 1.2;
   letter-spacing: -0.02em;
+  text-align: center;
 }
 .auth-title-solo {
-  margin-bottom: 22px;
+  margin-bottom: 24px;
 }
 .auth-lead {
   margin: 6px 0 24px;
   color: var(--ink-secondary);
   font-size: var(--fs-prose);
+  text-align: center;
+  text-wrap: pretty;
+}
+.auth-pending {
+  margin: 10px 0 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  text-align: center;
 }
 .auth-oauth {
   display: grid;
@@ -2245,4 +2243,289 @@ textarea.input {
   align-items: center;
   gap: 10px;
   min-height: 64px;
+}
+
+/* ------------------------------------------------------------------ desktop app */
+
+/* Going live on, and syncing with, OvertCMS Cloud (src/desktop/CloudSync.tsx). */
+.sync-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 64px;
+}
+.sync-lead {
+  margin: 0 0 16px;
+  font-size: var(--fs-prose);
+  text-wrap: pretty;
+}
+.sync-hint {
+  margin: 6px 0 0;
+}
+.sync-where {
+  display: grid;
+  gap: 12px;
+}
+.sync-fields {
+  display: grid;
+  gap: 4px;
+}
+.sync-empty {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}
+.sync-review,
+.sync-done {
+  display: grid;
+  gap: 12px;
+}
+.sync-where-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+.sync-where-line .link-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.sync-summary {
+  margin: 0;
+  font-size: var(--fs-prose);
+  font-weight: 500;
+}
+.sync-group {
+  border: 1px solid var(--border);
+  border-radius: var(--r-pop);
+  overflow: hidden;
+}
+.sync-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+button.sync-group-head:hover {
+  background: var(--bg-hover);
+}
+.sync-group-head svg {
+  color: var(--ink-secondary);
+}
+.sync-group.muted .sync-group-head {
+  color: var(--ink-secondary);
+}
+.sync-count {
+  margin-left: auto;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sync-paths {
+  display: grid;
+  max-height: 180px;
+  margin: 0;
+  padding: 2px 0 4px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+.sync-paths li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+  padding: 0 10px 0 32px;
+  font-size: var(--fs-small);
+}
+.sync-paths .mono {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sync-note {
+  flex: 0 1 auto;
+  max-width: 55%;
+  color: var(--ink-secondary);
+}
+.sync-choices li {
+  min-height: 36px;
+}
+.sync-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 4px;
+}
+.sync-option-title {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+.sync-option p {
+  margin: 2px 0 0;
+  max-width: 440px;
+  text-wrap: pretty;
+}
+.sync-running {
+  display: grid;
+  gap: 10px;
+  padding: 8px 0 4px;
+}
+.sync-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-btn);
+  overflow: hidden;
+}
+.sync-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 240ms var(--ease);
+}
+.sync-live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--fs-prose);
+  font-weight: 500;
+}
+.sync-facts {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-ui);
+}
+.sync-facts li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sync-facts svg {
+  color: var(--ink-secondary);
+}
+
+/* The connections: one row each (what, where), the one in use ticked; forget on hover. */
+.connect-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.connect-row {
+  position: relative;
+}
+.connect-use {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 44px;
+  width: 100%;
+  padding: 6px 40px 6px 10px;
+  border-radius: var(--r-field);
+  background: var(--bg-btn);
+  color: var(--ink);
+  text-align: left;
+  transition: background var(--dur) var(--ease);
+}
+.connect-use:hover:not(:disabled) {
+  background: var(--bg-btn-hover);
+}
+.connect-use > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.connect-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.connect-name {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+.connect-detail {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connect-use > .connect-check {
+  position: absolute;
+  right: 17px;
+  color: var(--ink);
+}
+.connect-forget {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  opacity: 0;
+  transform: translateY(-50%);
+}
+.connect-row:hover .connect-forget,
+.connect-forget:focus-visible {
+  opacity: 1;
+}
+.connect-row:hover .connect-check {
+  opacity: 0;
+}
+/* The site folder: a field that opens the system's folder picker. */
+.connect-folder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  text-align: left;
+  cursor: default;
+}
+.connect-folder > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.connect-folder.unset {
+  color: var(--ink-muted);
+}
+.connect-note {
+  margin: 2px 0 4px;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+}
+
+/* The window has no title bar: before Studio opens, its empty top moves the window. */
+.desktop-drag {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: var(--header);
+}
+
+/* macOS: the traffic lights sit in Studio's own 40px heads, which are the title bar. The sidebar's
+   head starts after them; with the sidebar away, the floating actions and the page's head do. In
+   full screen the lights are gone, and so is the room. */
+.desktop-mac:not(.desktop-fullscreen) .sidebar-head {
+  padding-left: 78px;
+}
+.desktop-mac:not(.desktop-fullscreen) .float-actions {
+  left: 78px;
+}
+.desktop-mac:not(.desktop-fullscreen) .app.sidebar-hidden .page-bar,
+.desktop-mac:not(.desktop-fullscreen) .app.sidebar-hidden .chat-head,
+.desktop-mac:not(.desktop-fullscreen) .app.narrow .page-bar,
+.desktop-mac:not(.desktop-fullscreen) .app.narrow .chat-head {
+  padding-left: 146px;
 }

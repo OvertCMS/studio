@@ -7,7 +7,7 @@
  * seamlessly with OvertCMS Core.
  */
 import { allows } from "../../lib/permissions";
-import { isWorkspaceAvailable, workspaceApi, type WorkspaceFileEdit } from "../../lib/workspace";
+import { isWorkspaceAvailable, workspaceApi, type WorkspaceFileEdit, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { int, obj, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
 
@@ -162,7 +162,7 @@ export const writeFileTool: ToolDef = {
       const sha = res.prevCommit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
         await workspaceApi.revert(sha);
-        await workspaceApi.build("preview").catch(() => undefined);
+        await refreshPreview();
       });
     }
     return {
@@ -227,7 +227,7 @@ export const editFileTool: ToolDef = {
       const sha = res.prevCommit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
         await workspaceApi.revert(sha);
-        await workspaceApi.build("preview").catch(() => undefined);
+        await refreshPreview();
       });
     }
     return {
@@ -252,7 +252,7 @@ export const deleteFileTool: ToolDef = {
       const sha = res.prevCommit;
       env.compensate(`Restore ${humanArea(res.path)}`, async () => {
         await workspaceApi.revert(sha);
-        await workspaceApi.build("preview").catch(() => undefined);
+        await refreshPreview();
       });
     }
     return {

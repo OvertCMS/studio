@@ -7,6 +7,7 @@
  * the move is immediate. With no AI key, Send opens the key setup and the prompt runs once a key
  * is saved.
  */
+import { isDesktop } from "../../desktop/desktop";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { buildSiteModel } from "../../lib/model";
 import { useStore } from "../../lib/store";
@@ -87,6 +88,8 @@ function NewChat() {
 
   return (
     <div className="home" data-page="home">
+      {/* The desktop app's window moves by the empty top of the page, as by a title bar. */}
+      {isDesktop() && <div className="home-drag" data-tauri-drag-region="" aria-hidden="true" />}
       {site && (
         <div className="home-actions">
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => s.setUi({ preview: true })} onMouseEnter={preload} onFocus={preload} data-tip="Open the site's live canvas" data-open-preview="">

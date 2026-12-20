@@ -58,7 +58,7 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
   const results = q.trim() ? searchSettings(q, all) : null;
   return (
     <div className="settings-page" data-page="settings" data-tab={current?.id ?? ""}>
-      <header className="page-bar">
+      <header className="page-bar" data-tauri-drag-region="deep">
         <h1 id="settings-title">Settings</h1>
       </header>
       <div className="settings-frame">
