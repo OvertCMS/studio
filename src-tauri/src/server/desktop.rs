@@ -190,6 +190,9 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
         (Method::GET, ["templates"]) => json_response(StatusCode::OK, json!({ "templates": super::templates::list() })),
         (Method::POST, ["active-site"]) => set_active_site(st, req).await,
         (Method::POST, ["local-sites"]) => create_local_site(st, req).await,
+        (Method::POST, ["local-sites", slug, "trash"]) => trash_local_site(st, slug).await,
+        (Method::POST, ["local-sites", slug, "restore"]) => restore_local_site(st, slug).await,
+        (Method::DELETE, ["local-sites", slug]) => purge_local_site(st, slug).await,
 
         (Method::POST, ["connections"]) => {
             let body: NewConnection = match read_json(req).await {
@@ -746,6 +749,169 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
         });
     }
     json_response(StatusCode::OK, json!({ "ok": true, "slug": created_slug, "name": name, "folder": dest_str }))
+}
+
+fn valid_local_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 64 && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Moves a local site to Trash: soft-deletes in local Core (preserving DB content forever until
+/// restored or purged) and moves its code folder into `~/OvertCMS Studio/.trash/<slug>`.
+async fn trash_local_site(st: &Shared, slug: &str) -> Response {
+    let slug = slug.trim();
+    if !valid_local_slug(slug) || slug == "default" {
+        return error(StatusCode::BAD_REQUEST, "invalid_slug", "The default site cannot be moved to trash.");
+    }
+    let Some(conn) = st.active().filter(|c| c.kind == ConnectionKind::Core && c.builtin) else {
+        return error(StatusCode::CONFLICT, "not_local_core", "Local Studio engine is not active.");
+    };
+    let Some(core_url) = conn.core_url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Local Core is not running.");
+    };
+    let cookie = st.local_core.cookie_header();
+    let mut del_req = st
+        .http
+        .delete(format!("{core_url}/admin-api/v1/sites/{slug}"))
+        .header("Origin", &core_url)
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(c) = &cookie {
+        del_req = del_req.header("Cookie", c);
+    }
+    match del_req.send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => {
+            let txt = r.text().await.unwrap_or_default();
+            return error(StatusCode::BAD_REQUEST, "trash_failed", &format!("Could not move site to trash: {txt}"));
+        }
+        Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Local Core did not respond: {e}")),
+    }
+
+    if conn.active_site_slug() == slug {
+        st.dev.stop().await;
+    }
+
+    let folder_opt = conn.site_folders.get(slug).cloned();
+    let trash_dir = st.sites_root_dir().join(".trash");
+    let _ = std::fs::create_dir_all(&trash_dir);
+    if let Some(src_str) = &folder_opt {
+        let src = PathBuf::from(src_str);
+        if src.exists() {
+            let dst = trash_dir.join(slug);
+            let _ = std::fs::remove_dir_all(&dst);
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
+
+    let mut next_conn: Option<Connection> = None;
+    st.update(|s| {
+        if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
+            c.site_folders.remove(slug);
+            if c.active_site.as_deref() == Some(slug) {
+                let fallback = if c.site_folders.contains_key("default") {
+                    "default".to_string()
+                } else {
+                    c.site_folders.keys().next().cloned().unwrap_or_else(|| "default".to_string())
+                };
+                c.active_site = Some(fallback);
+            }
+            next_conn = Some(c.clone());
+        }
+    });
+    if let Some(c) = next_conn {
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            st2.dev.ensure(&st2, &c).await;
+        });
+    }
+    json_response(StatusCode::OK, json!({ "ok": true, "slug": slug }))
+}
+
+/// Restores a locally trashed site from local Core and moves its code folder back out of `.trash/`.
+async fn restore_local_site(st: &Shared, slug: &str) -> Response {
+    let slug = slug.trim();
+    if !valid_local_slug(slug) {
+        return error(StatusCode::BAD_REQUEST, "invalid_slug", "Invalid site slug.");
+    }
+    let Some(conn) = st.active().filter(|c| c.kind == ConnectionKind::Core && c.builtin) else {
+        return error(StatusCode::CONFLICT, "not_local_core", "Local Studio engine is not active.");
+    };
+    let Some(core_url) = conn.core_url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Local Core is not running.");
+    };
+    let cookie = st.local_core.cookie_header();
+    let mut restore_req = st
+        .http
+        .post(format!("{core_url}/admin-api/v1/sites/{slug}/restore"))
+        .header("Origin", &core_url)
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(c) = &cookie {
+        restore_req = restore_req.header("Cookie", c);
+    }
+    match restore_req.send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => {
+            let txt = r.text().await.unwrap_or_default();
+            return error(StatusCode::BAD_REQUEST, "restore_failed", &format!("Could not restore site: {txt}"));
+        }
+        Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Local Core did not respond: {e}")),
+    }
+
+    let trash_src = st.sites_root_dir().join(".trash").join(slug);
+    let dest = st.sites_root_dir().join(slug);
+    if trash_src.exists() && !dest.exists() {
+        let _ = std::fs::rename(&trash_src, &dest);
+    }
+    if dest.exists() {
+        let dest_str = dest.to_string_lossy().to_string();
+        st.update(|s| {
+            if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
+                c.site_folders.insert(slug.to_string(), dest_str.clone());
+            }
+        });
+    }
+    json_response(StatusCode::OK, json!({ "ok": true, "slug": slug }))
+}
+
+/// Permanently deletes a locally trashed site from local Core and removes its folder from `.trash/`.
+async fn purge_local_site(st: &Shared, slug: &str) -> Response {
+    let slug = slug.trim();
+    if !valid_local_slug(slug) || slug == "default" {
+        return error(StatusCode::BAD_REQUEST, "invalid_slug", "Invalid site slug.");
+    }
+    let Some(conn) = st.active().filter(|c| c.kind == ConnectionKind::Core && c.builtin) else {
+        return error(StatusCode::CONFLICT, "not_local_core", "Local Studio engine is not active.");
+    };
+    let Some(core_url) = conn.core_url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Local Core is not running.");
+    };
+    let cookie = st.local_core.cookie_header();
+    let mut purge_req = st
+        .http
+        .delete(format!("{core_url}/admin-api/v1/sites/{slug}?permanent=true"))
+        .header("Origin", &core_url)
+        .timeout(std::time::Duration::from_secs(20));
+    if let Some(c) = &cookie {
+        purge_req = purge_req.header("Cookie", c);
+    }
+    match purge_req.send().await {
+        Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {}
+        Ok(r) => {
+            let txt = r.text().await.unwrap_or_default();
+            return error(StatusCode::BAD_REQUEST, "purge_failed", &format!("Could not permanently delete site: {txt}"));
+        }
+        Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Local Core did not respond: {e}")),
+    }
+
+    let trash_dir = st.sites_root_dir().join(".trash").join(slug);
+    if trash_dir.exists() {
+        let _ = std::fs::remove_dir_all(&trash_dir);
+    }
+    st.update(|s| {
+        if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
+            c.site_folders.remove(slug);
+        }
+    });
+    json_response(StatusCode::OK, json!({ "ok": true, "purged": true, "slug": slug }))
 }
 
 fn chrono_like_now() -> String {

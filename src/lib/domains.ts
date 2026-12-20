@@ -238,15 +238,39 @@ export interface DomainsState {
 
 export const EMPTY_DOMAINS: DomainsState = { overview: null, error: null, primary: { busy: false, error: null }, rows: {}, open: [], dns: {} };
 
+export interface DomainsApi {
+  loadProjectDomains: (projectId: string, siteSlug?: string) => Promise<CloudProjectDomainsOverview>;
+  updatePrimaryDomainRouting: (projectId: string, input: { target: string; targetClientId?: string }) => Promise<CloudProjectDomainsOverview>;
+  updateCustomDomainRouting: (projectId: string, domainId: string, input: { target: string; targetClientId?: string }) => Promise<CloudCustomDomain>;
+  addProjectDomain: (projectId: string, input: { hostname: string; target?: string; targetClientId?: string }) => Promise<CloudCustomDomain>;
+  getProjectDomainDNSSetup: (projectId: string, domainId: string) => Promise<CloudDomainDNSSetup>;
+  verifyProjectDomain: (projectId: string, domainId: string) => Promise<CloudCustomDomain>;
+  deleteProjectDomain: (projectId: string, domainId: string) => Promise<void>;
+}
+
+const DEFAULT_DOMAINS_API: DomainsApi = {
+  loadProjectDomains,
+  updatePrimaryDomainRouting,
+  updateCustomDomainRouting,
+  addProjectDomain,
+  getProjectDomainDNSSetup,
+  verifyProjectDomain,
+  deleteProjectDomain,
+};
+
 /** A Cloud project's domains, loaded and changed; `subscribe` and `state` suit useSyncExternalStore. */
 export class DomainsController {
   state: DomainsState = EMPTY_DOMAINS;
   private listeners = new Set<() => void>();
+  private api: DomainsApi;
 
   constructor(
     readonly projectId: string,
     readonly siteSlug?: string,
-  ) {}
+    api?: DomainsApi,
+  ) {
+    this.api = api ?? DEFAULT_DOMAINS_API;
+  }
 
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
@@ -277,7 +301,7 @@ export class DomainsController {
   /** Loads the overview; a failure shows in place of the page only when nothing has loaded yet. */
   async load(): Promise<void> {
     try {
-      const overview = await loadProjectDomains(this.projectId, this.siteSlug);
+      const overview = await this.api.loadProjectDomains(this.projectId, this.siteSlug);
       this.set({ overview: { ...overview, clients: overview.clients ?? [], domains: overview.domains ?? [] }, error: null });
     } catch (err) {
       if (!this.state.overview) this.set({ error: domainError(err) });
@@ -290,7 +314,7 @@ export class DomainsController {
     if (!o || this.state.primary.busy) return false;
     this.set({ primary: { busy: true, error: null } });
     try {
-      const next = await updatePrimaryDomainRouting(this.projectId, { target, ...(target !== "admin" && targetClientId ? { targetClientId } : {}) });
+      const next = await this.api.updatePrimaryDomainRouting(this.projectId, { target, ...(target !== "admin" && targetClientId ? { targetClientId } : {}) });
       this.set({ overview: { ...o, ...next, clients: next.clients ?? o.clients, domains: next.domains ?? o.domains }, primary: { busy: false, error: null } });
       return true;
     } catch (err) {
@@ -304,7 +328,7 @@ export class DomainsController {
     if (!this.domain(id)) return false;
     this.row(id, { busy: "route", error: null, ok: null });
     try {
-      const d = await updateCustomDomainRouting(this.projectId, id, { target, ...(target !== "admin" && targetClientId ? { targetClientId } : {}) });
+      const d = await this.api.updateCustomDomainRouting(this.projectId, id, { target, ...(target !== "admin" && targetClientId ? { targetClientId } : {}) });
       this.replaceDomain(d);
       this.row(id, { busy: null });
       await this.load();
@@ -323,7 +347,7 @@ export class DomainsController {
     if (problem) throw new Error(problem);
     let d: CloudCustomDomain;
     try {
-      d = await addProjectDomain(this.projectId, { hostname, target, ...(target !== "admin" && targetClientId ? { targetClientId } : {}) });
+      d = await this.api.addProjectDomain(this.projectId, { hostname, target, ...(target !== "admin" && targetClientId ? { targetClientId } : {}) });
     } catch (err) {
       throw new Error(domainError(err));
     }
@@ -348,7 +372,7 @@ export class DomainsController {
   async loadDns(id: string): Promise<void> {
     this.set({ dns: { ...this.state.dns, [id]: { setup: this.state.dns[id]?.setup ?? null, loading: true, error: null } } });
     try {
-      const setup = await getProjectDomainDNSSetup(this.projectId, id);
+      const setup = await this.api.getProjectDomainDNSSetup(this.projectId, id);
       this.set({ dns: { ...this.state.dns, [id]: { setup: setup ?? null, loading: false, error: null } } });
     } catch (err) {
       // The records still show (from the domain itself); only the provider is unknown.
@@ -361,7 +385,7 @@ export class DomainsController {
     if (!this.domain(id)) return false;
     this.row(id, { busy: "verify", error: null, ok: null });
     try {
-      const d = await verifyProjectDomain(this.projectId, id);
+      const d = await this.api.verifyProjectDomain(this.projectId, id);
       this.replaceDomain(d);
       this.row(id, { busy: null, ok: d.status === "active" ? "DNS verified. The domain is live." : d.status === "verified" ? "DNS verified. Its certificate is on the way." : null });
       if (!needsDns(d)) this.set({ open: this.state.open.filter((x) => x !== id) });
@@ -380,7 +404,7 @@ export class DomainsController {
     if (!this.domain(id)) return false;
     this.row(id, { busy: "remove", error: null, ok: null });
     try {
-      await deleteProjectDomain(this.projectId, id);
+      await this.api.deleteProjectDomain(this.projectId, id);
       const o = this.state.overview;
       const rows = { ...this.state.rows };
       delete rows[id];

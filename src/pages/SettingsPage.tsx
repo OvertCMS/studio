@@ -8,6 +8,7 @@
  * their section.
  */
 import { lazy, Suspense, useEffect, useState } from "react";
+import { isLocalCore } from "../desktop/desktop";
 import { useStore } from "../lib/store";
 import { SETTINGS_ALIASES, aiSettingsFor, globalSettingsFor, isSiteSetting, searchSettings, siteSettingsFor, type Surface } from "../lib/surfaces";
 import { follow, navigate } from "../router";
@@ -39,10 +40,11 @@ function scrollToSection(section: string) {
 
 export default function SettingsPage({ tab }: { tab: string | null }) {
   const s = useStore();
+  const localCore = isLocalCore();
   const [q, setQ] = useState("");
-  const site = siteSettingsFor(s.user);
+  const site = siteSettingsFor(s.user, localCore);
   const ai = aiSettingsFor(s.user);
-  const workspace = globalSettingsFor(s.user);
+  const workspace = globalSettingsFor(s.user, localCore);
   const all = [...site, ...ai, ...workspace];
   const alias = tab ? SETTINGS_ALIASES[tab] : undefined;
   const wanted = alias?.tab ?? tab;

@@ -1,16 +1,160 @@
 /**
- * Settings → Trash (OvertCMS Cloud): sites moved to Trash are immediately taken offline (live URL,
- * Delivery API, Agent API, and TLS disabled) and kept recoverable for 30 days before permanent purge.
- * Sibling sites inside the same multi-site project remain completely unaffected.
+ * Settings → Trash: in local Studio, deleted sites stay on your computer until you restore or
+ * permanently delete them (no expiry). On OvertCMS Cloud, sites stay recoverable for 30 days.
  */
 import { useState } from "react";
+import { desktop, isLocalCore } from "../../desktop/desktop";
+import { sites as sitesApi } from "../../lib/api";
 import { isCloudMode, loadStudioTrash, purgeCloudSite, restoreCloudSite, useCloud, type CloudTrashedSite } from "../../lib/cloud";
 import { store } from "../../lib/store";
+import type { SiteInfo } from "../../lib/types";
 import { Badge, Button, FieldShell, Modal, TextInput } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Loading, Section, Time, errorText, useLoad } from "./kit";
 
+type LocalTrashed = SiteInfo & { deletedAt?: string };
+
+function LocalTrashSettings() {
+  const { value: sites, error, reload } = useLoad<LocalTrashed[]>(() => sitesApi.trash(), []);
+  const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [purging, setPurging] = useState<LocalTrashed | null>(null);
+  const [confirmSlug, setConfirmSlug] = useState("");
+  const [purgeError, setPurgeError] = useState<string | null>(null);
+
+  const restore = async (item: LocalTrashed) => {
+    setBusySlug(item.slug);
+    try {
+      await desktop.restoreLocalSite(item.slug);
+      await store.loadSites().catch(() => undefined);
+      store.toast(`Restored ${item.name}.`, "success");
+      reload();
+    } catch (err) {
+      store.toast(errorText(err), "error");
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  const confirmPurge = async () => {
+    if (!purging) return;
+    setBusySlug(purging.slug);
+    setPurgeError(null);
+    try {
+      await desktop.purgeLocalSite(purging.slug);
+      store.toast(`Permanently deleted ${purging.name}.`, "success");
+      setPurging(null);
+      setConfirmSlug("");
+      reload();
+    } catch (err) {
+      setPurgeError(errorText(err));
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  return (
+    <div className="set-body">
+      <Section
+        title="Deleted sites"
+        id="trash"
+        meta={sites?.length ? <span className="num">{sites.length}</span> : undefined}
+        desc="Sites you delete stay on this computer until you restore them or permanently remove them."
+        actions={
+          <Button size="sm" kind="ghost" icon="refresh" onClick={reload} data-trash-refresh="">
+            Refresh
+          </Button>
+        }
+      >
+        {error && <p className="field-error">{error}</p>}
+        {sites === null ? (
+          <Loading />
+        ) : sites.length === 0 ? (
+          <p className="muted set-empty" data-trash-empty="">
+            Trash is empty.
+          </p>
+        ) : (
+          <table className="htable" data-trash-list="">
+            <thead>
+              <tr>
+                <th scope="col">Site</th>
+                <th scope="col">Deleted</th>
+                <th scope="col">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {sites.map((item) => {
+                const busy = busySlug === item.slug;
+                return (
+                  <tr key={item.slug} data-trash-site={item.slug}>
+                    <td>
+                      <strong>{item.name}</strong>
+                      <div className="mono muted">{item.slug}</div>
+                    </td>
+                    <td>{item.deletedAt ? <Time iso={item.deletedAt} date /> : <span className="muted">—</span>}</td>
+                    <td className="cell-end">
+                      <Button size="sm" kind="outline" icon="undo" disabled={busy} onClick={() => void restore(item)} data-trash-restore={item.slug}>
+                        {busy ? "Restoring…" : "Restore"}
+                      </Button>{" "}
+                      <Button
+                        size="sm"
+                        kind="danger"
+                        icon="trash"
+                        disabled={busy}
+                        onClick={() => {
+                          setPurging(item);
+                          setConfirmSlug("");
+                          setPurgeError(null);
+                        }}
+                        data-trash-purge={item.slug}
+                      >
+                        Delete permanently
+                      </Button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </Section>
+
+      {purging && (
+        <Modal
+          title={`Permanently delete ${purging.name}?`}
+          onClose={() => {
+            if (!busySlug) setPurging(null);
+          }}
+          width={440}
+          footer={
+            <>
+              <Button kind="ghost" disabled={Boolean(busySlug)} onClick={() => setPurging(null)}>
+                Cancel
+              </Button>
+              <Button kind="danger" disabled={Boolean(busySlug) || confirmSlug.trim() !== purging.slug} onClick={() => void confirmPurge()} data-trash-purge-confirm="">
+                {busySlug ? "Deleting…" : "Delete permanently"}
+              </Button>
+            </>
+          }
+        >
+          <p className="muted">
+            This permanently deletes all content and local files for <span className="mono">{purging.slug}</span> on this computer. This cannot be undone.
+          </p>
+          <FieldShell label={`Type "${purging.slug}" to confirm`} htmlFor="local-trash-purge-slug" error={purgeError ?? undefined}>
+            <TextInput id="local-trash-purge-slug" className="mono" value={confirmSlug} onChange={(v) => setConfirmSlug(v ?? "")} placeholder={purging.slug} autoFocus />
+          </FieldShell>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 export function TrashSettings() {
+  return isLocalCore() ? <LocalTrashSettings /> : <CloudTrashSettings />;
+}
+
+function CloudTrashSettings() {
   const cloud = useCloud();
   const enabled = isCloudMode();
   const { value, error, reload } = useLoad(

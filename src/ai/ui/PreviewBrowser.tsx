@@ -46,6 +46,7 @@ import { ChangesView } from "./Changes";
 import { Markdown } from "./Markdown";
 import { NativeCanvas } from "./NativeCanvas";
 import { CloudPill } from "../../desktop/CloudPill";
+import { isLocalCore } from "../../desktop/desktop";
 import "../../styles/browser.css";
 import "../../styles/languages.css";
 
@@ -1851,7 +1852,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
           {changes > 0 && <span className="draft-dot changes-dot" aria-hidden="true" />}
         </button>
         <CloudPill />
-        <PublishPill />
+        {!isLocalCore() && <PublishPill />}
       </div>
       {/* Row two: where (Back, Forward, Reload, the address with Open live in it), then how the page shows. */}
       <div className="browser-chrome">

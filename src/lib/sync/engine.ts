@@ -14,7 +14,8 @@
  * The base is saved after every sync, so the next one only moves what changed since.
  */
 import { useSyncExternalStore } from "react";
-import { media, mediaSrc, portable } from "../api";
+import { media, mediaSrc, portable, sites as sitesApi } from "../api";
+import { store } from "../store";
 import { markWorkspaceCodeDirty, refreshPreview } from "../workspace";
 import { call as desktopCall, DesktopError } from "../../desktop/desktop";
 import { cloudLink, cloudLinkAvailable, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
@@ -270,7 +271,7 @@ export async function runSync(check: SyncCheck, opts: { choices?: Record<string,
         if (!built.ok) {
           result.publishError = built.error || built.output || "Local site build failed.";
         } else {
-          opts.onProgress?.({ step: "publish", done: 1, total: 2, label: "Uploading static site to Cloud…" });
+          opts.onProgress?.({ step: "publish", done: 1, total: 2, label: "Publishing your site…" });
           const zip = await here.packDist();
           const res = await cloudLink.publishStatic(link.projectId, link.siteSlug, zip);
           if (res.ok) {
@@ -278,8 +279,19 @@ export async function runSync(check: SyncCheck, opts: { choices?: Record<string,
             result.liveUrl = res.liveUrl?.replace(/\/+$/, "") || link.liveUrl;
             saved.liveUrl = result.liveUrl;
             saved.lastPublishAt = new Date().toISOString();
+            // Auto-populate local site's baseUrl on first publish so Search & AI (sitemap/robots/llms.txt)
+            // immediately uses the real live address.
+            if (result.liveUrl && store.site && !store.site.baseUrl) {
+              void sitesApi
+                .update({ baseUrl: result.liveUrl, clearFields: [] })
+                .then((next) => {
+                  store.site = next;
+                  store.emit();
+                })
+                .catch(() => undefined);
+            }
           } else {
-            result.publishError = res.error || res.output || "Cloud rejected the static bundle.";
+            result.publishError = res.error || res.output || "Could not publish the site bundle.";
           }
         }
       } catch (err) {

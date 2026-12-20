@@ -685,8 +685,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let system = truncate_chars(body.system.trim(), 32_000);
     let combined = if system.is_empty() { prompt.clone() } else { format!("{system}\n\n{prompt}") };
 
-    let workspace_root: Option<PathBuf> = st
-        .active()
+    let active_conn = st.active();
+    let workspace_root: Option<PathBuf> = active_conn
+        .as_ref()
         .and_then(|c| c.active_workspace_dir())
         .and_then(|d| std::fs::canonicalize(d).ok())
         .filter(|p| p.is_dir());
@@ -704,9 +705,19 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     cmd.current_dir(&cwd)
         .env("PATH", search_path())
         .env("NO_COLOR", "1")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(c) = &active_conn {
+        cmd.env("OVERTCMS_SITE", c.active_site_slug());
+        if let Some(u) = &c.core_url {
+            cmd.env("OVERTCMS_URL", u);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let stdin_payload: Option<String>;
     match a.id {
@@ -751,6 +762,23 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         Ok(c) => c,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "spawn_failed", &format!("Could not start {}: {e}", a.name)),
     };
+    let child_pid = child.id();
+    let kill_agent_group = |pid: Option<u32>| {
+        #[cfg(unix)]
+        if let Some(p) = pid {
+            unsafe {
+                libc::kill(-(p as i32), libc::SIGTERM);
+            }
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                unsafe {
+                    libc::kill(-(p as i32), libc::SIGKILL);
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(128);
     let st2 = st.clone();
@@ -782,25 +810,43 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         });
 
         let mut acc = StreamAcc::default();
+        let mut aborted = false;
         if let Some(out_stream) = child.stdout.take() {
             let mut lines = BufReader::new(out_stream).lines();
             let deadline = tokio::time::Instant::now() + CHAT_TIMEOUT;
             loop {
-                match tokio::time::timeout_at(deadline, lines.next_line()).await {
-                    Ok(Ok(Some(line))) => {
-                        for ev in parse_agent_line(agent_id, &line, &mut acc) {
-                            if tx.send(ev).await.is_err() {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        aborted = true;
+                        kill_agent_group(child_pid);
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    res = tokio::time::timeout_at(deadline, lines.next_line()) => {
+                        match res {
+                            Ok(Ok(Some(line))) => {
+                                for ev in parse_agent_line(agent_id, &line, &mut acc) {
+                                    if tx.send(ev).await.is_err() {
+                                        aborted = true;
+                                        kill_agent_group(child_pid);
+                                        let _ = child.kill().await;
+                                        break;
+                                    }
+                                }
+                                if aborted {
+                                    break;
+                                }
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                kill_agent_group(child_pid);
                                 let _ = child.kill().await;
-                                return;
+                                let _ = tx.send(json!({ "type": "error", "message": format!("{agent_name} timed out.") })).await;
+                                break;
                             }
                         }
-                    }
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) => break,
-                    Err(_) => {
-                        let _ = child.kill().await;
-                        let _ = tx.send(json!({ "type": "error", "message": format!("{agent_name} timed out.") })).await;
-                        return;
                     }
                 }
             }
@@ -817,6 +863,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             let repo = super::workspace::Snapshots::of(&st2, &root);
             let (prev, next) = repo.commit(&format!("studio: {agent_name} edit"));
             workspace_changed = !prev.is_empty() && !next.is_empty() && prev != next;
+        }
+        if aborted {
+            return;
         }
 
         if !status.is_some_and(|s| s.success()) && !acc.saw_error && acc.streamed_chars == 0 {

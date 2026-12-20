@@ -61,8 +61,8 @@ export const isSiteSetting = (id: string) => SITE_SETTINGS.some((s) => s.id === 
 const open = (user: User | null | undefined, s: Surface) => allows(user, s.action) || (s.any ?? []).some((a) => allows(user, a));
 
 /** The site settings tabs this account may open. */
-export function siteSettingsFor(user: User | null | undefined): Surface[] {
-  return SITE_SETTINGS.filter((s) => open(user, s));
+export function siteSettingsFor(user: User | null | undefined, localCore = false): Surface[] {
+  return SITE_SETTINGS.filter((s) => open(user, s)).map((s) => (localCore && s.id === "redirects" ? { ...s, label: "Redirects & export" } : s));
 }
 
 /** The AI tabs this account may open. */
@@ -71,8 +71,11 @@ export function aiSettingsFor(user: User | null | undefined): Surface[] {
 }
 
 /** The workspace tabs this account may open. */
-export function globalSettingsFor(user: User | null | undefined): Surface[] {
-  return WORKSPACE_SETTINGS.filter((s) => open(user, s));
+export function globalSettingsFor(user: User | null | undefined, localCore = false): Surface[] {
+  return WORKSPACE_SETTINGS.filter((s) => {
+    if (localCore && (s.id === "team" || s.id === "audit")) return false;
+    return open(user, s);
+  });
 }
 
 /**

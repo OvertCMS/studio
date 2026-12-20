@@ -14,7 +14,7 @@ import type { Redirect, SiteInfo } from "../lib/types";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { useSyncStatus } from "../lib/sync/engine";
-import { desktop } from "../desktop/desktop";
+import { desktop, isLocalCore } from "../desktop/desktop";
 import { Badge, Button, Empty, FieldShell, HelpTip, Modal, TextInput, cx } from "../ui/controls";
 import { TimeZoneSelect } from "../ui/TimeZoneSelect";
 import { Icon } from "../ui/Icon";
@@ -144,15 +144,21 @@ function General() {
       </Section>
       {isWorkspaceAvailable() && <SiteCode slug={site.slug} />}
       <CloudLink />
-      {isCloudMode() && can && cloud.activeProject && site.slug !== "default" && (
+      {((isCloudMode() && cloud.activeProject) || isLocalCore()) && can && site.slug !== "default" && (
         <>
           <Section
             title="Move site to trash"
             id="danger"
             desc={
-              <>
-                Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
-              </>
+              isLocalCore() ? (
+                <>
+                  Moves <span className="mono">{site.slug}</span> and its local files to Trash on this computer. You can restore it or delete it permanently anytime in Settings → Trash.
+                </>
+              ) : (
+                <>
+                  Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
+                </>
+              )
             }
             actions={
               <Button
@@ -195,7 +201,15 @@ function General() {
               }
             >
               <p className="muted">
-                The live site and all API endpoints for <span className="mono">{site.slug}</span> will turn off immediately. You can restore it from Settings → Trash within 30 days. Other sites in this project stay unaffected.
+                {isLocalCore() ? (
+                  <>
+                    <span className="mono">{site.slug}</span> will be moved to Trash on this computer. Your content and files stay recoverable anytime from Settings → Trash until you permanently delete them.
+                  </>
+                ) : (
+                  <>
+                    The live site and all API endpoints for <span className="mono">{site.slug}</span> will turn off immediately. You can restore it from Settings → Trash within 30 days. Other sites in this project stay unaffected.
+                  </>
+                )}
               </p>
             </Modal>
           )}
@@ -221,7 +235,11 @@ function General() {
                       setTrashBusy(true);
                       setTrashError(null);
                       try {
-                        await trashCloudSite(cloud.activeProject!.id, site.slug);
+                        if (isLocalCore()) {
+                          await desktop.trashLocalSite(site.slug);
+                        } else {
+                          await trashCloudSite(cloud.activeProject!.id, site.slug);
+                        }
                         await store.loadSites().catch(() => undefined);
                         store.toast(`Moved ${site.name} to Trash.`, "success");
                         setTrashStep("closed");
@@ -246,7 +264,11 @@ function General() {
                   setTrashBusy(true);
                   setTrashError(null);
                   try {
-                    await trashCloudSite(cloud.activeProject!.id, site.slug);
+                    if (isLocalCore()) {
+                      await desktop.trashLocalSite(site.slug);
+                    } else {
+                      await trashCloudSite(cloud.activeProject!.id, site.slug);
+                    }
                     await store.loadSites().catch(() => undefined);
                     store.toast(`Moved ${site.name} to Trash.`, "success");
                     setTrashStep("closed");
@@ -259,7 +281,7 @@ function General() {
                 }}
               >
                 <p className="muted">
-                  To confirm taking <span className="mono">{site.slug}</span> offline and moving it to Trash, type <strong className="mono">{site.slug}</strong> below.
+                  To confirm moving <span className="mono">{site.slug}</span> to Trash, type <strong className="mono">{site.slug}</strong> below.
                 </p>
                 <FieldShell label={`Type "${site.slug}" to confirm`} htmlFor="trash-site-confirm" error={trashError ?? undefined}>
                   <TextInput
@@ -565,8 +587,9 @@ function Portability({ site }: { site: string }) {
 /** One of the site's settings tabs; each section in it shows only when the account may use it. */
 export function SiteSettingsSection({ id }: { id: string }) {
   const s = useStore();
+  const localCore = isLocalCore();
   const [newKey, setNewKey] = useState<"delivery" | "agent" | null>(null);
-  const sec = SITE_SETTINGS.find((x) => x.id === id) ?? AI_SETTINGS.find((x) => x.id === id);
+  const sec = siteSettingsFor(s.user, localCore).find((x) => x.id === id) ?? SITE_SETTINGS.find((x) => x.id === id) ?? AI_SETTINGS.find((x) => x.id === id);
   if (!sec) return null;
   if (!s.ready)
     return s.loadError ? (
@@ -576,7 +599,7 @@ export function SiteSettingsSection({ id }: { id: string }) {
     ) : (
       <Loading />
     );
-  const allowed = [...siteSettingsFor(s.user), ...aiSettingsFor(s.user)].some((x) => x.id === sec.id);
+  const allowed = [...siteSettingsFor(s.user, localCore), ...aiSettingsFor(s.user)].some((x) => x.id === sec.id);
   return (
     <div className="set-page" data-site-settings={sec.id}>
       <header className="set-page-head">
@@ -593,7 +616,7 @@ export function SiteSettingsSection({ id }: { id: string }) {
           {sec.id === "redirects" && (
             <>
               {s.allows("redirects.change") && <Redirects />}
-              {s.allows("webhooks.read") && <WebhookSettings />}
+              {!localCore && s.allows("webhooks.read") && <WebhookSettings />}
               {s.allows("site.portable") && s.slug && <Portability site={s.slug} />}
             </>
           )}

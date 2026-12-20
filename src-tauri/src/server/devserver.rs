@@ -84,8 +84,6 @@ pub struct LogLine {
 }
 
 struct Running {
-    /// The connection and folder it runs for.
-    key: String,
     pid: Option<u32>,
     /// Kept open: the server stops when this closes.
     _stdin: Option<tokio::process::ChildStdin>,
@@ -353,7 +351,7 @@ impl DevServer {
         drop(ready_tx);
         {
             let mut running = self.running.lock().await;
-            *running = Some(Running { key, pid, _stdin: stdin });
+            *running = Some(Running { pid, _stdin: stdin });
         }
         // Watch it: an exit we did not ask for is an error, with its last words.
         {

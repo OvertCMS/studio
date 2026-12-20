@@ -12,7 +12,18 @@
  *   not on Cloud yet. Until they are, binary files wait, and the sync says so.
  */
 import { useSyncExternalStore } from "react";
-import { CloudApiError, completeDesktopCloudOAuth, fetchCloudOAuthProviders, parseError, type CloudProject, type CloudStudioSite, type CloudUser } from "../cloud";
+import {
+  CloudApiError,
+  completeDesktopCloudOAuth,
+  fetchCloudOAuthProviders,
+  parseError,
+  type CloudCustomDomain,
+  type CloudDomainDNSSetup,
+  type CloudProject,
+  type CloudProjectDomainsOverview,
+  type CloudStudioSite,
+  type CloudUser,
+} from "../cloud";
 import { desktopInfo, isDesktop } from "../../desktop/desktop";
 import type { MediaAsset } from "../types";
 
@@ -255,4 +266,39 @@ export const cloudLink = {
 
   /** Signed in to the admin of a Cloud project (a one-minute link). */
   adminSignIn: (orgId: string, projectId: string) => json<{ url: string; expiresIn: number }>(`/v1/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}/admin-sso`, { method: "POST" }),
+
+  /** Domains & routing for a published site (Settings → Domains in local Studio). */
+  loadProjectDomains: (projectId: string, siteSlug?: string) => {
+    const clean = siteSlug?.trim();
+    const qs = clean ? `?site=${encodeURIComponent(clean)}` : "";
+    return json<CloudProjectDomainsOverview>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains${qs}`);
+  },
+  addProjectDomain: (projectId: string, input: { hostname: string; target?: string; targetClientId?: string }) =>
+    json<{ domain: CloudCustomDomain }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }).then((r) => r.domain),
+  updatePrimaryDomainRouting: (projectId: string, input: { target: string; targetClientId?: string }) =>
+    json<CloudProjectDomainsOverview>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/primary`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  updateCustomDomainRouting: (projectId: string, domainId: string, input: { target: string; targetClientId?: string }) =>
+    json<{ domain: CloudCustomDomain }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }).then((r) => r.domain),
+  getProjectDomainDNSSetup: (projectId: string, domainId: string) =>
+    json<{ dnsSetup: CloudDomainDNSSetup }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}/dns-setup`).then((r) => r.dnsSetup),
+  verifyProjectDomain: (projectId: string, domainId: string) =>
+    json<{ domain: CloudCustomDomain }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).then((r) => r.domain),
+  deleteProjectDomain: (projectId: string, domainId: string) =>
+    json<{ deleted: boolean }>(`/v1/studio/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(domainId)}`, { method: "DELETE" }).then(() => undefined),
 };

@@ -626,6 +626,7 @@ const workspace = siteScoped(currentSite);
 /** The workspace site's settings, visibility, redirects and agent switch, plus the sites list. */
 export const sites = {
   list: () => call<{ defaultSiteSlug: string; sites: SiteInfo[] }>("sites.list", {}),
+  trash: () => api<{ sites: Array<SiteInfo & { deletedAt?: string }> }>("/admin-api/v1/sites/trash").then((r) => r.sites ?? []),
   ...workspace.site,
 };
 export const { portable, apiKeys, schema, content, media, webhooks } = workspace;

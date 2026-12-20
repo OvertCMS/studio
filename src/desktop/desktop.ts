@@ -102,6 +102,12 @@ export const desktop = {
   setActiveSite: (slug: string) => call<{ ok: boolean; slug: string; hasFolder: boolean; folder?: string }>("/active-site", { method: "POST", body: JSON.stringify({ slug }) }),
   createLocalSite: (input: { name: string; slug?: string; template?: string; dir?: string }) =>
     call<{ ok: boolean; slug: string; name: string; folder: string }>("/local-sites", { method: "POST", body: JSON.stringify(input) }),
+  trashLocalSite: (slug: string) =>
+    call<{ ok: boolean; slug: string }>(`/local-sites/${encodeURIComponent(slug)}/trash`, { method: "POST" }),
+  restoreLocalSite: (slug: string) =>
+    call<{ ok: boolean; slug: string }>(`/local-sites/${encodeURIComponent(slug)}/restore`, { method: "POST" }),
+  purgeLocalSite: (slug: string) =>
+    call<{ ok: boolean; purged: boolean; slug: string }>(`/local-sites/${encodeURIComponent(slug)}`, { method: "DELETE" }),
   cloneSite: (
     params: {
       dir: string;

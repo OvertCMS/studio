@@ -12,8 +12,11 @@
  * address, lib/cloud.ts reloads the Cloud projects, so the Canvas and All sites follow.
  */
 import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
+import { isLocalCore } from "../../desktop/desktop";
 import { isCloudMode, useCloud, type CloudCustomDomain, type CloudProjectClientSummary } from "../../lib/cloud";
 import { store } from "../../lib/store";
+import { cloudLink, cloudLinkAppUrl, cloudLinkAvailable, useCloudLinkUser } from "../../lib/sync/cloudLink";
+import { useSyncStatus } from "../../lib/sync/engine";
 import { follow } from "../../router";
 import { Badge, Button, Empty, FieldShell, Modal, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -34,6 +37,7 @@ import {
   routeOptions,
   routeSummary,
   type DnsState,
+  type DomainsApi,
   type DomainsState,
   type RouteTarget,
   type RowState,
@@ -466,9 +470,9 @@ function AddDomainDialog({ clients, onAdd, onClose }: { clients: CloudProjectCli
   );
 }
 
-/** One Cloud project's domains: the controller, its dialogs, and the view. */
-function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl }: { projectId: string; orgId?: string; appUrl: string; siteSlug?: string; siteBaseUrl?: string }) {
-  const c = useMemo(() => new DomainsController(projectId, siteSlug), [projectId, siteSlug]);
+/** One project's domains: the controller, its dialogs, and the view. */
+function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }: { projectId: string; orgId?: string; appUrl: string; siteSlug?: string; siteBaseUrl?: string; api?: DomainsApi }) {
+  const c = useMemo(() => new DomainsController(projectId, siteSlug, api), [projectId, siteSlug, api]);
   const state = useSyncExternalStore(c.subscribe, () => c.state);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<CloudCustomDomain | null>(null);
@@ -698,10 +702,72 @@ function DemoProjectDomains() {
   );
 }
 
+function LocalSiteDomains() {
+  const sync = useSyncStatus();
+  const linkedUser = useCloudLinkUser();
+  const [checked, setChecked] = useState(false);
+  const activeSite = useSyncExternalStore(
+    (fn) => store.subscribe(fn),
+    () => store.site,
+  );
+
+  useEffect(() => {
+    let live = true;
+    void cloudLink.session().finally(() => {
+      if (live) setChecked(true);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  if (!sync.link) {
+    return (
+      <section className="set-section" data-set-section="domains-local">
+        <div className="notice" data-domains-unpublished="">
+          <Icon name="link" size={14} />
+          <span>Publish this site first to get a live address and connect a custom domain.</span>
+          <Button size="sm" kind="primary" icon="upload" onClick={() => store.setUi({ cloudSyncOpen: true })} data-domains-publish="">
+            Publish
+          </Button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!linkedUser) {
+    if (!checked) return <Loading />;
+    return (
+      <section className="set-section" data-set-section="domains-signin">
+        <div className="notice" data-domains-signin="">
+          <Icon name="user" size={14} />
+          <span>Sign in to manage domains and DNS for {sync.link.siteName}.</span>
+          <Button size="sm" kind="primary" onClick={() => store.setUi({ signInOpen: true })}>
+            Sign in
+          </Button>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <ProjectDomains
+      key={`${sync.link.projectId}:${sync.link.siteSlug}`}
+      projectId={sync.link.projectId}
+      orgId={sync.link.orgId}
+      appUrl={cloudLinkAppUrl()}
+      siteSlug={sync.link.siteSlug}
+      siteBaseUrl={activeSite?.baseUrl || sync.link.liveUrl}
+      api={cloudLink}
+    />
+  );
+}
+
 /** Site settings → Domains. */
 export function DomainsSettings() {
   const cloud = useCloud();
   if (!isCloudMode()) {
+    if (isLocalCore() || cloudLinkAvailable()) return <LocalSiteDomains />;
     if (store.config.demo) return <DemoProjectDomains />;
     return <DomainsLocalNote />;
   }
