@@ -131,13 +131,53 @@ pub async fn handle(st: &Shared, method: &Method, segs: &[&str], req: Request<Bo
                 }
                 "place" => done(c.place(&id, b.bounds.unwrap_or_default(), b.visible.unwrap_or(true))),
                 "navigate" => match b.url {
-                    Some(u) => done(c.navigate(&id, &u)),
+                    Some(u) => {
+                        let r = c.navigate(&id, &u);
+                        if r.is_ok() {
+                            let st_r = st.clone();
+                            let id_r = id.clone();
+                            tauri::async_runtime::spawn(async move { st_r.canvas.refresh(&id_r).await });
+                        }
+                        done(r)
+                    }
                     None => fail("Which address?".into()),
                 },
-                "back" => done(c.history(&id, true)),
-                "forward" => done(c.history(&id, false)),
-                "stop" => done(c.stop(&id)),
-                "reload" => done(c.reload(&id, b.hard.unwrap_or(false))),
+                "back" => {
+                    let r = c.history(&id, true);
+                    if r.is_ok() {
+                        let st_r = st.clone();
+                        let id_r = id.clone();
+                        tauri::async_runtime::spawn(async move { st_r.canvas.refresh(&id_r).await });
+                    }
+                    done(r)
+                }
+                "forward" => {
+                    let r = c.history(&id, false);
+                    if r.is_ok() {
+                        let st_r = st.clone();
+                        let id_r = id.clone();
+                        tauri::async_runtime::spawn(async move { st_r.canvas.refresh(&id_r).await });
+                    }
+                    done(r)
+                }
+                "stop" => {
+                    let r = c.stop(&id);
+                    if r.is_ok() {
+                        let st_r = st.clone();
+                        let id_r = id.clone();
+                        tauri::async_runtime::spawn(async move { st_r.canvas.refresh(&id_r).await });
+                    }
+                    done(r)
+                }
+                "reload" => {
+                    let r = c.reload(&id, b.hard.unwrap_or(false));
+                    if r.is_ok() {
+                        let st_r = st.clone();
+                        let id_r = id.clone();
+                        tauri::async_runtime::spawn(async move { st_r.canvas.refresh(&id_r).await });
+                    }
+                    done(r)
+                }
                 "zoom" => done(c.zoom(&id, b.zoom.unwrap_or(1.0))),
                 "device" => done(c.device(&id, b.mobile.unwrap_or(false))),
                 "theme" => done(c.theme(&id, b.theme.filter(|t| t == "dark" || t == "light"))),

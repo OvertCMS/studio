@@ -116,7 +116,7 @@ impl Canvas {
         let window = st.app.get_window("main").ok_or("Studio's window is not open.")?;
         let script = SCRIPT.replace(
             "__OVERT_CANVAS__",
-            &json!({ "id": id, "key": self.key, "post": format!("{}/__canvas/msg", st.origin()), "root": st.active().and_then(|c| c.workspace_dir).map(|d| format!("{}/", d.trim_end_matches('/'))) }).to_string(),
+            &json!({ "id": id, "key": self.key, "post": format!("{}/__canvas/msg", st.origin()), "root": st.active().and_then(|c| c.active_workspace_dir()).map(|d| format!("{}/", d.trim_end_matches('/'))) }).to_string(),
         );
         let canvas_id = id.to_string();
         let (st_nav, st_new, st_load, st_title) = (st.clone(), st.clone(), st.clone(), st.clone());
@@ -419,7 +419,7 @@ impl Canvas {
             }
         }
         let kind = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        if !matches!(kind.as_str(), "key" | "point" | "point-cancel" | "nav" | "error") {
+        if !matches!(kind.as_str(), "key" | "point" | "point-cancel" | "nav" | "focus" | "error") {
             return;
         }
         if let Some(o) = m.as_object_mut() {

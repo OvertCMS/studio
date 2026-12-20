@@ -13,7 +13,7 @@
  * answers the arrow keys and remembers where it was; below 900px a Chat | Browser switch.
  */
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { pageOf } from "../../lib/routes";
+import { pageOf, viewKey } from "../../lib/routes";
 import { store, useStore, type Store } from "../../lib/store";
 import { Confirm, OneTimeSecret } from "../../pages/settings/kit";
 import { follow, navigate } from "../../router";
@@ -649,6 +649,8 @@ function ChatPane({
   textareaRef,
   onPill,
   ask,
+  canvasClosed,
+  onOpenCanvas,
 }: {
   rt: ChatRuntime | null;
   site: string;
@@ -658,6 +660,8 @@ function ChatPane({
   onPill: (id: string) => void;
   /** Words the canvas puts in the composer (its "Translate" button), to read and send. */
   ask?: { text: string; n: number } | null;
+  canvasClosed?: boolean;
+  onOpenCanvas?: () => void;
 }) {
   const s = useStore();
   const [text, setText] = useState("");
@@ -694,12 +698,10 @@ function ChatPane({
       <header className="chat-head" data-tauri-drag-region="deep">
         <ChatTitle rt={rt} site={site} />
         <span className="chat-head-fill" />
-        {rt ? (
-          <Button size="sm" kind="ghost" disabled={!rt.canUndo} onClick={() => void rt.undoLastTurn()} data-tip="Undo every change of the last AI turn" data-undo-turn="">
-            Undo changes
+        {canvasClosed && onOpenCanvas && (
+          <Button size="sm" kind="ghost" icon="layers" onClick={onOpenCanvas} data-tip="Open the site's live canvas" data-open-preview="">
+            Canvas
           </Button>
-        ) : (
-          <Button size="sm" kind="ghost" icon="x" onClick={() => s.setUi({ preview: false })} aria-label="Close the preview" data-tip="Close the preview" data-close-preview="" />
         )}
       </header>
       <div
@@ -831,6 +833,25 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const [view, setView] = useState<"chat" | "browser">("chat");
   // Expand: the browser takes the whole width, the chat steps aside (the button again, or Esc).
   const [expanded, setExpanded] = useState(false);
+  // Closing the last (default) Canvas tab collapses the Canvas pane; clicking Canvas, a pill, ⌘K or a tool opens it again.
+  const [canvasClosed, setCanvasClosed] = useState(false);
+  useEffect(() => {
+    setCanvasClosed(false);
+  }, [rt?.thread.id, site]);
+  const focusSeq = rt?.focus?.seq ?? 0;
+  const lastFocusSeq = useRef(focusSeq);
+  useEffect(() => {
+    if (focusSeq > lastFocusSeq.current) setCanvasClosed(false);
+    lastFocusSeq.current = focusSeq;
+  }, [focusSeq]);
+  const currentViewKey = viewKey(s.ui.view);
+  const lastViewKey = useRef(currentViewKey);
+  useEffect(() => {
+    if (currentViewKey !== lastViewKey.current) {
+      lastViewKey.current = currentViewKey;
+      setCanvasClosed(false);
+    }
+  }, [currentViewKey]);
   useEffect(() => {
     if (!expanded) return;
     const off = (e: KeyboardEvent) => {
@@ -888,6 +909,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   };
   // A pill in the chat shows its page on the canvas (and, in a narrow window, the canvas itself).
   const onPill = (id: string) => {
+    setCanvasClosed(false);
     rt?.focusTab(id);
     if (narrow) setView("browser");
   };
@@ -897,10 +919,12 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
     setExpanded(false);
     if (narrow) setView("chat");
     // After the chip renders (and, when narrow, the chat shows again); the click left focus in the page.
-    setTimeout(() => {
+    const focusComposer = () => {
       window.focus();
       prompt.current?.focus();
-    }, 0);
+    };
+    requestAnimationFrame(focusComposer);
+    setTimeout(focusComposer, 60);
   };
   // The browser's "Translate": its words go into the composer, the same way, for the person to send.
   const [ask, setAsk] = useState<{ text: string; n: number } | null>(null);
@@ -912,13 +936,13 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const drafts = s.ready && s.slug === site ? s.pending.length : 0;
   return (
     <div
-      className={cx("workspace-split", resizing && "resizing", narrow && "narrow", narrow && `show-${view}`, !narrow && expanded && "expanded")}
+      className={cx("workspace-split", resizing && "resizing", narrow && "narrow", narrow && !canvasClosed && `show-${view}`, !narrow && expanded && !canvasClosed && "expanded", canvasClosed && "canvas-closed")}
       ref={box}
-      style={narrow || expanded ? undefined : { gridTemplateColumns: `minmax(min(340px, 42%), ${ratio}fr) 1px minmax(min(420px, 58%), ${100 - ratio}fr)` }}
+      style={narrow || expanded || canvasClosed ? undefined : { gridTemplateColumns: `minmax(min(340px, 42%), ${ratio}fr) 1px minmax(min(420px, 58%), ${100 - ratio}fr)` }}
       data-chat={rt?.thread.id ?? ""}
       data-chat-status={rt?.status ?? "idle"}
     >
-      {narrow && (
+      {narrow && !canvasClosed && (
         <div className="split-switch">
           <Segmented<"chat" | "browser">
             value={view}
@@ -931,8 +955,8 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
           />
         </div>
       )}
-      <ChatPane rt={rt} site={site} attachments={attachments} onAttachments={setAttachments} textareaRef={prompt} onPill={onPill} ask={ask} />
-      {!narrow && (
+      <ChatPane rt={rt} site={site} attachments={attachments} onAttachments={setAttachments} textareaRef={prompt} onPill={onPill} ask={ask} canvasClosed={canvasClosed} onOpenCanvas={() => setCanvasClosed(false)} />
+      {!narrow && !canvasClosed && (
         <div
           className="split-handle"
           role="separator"
@@ -951,7 +975,25 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
           data-split-handle=""
         />
       )}
-      <PreviewBrowser rt={rt} site={site} onPoint={onPoint} onAsk={onAsk} expanded={!narrow && expanded} onExpand={narrow ? undefined : () => setExpanded((x) => !x)} onReveal={() => narrow && setView("browser")} />
+      {!canvasClosed && (
+        <PreviewBrowser
+          rt={rt}
+          site={site}
+          onPoint={onPoint}
+          onAsk={onAsk}
+          expanded={!narrow && expanded}
+          onExpand={narrow ? undefined : () => setExpanded((x) => !x)}
+          onReveal={() => narrow && setView("browser")}
+          onClose={() => {
+            if (rt) {
+              setCanvasClosed(true);
+              setExpanded(false);
+            } else {
+              s.setUi({ preview: false });
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

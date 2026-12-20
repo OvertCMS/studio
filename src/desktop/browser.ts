@@ -81,6 +81,7 @@ export type DesktopEvent =
   | { type: "agent-install"; id: string; exit: number }
   | { type: "page-point-cancel"; canvas: string }
   | { type: "page-nav"; canvas: string; url: string; title: string }
+  | { type: "page-focus"; canvas: string }
   | { type: "page-error"; canvas: string; text: string };
 
 /** The Canvas is a real browser here: the desktop app, on a computer it can show it on. */
@@ -109,7 +110,12 @@ function connect() {
     }
     if (e.type === "dev") setDev(e);
     else if (e.type === "state") setCanvas(e.canvas, e);
-    else if (e.type === "closed") dropCanvas(e.canvas);
+    else if (e.type === "page-nav") {
+      const cur = canvases.get(e.canvas);
+      if (cur && (cur.url !== e.url || (e.title && cur.title !== e.title))) {
+        setCanvas(e.canvas, { ...cur, url: e.url, title: e.title || cur.title });
+      }
+    } else if (e.type === "closed") dropCanvas(e.canvas);
     for (const fn of listeners) fn(e);
   };
   source.onerror = () => {

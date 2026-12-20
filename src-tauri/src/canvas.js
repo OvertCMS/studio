@@ -214,6 +214,20 @@
   window.addEventListener("popstate", moved);
   window.addEventListener("hashchange", moved);
 
+  // Tell Studio when the user clicks inside the page so Studio's address bar blurs and re-centers.
+  let lastFocusPing = 0;
+  window.addEventListener(
+    "pointerdown",
+    () => {
+      if (picking) return;
+      const now = Date.now();
+      if (now - lastFocusPing < 120) return;
+      lastFocusPing = now;
+      send({ type: "focus" });
+    },
+    true,
+  );
+
   // ------------------------------------------------------------------ what is on the page
   const refs = new WeakMap();
   const byRef = new Map();
@@ -590,6 +604,7 @@
 
   // ------------------------------------------------------------------ "Point to ask"
   let picking = false;
+  let suppressUntil = 0;
   let host = null;
   let box = null;
   let tag = null;
@@ -602,9 +617,9 @@
     host.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
     const shadow = host.attachShadow({ mode: "closed" });
     shadow.innerHTML = `<style>
-      .box{position:fixed;border:2px solid ${accent};background:color-mix(in srgb, ${accent} 10%, transparent);border-radius:3px;pointer-events:none;transition:all 60ms ease-out;box-sizing:border-box}
+      .box{position:fixed;border:2px solid ${accent};background:color-mix(in srgb, ${accent} 10%, transparent);border-radius:3px;pointer-events:none;transition:left 50ms ease-out,top 50ms ease-out,width 50ms ease-out,height 50ms ease-out;box-sizing:border-box}
       .box{display:none}
-      .tag{display:none;position:fixed;font:500 11px/1 ui-sans-serif,-apple-system,system-ui,sans-serif;color:#fff;background:${accent};padding:4px 6px;border-radius:4px;white-space:nowrap;pointer-events:none;max-width:60vw;overflow:hidden;text-overflow:ellipsis}
+      .tag{display:none;position:fixed;font:500 11px/1 ui-sans-serif,-apple-system,system-ui,sans-serif;color:#fff;background:${accent};padding:4px 6px;border-radius:4px;white-space:nowrap;pointer-events:none;max-width:60vw;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgb(0 0 0 / .18)}
       .hint{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;font:500 12px/1 ui-sans-serif,-apple-system,system-ui,sans-serif;color:#fff;background:rgb(24 24 27 / .92);padding:6px 6px 6px 11px;border-radius:7px;box-shadow:0 4px 18px rgb(0 0 0 / .2);pointer-events:none;white-space:nowrap}
       .hint kbd{font:inherit;font-size:11px;background:rgb(255 255 255 / .16);border-radius:4px;padding:2px 5px}
       </style><div class="box"></div><div class="tag"></div><div class="hint">Click what you want to ask about<kbd>esc</kbd></div>`;
@@ -612,26 +627,54 @@
     tag = shadow.querySelector(".tag");
     document.documentElement.appendChild(host);
   }
+  function setPickCursor(on) {
+    const existing = document.getElementById("overt-canvas-pick-cursor");
+    if (on) {
+      if (existing) return;
+      const st = document.createElement("style");
+      st.id = "overt-canvas-pick-cursor";
+      st.textContent = "html,body,body *{cursor:crosshair!important;user-select:none!important;-webkit-user-select:none!important}";
+      (document.head || document.documentElement).appendChild(st);
+    } else if (existing) {
+      existing.remove();
+    }
+  }
+  function nearestSource(el) {
+    for (let n = el; n; n = n.parentElement) {
+      const s = sourceOf(n);
+      if (s) return s;
+    }
+    return null;
+  }
   function highlight(el) {
     hovered = el;
     if (!host || !el) return;
     const r = el.getBoundingClientRect();
     Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px`, display: "block" });
-    const src = sourceOf(el);
+    const src = nearestSource(el);
     tag.textContent = `${describe(el)} · ${Math.round(r.width)}×${Math.round(r.height)}${src ? ` · ${src}` : ""}`;
-    const above = r.top > 26;
-    Object.assign(tag.style, { left: `${Math.max(4, Math.min(r.left, innerWidth - 220))}px`, top: `${above ? r.top - 22 : Math.min(innerHeight - 22, r.bottom + 4)}px`, display: "block" });
+    tag.style.display = "block";
+    const tagW = Math.min(tag.offsetWidth || 180, innerWidth - 8);
+    const above = r.top > 28;
+    const left = Math.max(4, Math.min(r.left, innerWidth - tagW - 4));
+    const top = above ? r.top - 24 : Math.min(innerHeight - 24, Math.max(4, r.bottom + 4));
+    Object.assign(tag.style, { left: `${left}px`, top: `${top}px` });
   }
   const swallow = (e) => {
-    if (!picking) return;
+    if (!picking && Date.now() > suppressUntil) return;
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
   };
+  function elementAt(x, y) {
+    const el = document.elementFromPoint(x, y);
+    if (!el || el === host || el === document.documentElement) return null;
+    return el;
+  }
   function onMove(e) {
     if (!picking) return;
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    if (el && el !== hovered && el !== host) highlight(el);
+    const el = elementAt(e.clientX, e.clientY);
+    if (el && el !== hovered) highlight(el);
   }
   function cssPath(el) {
     const parts = [];
@@ -683,13 +726,28 @@
       style: { color: cs.color, background: cs.backgroundColor, font: `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily.split(",")[0]}` },
     };
   }
-  function onClick(e) {
-    if (!picking) return;
-    swallow(e);
-    const el = hovered || document.elementFromPoint(e.clientX, e.clientY);
+  function commitPick(e) {
+    const el = elementAt(e.clientX, e.clientY) || hovered;
     if (!el) return;
+    suppressUntil = Date.now() + 400;
     setPicking(false);
     send({ type: "point", info: info(el) });
+  }
+  function onPointerDown(e) {
+    if (!picking) {
+      if (Date.now() <= suppressUntil) swallow(e);
+      return;
+    }
+    swallow(e);
+    if (e.button === 0) commitPick(e);
+  }
+  function onClick(e) {
+    if (!picking) {
+      if (Date.now() <= suppressUntil) swallow(e);
+      return;
+    }
+    swallow(e);
+    commitPick(e);
   }
   function onKey(e) {
     if (!picking || e.key !== "Escape") return;
@@ -701,17 +759,22 @@
     picking = Boolean(on);
     if (picking) {
       overlay();
+      if (box) box.style.display = "none";
+      if (tag) tag.style.display = "none";
+      hovered = null;
       host.style.display = "block";
-      document.documentElement.style.cursor = "crosshair";
+      setPickCursor(true);
     } else {
       if (host) host.style.display = "none";
       hovered = null;
-      document.documentElement.style.cursor = "";
+      setPickCursor(false);
     }
     return picking;
   }
+  addEventListener("pointermove", onMove, true);
   addEventListener("mousemove", onMove, true);
-  for (const t of ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick", "contextmenu", "auxclick"]) addEventListener(t, swallow, true);
+  addEventListener("pointerdown", onPointerDown, true);
+  for (const t of ["mousedown", "mouseup", "pointerup", "dblclick", "contextmenu", "auxclick"]) addEventListener(t, swallow, true);
   addEventListener("click", onClick, true);
   addEventListener("keydown", onKey, true);
   addEventListener("scroll", () => picking && hovered && highlight(hovered), true);

@@ -56,7 +56,8 @@
   box-shadow: 0 0 0 2px var(--focus);
 }
 /* Expanded: the browser alone, the whole width; the chat and the handle step aside. */
-.workspace-split.expanded {
+.workspace-split.expanded,
+.workspace-split.canvas-closed {
   grid-template-columns: minmax(0, 1fr);
 }
 .workspace-split.expanded > .chat-pane,
@@ -197,6 +198,9 @@
 }
 .address-field.with-open .address-input {
   padding: 0 30px;
+}
+.address-field.with-open.editing .address-input {
+  padding: 0 30px 0 10px;
 }
 .address-field > .draft-dot {
   position: absolute;
@@ -1194,6 +1198,12 @@ h1.sp-heading {
   .address-input {
     padding: 0 8px;
   }
+  .address-field.with-open:not(.editing) .address-input {
+    padding: 0 28px;
+  }
+  .address-field.with-open.editing .address-input {
+    padding: 0 28px 0 8px;
+  }
   .view-switch button {
     padding: 0 8px 0 6px;
     gap: 5px;
@@ -1215,9 +1225,6 @@ h1.sp-heading {
   .browser-tabs {
     padding-left: 4px;
   }
-  [data-browser-forward] {
-    display: none;
-  }
   .changes,
   .files {
     padding: 8px 12px 32px;
@@ -1227,6 +1234,11 @@ h1.sp-heading {
   }
   .chg-body {
     padding-left: 10px;
+  }
+}
+@container (max-width: 440px) {
+  [data-browser-forward] {
+    display: none;
   }
 }
 
@@ -1254,6 +1266,8 @@ h1.sp-heading {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
+  object-position: top left;
   user-select: none;
   pointer-events: none;
 }

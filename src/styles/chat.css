@@ -397,14 +397,16 @@
   color: var(--ink-secondary);
   vertical-align: -1px;
 }
-/* ⋯ right after the title, then the room, then Undo changes at the end. */
+/* ⋯ right after the title when short; hugs the far right when the title truncates on narrow panes. */
 .chat-more {
+  flex-shrink: 0;
   width: 28px;
   height: 28px;
   color: var(--ink-secondary);
 }
 .chat-head-fill {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
 }
 .chat-title-input {
   flex: 1;

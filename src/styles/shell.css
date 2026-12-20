@@ -953,6 +953,7 @@ textarea.input {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  cursor: pointer;
 }
 .check-line input,
 .publish-row input[type="checkbox"],
@@ -1194,7 +1195,7 @@ textarea.input {
   line-height: 17px;
   text-align: left;
   white-space: nowrap;
-  cursor: default;
+  cursor: pointer;
 }
 .select-trigger > .select-value {
   flex: 1;
@@ -1218,6 +1219,7 @@ textarea.input {
 }
 .select-trigger:disabled {
   opacity: 0.6;
+  cursor: default;
 }
 .select-field {
   width: 100%;
@@ -1283,7 +1285,7 @@ textarea.input {
   max-height: 272px;
 }
 .select-option {
-  cursor: default;
+  cursor: pointer;
   user-select: none;
 }
 .select-list .select-option:hover {
@@ -1294,6 +1296,7 @@ textarea.input {
 }
 .select-option[aria-disabled="true"] {
   opacity: 0.4;
+  cursor: default;
 }
 .select-list > [role="group"] + [role="group"] {
   margin-top: 4px;
@@ -2503,6 +2506,9 @@ button.sync-group-head:hover {
   gap: 8px;
   color: var(--ink);
   text-align: left;
+  cursor: pointer;
+}
+.connect-folder:disabled {
   cursor: default;
 }
 .connect-folder > svg {

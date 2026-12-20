@@ -19,6 +19,20 @@ const TOAST_ROOM = 380;
 
 const meets = (a: DOMRect, b: DOMRect) => a.width > 0 && a.height > 0 && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 
+/** Pre-decodes a cover blob URL so WebKit paints it on the very first frame with zero blank flash. */
+function decodeImage(url: string): Promise<void> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.src = url;
+    if (typeof img.decode === "function") {
+      void img.decode().then(resolve, resolve);
+    } else {
+      img.onload = () => resolve();
+      img.onerror = () => resolve();
+    }
+  });
+}
+
 /** The same page: the same origin and path (a query, a hash, a trailing slash aside). */
 export function samePage(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
@@ -41,7 +55,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
   const [pane, setPane] = useState({ w: 800, h: 600 });
   const [cover, setCover] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const live = useRef({ front, url, cover: false, opened: false, opening: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null });
+  const live = useRef({ front, url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null });
   live.current.front = front;
   live.current.url = url;
 
@@ -50,7 +64,13 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     if (!el) return;
     const measure = () => {
       const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) setPane((p) => (Math.abs(p.w - r.width) < 0.5 && Math.abs(p.h - r.height) < 0.5 ? p : { w: r.width, h: r.height }));
+      if (r.width > 0 && r.height > 0) {
+        setPane((p) => {
+          if (Math.abs(p.w - r.width) < 0.5 && Math.abs(p.h - r.height) < 0.5) return p;
+          live.current.cacheAt = 0;
+          return { w: r.width, h: r.height };
+        });
+      }
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -73,16 +93,23 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     setCover(u);
     if (old && old !== u && old !== L.cache) setTimeout(() => URL.revokeObjectURL(old), 1000);
   };
-  // A picture of the page, kept fresh while the pointer is on Studio (it is about to open something).
-  const picture = async () => {
+  // A picture of the page, pre-decoded and kept fresh while the pointer is on Studio (about to open a menu).
+  const picture = async (quality = 0.82): Promise<string | null> => {
     const L = live.current;
-    if (!L.opened || L.cover) return;
+    if (!L.opened || L.picturing) return null;
+    L.picturing = true;
     try {
-      const res = await fetch(`/desktop-api/v1/canvas/${encodeURIComponent(id)}/screenshot?quality=0.72`, { credentials: "same-origin" });
-      if (!res.ok) return;
-      keep(URL.createObjectURL(await res.blob()));
+      const res = await fetch(`/desktop-api/v1/canvas/${encodeURIComponent(id)}/screenshot?quality=${quality}`, { credentials: "same-origin" });
+      if (!res.ok) return null;
+      const u = URL.createObjectURL(await res.blob());
+      await decodeImage(u);
+      keep(u);
+      return u;
     } catch {
       // No picture: the stage shows its own background under a menu.
+      return null;
+    } finally {
+      L.picturing = false;
     }
   };
 
@@ -106,6 +133,15 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
           L.pending = null;
           if (p && alive) send(p.b, p.v);
         });
+    };
+    // Wait two animation frames after React renders the cover <img> so WebKit composites it
+    // before the native WKWebView hides, preventing any blank-frame blink.
+    const hideAfterPaint = (b: Bounds, gen: number) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (alive && L.cover && L.coverGen === gen) send(b, false);
+        });
+      });
     };
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -133,30 +169,43 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       const b = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
       setViewRect(id, shown && !over ? r : null);
       if (shown && over && !L.cover) {
-        // Under a menu: the picture, then the view steps aside (at once with a recent picture,
-        // else once a new one is taken).
+        // Under a menu: paint a pre-decoded picture first, wait for WebKit to composite it,
+        // and only then hide the native view so there is zero blink.
         L.cover = true;
         L.last = "covered";
-        if (L.cache && Date.now() - L.cacheAt < 4000) {
+        const gen = ++L.coverGen;
+        if (L.cache && Date.now() - L.cacheAt < 15_000) {
           showCover(L.cache);
-          send(b, false);
+          hideAfterPaint(b, gen);
           return;
         }
         if (L.cache) showCover(L.cache);
-        void canvasApi.cover(id).then((u) => {
-          if (!u) return;
-          keep(u);
-          if (!L.cover) return;
-          const img = new Image();
-          img.onload = () => L.cover && showCover(u);
-          img.src = u;
-        });
+        void (async () => {
+          try {
+            const res = await fetch(`/desktop-api/v1/canvas/${encodeURIComponent(id)}/screenshot?quality=0.86`, { credentials: "same-origin" });
+            if (res.ok) {
+              const u = URL.createObjectURL(await res.blob());
+              await decodeImage(u);
+              keep(u);
+              if (!alive || !L.cover || L.coverGen !== gen) return;
+              showCover(u);
+              hideAfterPaint(b, gen);
+              return;
+            }
+          } catch {
+            // Fall through and hide the native view so menus remain visible.
+          }
+          if (alive && L.cover && L.coverGen === gen) send(b, false);
+        })();
         return;
       }
       if (L.cover && (!over || !shown)) {
         L.cover = false;
+        const closeGen = ++L.coverGen;
         // The view first, the picture after it (no blink between them).
-        setTimeout(() => !L.cover && showCover(null), 160);
+        setTimeout(() => {
+          if (alive && !L.cover && L.coverGen === closeGen) showCover(null);
+        }, 180);
       }
       if (L.cover) return;
       const key = shown ? `${b.x},${b.y},${b.w},${b.h}` : "hidden";
@@ -238,11 +287,15 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
 
   const frame = frameOf(pane, device, zoom);
   useEffect(() => {
-    if (open) void canvasApi.zoom(id, frame.scale).catch(() => undefined);
+    if (open) {
+      live.current.cacheAt = 0;
+      void canvasApi.zoom(id, frame.scale).catch(() => undefined);
+    }
   }, [open, id, frame.scale]);
   const firstDevice = useRef(true);
   useEffect(() => {
     if (!open) return;
+    live.current.cacheAt = 0;
     void canvasApi
       .device(id, mobile)
       .then(() => {
@@ -253,12 +306,16 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       .catch(() => undefined);
   }, [open, id, mobile]);
   useEffect(() => {
-    if (open) void canvasApi.theme(id, theme).catch(() => undefined);
+    if (open) {
+      live.current.cacheAt = 0;
+      void canvasApi.theme(id, theme).catch(() => undefined);
+    }
   }, [open, id, theme]);
   const firstReload = useRef(reloadKey);
   useEffect(() => {
     if (!open || reloadKey === firstReload.current) return;
     firstReload.current = reloadKey;
+    live.current.cacheAt = 0;
     void canvasApi.reload(id).catch(() => undefined);
   }, [open, id, reloadKey]);
 
@@ -268,16 +325,30 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     let last = 0;
     const onMove = () => {
       const now = Date.now();
-      if (!live.current.front || now - last < 2000) return;
+      if (!live.current.front || live.current.cover || now - last < 1500) return;
+      last = now;
+      void picture();
+    };
+    const onDown = () => {
+      const now = Date.now();
+      if (!live.current.front || live.current.cover || now - live.current.cacheAt < 1000) return;
       last = now;
       void picture();
     };
     window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerdown", onDown, { capture: true, passive: true });
     const off = onDesktopEvent((e) => {
-      if (e.type === "load" && e.canvas === id && e.finished) setTimeout(() => void picture(), 500);
+      if (e.type === "load" && e.canvas === id && e.finished) {
+        live.current.cacheAt = 0;
+        setTimeout(() => void picture(), 300);
+      } else if (e.type === "page-nav" && e.canvas === id) {
+        live.current.cacheAt = 0;
+        setTimeout(() => void picture(), 250);
+      }
     });
     return () => {
       window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerdown", onDown, true);
       off();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

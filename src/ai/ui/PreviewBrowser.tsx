@@ -154,6 +154,7 @@ const BARE_ADDRESS = /^(localhost|127\.0\.0\.1|\[::1\]|[\w-]+(\.[\w-]+)+)(:\d+)?
  * Esc puts back what it showed.
  */
 function AddressBar({ shown, full, address, draft, liveHref, focusKey, onGo }: { shown: string; full: string; address: string; draft: boolean; liveHref: string | null; focusKey: number; onGo: (address: string) => void }) {
+  const form = useRef<HTMLFormElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [text, setText] = useState<string | null>(null);
   const editing = text !== null;
@@ -162,8 +163,34 @@ function AddressBar({ shown, full, address, draft, liveHref, focusKey, onGo }: {
     input.current?.focus();
     input.current?.select();
   }, [focusKey]);
+  // Exit address editing and re-center immediately on any outside click — including into
+  // non-focusable chrome areas or into the native macOS Canvas WKWebView.
+  useEffect(() => {
+    if (!editing) return;
+    const exit = () => {
+      setText(null);
+      input.current?.blur();
+    };
+    const onDown = (e: PointerEvent) => {
+      if (form.current && e.target instanceof Node && form.current.contains(e.target)) return;
+      exit();
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("blur", exit);
+    const off = hasNativeCanvas()
+      ? onDesktopEvent((e) => {
+          if (e.type === "page-focus") exit();
+        })
+      : null;
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("blur", exit);
+      off?.();
+    };
+  }, [editing]);
   return (
     <form
+      ref={form}
       className={cx("address-field", liveHref && "with-open", editing && "editing")}
       onSubmit={(e) => {
         e.preventDefault();
@@ -181,6 +208,7 @@ function AddressBar({ shown, full, address, draft, liveHref, focusKey, onGo }: {
         value={text ?? shown}
         onChange={(e) => setText(e.target.value)}
         onFocus={(e) => {
+          if (text !== null) return;
           setText(full);
           const el = e.currentTarget;
           requestAnimationFrame(() => el.select());
@@ -1267,7 +1295,7 @@ function DevServerState({ dev, onBuilt, onAsk }: { dev: DevStatus; onBuilt?: () 
   );
 }
 
-export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = false, onExpand, onReveal }: { rt: ChatRuntime | null; site: string; onPoint: (a: Attachment) => void; onAsk?: (text: string) => void; expanded?: boolean; onExpand?: () => void; onReveal?: () => void }) {
+export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = false, onExpand, onReveal, onClose }: { rt: ChatRuntime | null; site: string; onPoint: (a: Attachment) => void; onAsk?: (text: string) => void; expanded?: boolean; onExpand?: () => void; onReveal?: () => void; onClose?: () => void }) {
   const s = useStore();
   const cloud = useCloud();
   const wsPreview = useWorkspacePreview();
@@ -1433,11 +1461,13 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     if (i < 0) return;
     // The last tab: the Canvas closes, as a browser's window does; it opens again on the chat's page.
     if (open.length === 1) {
+      if (native) void canvasApi.close(viewIdOf(id)).catch(() => undefined);
       for (const t of tabs) history.drop(t.id);
       setTabs([]);
       setMainOpen(true);
       setActive(MAIN);
-      s.setUi({ preview: false });
+      if (onClose) onClose();
+      else s.setUi({ preview: false });
       return;
     }
     if (id === MAIN) setMainOpen(false);
@@ -1542,7 +1572,12 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   // Point to ask, in the page itself.
   useEffect(() => {
     if (!native || !isViewOpen(frontView)) return;
-    void canvasApi.eval(frontView, `window.__overtCanvas && window.__overtCanvas.pick(${point})`).catch(() => undefined);
+    void canvasApi
+      .eval(frontView, `window.__overtCanvas && window.__overtCanvas.pick(${point})`)
+      .then(() => {
+        if (point) void canvasApi.focus(frontView).catch(() => undefined);
+      })
+      .catch(() => undefined);
   }, [native, point, frontView]);
   // Content changed in Core (the AI's turn, an undo): the pages load again to show it.
   useEffect(() => {
