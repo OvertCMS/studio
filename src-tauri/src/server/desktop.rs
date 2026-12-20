@@ -49,7 +49,10 @@ pub fn studio_config(st: &Shared) -> Response {
                     "appUrl": cloud.as_ref().and_then(|c| c.cloud_app_url.clone()).unwrap_or_else(|| CLOUD_APP_URL.to_string()),
                     "connected": cloud.is_some(),
                 });
-                let has_folder = c.workspace_dir.as_deref().is_some_and(|d| Path::new(d).join("package.json").is_file());
+                let active_dir = c.active_workspace_dir();
+                let has_folder = active_dir.as_deref().is_some_and(|d| Path::new(d).join("package.json").is_file());
+                cfg["desktop"]["localCore"] = json!(c.builtin);
+                cfg["desktop"]["activeSite"] = json!(c.active_site_slug());
                 if has_folder {
                     cfg["workspaceEnabled"] = json!(true);
                     cfg["previewUrl"] = json!(st.preview_url());
@@ -99,14 +102,17 @@ async fn admin_address(st: &Shared) -> Response {
 }
 
 fn public_conn(c: &Connection) -> Value {
+    let dir = c.active_workspace_dir();
     json!({
         "id": c.id,
         "kind": c.kind,
         "name": c.name,
+        "builtin": c.builtin,
         "coreUrl": c.core_url,
-        "workspaceDir": c.workspace_dir,
+        "workspaceDir": dir,
         "adminUrl": c.admin_url,
-        "folderName": c.workspace_dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string()),
+        "activeSite": c.active_site_slug(),
+        "folderName": dir.as_deref().and_then(|d| Path::new(d).file_name()).map(|n| n.to_string_lossy().to_string()),
     })
 }
 
@@ -181,6 +187,9 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
         }
         (m, ["cloud-link"]) => super::sync::link(st, &m, req).await,
         (Method::POST, ["clone-site"]) => clone_site(st, req).await,
+        (Method::GET, ["templates"]) => json_response(StatusCode::OK, json!({ "templates": super::templates::list() })),
+        (Method::POST, ["active-site"]) => set_active_site(st, req).await,
+        (Method::POST, ["local-sites"]) => create_local_site(st, req).await,
 
         (Method::POST, ["connections"]) => {
             let body: NewConnection = match read_json(req).await {
@@ -236,6 +245,9 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
 
         (Method::DELETE, ["connections", id]) => {
             let id = id.to_string();
+            if st.snapshot().connections.iter().any(|c| c.id == id && c.builtin) {
+                return error(StatusCode::BAD_REQUEST, "builtin_connection", "Local Studio cannot be removed.");
+            }
             super::sync::forget_link(st, &id);
             if st.snapshot().active.as_deref() == Some(id.as_str()) {
                 switched(st);
@@ -350,7 +362,19 @@ fn folder_info(path: &str) -> Value {
 }
 
 async fn add_connection(st: &Shared, body: NewConnection) -> Response {
-    let mut conn = Connection { id: new_id(), kind: body.kind.clone(), name: String::new(), core_url: None, workspace_dir: None, cloud_api_url: None, cloud_app_url: None, admin_url: None };
+    let mut conn = Connection {
+        id: new_id(),
+        kind: body.kind.clone(),
+        name: String::new(),
+        core_url: None,
+        workspace_dir: None,
+        cloud_api_url: None,
+        cloud_app_url: None,
+        admin_url: None,
+        builtin: false,
+        site_folders: std::collections::HashMap::new(),
+        active_site: None,
+    };
     match body.kind {
         ConnectionKind::Core => {
             let raw = body.core_url.unwrap_or_default();
@@ -490,6 +514,9 @@ async fn clone_site(st: &Shared, req: Request<Body>) -> Response {
         cloud_api_url: None,
         cloud_app_url: None,
         admin_url: None,
+        builtin: false,
+        site_folders: std::collections::HashMap::new(),
+        active_site: Some("default".into()),
     };
     let mut final_id = conn.id.clone();
     switched(st);
@@ -529,9 +556,196 @@ async fn clone_site(st: &Shared, req: Request<Body>) -> Response {
         if let Some(u) = delivery_url {
             link["deliveryUrl"] = json!(u);
         }
-        let _ = super::sync::save_link_for(st, &final_id, &link);
+        let _ = super::sync::save_link_for(st, &final_id, "default", &link);
     }
     json_response(StatusCode::OK, json!({ "ok": true, "folder": dest_str, "connectionId": final_id }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveSiteBody {
+    slug: String,
+}
+
+async fn set_active_site(st: &Shared, req: Request<Body>) -> Response {
+    let body: ActiveSiteBody = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let slug = body.slug.trim().to_string();
+    if slug.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid_slug", "Site slug is required.");
+    }
+    let mut ensure_dir: Option<PathBuf> = None;
+    let mut updated_conn: Option<Connection> = None;
+    let default_site_dir = st.sites_root_dir().join(&slug);
+    st.update(|s| {
+        let Some(active_id) = s.active.clone() else { return };
+        if let Some(c) = s.connections.iter_mut().find(|c| c.id == active_id) {
+            c.active_site = Some(slug.clone());
+            if c.builtin && !c.site_folders.contains_key(&slug) {
+                c.site_folders.insert(slug.clone(), default_site_dir.to_string_lossy().to_string());
+                ensure_dir = Some(default_site_dir.clone());
+            }
+            updated_conn = Some(c.clone());
+        }
+    });
+    if let Some(dir) = ensure_dir {
+        if !dir.join("package.json").is_file() {
+            let _ = super::templates::unpack_template("blank", &dir);
+        }
+    }
+    let Some(conn) = updated_conn else {
+        return error(StatusCode::CONFLICT, "no_connection", "No active connection.");
+    };
+    let folder = conn.active_workspace_dir();
+    let has_folder = folder.as_deref().is_some_and(|d| Path::new(d).join("package.json").is_file());
+    if has_folder {
+        let (st2, c2) = (st.clone(), conn.clone());
+        tokio::spawn(async move {
+            st2.dev.ensure(&st2, &c2).await;
+        });
+    }
+    json_response(StatusCode::OK, json!({ "ok": true, "slug": slug, "hasFolder": has_folder, "folder": folder }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateLocalSiteBody {
+    name: String,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
+    let body: CreateLocalSiteBody = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid_name", "Enter a site name.");
+    }
+    let raw_slug = body.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&name);
+    let clean_slug: String = raw_slug
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if clean_slug.len() < 2 { format!("site-{}", &new_id()[..4]) } else { clean_slug.chars().take(48).collect() };
+    let template = body.template.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("blank").to_string();
+
+    let Some(conn) = st.active() else {
+        return error(StatusCode::CONFLICT, "no_connection", "No active local Core.");
+    };
+    let Some(core_url) = conn.core_url.clone() else {
+        return error(StatusCode::CONFLICT, "no_core", "Active connection is not a Core.");
+    };
+
+    // 1. Create the site inside the local Core engine (unlimited local sites).
+    let cookie = if conn.builtin {
+        match st.local_core.cookie_header() {
+            Some(c) => Some(c),
+            None => st.local_core.refresh_auth(&st.http).await,
+        }
+    } else {
+        None
+    };
+    let mut create_req = st
+        .http
+        .post(format!("{core_url}/admin-api/v1/sites"))
+        .header("Origin", &core_url)
+        .json(&json!({ "name": name, "slug": slug }))
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(c) = &cookie {
+        create_req = create_req.header("Cookie", c);
+    }
+    let create_res = match create_req.send().await {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Could not create site in local Core: {e}")),
+    };
+    let created_slug = if create_res.status().is_success() {
+        let v: Value = create_res.json().await.unwrap_or(Value::Null);
+        v.get("site")
+            .and_then(|s| s.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| slug.clone())
+    } else {
+        let status = create_res.status();
+        let err_json: Value = create_res.json().await.unwrap_or(Value::Null);
+        let msg = err_json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("Could not create that site.");
+        return error(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST), "create_site_failed", msg);
+    };
+
+    // 2. Unpack starter Astro site code into the chosen folder (default: ~/OvertCMS Studio/<slug>).
+    let dest = match body.dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => {
+            let root = st.sites_root_dir();
+            let mut candidate = root.join(&created_slug);
+            let mut n = 2usize;
+            while candidate.exists() && std::fs::read_dir(&candidate).map(|mut rd| rd.next().is_some()).unwrap_or(false) {
+                candidate = root.join(format!("{created_slug}-{n}"));
+                n += 1;
+            }
+            candidate
+        }
+    };
+    let (tpl, d_clone) = (template.clone(), dest.clone());
+    let seed_bytes = match tokio::task::spawn_blocking(move || super::templates::unpack_template(&tpl, &d_clone)).await {
+        Ok(Ok(seed)) => seed,
+        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e.to_string()),
+    };
+
+    // 3. Seed starter schema & content into the new local Core site if the template provides seed.ndjson.
+    if let Some(seed) = seed_bytes {
+        let mut import_req = st
+            .http
+            .post(format!("{core_url}/admin-api/v1/sites/{created_slug}/import"))
+            .header("Origin", &core_url)
+            .header("Content-Type", "application/x-ndjson")
+            .body(seed)
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(c) = &cookie {
+            import_req = import_req.header("Cookie", c);
+        }
+        let _ = import_req.send().await;
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(&dest) {
+        super::workspace::Snapshots::of(st, &canon).ensure();
+    }
+    let dest_str = dest.to_string_lossy().to_string();
+    let mut updated_conn: Option<Connection> = None;
+    st.update(|s| {
+        let Some(active_id) = s.active.clone() else { return };
+        if let Some(c) = s.connections.iter_mut().find(|c| c.id == active_id) {
+            c.site_folders.insert(created_slug.clone(), dest_str.clone());
+            c.active_site = Some(created_slug.clone());
+            updated_conn = Some(c.clone());
+        }
+    });
+    if let Some(c) = updated_conn {
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            st2.dev.ensure(&st2, &c).await;
+        });
+    }
+    json_response(StatusCode::OK, json!({ "ok": true, "slug": created_slug, "name": name, "folder": dest_str }))
 }
 
 fn chrono_like_now() -> String {
@@ -625,19 +839,18 @@ fn cloud_auth_start(st: &Shared, provider: &str) -> Response {
 fn cloud_auth_result(st: &Shared) -> Response {
     let Ok(mut guard) = st.cloud_auth.lock() else { return json_response(StatusCode::OK, json!({ "status": "idle" })) };
     let Some(p) = guard.as_ref() else { return json_response(StatusCode::OK, json!({ "status": "idle" })) };
-    if p.result.is_none() {
-        if p.started.elapsed() > AUTH_TTL {
-            *guard = None;
-            return json_response(StatusCode::OK, json!({ "status": "expired" }));
-        }
-        return json_response(StatusCode::OK, json!({ "status": "pending" }));
+    if p.started.elapsed() > AUTH_TTL {
+        *guard = None;
+        return json_response(StatusCode::OK, json!({ "status": "expired" }));
     }
-    // Handed over once, then forgotten.
-    let p = guard.take().expect("checked above");
-    match p.result {
-        Some(Ok(code)) => json_response(StatusCode::OK, json!({ "status": "done", "code": code, "codeVerifier": p.verifier, "redirectUri": p.redirect_uri })),
-        Some(Err(msg)) => json_response(StatusCode::OK, json!({ "status": "error", "message": msg })),
-        None => json_response(StatusCode::OK, json!({ "status": "idle" })),
+    let Some(res) = p.result.as_ref() else {
+        return json_response(StatusCode::OK, json!({ "status": "pending" }));
+    };
+    // Kept until the client clears it (`DELETE /cloud-auth`) or starts a new sign-in, so a React
+    // re-render during polling can never discard the one-time code before the exchange runs.
+    match res {
+        Ok(code) => json_response(StatusCode::OK, json!({ "status": "done", "code": code, "codeVerifier": p.verifier, "redirectUri": p.redirect_uri })),
+        Err(msg) => json_response(StatusCode::OK, json!({ "status": "error", "message": msg })),
     }
 }
 

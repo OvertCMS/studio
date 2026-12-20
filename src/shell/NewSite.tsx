@@ -9,7 +9,8 @@
  *   `POST /v1/studio/projects`.
  */
 import { useEffect, useState } from "react";
-import { createCloudProject, createCloudSite, loadStudioTemplates, useCloud, type CloudStudioTemplate } from "../lib/cloud";
+import { desktop, isLocalCore } from "../desktop/desktop";
+import { createCloudProject, createCloudSite, isCloudMode, loadStudioTemplates, useCloud, type CloudStudioTemplate } from "../lib/cloud";
 import { store } from "../lib/store";
 import { navigate } from "../router";
 import { Button, FieldShell, Modal, cx } from "../ui/controls";
@@ -63,6 +64,7 @@ function hasExternalDemo(tpl: CloudStudioTemplate): boolean {
 }
 
 export function NewSiteDialog({ onClose }: { onClose: () => void }) {
+  const localMode = isLocalCore() && !isCloudMode();
   const cloud = useCloud();
   const runningProjects = cloud.projects.filter((p) => p.status === "running");
   const defaultTarget = cloud.activeProjectId && runningProjects.some((p) => p.id === cloud.activeProjectId) ? cloud.activeProjectId : (runningProjects[0]?.id ?? NEW_PROJECT_TARGET);
@@ -79,7 +81,8 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     let alive = true;
-    loadStudioTemplates()
+    const loader = localMode ? desktop.templates() : loadStudioTemplates();
+    loader
       .then((items) => {
         if (!alive) return;
         setTemplates(items);
@@ -92,9 +95,9 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [localMode]);
 
-  const creatingNewProject = targetProjectId === NEW_PROJECT_TARGET || runningProjects.length === 0;
+  const creatingNewProject = !localMode && (targetProjectId === NEW_PROJECT_TARGET || runningProjects.length === 0);
   const base = creatingNewProject ? baseDomain(cloud.projects) : null;
   const slugError = slug && !SLUG_RULE.test(slug) ? "3 to 48 lower-case letters, digits or hyphens, starting and ending with a letter or digit." : undefined;
   const detailsReady = name.trim().length > 0 && !slugError && !busy;
@@ -109,6 +112,19 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError(null);
     try {
+      if (localMode) {
+        const res = await desktop.createLocalSite({
+          name: name.trim(),
+          slug: slug || undefined,
+          template: starterBlueprint || "blank",
+        });
+        store.toast(`Created ${res.name || name.trim()}`, "success");
+        onClose();
+        await store.loadSites().catch(() => undefined);
+        await switchSite(res.slug);
+        navigate("/");
+        return;
+      }
       if (creatingNewProject) {
         const { project } = await createCloudProject({
           name: name.trim(),
@@ -259,7 +275,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <form id="new-site" className="fields new-site" onSubmit={(e) => void handleDetailsSubmit(e)} noValidate>
-        {runningProjects.length > 1 && (
+        {!localMode && runningProjects.length > 1 && (
           <FieldShell label="Project" htmlFor="new-site-project" help="Choose which CMS engine hosts this site, or start a separate one.">
             <Select id="new-site-project" value={targetProjectId} options={projectOptions} onChange={setTargetProjectId} data-new-site-project="" />
           </FieldShell>

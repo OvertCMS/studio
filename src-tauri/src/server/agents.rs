@@ -687,8 +687,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
 
     let workspace_root: Option<PathBuf> = st
         .active()
-        .and_then(|c| c.workspace_dir)
-        .filter(|d| !d.trim().is_empty())
+        .and_then(|c| c.active_workspace_dir())
         .and_then(|d| std::fs::canonicalize(d).ok())
         .filter(|p| p.is_dir());
 

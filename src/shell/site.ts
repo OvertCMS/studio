@@ -4,8 +4,10 @@
  * in this browser (or one an old address named), else Core's default site.
  */
 import { useEffect } from "react";
+import { desktop, desktopInfo, isDesktop } from "../desktop/desktop";
 import { activeCloudProject, isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
+import { refreshSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
 import { resetWorkspacePreview } from "../lib/workspace";
 
@@ -60,8 +62,14 @@ export function useActiveSite() {
   const s = useStore();
   useEffect(() => {
     if (!loaded || s.slug) return;
-    const slug = chooseSite(sites, [remembered()], defaultSite);
-    if (slug) void store.openSite(slug);
+    const slug = chooseSite(sites, [remembered(), desktopInfo()?.activeSite], defaultSite);
+    if (slug) {
+      if (isDesktop() && !isCloudMode()) {
+        void desktop.setActiveSite(slug).catch(() => undefined).finally(() => void store.openSite(slug));
+      } else {
+        void store.openSite(slug);
+      }
+    }
   }, [loaded, s.slug, sites, defaultSite]);
   return { sites, loaded, active: s.slug };
 }
@@ -79,9 +87,16 @@ export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready"
 
 /** Switches the active site. False when the site open now has changes that could not be saved. */
 export async function switchSite(slug: string): Promise<boolean> {
+  if (isDesktop() && !isCloudMode()) {
+    await desktop.setActiveSite(slug).catch(() => undefined);
+  }
   const ok = await store.openSite(slug);
-  if (ok && isCloudMode() && activeCloudProject()?.status === "running") {
-    resetWorkspacePreview();
+  if (ok) {
+    if (isCloudMode() && activeCloudProject()?.status === "running") {
+      resetWorkspacePreview();
+    } else if (isDesktop()) {
+      void refreshSyncStatus();
+    }
   }
   return ok;
 }

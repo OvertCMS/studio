@@ -11,6 +11,7 @@ export interface DesktopConnection {
   id: string;
   kind: "core" | "cloud";
   name: string;
+  builtin?: boolean;
   coreUrl?: string | null;
   workspaceDir?: string | null;
   folderName?: string | null;
@@ -22,9 +23,12 @@ export interface DesktopInfo {
   connection: DesktopConnection | null;
   /** The site runs on a dev server on this computer: the Canvas is a real browser on it. */
   devServer: boolean;
+  /** True when Studio Desktop is running its built-in local OvertCMS Core engine. */
+  localCore: boolean;
+  /** Currently active site slug inside the active Core connection. */
+  activeSite?: string;
   /**
-   * For a site on this computer: OvertCMS Cloud in reach through the app (the saved Cloud
-   * connection's session), to link the site to Cloud and put it live.
+   * For a site on this computer: OvertCMS publishing service in reach through the app.
    */
   cloud: { apiUrl: string; appUrl: string; connected: boolean } | null;
 }
@@ -51,10 +55,19 @@ export function readDesktopInfo(raw: Record<string, unknown>): DesktopInfo | und
   const c = o.connection && typeof o.connection === "object" ? (o.connection as DesktopConnection) : null;
   const cl = o.cloud && typeof o.cloud === "object" ? (o.cloud as Record<string, unknown>) : null;
   const cloud = cl && typeof cl.apiUrl === "string" ? { apiUrl: cl.apiUrl, appUrl: String(cl.appUrl ?? "https://app.overtcms.com"), connected: cl.connected === true } : null;
-  return { version: String(o.version ?? ""), platform: String(o.platform ?? ""), connection: c, devServer: o.devServer === true, cloud };
+  return {
+    version: String(o.version ?? ""),
+    platform: String(o.platform ?? ""),
+    connection: c,
+    devServer: o.devServer === true,
+    localCore: o.localCore === true,
+    activeSite: typeof o.activeSite === "string" ? o.activeSite : undefined,
+    cloud,
+  };
 }
 
 export const isDesktop = () => info !== null;
+export const isLocalCore = () => Boolean(info?.localCore);
 export const desktopInfo = () => info;
 
 export class DesktopError extends Error {
@@ -85,6 +98,10 @@ export const desktop = {
   forget: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   pickFolder: () => call<PickedFolder>("/pick-folder", { method: "POST" }),
   openExternal: (url: string) => call<{ ok: boolean }>("/open-external", { method: "POST", body: JSON.stringify({ url }) }),
+  templates: () => call<{ templates: Array<{ slug: string; name: string; summary: string; category?: string; framework?: string; inspiredBy?: Array<{ name: string; url: string }>; demoUrl?: string }> }>("/templates").then((r) => r.templates ?? []),
+  setActiveSite: (slug: string) => call<{ ok: boolean; slug: string; hasFolder: boolean; folder?: string }>("/active-site", { method: "POST", body: JSON.stringify({ slug }) }),
+  createLocalSite: (input: { name: string; slug?: string; template?: string; dir?: string }) =>
+    call<{ ok: boolean; slug: string; name: string; folder: string }>("/local-sites", { method: "POST", body: JSON.stringify(input) }),
   cloneSite: (
     params: {
       dir: string;

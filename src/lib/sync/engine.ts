@@ -156,6 +156,7 @@ const reason = (err: unknown) => (err instanceof Error ? err.message : String(er
 
 export async function runSync(check: SyncCheck, opts: { choices?: Record<string, Side>; content?: boolean; publish?: boolean; onProgress?: (p: SyncProgress) => void }): Promise<SyncResult> {
   const { link } = check;
+  const syncContent = opts.content ?? Boolean(opts.publish);
   const plan = resolve(check.plan, opts.choices ?? {}, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload });
   const result: SyncResult = { pushed: [], pulled: [], failed: [] };
   const total = plan.push.length + plan.pull.length;
@@ -196,9 +197,9 @@ export async function runSync(check: SyncCheck, opts: { choices?: Record<string,
 
   const saved: CloudLinkRecord = { ...link, base: nextBase(link.base, check.here, check.cloud, result.pushed, result.pulled), lastSyncAt: new Date().toISOString() };
 
-  // Content + media: this Core's export, checked on Cloud first.
-  if (opts.content) {
-    opts.onProgress?.({ step: "content", done: 0, total: 1, label: "Checking the content on Cloud" });
+  // Content + media: always bundled automatically when publishing.
+  if (syncContent) {
+    opts.onProgress?.({ step: "content", done: 0, total: 1, label: "Syncing content and media…" });
     try {
       const { blob } = await portable.export();
       const dry = await cloudLink.importContent(link.projectId, link.siteSlug, blob, true);
@@ -261,7 +262,7 @@ export async function runSync(check: SyncCheck, opts: { choices?: Record<string,
             saved.deliveryUrl = deliveryUrl;
           }
         }
-        const useCloudDelivery = Boolean(deliveryUrl && (opts.content || saved.contentSyncedAt));
+        const useCloudDelivery = Boolean(deliveryUrl && (syncContent || saved.contentSyncedAt));
         const built = await here.build({
           deliveryUrl: useCloudDelivery ? deliveryUrl : undefined,
           siteSlug: useCloudDelivery ? link.siteSlug : undefined,

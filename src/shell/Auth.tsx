@@ -4,9 +4,10 @@
  * invitation, and the authenticator enrolment an organisation can require. One quiet column, in
  * the site's colours.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, auth, type AuthResult, type AuthStatus } from "../lib/api";
 import { CloudApiError, cloudState, completeDesktopCloudOAuth, fetchCloudOAuthProviders, loginCloud, logoutCloud, startCloudOAuth, type CloudOAuthProvider, type CloudOAuthProviders } from "../lib/cloud";
+import { onDesktopEvent } from "../desktop/browser";
 import { cloudAuth, isDesktop } from "../desktop/desktop";
 import { SwitchConnectionLink } from "../desktop/Connect";
 import { signChallenge } from "../lib/webauthn";
@@ -536,10 +537,12 @@ export function useCloudOAuth(
   const [busy, setBusy] = useState<CloudOAuthProvider | null>(null);
   const [pending, setPending] = useState(false);
   const [providers, setProviders] = useState<CloudOAuthProviders | null>(null);
+  const latest = useRef({ onDone, setError, via });
+  latest.current = { onDone, setError, via };
 
   useEffect(() => {
     let alive = true;
-    void via.providers().then((p) => {
+    void latest.current.via.providers().then((p) => {
       if (alive) setProviders(p);
     });
     return () => {
@@ -548,36 +551,41 @@ export function useCloudOAuth(
     // Once, for the screen's life.
   }, []);
 
-  // In the app: wait for the browser to come back, then trade its code for a session.
+  // In the app: wait for the browser to come back (SSE event + 1s fallback poll), then exchange its code.
   useEffect(() => {
     if (!pending) return;
     let stop = false;
-    const tick = async () => {
-      while (!stop) {
-        await new Promise((r) => setTimeout(r, 1000));
-        if (stop) return;
-        const res = await cloudAuth.result().catch(() => null);
-        if (stop || !res || res.status === "pending") continue;
-        setPending(false);
-        if (res.status === "done" && res.code && res.codeVerifier && res.redirectUri) {
-          try {
-            await via.complete(res.code, res.codeVerifier, res.redirectUri);
-            onDone();
-          } catch (err) {
-            setError(message(err, "Could not finish signing in."));
-          }
-        } else {
-          setError(res.message || (res.status === "expired" ? "That sign-in took too long. Try again." : "Signing in did not finish."));
+    let finishing = false;
+    const check = async () => {
+      if (stop || finishing) return;
+      const res = await cloudAuth.result().catch(() => null);
+      if (stop || finishing || !res || res.status === "pending") return;
+      finishing = true;
+      void cloudAuth.cancel().catch(() => undefined);
+      setPending(false);
+      if (res.status === "done" && res.code && res.codeVerifier && res.redirectUri) {
+        try {
+          await latest.current.via.complete(res.code, res.codeVerifier, res.redirectUri);
+          latest.current.onDone();
+        } catch (err) {
+          latest.current.setError(message(err, "Could not finish signing in."));
         }
-        setBusy(null);
-        return;
+      } else if (res.status !== "idle") {
+        latest.current.setError(res.message || (res.status === "expired" ? "That sign-in took too long. Try again." : "Signing in did not finish."));
       }
+      setBusy(null);
     };
-    void tick();
+    const off = onDesktopEvent((e) => {
+      if (e.type === "cloud-auth") void check();
+    });
+    const timer = setInterval(() => void check(), 1000);
+    void check();
     return () => {
       stop = true;
+      off();
+      clearInterval(timer);
     };
-  }, [pending, onDone, setError]);
+  }, [pending]);
 
   const begin = async (provider: CloudOAuthProvider) => {
     setError(null);

@@ -29,6 +29,8 @@ pub struct Upstream {
     /// The Origin the upstream is shown.
     present_origin: String,
     scope: String,
+    /// True when proxying to the app's own bundled local OvertCMS Core (auto-injects local session cookie).
+    builtin_core: bool,
 }
 
 impl Upstream {
@@ -38,7 +40,7 @@ impl Upstream {
         }
         let base = c.core_url.as_deref()?.trim().trim_end_matches('/').to_string();
         let origin = origin_of(&base)?;
-        Some(Self { present_origin: origin.clone(), origin, base, strip: "", scope: c.cookie_scope() })
+        Some(Self { present_origin: origin.clone(), origin, base, strip: "", scope: c.cookie_scope(), builtin_core: c.builtin })
     }
 
     pub fn cloud(c: &Connection) -> Option<Self> {
@@ -47,7 +49,7 @@ impl Upstream {
         }
         let base = c.cloud_api();
         let origin = origin_of(&base)?;
-        Some(Self { origin, base, strip: "/cloud-api", present_origin: CLOUD_STUDIO_ORIGIN.to_string(), scope: c.cookie_scope() })
+        Some(Self { origin, base, strip: "/cloud-api", present_origin: CLOUD_STUDIO_ORIGIN.to_string(), scope: c.cookie_scope(), builtin_core: false })
     }
 
     fn target(&self, path_and_query: &str) -> String {
@@ -124,7 +126,17 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
             out.append(name, val);
         }
     }
-    if let Some(c) = upstream_cookies(&parts.headers, &up.scope) {
+    if up.builtin_core {
+        let cookie = match st.local_core.cookie_header() {
+            Some(c) => Some(c),
+            None => st.local_core.refresh_auth(&st.http).await,
+        };
+        if let Some(c) = cookie {
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(&c) {
+                out.insert(reqwest::header::COOKIE, v);
+            }
+        }
+    } else if let Some(c) = upstream_cookies(&parts.headers, &up.scope) {
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&c) {
             out.insert(reqwest::header::COOKIE, v);
         }
@@ -189,9 +201,42 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
     resp
 }
 
+/// Site-scoped loopback Delivery API proxy for multi-site local Astro dev & builds.
+pub async fn delivery_for_site(st: &Shared, req: Request<Body>, up: Upstream, site_slug: &str, target_path: &str) -> Response {
+    let qs = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let target = format!("{}{}{}", up.base, target_path, qs);
+    let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut rb = st.http.request(method, &target).header("X-OvertCMS-Site", site_slug);
+    for name in ["accept", "if-none-match", "if-modified-since", "range", "authorization"] {
+        if let Some(v) = req.headers().get(name) {
+            if let (Ok(hn), Ok(hv)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_bytes(v.as_bytes())) {
+                rb = rb.header(hn, hv);
+            }
+        }
+    }
+    let res = match rb.send().await {
+        Ok(r) => r,
+        Err(e) => return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &format!("Local Core delivery error: {e}")),
+    };
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let h = resp.headers_mut();
+    for (k, v) in res.headers().iter() {
+        let name = k.as_str();
+        if matches!(name, "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer" | "upgrade") {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
+            h.append(hn, hv);
+        }
+    }
+    *resp.body_mut() = Body::from_stream(res.bytes_stream());
+    resp
+}
+
 /// A WebSocket (Core's live presence, Cloud's): opened upstream first, so the window is answered
 /// with the subprotocol the upstream chose, then relayed both ways.
-pub async fn websocket(ws: WebSocketUpgrade, parts: Parts, up: Upstream) -> Response {
+pub async fn websocket(st: &Shared, ws: WebSocketUpgrade, parts: Parts, up: Upstream) -> Response {
     let pq = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     let target = up.target(&pq).replacen("http://", "ws://", 1).replacen("https://", "wss://", 1);
     let mut request = match target.clone().into_client_request() {
@@ -202,7 +247,11 @@ pub async fn websocket(ws: WebSocketUpgrade, parts: Parts, up: Upstream) -> Resp
     if let Ok(v) = HeaderValue::from_str(&up.present_origin) {
         h.insert(header::ORIGIN, v);
     }
-    if let Some(c) = upstream_cookies(&parts.headers, &up.scope).and_then(|c| HeaderValue::from_str(&c).ok()) {
+    if up.builtin_core {
+        if let Some(c) = st.local_core.cookie_header().and_then(|c| HeaderValue::from_str(&c).ok()) {
+            h.insert(header::COOKIE, c);
+        }
+    } else if let Some(c) = upstream_cookies(&parts.headers, &up.scope).and_then(|c| HeaderValue::from_str(&c).ok()) {
         h.insert(header::COOKIE, c);
     }
     if let Some(p) = parts.headers.get(header::SEC_WEBSOCKET_PROTOCOL) {

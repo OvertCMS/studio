@@ -22,9 +22,11 @@ mod assets;
 mod canvas_api;
 pub mod desktop;
 pub mod devserver;
+pub mod localcore;
 mod preview;
 mod proxy;
 mod sync;
+pub mod templates;
 mod webfetch;
 mod workspace;
 
@@ -47,6 +49,12 @@ pub async fn start(st: Shared) -> std::io::Result<(u16, u16)> {
     let (main, port) = bind_near(st.wanted_port()).await?;
     let (prev, preview_port) = bind_near(st.wanted_preview_port()).await?;
     st.set_ports(port, preview_port);
+
+    // Boot the bundled local OvertCMS Core engine so Studio opens straight into local sites
+    // with zero sign-in wall. If unavailable (e.g. stripped dev build), fall back cleanly.
+    if let Ok(core_url) = st.local_core.start(&st.config_dir, &st.http).await {
+        st.ensure_local_connection(core_url);
+    }
 
     let app = Router::new().fallback(dispatch).with_state(st.clone());
     tauri::async_runtime::spawn(async move {
@@ -87,6 +95,20 @@ async fn dispatch(State(st): State<Shared>, req: Request<Body>) -> Response {
     // The Canvas's pages post keys and picks here, with the launch's canvas key (not the session).
     if path == "/__canvas/msg" {
         return canvas_api::message(&st, req).await;
+    }
+    // Site-scoped loopback Delivery API proxy for multi-site local Astro dev & builds:
+    // `/__site-delivery/{siteSlug}/delivery/v1/...` -> active Core `/delivery/v1/...` with `X-OvertCMS-Site`.
+    if let Some(rest) = path.strip_prefix("/__site-delivery/") {
+        if let Some((site_slug, tail)) = rest.split_once('/') {
+            let target_path = format!("/{tail}");
+            if target_path.starts_with("/delivery/") {
+                let conn = st.active();
+                if let Some(up) = conn.as_ref().and_then(proxy::Upstream::core) {
+                    return proxy::delivery_for_site(&st, req, up, site_slug, &target_path).await;
+                }
+            }
+        }
+        return error(StatusCode::NOT_FOUND, "not_found", "Unknown site delivery route.");
     }
 
     let api = path == "/studio-config.json"
@@ -134,7 +156,7 @@ async fn forward(st: &Shared, req: Request<Body>, up: proxy::Upstream, upgrade: 
     if upgrade {
         let (mut parts, _body) = req.into_parts();
         match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-            Ok(ws) => proxy::websocket(ws, parts, up).await,
+            Ok(ws) => proxy::websocket(st, ws, parts, up).await,
             Err(e) => e.into_response(),
         }
     } else {

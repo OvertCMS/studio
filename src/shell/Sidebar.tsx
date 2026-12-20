@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { activeConfig, keysVersion, subscribeKeys } from "../ai/keys";
 import { deleteThread, groupThreads, pinThread, renameThread, useThreads, type ThreadMeta } from "../ai/threads";
+import { isLocalCore } from "../desktop/desktop";
 import { isCloudMode, useCloud } from "../lib/cloud";
 import { useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
@@ -125,7 +126,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
               </>
             )
           )}
-          {isCloudMode() && (
+          {(isCloudMode() || isLocalCore()) && (
             <>
               <div className="menu-sep" />
               <button

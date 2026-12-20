@@ -78,14 +78,12 @@ pub(super) fn fail(status: StatusCode, code: &'static str, msg: impl Into<String
     (status, code, msg.into())
 }
 
-/// The workspace folder of the active connection.
+/// The workspace folder of the active connection (and active site for multi-site local Core).
 pub(super) fn root_of(st: &Shared) -> Result<(PathBuf, Connection), Fail> {
     let conn = st.active().ok_or_else(|| fail(StatusCode::NOT_FOUND, "workspace_unavailable", "Studio is not connected to a site yet."))?;
     let dir = conn
-        .workspace_dir
-        .clone()
-        .filter(|d| !d.trim().is_empty())
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "workspace_unavailable", "This connection has no site folder on this computer. Choose one in Switch connection."))?;
+        .active_workspace_dir()
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "workspace_unavailable", "This site has no local code folder yet."))?;
     let root = fs::canonicalize(&dir).map_err(|_| fail(StatusCode::NOT_FOUND, "workspace_unavailable", format!("The site folder {dir} is not there any more.")))?;
     Ok((root, conn))
 }
@@ -755,6 +753,23 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
             ConnectionKind::Cloud => String::new(),
         });
 
+    let site_slug = overrides
+        .site_slug
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| conn.active_site_slug());
+    let delivery_url = overrides
+        .delivery_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if conn.kind == ConnectionKind::Core && !core_url.is_empty() {
+                Some(format!("{}/__site-delivery/{}/delivery/v1", st.origin(), site_slug))
+            } else {
+                None
+            }
+        });
+
     // Scrubbed: nothing from this computer's environment reaches the site's build.
     let mut cmd = tokio::process::Command::new(&node);
     cmd.arg(&astro)
@@ -767,12 +782,10 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
         .env("NODE_ENV", "production")
         .env("ASTRO_TELEMETRY_DISABLED", "1")
         .env("OVERTCMS_URL", &core_url)
+        .env("OVERTCMS_SITE", &site_slug)
         .kill_on_drop(true);
-    if let Some(delivery) = overrides.delivery_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(delivery) = delivery_url {
         cmd.env("OVERTCMS_DELIVERY_URL", delivery);
-    }
-    if let Some(slug) = overrides.site_slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        cmd.env("OVERTCMS_SITE", slug);
     }
     let output = match tokio::time::timeout(BUILD_TIMEOUT, cmd.output()).await {
         Ok(Ok(o)) => o,

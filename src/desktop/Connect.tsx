@@ -35,7 +35,7 @@ function Frame({ title, lead, children }: { title: string; lead?: string; childr
   );
 }
 
-const detail = (c: DesktopConnection) => (c.kind === "cloud" ? "overtcms.com" : [c.coreUrl?.replace(/^https?:\/\//, ""), c.folderName].filter(Boolean).join(" · "));
+const detail = (c: DesktopConnection) => (c.kind === "cloud" ? "overtcms.com" : c.builtin ? "Built-in local engine" : [c.coreUrl?.replace(/^https?:\/\//, ""), c.folderName].filter(Boolean).join(" · "));
 
 export function Connect() {
   const [state, setState] = useState<DesktopState | null>(null);
@@ -61,8 +61,9 @@ export function Connect() {
 
   if (step === "core") return <CoreForm onBack={() => setStep("choose")} />;
   if (step === "clone") {
-    const defaultCore = state?.connections.find((c) => c.kind === "core" && c.coreUrl)?.coreUrl ?? "http://127.0.0.1:8080";
-    return <CloneCloudForm defaultCoreUrl={defaultCore} onBack={() => setStep("choose")} />;
+    const builtinCore = state?.connections.find((c) => c.builtin && c.coreUrl)?.coreUrl;
+    const defaultCore = builtinCore ?? state?.connections.find((c) => c.kind === "core" && c.coreUrl)?.coreUrl ?? "http://127.0.0.1:8080";
+    return <CloneCloudForm defaultCoreUrl={defaultCore} hasBuiltinCore={Boolean(builtinCore)} onBack={() => setStep("choose")} />;
   }
 
   const saved = state?.connections ?? [];
@@ -93,9 +94,11 @@ export function Connect() {
                   </span>
                   {c.id === state?.active && <Icon name="check" size={14} className="connect-check" />}
                 </button>
-                <button type="button" className="icon-btn connect-forget" aria-label={`Forget ${c.name}`} data-tip="Forget" disabled={busy} onClick={() => void forget(c.id)}>
-                  <Icon name="x" size={14} />
-                </button>
+                {!c.builtin && (
+                  <button type="button" className="icon-btn connect-forget" aria-label={`Forget ${c.name}`} data-tip="Forget" disabled={busy} onClick={() => void forget(c.id)}>
+                    <Icon name="x" size={14} />
+                  </button>
+                )}
               </li>
             ))}
           </ul>
@@ -105,19 +108,13 @@ export function Connect() {
         </>
       )}
       <div className="auth-oauth">
-        {!saved.some((c) => c.kind === "cloud") && (
-          <Button kind="outline" className="auth-oauth-btn" disabled={busy} onClick={() => void use(() => desktop.addCloud())} data-connect="cloud">
-            <Icon name="cloud" size={16} />
-            <span>OvertCMS Cloud</span>
-          </Button>
-        )}
         <Button kind="outline" className="auth-oauth-btn" disabled={busy} onClick={() => setStep("core")} data-connect="core">
           <Icon name="server" size={16} />
           <span>Your own Core</span>
         </Button>
         <Button kind="outline" className="auth-oauth-btn" disabled={busy} onClick={() => setStep("clone")} data-connect="clone">
           <Icon name="download" size={16} />
-          <span>Clone a site from Cloud</span>
+          <span>Import a published site</span>
         </Button>
       </div>
       <ErrorLine error={error} />
@@ -184,7 +181,7 @@ function CoreForm({ onBack }: { onBack: () => void }) {
   );
 }
 
-function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; onBack: () => void }) {
+function CloneCloudForm({ defaultCoreUrl, hasBuiltinCore, onBack }: { defaultCoreUrl: string; hasBuiltinCore: boolean; onBack: () => void }) {
   const [checking, setChecking] = useState(true);
   const [user, setUser] = useState<CloudUser | null>(null);
   const [sites, setSites] = useState<CloudStudioSite[]>([]);
@@ -257,7 +254,7 @@ function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; on
     setBusy(true);
     setError(null);
     try {
-      setStatus("Downloading site code from Cloud…");
+      setStatus("Downloading site files…");
       const zip = await cloudLink.exportZip(site.projectId, site.siteSlug);
       setStatus("Unpacking into folder and linking…");
       await desktop.cloneSite(
@@ -283,7 +280,7 @@ function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; on
 
   if (checking) {
     return (
-      <Frame title="Clone from Cloud" lead="Checking your OvertCMS Cloud account…">
+      <Frame title="Import a published site" lead="Checking your account…">
         <div className="sync-loading" role="status">
           <span className="spinner" />
         </div>
@@ -299,7 +296,7 @@ function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; on
   if (!user) {
     const disabled = busy || oauth.busy !== null;
     return (
-      <Frame title="Clone from Cloud" lead="Sign in to OvertCMS Cloud to download a site onto this computer.">
+      <Frame title="Import a published site" lead="Sign in to download a published site onto this computer.">
         <OAuthButtons busy={oauth.busy} pending={oauth.pending} disabled={disabled} onPick={(p) => void oauth.begin(p)} />
         {oauth.pending && (
           <p className="auth-pending" role="status">
@@ -334,13 +331,13 @@ function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; on
   }
 
   return (
-    <Frame title="Clone from Cloud" lead={`Signed in as ${user.email}. Download a Cloud site to edit locally and publish back.`}>
+    <Frame title="Import a published site" lead={`Signed in as ${user.email}. Download a published site to edit locally and publish updates.`}>
       <form className={cx("form", busy && "busy")} onSubmit={clone} data-connect-clone="">
-        <FieldShell label="Cloud site" htmlFor="clone-site">
+        <FieldShell label="Published site" htmlFor="clone-site">
           <Select
             id="clone-site"
             value={siteKey}
-            placeholder={sites.length ? "Choose a site" : "No Studio sites found on Cloud"}
+            placeholder={sites.length ? "Choose a site" : "No published sites found"}
             disabled={!sites.length || busy}
             options={sites.map((x) => ({ value: x.key, label: x.name, meta: `${x.projectName} · ${x.siteSlug}` }))}
             onChange={setSiteKey}
@@ -352,13 +349,15 @@ function CloneCloudForm({ defaultCoreUrl, onBack }: { defaultCoreUrl: string; on
             <span>{folder?.folder?.name ?? "Choose a folder…"}</span>
           </button>
         </FieldShell>
-        <FieldShell label="Local Core address" htmlFor="clone-core">
-          <input id="clone-core" className="input" type="text" inputMode="url" spellCheck={false} placeholder="http://127.0.0.1:8080" value={coreUrl} onChange={(e) => setCoreUrl(e.target.value)} required />
-        </FieldShell>
+        {!hasBuiltinCore && (
+          <FieldShell label="Local Core address" htmlFor="clone-core">
+            <input id="clone-core" className="input" type="text" inputMode="url" spellCheck={false} placeholder="http://127.0.0.1:8080" value={coreUrl} onChange={(e) => setCoreUrl(e.target.value)} required />
+          </FieldShell>
+        )}
         {status && <p className="connect-note">{status}</p>}
         <ErrorLine error={error} />
         <Button kind="primary" type="submit" disabled={busy || !siteKey || !folder?.path || !coreUrl.trim()} className="auth-submit">
-          {busy ? "Cloning…" : "Clone and open"}
+          {busy ? "Importing…" : "Import and open"}
         </Button>
         <div className="auth-links">
           <button type="button" className="link-btn" onClick={onBack} disabled={busy}>

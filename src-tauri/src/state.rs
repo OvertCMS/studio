@@ -21,6 +21,8 @@ pub struct AppState {
     pub events: tokio::sync::broadcast::Sender<serde_json::Value>,
     /// The site on its dev server.
     pub dev: Arc<crate::server::devserver::DevServer>,
+    /// The bundled local OvertCMS Core engine running on 127.0.0.1.
+    pub local_core: Arc<crate::server::localcore::LocalCore>,
     /// The Canvas's browser views.
     pub canvas: Arc<crate::canvas::Canvas>,
     /// The AI agents a person is signed in to on this computer, and their sign-ins in progress.
@@ -49,6 +51,7 @@ impl AppState {
         let (events, _) = tokio::sync::broadcast::channel(512);
         Arc::new(Self {
             dev: Arc::new(crate::server::devserver::DevServer::new(events.clone())),
+            local_core: Arc::new(crate::server::localcore::LocalCore::default()),
             canvas: Arc::new(crate::canvas::Canvas::new(events.clone())),
             cloud_auth: std::sync::Mutex::new(None),
             agents: Default::default(),
@@ -97,6 +100,53 @@ impl AppState {
 
     pub fn active(&self) -> Option<Connection> {
         self.settings.read().ok().and_then(|s| s.active_connection().cloned())
+    }
+
+    /// Default directory where local Studio sites live (`~/OvertCMS Studio`).
+    pub fn sites_root_dir(&self) -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config_dir.clone())
+            .join("OvertCMS Studio")
+    }
+
+    /// Ensures the built-in local Core connection exists, points at the live local Core URL,
+    /// has a starter folder for the default site if empty, and is active by default (zero sign-in wall).
+    pub fn ensure_local_connection(&self, core_url: String) {
+        let default_dir = self.sites_root_dir().join("default");
+        let mut need_default_unpack = false;
+        self.update(|s| {
+            let local_id = if let Some(c) = s.connections.iter_mut().find(|c| c.builtin || c.id == "local") {
+                c.builtin = true;
+                c.core_url = Some(core_url.clone());
+                if c.active_site.is_none() {
+                    c.active_site = Some("default".into());
+                }
+                if c.site_folders.is_empty() && c.workspace_dir.is_none() {
+                    c.site_folders.insert("default".into(), default_dir.to_string_lossy().to_string());
+                    need_default_unpack = true;
+                }
+                c.id.clone()
+            } else {
+                let mut c = Connection::local(core_url.clone());
+                c.site_folders.insert("default".into(), default_dir.to_string_lossy().to_string());
+                need_default_unpack = true;
+                let id = c.id.clone();
+                s.connections.insert(0, c);
+                id
+            };
+            // Always open straight into Local Studio if no connection is active, the active one
+            // is missing, or the previous config was pointing at Cloud-only mode.
+            let active_is_usable_core = s
+                .active_connection()
+                .is_some_and(|c| c.kind == crate::settings::ConnectionKind::Core);
+            if !active_is_usable_core {
+                s.active = Some(local_id);
+            }
+        });
+        if need_default_unpack && !default_dir.join("package.json").is_file() {
+            let _ = crate::server::templates::unpack_template("blank", &default_dir);
+        }
     }
 
     /// The Cloud connection for Cloud's API, made (and saved, not made active) when there is none,

@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.overtcms.studio",
   "build": {
-    "beforeDevCommand": "node scripts/desktop-node.mjs && npm run build",
-    "beforeBuildCommand": "node scripts/desktop-node.mjs && npm run build",
+    "beforeDevCommand": "node scripts/desktop-node.mjs && node scripts/desktop-core.mjs && node scripts/desktop-templates.mjs && npm run build",
+    "beforeBuildCommand": "node scripts/desktop-node.mjs && node scripts/desktop-core.mjs && node scripts/desktop-templates.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -32,7 +32,8 @@
       "icons/icon.ico"
     ],
     "externalBin": [
-      "binaries/node"
+      "binaries/node",
+      "binaries/overtcms"
     ],
     "macOS": {
       "minimumSystemVersion": "11.0"

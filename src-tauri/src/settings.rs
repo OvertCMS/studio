@@ -5,6 +5,7 @@
 //! (see `secrets.rs`) and Core and Cloud sessions are cookies held by the web view.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -44,9 +45,35 @@ pub struct Connection {
     /// Where this Core's admin is (the Canvas's Admin tab), once found or given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_url: Option<String>,
+    /// True for Studio Desktop's built-in bundled OvertCMS Core engine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
+    /// Per-site code folders (`siteSlug -> folderPath`) for multi-site local Core workspaces.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub site_folders: HashMap<String, String>,
+    /// Currently open site slug inside this Core connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_site: Option<String>,
 }
 
 impl Connection {
+    /// Built-in bundled local OvertCMS Core engine (zero setup, unlimited local sites).
+    pub fn local(core_url: String) -> Self {
+        Self {
+            id: "local".into(),
+            kind: ConnectionKind::Core,
+            name: "Local Studio".into(),
+            core_url: Some(core_url),
+            workspace_dir: None,
+            cloud_api_url: None,
+            cloud_app_url: None,
+            admin_url: None,
+            builtin: true,
+            site_folders: HashMap::new(),
+            active_site: Some("default".into()),
+        }
+    }
+
     /// OvertCMS Cloud, at its usual addresses.
     pub fn cloud() -> Self {
         Self {
@@ -58,7 +85,28 @@ impl Connection {
             cloud_api_url: Some(CLOUD_API_URL.into()),
             cloud_app_url: Some(CLOUD_APP_URL.into()),
             admin_url: None,
+            builtin: false,
+            site_folders: HashMap::new(),
+            active_site: None,
         }
+    }
+
+    pub fn active_site_slug(&self) -> String {
+        self.active_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string()
+    }
+
+    /// The site code folder for the active site (per-site map first, then legacy single folder).
+    pub fn active_workspace_dir(&self) -> Option<String> {
+        let slug = self.active_site_slug();
+        if let Some(dir) = self.site_folders.get(&slug).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(dir.to_string());
+        }
+        self.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
     /// The managed API this Cloud connection talks to.

@@ -1,8 +1,9 @@
 /**
- * Beside Publish, for a site whose code and Core are on this computer: Go live (put it on
- * OvertCMS Cloud), then, once linked, how it stands against Cloud ("Synced", "Sync · 3").
- * It looks once when Studio opens and after every sync, never on a timer: comparing downloads
- * Cloud's copy of the code.
+ * Top-bar Publish pill for local Studio sites:
+ * - Unpublished local site: "Publish"
+ * - Published & up to date: "Live" (green indicator)
+ * - Published with local updates ready: "Publish · N"
+ * Clicking opens the streamlined Publish dialog (sign-in is only asked here).
  */
 import { useEffect } from "react";
 import { useStore } from "../lib/store";
@@ -11,61 +12,71 @@ import { refreshSyncStatus, useSyncStatus } from "../lib/sync/engine";
 import { cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 
-let looked = false;
+let lookedSite: string | null = null;
 
 export function CloudPill() {
   const s = useStore();
   const st = useSyncStatus();
   const available = cloudLinkAvailable();
   const dialogOpen = s.ui.cloudSyncOpen;
+  const activeSlug = s.slug || "default";
 
   useEffect(() => {
-    if (!available || looked) return;
-    looked = true;
+    if (!available || lookedSite === activeSlug) return;
+    lookedSite = activeSlug;
     void refreshSyncStatus();
-  }, [available]);
+  }, [available, activeSlug]);
 
-  // After the dialog closes, the status is fresh again (runSync looks too; this covers linking).
   useEffect(() => {
-    if (available && !dialogOpen && looked) void refreshSyncStatus();
-  }, [available, dialogOpen]);
+    if (available && !dialogOpen && lookedSite === activeSlug) void refreshSyncStatus();
+  }, [available, dialogOpen, activeSlug]);
 
   if (!available || st.phase === "unavailable") return null;
   const open = () => s.setUi({ cloudSyncOpen: true });
 
-  let label = "Go live";
-  let tip = "Put this site on OvertCMS Cloud";
+  let label = "Publish";
+  let icon = "upload";
+  let tip = "Publish this site online";
   let count: number | null = null;
   let tone: "" | "warn" | "ok" = "";
+
   if (st.link) {
-    tip = `${st.link.siteName} on OvertCMS Cloud`;
-    if (st.phase === "checking" || st.phase === "loading") label = "Cloud";
-    else if (st.phase === "signed-out") {
-      label = "Cloud";
-      tip = "Sign in to OvertCMS Cloud to sync";
+    const host = st.link.liveUrl?.replace(/^https?:\/\//, "") || st.link.siteName;
+    if (st.phase === "checking" || st.phase === "loading") {
+      label = "Checking…";
+      tip = `Checking ${host}`;
+    } else if (st.phase === "signed-out") {
+      label = "Publish";
+      tip = "Sign in to publish updates";
       tone = "warn";
     } else if (st.phase === "error") {
-      label = "Cloud";
-      tip = st.error ?? "Could not compare with Cloud";
+      label = "Publish";
+      tip = st.error ?? "Could not check live status";
       tone = "warn";
     } else if (st.summary) {
       const n = st.summary.toCloud + st.summary.toHere + st.summary.conflicts;
-      if (n === 0) {
-        label = "Synced";
+      if (n === 0 && st.link.lastPublishAt) {
+        label = "Live";
+        icon = "check";
         tone = "ok";
-        tip = `Same as ${st.link.siteName} on Cloud`;
+        tip = `Live at ${host}`;
       } else {
-        label = "Sync";
-        count = n;
+        label = "Publish";
+        count = n > 0 ? n : null;
         tone = st.summary.conflicts ? "warn" : "";
-        tip = [st.summary.toCloud && `${st.summary.toCloud} to send`, st.summary.toHere && `${st.summary.toHere} to bring here`, st.summary.conflicts && `${st.summary.conflicts} changed on both sides`].filter(Boolean).join(" · ");
+        tip = n > 0 ? `${n} ${n === 1 ? "change" : "changes"} ready to publish to ${host}` : `Publish ${st.link.siteName}`;
       }
-    } else label = "Cloud";
+    } else if (st.link.lastPublishAt) {
+      label = "Live";
+      icon = "check";
+      tone = "ok";
+      tip = `Live at ${host}`;
+    }
   }
 
   return (
     <button type="button" className={cx("cloud-pill", tone && `cloud-pill-${tone}`)} onClick={open} data-tip={tip} data-cloud-pill={st.link ? st.phase : "unlinked"}>
-      {st.phase === "checking" ? <span className="spinner" /> : <Icon name="cloud" size={14} />}
+      {st.phase === "checking" ? <span className="spinner" /> : <Icon name={icon} size={14} />}
       <span>{label}</span>
       {count !== null && <span className="num">· {count}</span>}
     </button>

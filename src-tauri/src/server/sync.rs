@@ -292,13 +292,20 @@ fn pack_dist_zip(dist: &Path) -> Result<Vec<u8>, String> {
 
 // The link -------------------------------------------------------------------------------------
 
-fn link_file(st: &Shared, connection_id: &str) -> PathBuf {
+fn link_file(st: &Shared, connection_id: &str, site_slug: &str) -> PathBuf {
+    let safe_conn: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let safe_site: String = site_slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let site = if safe_site.is_empty() { "default".to_string() } else { safe_site };
+    st.config_dir.join("links").join(format!("{safe_conn}__{site}.json"))
+}
+
+fn legacy_link_file(st: &Shared, connection_id: &str) -> PathBuf {
     let safe: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     st.config_dir.join("links").join(format!("{safe}.json"))
 }
 
-pub(super) fn save_link_for(st: &Shared, connection_id: &str, v: &Value) -> Result<(), String> {
-    let file = link_file(st, connection_id);
+pub(super) fn save_link_for(st: &Shared, connection_id: &str, site_slug: &str, v: &Value) -> Result<(), String> {
+    let file = link_file(st, connection_id, site_slug);
     let tmp = file.with_extension("json.tmp");
     fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -307,18 +314,33 @@ pub(super) fn save_link_for(st: &Shared, connection_id: &str, v: &Value) -> Resu
 
 /// Forgets a connection's link (when the connection itself is forgotten).
 pub fn forget_link(st: &Shared, connection_id: &str) {
-    let _ = fs::remove_file(link_file(st, connection_id));
+    let _ = fs::remove_file(legacy_link_file(st, connection_id));
+    let safe_conn: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let prefix = format!("{safe_conn}__");
+    if let Ok(rd) = fs::read_dir(st.config_dir.join("links")) {
+        for ent in rd.flatten() {
+            if ent.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
 }
 
 pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response {
     let Some(conn) = st.active() else { return error(StatusCode::NOT_FOUND, "no_connection", "Studio is not connected to a site yet.") };
-    if conn.workspace_dir.is_none() {
-        return error(StatusCode::NOT_FOUND, "no_folder", "Only a site whose code is on this computer syncs with Cloud.");
+    if conn.active_workspace_dir().is_none() {
+        return error(StatusCode::NOT_FOUND, "no_folder", "Only a site whose code is on this computer can be published.");
     }
-    let file = link_file(st, &conn.id);
+    let site_slug = conn.active_site_slug();
+    let file = link_file(st, &conn.id, &site_slug);
+    let legacy = legacy_link_file(st, &conn.id);
     match *method {
         Method::GET => {
-            let link = fs::read_to_string(&file).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
+            let link = fs::read_to_string(&file)
+                .ok()
+                .or_else(|| if site_slug == "default" { fs::read_to_string(&legacy).ok() } else { None })
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or(Value::Null);
             json_response(StatusCode::OK, json!({ "link": link }))
         }
         Method::PUT => {
@@ -328,17 +350,18 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
             let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return error(StatusCode::BAD_REQUEST, "invalid_json", "The link is not JSON.") };
             let ok = v.get("projectId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) && v.get("siteSlug").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
             if !ok {
-                return error(StatusCode::BAD_REQUEST, "invalid_link", "A link names a Cloud project and site.");
+                return error(StatusCode::BAD_REQUEST, "invalid_link", "A link names a project and site.");
             }
-            let tmp = file.with_extension("json.tmp");
-            let saved = fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default())).and_then(|_| fs::rename(&tmp, &file));
-            match saved {
+            match save_link_for(st, &conn.id, &site_slug, &v) {
                 Ok(()) => json_response(StatusCode::OK, json!({ "link": v })),
-                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", &e.to_string()),
+                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", &e),
             }
         }
         Method::DELETE => {
             let _ = fs::remove_file(&file);
+            if site_slug == "default" {
+                let _ = fs::remove_file(&legacy);
+            }
             json_response(StatusCode::OK, json!({ "link": Value::Null }))
         }
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "method", "Method not allowed"),

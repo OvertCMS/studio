@@ -106,17 +106,17 @@ impl DevServer {
     }
 }
 
-/// The folder a connection's site code is in, when it has one with Astro installed or not.
+/// The folder a connection's active site code is in, when it has one with Astro installed or not.
 pub fn folder_of(conn: &Connection) -> Option<PathBuf> {
     if conn.kind != ConnectionKind::Core {
         return None;
     }
-    let dir = PathBuf::from(conn.workspace_dir.as_deref()?);
+    let dir = PathBuf::from(conn.active_workspace_dir()?);
     dir.join("package.json").is_file().then_some(dir)
 }
 
 fn key_of(conn: &Connection, root: &Path) -> String {
-    format!("{}|{}|{}", conn.id, root.display(), conn.core_url.clone().unwrap_or_default())
+    format!("{}|{}|{}|{}", conn.id, conn.active_site_slug(), root.display(), conn.core_url.clone().unwrap_or_default())
 }
 
 impl DevServer {
@@ -255,6 +255,8 @@ impl DevServer {
         let tmp_home = std::env::temp_dir().join("overtcms-studio-dev");
         let _ = std::fs::create_dir_all(&tmp_home);
         let node_dir = node.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let site_slug = conn.active_site_slug();
+        let delivery_url = format!("{}/__site-delivery/{}/delivery/v1", st.origin(), site_slug);
         let mut cmd = tokio::process::Command::new(&node);
         cmd.args(["--input-type=module", "-e", RUNNER])
             .current_dir(&root)
@@ -270,6 +272,8 @@ impl DevServer {
             .env("BROWSER", "none")
             .env("STUDIO_DEV_PORT", port.to_string())
             .env("OVERTCMS_URL", conn.core_url.clone().unwrap_or_default())
+            .env("OVERTCMS_DELIVERY_URL", &delivery_url)
+            .env("OVERTCMS_SITE", &site_slug)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

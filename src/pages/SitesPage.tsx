@@ -6,6 +6,7 @@
  * and a starter (shell/NewSite.tsx); a site Cloud is still setting up shows so until it runs.
  */
 import { useEffect, useState } from "react";
+import { isLocalCore } from "../desktop/desktop";
 import { isCloudMode, loadCloudProjects, loadCloudStudioSites, useCloud, type CloudProject, type CloudStudioSite } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
@@ -176,6 +177,7 @@ function SiteCard({ c }: { c: Card }) {
 
 export default function SitesPage() {
   const cloudMode = isCloudMode();
+  const canCreate = cloudMode || isLocalCore();
   const cloud = useCloud();
   const s = useStore();
   const { sites, loaded } = useSites();
@@ -210,7 +212,7 @@ export default function SitesPage() {
         <h1>All sites</h1>
         {!waiting && <span className="page-bar-meta num">{n === 1 ? "1 site" : `${n} sites`}</span>}
         <span className="page-bar-fill" />
-        {cloudMode && (
+        {canCreate && (
           <Button kind="outline" size="sm" icon="plus" onClick={() => setCreating(true)} data-new-site="">
             New site
           </Button>
@@ -225,14 +227,14 @@ export default function SitesPage() {
               icon="grid"
               title="No sites yet"
               action={
-                cloudMode ? (
+                canCreate ? (
                   <Button kind="primary" icon="plus" onClick={() => setCreating(true)}>
                     New site
                   </Button>
                 ) : undefined
               }
             >
-              {cloudMode ? "Create a site to start building it with the assistant." : "This OvertCMS has no sites yet."}
+              {canCreate ? "Create a site to start building it locally with the assistant." : "This OvertCMS has no sites yet."}
             </Empty>
           </div>
         ) : (
@@ -242,9 +244,9 @@ export default function SitesPage() {
             ))}
           </ul>
         )}
-        {!cloudMode && !waiting && (
+        {!canCreate && !waiting && (
           <p className="sites-note" data-sites-note="">
-            Creating sites is available in OvertCMS Cloud.
+            Connect Studio to a managed server or local Studio to create sites here.
           </p>
         )}
       </div>

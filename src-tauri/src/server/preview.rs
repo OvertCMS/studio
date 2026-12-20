@@ -18,7 +18,7 @@ pub async fn serve(State(st): State<Shared>, req: Request<Body>) -> Response {
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return text(StatusCode::MISDIRECTED_REQUEST, "Wrong host");
     }
-    let Some(dir) = st.active().and_then(|c| c.workspace_dir) else {
+    let Some(dir) = st.active().and_then(|c| c.active_workspace_dir()) else {
         return text(StatusCode::SERVICE_UNAVAILABLE, "No site folder.");
     };
     let dist = Path::new(&dir).join(".preview-dist");

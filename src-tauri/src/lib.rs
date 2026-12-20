@@ -119,10 +119,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building OvertCMS Studio")
         .run(|app, event| {
-            // Quitting stops the site's dev server with the app (its whole process group).
+            // Quitting stops the site's dev server and bundled local Core with the app.
             if let tauri::RunEvent::Exit = event {
                 if let Some(st) = app.try_state::<state::Shared>() {
                     st.dev.stop_now();
+                    st.local_core.stop_now();
                 }
             }
         });

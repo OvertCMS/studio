@@ -317,12 +317,12 @@ function CloudLink() {
   const when = link?.lastSyncAt ? new Date(link.lastSyncAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : null;
   return (
     <Section
-      title="OvertCMS Cloud"
+      title="Publishing"
       id="cloud"
       desc={
         link
-          ? `Linked to ${link.siteName} in ${link.projectName}. ${when ? `Last synced ${when}.` : "Not synced yet."}`
-          : "This site's code and content are on this computer. Put it on OvertCMS Cloud to give it an address, keep it live and edit it anywhere."
+          ? `Published as ${link.siteName}${link.liveUrl ? ` (${link.liveUrl.replace(/^https?:\/\//, "")})` : ""}. ${when ? `Last published ${when}.` : "Not published yet."}`
+          : "This site lives on this computer. Publish it when you are ready to put it online."
       }
       actions={
         <>
@@ -331,8 +331,8 @@ function CloudLink() {
               Open live site
             </Button>
           )}
-          <Button size="sm" kind="outline" icon={link ? "refresh" : "cloud"} onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
-            {link ? "Sync…" : "Go live…"}
+          <Button size="sm" kind="outline" icon="upload" onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
+            {link ? "Publish updates…" : "Publish…"}
           </Button>
         </>
       }
