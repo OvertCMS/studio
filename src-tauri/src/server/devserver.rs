@@ -463,7 +463,21 @@ pub async fn handle(st: &Shared, method: &axum::http::Method, segs: &[&str], que
             None => return Some((StatusCode::NOT_FOUND, json!({ "error": { "code": "no_connection", "message": "Studio is not connected." } }))),
         },
         (&Method::POST, ["restart"]) => match conn {
-            Some(c) => json!(st.dev.restart(st, &c).await),
+            Some(c) => {
+                if c.builtin {
+                    match st.local_core.restart(&st.config_dir, &st.http).await {
+                        Ok(core_url) => st.ensure_local_connection(core_url),
+                        Err(e) => {
+                            return Some((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({ "error": { "code": "local_core_restart_failed", "message": e } }),
+                            ));
+                        }
+                    }
+                }
+                let updated = st.active().unwrap_or(c);
+                json!(st.dev.restart(st, &updated).await)
+            }
             None => return Some((StatusCode::NOT_FOUND, json!({ "error": { "code": "no_connection", "message": "Studio is not connected." } }))),
         },
         (&Method::GET, ["logs"]) => {

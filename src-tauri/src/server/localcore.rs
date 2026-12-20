@@ -279,6 +279,19 @@ impl LocalCore {
         self.authenticate(http).await.ok()
     }
 
+    /// Stops and restarts the bundled local OvertCMS Core engine and refreshes its session cookie.
+    pub async fn restart(&self, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
+        self.stop_now();
+        if let Ok(mut g) = self.base_url.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.cookie.write() {
+            g.clear();
+        }
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        self.start(config_dir, http).await
+    }
+
     pub fn stop_now(&self) {
         if let Ok(mut g) = self.pid.lock() {
             if let Some(pid) = g.take() {
