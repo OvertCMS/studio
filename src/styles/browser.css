@@ -270,6 +270,7 @@
 .canvas-tabs::-webkit-scrollbar {
   display: none;
 }
+/* Hovering a tab changes nothing but its × (shown, and lit under the pointer). */
 .canvas-tab {
   display: inline-flex;
   flex-shrink: 0;
@@ -277,11 +278,11 @@
   border-radius: var(--r-field);
   transition: background var(--dur) var(--ease);
 }
-.canvas-tab:hover {
-  background: var(--bg-hover);
-}
 .canvas-tab.on {
   background: var(--bg-tab);
+}
+.view-switch .canvas-tab > button[role="tab"]:not(.on):hover {
+  color: var(--ink-secondary);
 }
 .view-switch .canvas-tab > button[role="tab"] {
   gap: 6px;
@@ -1216,8 +1217,9 @@ h1.sp-heading {
   }
 }
 /* On a narrow canvas, the tabs drop their icons. */
+/* A narrow pane: the tabs drop their icons, never their × (a button in the tab, too). */
 @container (max-width: 480px) {
-  .view-switch button svg {
+  .view-switch button[role="tab"] svg {
     display: none;
   }
 }

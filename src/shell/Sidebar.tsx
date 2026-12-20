@@ -36,11 +36,22 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
   const labelName = cur?.name || cur?.slug || activeCloudSite?.name || (cloudMode ? "All sites" : (s.slug ?? "…"));
   return (
     <>
-      <button type="button" className="site-switcher" aria-haspopup="dialog" aria-expanded={Boolean(at)} aria-label={`Site: ${cur?.name || cur?.slug || "none"}. Switch site`} onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} data-site-switcher={s.slug ?? ""}>
+      {/* In a narrow sidebar only the globe and the chevron show (shell.css); the tip then names the site and its state. */}
+      <button
+        type="button"
+        className="site-switcher"
+        aria-haspopup="dialog"
+        aria-expanded={Boolean(at)}
+        aria-label={`Site: ${cur?.name || cur?.slug || "none"}${state ? ` (${state.text})` : ""}. Switch site`}
+        onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())}
+        data-tip={state ? `${labelName} · ${state.text}` : labelName}
+        data-tip-overflow=".site-switcher-name"
+        data-site-switcher={s.slug ?? ""}
+      >
         {/* The site's globe, as under the composer. */}
         <Icon name="globe" size={16} className="site-switcher-globe" />
         <span className="site-switcher-name">{labelName}</span>
-        {state && <span className={cx("status-dot", `status-${state.tone}`)} data-tip={state.text} aria-hidden="true" data-site-state={state.tone} />}
+        {state && <span className={cx("status-dot site-switcher-state", `status-${state.tone}`)} data-tip={state.text} aria-hidden="true" data-site-state={state.tone} />}
         <Icon name="chevron-down" size={14} className="site-switcher-chev" />
       </button>
       {at && (

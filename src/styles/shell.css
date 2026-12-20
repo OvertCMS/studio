@@ -213,6 +213,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  container: site-switcher / inline-size;
   height: var(--row);
   padding: 0 6px;
   border-radius: var(--r-row);
@@ -257,6 +258,17 @@
   flex-shrink: 0;
   margin-left: auto;
   color: var(--ink-muted);
+}
+/* A sidebar too narrow for a readable name (a few letters at most): only the globe and the chevron,
+   side by side; the tip then names the site and its state (Sidebar.tsx). */
+@container site-switcher (max-width: 108px) {
+  .site-switcher-name,
+  .site-switcher-state {
+    display: none;
+  }
+  .site-switcher-chev {
+    margin-left: -3px;
+  }
 }
 
 /* Live (green), drafts waiting (amber), no address yet (grey). */
@@ -416,7 +428,7 @@
   flex: 1;
   min-width: 0;
   height: var(--row);
-  padding: 0 28px 0 8px;
+  padding: 0 8px;
   overflow: hidden;
   color: var(--ink);
   line-height: var(--row);
@@ -452,6 +464,7 @@
 .thread.on .thread-more {
   color: var(--ink-secondary-on-active);
 }
+/* Room for ⋯ only while it shows; otherwise the title runs to the row's end. */
 .thread.on .thread-link,
 .thread:hover .thread-link,
 .thread.menu-open .thread-link,

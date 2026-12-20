@@ -17,6 +17,7 @@ import { pageOf, viewKey } from "../../lib/routes";
 import { store, useStore, type Store } from "../../lib/store";
 import { Confirm, OneTimeSecret } from "../../pages/settings/kit";
 import { follow, navigate } from "../../router";
+import { setSplitOpen } from "../../shell/split";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { Badge, Button, Empty, Popover, Segmented, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -30,7 +31,7 @@ import { Composer, withAttachment } from "./Composer";
 import { Markdown } from "./Markdown";
 import { PreviewBrowser } from "./PreviewBrowser";
 import { useRuntime } from "./useRuntime";
-import { quickIntents, startChat } from "./WorkspaceView";
+import { CanvasToggle, quickIntents, startChat } from "./WorkspaceView";
 import "../../styles/browser.css";
 
 const KeySetupModal = lazy(() => import("./KeySetupModal").then((m) => ({ default: m.KeySetupModal })));
@@ -560,6 +561,8 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
           {title}
         </h1>
       )}
+      {/* The title (or the rename field) at the left; ⋯ and the Canvas toggle at the far right. */}
+      {!editing && <span className="chat-head-fill" />}
       {rt && meta && (
         <button ref={more} type="button" className="icon-btn chat-more" aria-label="More for this chat" aria-haspopup="menu" aria-expanded={Boolean(menu)} data-tip="More" onClick={(e) => setMenu(e.currentTarget.getBoundingClientRect())} data-chat-menu="">
           <Icon name="more" size={16} />
@@ -649,8 +652,8 @@ function ChatPane({
   textareaRef,
   onPill,
   ask,
-  canvasClosed,
-  onOpenCanvas,
+  canvasOpen,
+  onToggleCanvas,
 }: {
   rt: ChatRuntime | null;
   site: string;
@@ -660,8 +663,9 @@ function ChatPane({
   onPill: (id: string) => void;
   /** Words the canvas puts in the composer (its "Translate" button), to read and send. */
   ask?: { text: string; n: number } | null;
-  canvasClosed?: boolean;
-  onOpenCanvas?: () => void;
+  /** Whether the Canvas stands beside the chat; the toggle at the head's right hides or shows it. */
+  canvasOpen?: boolean;
+  onToggleCanvas?: () => void;
 }) {
   const s = useStore();
   const [text, setText] = useState("");
@@ -697,12 +701,7 @@ function ChatPane({
     <section className="chat-pane" aria-label="Chat" data-chat-pane="">
       <header className="chat-head" data-tauri-drag-region="deep">
         <ChatTitle rt={rt} site={site} />
-        <span className="chat-head-fill" />
-        {canvasClosed && onOpenCanvas && (
-          <Button size="sm" kind="ghost" icon="layers" onClick={onOpenCanvas} data-tip="Open the site's live canvas" data-open-preview="">
-            Canvas
-          </Button>
-        )}
+        {onToggleCanvas && <CanvasToggle open={Boolean(canvasOpen)} onClick={onToggleCanvas} />}
       </header>
       <div
         className="chat-scroll"
@@ -934,6 +933,20 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
     if (narrow) setView("chat");
   };
   const drafts = s.ready && s.slug === site ? s.pending.length : 0;
+  // Away from a chat (the preview opened on a new one), closing the Canvas goes back to the new chat.
+  const closeCanvas = () => {
+    if (rt) {
+      setCanvasClosed(true);
+      setExpanded(false);
+    } else {
+      s.setUi({ preview: false });
+    }
+  };
+  // The shell folds the sidebar away while chat and Canvas share a tight window (App.tsx).
+  useEffect(() => {
+    setSplitOpen(!canvasClosed);
+    return () => setSplitOpen(false);
+  }, [canvasClosed]);
   return (
     <div
       className={cx("workspace-split", resizing && "resizing", narrow && "narrow", narrow && !canvasClosed && `show-${view}`, !narrow && expanded && !canvasClosed && "expanded", canvasClosed && "canvas-closed")}
@@ -955,7 +968,18 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
           />
         </div>
       )}
-      <ChatPane rt={rt} site={site} attachments={attachments} onAttachments={setAttachments} textareaRef={prompt} onPill={onPill} ask={ask} canvasClosed={canvasClosed} onOpenCanvas={() => setCanvasClosed(false)} />
+      <ChatPane
+        rt={rt}
+        site={site}
+        attachments={attachments}
+        onAttachments={setAttachments}
+        textareaRef={prompt}
+        onPill={onPill}
+        ask={ask}
+        canvasOpen={!canvasClosed}
+        // In a narrow window Chat | Canvas above the chat switches between them; the toggle only brings a closed Canvas back.
+        onToggleCanvas={canvasClosed ? () => setCanvasClosed(false) : narrow ? undefined : closeCanvas}
+      />
       {!narrow && !canvasClosed && (
         <div
           className="split-handle"
@@ -984,14 +1008,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
           expanded={!narrow && expanded}
           onExpand={narrow ? undefined : () => setExpanded((x) => !x)}
           onReveal={() => narrow && setView("browser")}
-          onClose={() => {
-            if (rt) {
-              setCanvasClosed(true);
-              setExpanded(false);
-            } else {
-              s.setUi({ preview: false });
-            }
-          }}
+          onClose={closeCanvas}
         />
       )}
     </div>

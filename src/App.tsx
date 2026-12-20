@@ -25,6 +25,7 @@ import { bindCloudProjectTransport, clearCloudRuntime, hydrateCloudAccount } fro
 import { CommandPalette, HelpSheet } from "./shell/Command";
 import { PublishDialog } from "./shell/Publish";
 import { Sidebar } from "./shell/Sidebar";
+import { useSplitOpen } from "./shell/split";
 import { preferSite, useActiveSite } from "./shell/site";
 import { StepUpModal } from "./shell/StepUpModal";
 import { Toasts } from "./shell/Toasts";
@@ -121,18 +122,21 @@ const readSidebarWidth = () => {
   return sidebarDefault();
 };
 
-/** Below 900px the sidebar slides over the page instead of sitting beside it. */
-function useNarrow() {
-  const query = "(max-width: 899px)";
-  const [narrow, setNarrow] = useState(() => typeof matchMedia === "function" && matchMedia(query).matches);
+function useMedia(query: string) {
+  const [matches, setMatches] = useState(() => typeof matchMedia === "function" && matchMedia(query).matches);
   useEffect(() => {
     const mq = matchMedia(query);
-    const on = () => setNarrow(mq.matches);
+    const on = () => setMatches(mq.matches);
+    on();
     mq.addEventListener("change", on);
     return () => mq.removeEventListener("change", on);
-  }, []);
-  return narrow;
+  }, [query]);
+  return matches;
 }
+/** Below 900px the sidebar slides over the page instead of sitting beside it. */
+const useNarrow = () => useMedia("(max-width: 899px)");
+/** From there to 1120px, the sidebar, the chat and the Canvas don't all fit comfortably. */
+const useTight = () => useMedia("(min-width: 900px) and (max-width: 1119px)");
 
 /** The address Studio was opened at, before sign-in or a project's binding changed it. */
 const ARRIVAL = typeof location !== "undefined" ? location.pathname + location.search : "/";
@@ -173,7 +177,17 @@ function Shell() {
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const [drawer, setDrawer] = useState(false);
-  const hidden = narrow ? !drawer : collapsed;
+  // A tight window with chat and Canvas side by side: the sidebar steps aside on its own, so both
+  // stay readable. ⌘\ or the button still shows (or hides) it, and that choice holds until the
+  // window is roomy again; the remembered preference (`collapsed`) is left as it was.
+  const tight = useTight();
+  const splitOpen = useSplitOpen();
+  const [tightChoice, setTightChoice] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!tight) setTightChoice(null);
+  }, [tight]);
+  const autoFold = !narrow && tight && splitOpen;
+  const hidden = narrow ? !drawer : autoFold ? (tightChoice ?? true) : collapsed;
   const setDesktopCollapsed = useCallback((next: boolean) => {
     setCollapsed(next);
     try {
@@ -182,13 +196,15 @@ function Shell() {
       // Not remembered.
     }
   }, []);
-  const toggle = useCallback(() => {
-    if (narrow) {
-      setDrawer((d) => !d);
-      return;
-    }
-    setDesktopCollapsed(!collapsed);
-  }, [narrow, collapsed, setDesktopCollapsed]);
+  const setHidden = useCallback(
+    (next: boolean) => {
+      if (narrow) setDrawer(!next);
+      else if (autoFold) setTightChoice(next);
+      else setDesktopCollapsed(next);
+    },
+    [narrow, autoFold, setDesktopCollapsed],
+  );
+  const toggle = useCallback(() => setHidden(!hidden), [setHidden, hidden]);
 
   const startSidebarResize = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -208,7 +224,7 @@ function Shell() {
       const onMove = (ev: PointerEvent) => {
         if (ev.clientX < SIDEBAR_COLLAPSE_AT) {
           autoCollapsed = true;
-          setDesktopCollapsed(true);
+          setHidden(true);
           finish();
           return;
         }
@@ -232,7 +248,7 @@ function Shell() {
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onUp);
     },
-    [narrow, sidebarWidth, setDesktopCollapsed],
+    [narrow, sidebarWidth, setHidden],
   );
 
   const resetSidebarWidth = useCallback(() => {
@@ -293,6 +309,7 @@ function Shell() {
       style={!narrow && !hidden ? ({ "--sidebar": `${sidebarWidth}px` } as React.CSSProperties) : undefined}
       data-route={view.name}
       data-settings-open={settingsOpen ? "" : undefined}
+      data-sidebar-auto={autoFold && hidden ? "" : undefined}
     >
       <Sidebar
         route={view}

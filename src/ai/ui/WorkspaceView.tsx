@@ -92,10 +92,7 @@ function NewChat() {
       {isDesktop() && <div className="home-drag" data-tauri-drag-region="" aria-hidden="true" />}
       {site && (
         <div className="home-actions">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => s.setUi({ preview: true })} onMouseEnter={preload} onFocus={preload} data-tip="Open the site's live canvas" data-open-preview="">
-            <Icon name="layers" size={14} />
-            Canvas
-          </button>
+          <CanvasToggle open={false} onClick={() => s.setUi({ preview: true })} onPreload={preload} />
         </div>
       )}
       <section className="home-hero" aria-label="New chat">
@@ -135,6 +132,17 @@ function NewChat() {
         </Suspense>
       )}
     </div>
+  );
+}
+
+/** The right-panel toggle at the far right of the chat's head (and the new chat's): the sidebar's
+ * icon, mirrored, for the Canvas beside the chat. */
+export function CanvasToggle({ open, onClick, onPreload }: { open: boolean; onClick: () => void; onPreload?: () => void }) {
+  const label = open ? "Hide canvas" : "Show canvas";
+  return (
+    <button type="button" className="icon-btn canvas-toggle" aria-label={label} data-tip={label} onClick={onClick} onMouseEnter={onPreload} onFocus={onPreload} data-canvas-toggle={open ? "open" : "closed"}>
+      <Icon name="sidebar" size={16} />
+    </button>
   );
 }
 

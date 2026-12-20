@@ -3,7 +3,8 @@
  * wait (400ms), or at once when another was just showing. One listener for the whole app reads
  * `data-tip` from whatever the pointer rests on, or what keyboard focus lands on, so a control
  * only says `data-tip="Reload"` (and `data-tip-kbd="⌘R"` for its shortcut, shown muted), and a
- * truncated label adds `data-tip-overflow` to show its full text only when it is cut short. A tip
+ * truncated label adds `data-tip-overflow` to show its full text only when it is cut short (or
+ * `data-tip-overflow=".part"`: only when that label inside the control is cut short or hidden). A tip
  * never takes the pointer, and goes on a click, a scroll, Escape or when the control leaves.
  */
 import { viewRects } from "../desktop/browser";
@@ -35,8 +36,14 @@ export function Tooltips() {
     const place = (el: HTMLElement) => {
       const text = el.dataset.tip?.trim();
       if (!text || !el.isConnected) return;
-      // `data-tip-overflow`: the tip is the text itself, shown only when an ellipsis cut it short.
-      if (el.dataset.tipOverflow !== undefined && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight) return;
+      // `data-tip-overflow`: the tip is the text itself, shown only when an ellipsis cut it short;
+      // with a selector, only when that label inside the control is cut short or not shown at all.
+      const overflow = el.dataset.tipOverflow;
+      if (overflow !== undefined) {
+        const label = overflow ? el.querySelector<HTMLElement>(overflow) : el;
+        const cut = !label || label.getClientRects().length === 0 || label.scrollWidth > label.clientWidth || label.scrollHeight > label.clientHeight;
+        if (!cut) return;
+      }
       const r = el.getBoundingClientRect();
       // Above when there is no room below, or when below is the Canvas's browser (nothing draws over it).
       const cx0 = r.left + r.width / 2;

@@ -39,7 +39,7 @@ import { Icon } from "../../ui/Icon";
 import { languageOption } from "../../ui/languages";
 import { Select } from "../../ui/Select";
 import { languageLabel } from "../../shell/LocaleTag";
-import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, onDesktopEvent, onReloadCanvases, registerCanvasController, useCanvasState, useDevServer, type DevStatus, type PickedElement } from "../../desktop/browser";
+import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, onDesktopEvent, onReloadCanvases, registerCanvasController, reloadCanvases, useCanvasState, useDevServer, type DevStatus, type PickedElement } from "../../desktop/browser";
 import type { ChatRuntime } from "../runtime";
 import type { Attachment } from "../types";
 import { ChangesView } from "./Changes";
@@ -274,10 +274,17 @@ function NewTabPage({ onOpen }: { onOpen: (address: string) => void }) {
   );
 }
 
-/** A canvas tab's title: its page's own title in the browser, else the page's name in Studio. */
-function CanvasTabTitle({ viewId, fallback, blank }: { viewId: string | null; fallback: string; blank?: boolean }) {
+/** A canvas tab: its page's own title in the browser, else the page's name in Studio. Hovering it
+ * names the page only when the title is cut short (never its path). */
+function CanvasTabButton({ viewId, fallback, blank, ...props }: { viewId: string | null; fallback: string; blank?: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement> & Record<`data-${string}`, string | undefined>) {
   const st = useCanvasState(viewId);
-  return <span className="tab-title">{blank ? "New tab" : st?.title || fallback}</span>;
+  const title = blank ? "New tab" : st?.title || fallback;
+  return (
+    <button type="button" role="tab" {...props} data-tip={title} data-tip-overflow=".tab-title">
+      <Icon name="globe" size={14} />
+      <span className="tab-title">{title}</span>
+    </button>
+  );
 }
 
 // The page without a canvas -------------------------------------------------------------------------------
@@ -1789,10 +1796,16 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                   closeTab(t.id);
                 }}
               >
-                <button type="button" role="tab" aria-selected={on} className={cx(on && "on")} onClick={() => pick(t.id)} data-tip={t.blank ? "New tab" : `${title} · ${pathOfView(s, t.view)}`} data-canvas-tab={t.id} {...(i === 0 ? { "data-browser-view": "browser" } : {})}>
-                  <Icon name="globe" size={14} />
-                  <CanvasTabTitle viewId={nativeOn && !t.blank ? viewIdOf(t.id) : null} fallback={title} blank={t.blank} />
-                </button>
+                <CanvasTabButton
+                  viewId={nativeOn && !t.blank ? viewIdOf(t.id) : null}
+                  fallback={title}
+                  blank={t.blank}
+                  aria-selected={on}
+                  className={cx(on && "on")}
+                  onClick={() => pick(t.id)}
+                  data-canvas-tab={t.id}
+                  data-browser-view={i === 0 ? "browser" : undefined}
+                />
                 <button type="button" className="tab-close" aria-label={`Close ${title}`} onClick={() => closeTab(t.id)} data-close-canvas={t.id}>
                   <Icon name="x" size={12} />
                 </button>
@@ -1926,7 +1939,16 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             liveHref={liveHref}
             onReload={reloadPage}
             onInspect={nativeOn ? () => void canvasApi.devtools(frontView).catch(() => undefined) : undefined}
-            onRestartDev={devOn ? () => void devServer.restart().catch((err) => store.toast(err instanceof Error ? err.message : "The dev server did not start.", "error")) : undefined}
+            onRestartDev={
+              devOn
+                ? () =>
+                    void devServer
+                      .restart()
+                      // The Admin tabs (and every other canvas) load again with the restarted servers.
+                      .then(() => reloadCanvases())
+                      .catch((err) => store.toast(err instanceof Error ? err.message : "The dev server did not start.", "error"))
+                : undefined
+            }
             onExport={
               isWorkspaceAvailable()
                 ? () => {

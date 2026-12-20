@@ -21,15 +21,13 @@
   inset: 0 0 auto;
   height: var(--header);
 }
+/* The Canvas toggle, where the chat's head puts it once the Canvas is open. */
 .home-actions {
   position: absolute;
-  top: 7px;
+  top: 6px;
   right: 8px;
   display: flex;
   gap: 4px;
-}
-.home-actions .btn {
-  color: var(--ink-secondary);
 }
 .home-hero {
   display: grid;
@@ -397,12 +395,16 @@
   color: var(--ink-secondary);
   vertical-align: -1px;
 }
-/* ⋯ right after the title when short; hugs the far right when the title truncates on narrow panes. */
-.chat-more {
+/* At the far right: ⋯, then the Canvas toggle (the sidebar's icon, mirrored for the right-hand pane). */
+.chat-more,
+.canvas-toggle {
   flex-shrink: 0;
   width: 28px;
   height: 28px;
   color: var(--ink-secondary);
+}
+.canvas-toggle svg {
+  transform: scaleX(-1);
 }
 .chat-head-fill {
   flex: 1 1 0;
