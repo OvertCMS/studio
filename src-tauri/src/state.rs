@@ -13,6 +13,8 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     /// The window's session: random, new each launch, only ever sent in an HttpOnly cookie.
     pub token: String,
+    /// The bundled local Admin UI session token: isolated from Studio's main session cookie.
+    pub admin_token: String,
     pub http: reqwest::Client,
     /// One build at a time.
     pub build_lock: tokio::sync::Mutex<()>,
@@ -31,16 +33,19 @@ pub struct AppState {
     pub cloud_auth: std::sync::Mutex<Option<crate::server::desktop::PendingAuth>>,
     port: AtomicU16,
     preview_port: AtomicU16,
+    admin_port: AtomicU16,
 }
 
 impl AppState {
     pub fn new(app: tauri::AppHandle, config_dir: PathBuf, settings: Settings, version: String) -> Shared {
-        let token = {
+        let rand_token = || {
             use rand::RngCore;
             let mut b = [0u8; 32];
             rand::thread_rng().fill_bytes(&mut b);
             hex::encode(b)
         };
+        let token = rand_token();
+        let admin_token = rand_token();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -60,11 +65,13 @@ impl AppState {
             config_dir,
             settings: RwLock::new(settings),
             token,
+            admin_token,
             http,
             build_lock: tokio::sync::Mutex::new(()),
             version,
             port: AtomicU16::new(port),
             preview_port: AtomicU16::new(preview_port),
+            admin_port: AtomicU16::new(0),
         })
     }
 
@@ -90,6 +97,12 @@ impl AppState {
     }
     pub fn preview_port(&self) -> u16 {
         self.preview_port.load(Ordering::SeqCst)
+    }
+    pub fn set_admin_port(&self, port: u16) {
+        self.admin_port.store(port, Ordering::SeqCst);
+    }
+    pub fn admin_port(&self) -> u16 {
+        self.admin_port.load(Ordering::SeqCst)
     }
     pub fn origin(&self) -> String {
         format!("http://127.0.0.1:{}", self.port())

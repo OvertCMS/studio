@@ -22,6 +22,7 @@ mod assets;
 mod canvas_api;
 pub mod desktop;
 pub mod devserver;
+pub mod localadmin;
 pub mod localcore;
 mod preview;
 mod proxy;
@@ -64,6 +65,15 @@ pub async fn start(st: Shared) -> std::io::Result<(u16, u16)> {
     tauri::async_runtime::spawn(async move {
         let _ = axum::serve(prev, preview_app).await;
     });
+    if localadmin::available() {
+        if let Ok((admin_listener, admin_port)) = bind_near(localadmin::FIRST_ADMIN_PORT).await {
+            st.set_admin_port(admin_port);
+            let admin_app = Router::new().fallback(localadmin::serve).with_state(st.clone());
+            tauri::async_runtime::spawn(async move {
+                let _ = axum::serve(admin_listener, admin_app).await;
+            });
+        }
+    }
     Ok((port, preview_port))
 }
 

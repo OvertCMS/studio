@@ -47,7 +47,9 @@ export async function adminAddress(): Promise<AdminAddress> {
     return isHttp(p.adminUrl) ? { url: withSite(p.adminUrl) } : { error: "This project has no admin address yet." };
   }
   if (isDesktop()) {
-    const res = await call<{ url: string | null }>("/admin").catch(() => ({ url: null }));
+    const slug = currentSite();
+    const q = slug ? `?site=${encodeURIComponent(slug)}` : "";
+    const res = await call<{ url: string | null }>(`/admin${q}`).catch(() => ({ url: null }));
     return isHttp(res.url) ? { url: res.url } : { ask: true };
   }
   const saved = localStorage.getItem(WEB_KEY);

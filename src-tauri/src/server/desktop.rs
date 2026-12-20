@@ -74,10 +74,23 @@ pub fn studio_config(st: &Shared) -> Response {
     json_response(StatusCode::OK, cfg)
 }
 
-/// The admin of the Core in use: the address saved for it, else the usual places next to Core
-/// (`/admin` on Core's own address, as the Docker setup serves it). Null: Studio asks the person.
-async fn admin_address(st: &Shared) -> Response {
+/// The admin of the Core in use: for the bundled local Core, Studio's own embedded local Admin UI
+/// (auto-authenticated, scoped to the active site); for an external Core, the saved address or
+/// `/admin` beside Core. Null: Studio asks the person.
+async fn admin_address(st: &Shared, query: Option<&str>) -> Response {
     let Some(c) = st.active() else { return error(StatusCode::CONFLICT, "no_connection", "No connection in use.") };
+    let requested_site = query.and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "site")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    if c.builtin {
+        let slug = requested_site.or_else(|| Some(c.active_site_slug()));
+        if let Some(u) = super::localadmin::entry_url(st, slug.as_deref()) {
+            return json_response(StatusCode::OK, json!({ "url": u, "saved": false }));
+        }
+    }
     if let Some(u) = &c.admin_url {
         return json_response(StatusCode::OK, json!({ "url": u, "saved": true }));
     }
@@ -219,8 +232,11 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             }
         }
 
-        // The Admin tab of a Core connection: its saved address, else one found next to Core.
-        (Method::GET, ["admin"]) => admin_address(st).await,
+        // The Admin tab of a Core connection: built-in local Admin, its saved address, else one found next to Core.
+        (Method::GET, ["admin"]) => {
+            let query = req.uri().query().map(str::to_string);
+            admin_address(st, query.as_deref()).await
+        }
         (Method::PUT, ["admin"]) => {
             #[derive(Deserialize)]
             struct Body {
