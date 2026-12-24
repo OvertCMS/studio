@@ -213,7 +213,7 @@ function DnsSetup({ d, dns, id }: { d: CloudCustomDomain; dns: DnsState | undefi
   );
 }
 
-function DomainItem({ d, clients, row, dns, open, actions }: { d: CloudCustomDomain; clients: CloudProjectClientSummary[]; row: RowState | undefined; dns: DnsState | undefined; open: boolean; actions: DomainsActions }) {
+function DomainItem({ d, clients, hasPublishedSite, row, dns, open, actions }: { d: CloudCustomDomain; clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; row: RowState | undefined; dns: DnsState | undefined; open: boolean; actions: DomainsActions }) {
   const st = domainStatus(d);
   const route = routeOf(d.target);
   const busy = Boolean(row?.busy);
@@ -234,7 +234,7 @@ function DomainItem({ d, clients, row, dns, open, actions }: { d: CloudCustomDom
           size="sm"
           label={`What ${d.hostname} serves`}
           value={route}
-          options={routeOptions(clients, route)}
+          options={routeOptions(clients, route, hasPublishedSite)}
           onChange={(v) => v !== route && actions.setDomainRoute(d.id, v, d.targetClientId)}
           disabled={busy}
           data-domain-route={d.hostname}
@@ -334,12 +334,12 @@ export function DomainsView({
             <CopyValue value={o.deliveryUrl} label="Delivery API address" />
           </Row>
           {!isSecondarySite && (
-            <Row label="Routing" desc={routeSummary(primaryRoute, clients)} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
+            <Row label="Routing" desc={routeSummary(primaryRoute, clients, liveDeployed)} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
               <Select<RouteTarget>
                 id="domain-primary-route"
                 look="inline"
                 value={primaryRoute}
-                options={routeOptions(clients, primaryRoute)}
+                options={routeOptions(clients, primaryRoute, liveDeployed)}
                 onChange={(v) => v !== primaryRoute && actions.setPrimaryRoute(v, o.primaryDomainTargetClientId)}
                 disabled={state.primary.busy}
                 data-primary-route=""
@@ -392,7 +392,7 @@ export function DomainsView({
         ) : (
           <ul className="domain-list" data-domains={o.domains.length}>
             {o.domains.map((d) => (
-              <DomainItem key={d.id} d={d} clients={clients} row={state.rows[d.id]} dns={state.dns[d.id]} open={state.open.includes(d.id)} actions={actions} />
+              <DomainItem key={d.id} d={d} clients={clients} hasPublishedSite={liveDeployed} row={state.rows[d.id]} dns={state.dns[d.id]} open={state.open.includes(d.id)} actions={actions} />
             ))}
           </ul>
         )}
@@ -402,7 +402,7 @@ export function DomainsView({
 }
 
 /** Add a custom domain: the hostname and what it serves (the site with Admin at /admin, unless changed). */
-function AddDomainDialog({ clients, onAdd, onClose }: { clients: CloudProjectClientSummary[]; onAdd: (hostname: string, route: RouteTarget, clientId?: string) => Promise<void>; onClose: () => void }) {
+function AddDomainDialog({ clients, hasPublishedSite, onAdd, onClose }: { clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; onAdd: (hostname: string, route: RouteTarget, clientId?: string) => Promise<void>; onClose: () => void }) {
   const [hostname, setHostname] = useState("");
   const [route, setRoute] = useState<RouteTarget>("client_with_admin");
   const [clientId, setClientId] = useState(defaultClientId(clients));
@@ -457,8 +457,8 @@ function AddDomainDialog({ clients, onAdd, onClose }: { clients: CloudProjectCli
           />
         </FieldShell>
         <FieldShell label="Serves" htmlFor="domain-route">
-          <Select<RouteTarget> id="domain-route" value={route} options={routeOptions(clients, route)} onChange={setRoute} data-domain-add-route="" />
-          <p className="domain-hint">{routeSummary(route, clients)}</p>
+          <Select<RouteTarget> id="domain-route" value={route} options={routeOptions(clients, route, hasPublishedSite)} onChange={setRoute} data-domain-add-route="" />
+          <p className="domain-hint">{routeSummary(route, clients, hasPublishedSite)}</p>
         </FieldShell>
         {clients.length > 1 && route !== "admin" && (
           <FieldShell label="Site" htmlFor="domain-client">
@@ -498,6 +498,7 @@ function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }
       {adding && (
         <AddDomainDialog
           clients={state.overview?.clients ?? []}
+          hasPublishedSite={Boolean(state.overview && hasLiveSiteDeployment(state.overview))}
           onClose={() => setAdding(false)}
           onAdd={async (hostname, route, clientId) => {
             const d = await c.add(hostname, route, clientId);
@@ -651,6 +652,7 @@ function DemoProjectDomains() {
       {adding && (
         <AddDomainDialog
           clients={state.overview?.clients ?? []}
+          hasPublishedSite={Boolean(state.overview && hasLiveSiteDeployment(state.overview))}
           onClose={() => setAdding(false)}
           onAdd={async (hostname, route, clientId) => {
             const clean = hostname.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");

@@ -40,8 +40,8 @@ export const runningSite = (clients: readonly CloudProjectClientSummary[]) => cl
  * default), so the list says what is true without inviting it. With no site deployed yet, "Site
  * only" would answer nothing, so it waits; "Site + Admin" serves Admin at / until the site runs.
  */
-export function routeOptions(clients: readonly CloudProjectClientSummary[], current: RouteTarget): SelectOption<RouteTarget>[] {
-  const hasSite = clients.length > 0;
+export function routeOptions(clients: readonly CloudProjectClientSummary[], current: RouteTarget, hasPublishedSite = false): SelectOption<RouteTarget>[] {
+  const hasSite = hasPublishedSite || clients.length > 0;
   const out: SelectOption<RouteTarget>[] = [];
   if (current === "auto") out.push({ value: "auto", label: ROUTE_LABEL.auto, meta: "Cloud decides" });
   out.push(
@@ -53,8 +53,8 @@ export function routeOptions(clients: readonly CloudProjectClientSummary[], curr
 }
 
 /** What an address does with a target, in a line. */
-export function routeSummary(target: RouteTarget, clients: readonly CloudProjectClientSummary[]): string {
-  const live = runningSite(clients);
+export function routeSummary(target: RouteTarget, clients: readonly CloudProjectClientSummary[], hasPublishedSite = false): string {
+  const live = hasPublishedSite || runningSite(clients);
   switch (target) {
     case "client_with_admin":
       return live ? "The site at /, Admin at /admin." : "Admin at / until the site is deployed, then the site at / and Admin at /admin.";
