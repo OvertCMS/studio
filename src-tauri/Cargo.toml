@@ -63,4 +63,5 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 panic = "abort"
-strip = true
+# Keep proc-macro dylib symbols intact on macOS while still stripping debug info from the release binary.
+strip = "debuginfo"
