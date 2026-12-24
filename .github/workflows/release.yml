@@ -167,7 +167,7 @@ jobs:
           node-version: 24
           cache: npm
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: _overt-cms-core/go.mod
 
