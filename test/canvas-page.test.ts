@@ -47,9 +47,11 @@ describe.skipIf(!CHROME)("the Canvas's script in a page", () => {
     browser = await chromium.launch({ executablePath: CHROME, headless: true });
   }, 60_000);
   afterAll(async () => {
-    await browser?.close();
+    await page?.close().catch(() => undefined);
+    await browser?.close().catch(() => undefined);
+    server?.closeAllConnections?.();
     server?.close();
-  });
+  }, 30_000);
   beforeEach(async () => {
     await page?.close();
     posted = [];

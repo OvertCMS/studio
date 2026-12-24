@@ -433,25 +433,32 @@ async function runSyncInner(
             });
             if (missing.length) {
               let uploaded = 0;
-              let failedMedia = 0;
+              const failedMediaReasons: string[] = [];
               let idx = 0;
+              const localSite = currentSite();
               await pool(missing, 3, async (asset) => {
                 opts.onProgress?.({ step: "content", done: idx, total: missing.length, label: `Uploading media (${asset.filename})` });
                 try {
                   if (opts.signal?.aborted) return;
-                  const res = await fetch(mediaSrc(asset.id), { credentials: "same-origin" });
+                  const headers: Record<string, string> = localSite ? { "X-OvertCMS-Site": localSite } : {};
+                  const res = await fetch(mediaSrc(asset.id), { credentials: "same-origin", headers });
                   if (!res.ok) throw new Error(`HTTP ${res.status}`);
                   const bytes = await res.blob();
                   await cloudLink.uploadMedia(link.projectId, link.siteSlug, bytes, asset.filename);
                   uploaded++;
-                } catch {
-                  failedMedia++;
+                } catch (err) {
+                  failedMediaReasons.push(`${asset.filename}: ${reason(err)}`);
                 } finally {
                   idx++;
                 }
               });
               result.mediaUploaded = uploaded;
-              if (failedMedia) result.mediaFailed = failedMedia;
+              if (failedMediaReasons.length) {
+                result.mediaFailed = failedMediaReasons.length;
+                throw new Error(
+                  `${failedMediaReasons.length === 1 ? "1 media file" : `${failedMediaReasons.length} media files`} could not be uploaded (${failedMediaReasons.slice(0, 2).join("; ")}), so the content that uses them was not sent.`,
+                );
+              }
             }
           }
         }

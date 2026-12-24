@@ -677,9 +677,14 @@ export function forgetAssetUrls() {
 }
 /** An asset's file address: Core's `url` for it, else Core's public media route (proxied, relative). */
 export const mediaSrc = (assetId: string) => {
+  const site = currentSite();
+  const withSite = (url: string) => {
+    if (!site || site === "default" || !url.startsWith("/delivery/v1/media/") || /[?&]site=/.test(url)) return url;
+    return `${url}${url.includes("?") ? "&" : "?"}site=${encodeURIComponent(site)}`;
+  };
   const known = assetUrls.get(assetId);
-  if (known) return known;
-  const rel = `/delivery/v1/media/${encodeURIComponent(assetId)}`;
+  if (known) return withSite(known);
+  const rel = withSite(`/delivery/v1/media/${encodeURIComponent(assetId)}`);
   return transport?.mediaOrigin ? `${transport.mediaOrigin}${rel}` : rel;
 };
 /** The same, absolute, for the canvas on another origin. */
