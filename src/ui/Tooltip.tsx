@@ -11,7 +11,7 @@
  * one, and wraps inside the nearest `data-tip-bounds` area (the sidebar) instead of spilling over
  * the page beside it. Every tip wraps rather than run out of its box, and stays in the window.
  */
-import { viewRects } from "../desktop/browser";
+import { onDesktopEvent, viewRects } from "../desktop/browser";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const DELAY = 400;
@@ -101,11 +101,29 @@ export function Tooltips() {
         timer = window.setTimeout(() => current === el && place(el), DELAY);
       }
     };
+    const setOutside = (outside: boolean) => {
+      if (outside) document.documentElement.dataset.pointerOutside = "1";
+      else delete document.documentElement.dataset.pointerOutside;
+    };
     const over = (e: PointerEvent) => {
       if (e.pointerType === "touch") return;
+      setOutside(false);
       const el = tipOf(e.target);
       if (el) show(el);
       else if (current) hide();
+    };
+    const out = (e: PointerEvent) => {
+      if (!e.relatedTarget) {
+        setOutside(true);
+        hide();
+      } else if (current && e.target instanceof Element && current.contains(e.target) && !current.contains(e.relatedTarget as Node)) {
+        const next = tipOf(e.relatedTarget);
+        if (!next) hide();
+      }
+    };
+    const leaveDoc = () => {
+      setOutside(true);
+      hide();
     };
     const focus = (e: FocusEvent) => {
       const el = tipOf(e.target);
@@ -114,28 +132,46 @@ export function Tooltips() {
     const blur = (e: FocusEvent) => {
       if (current && e.target === current) hide();
     };
+    const winBlur = () => {
+      setOutside(true);
+      hide();
+    };
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape" && current) hide();
     };
+    const offDesktop = onDesktopEvent((ev) => {
+      if (ev.type === "page-focus" || ev.type === "page-nav") {
+        setOutside(true);
+        hide();
+      }
+    });
     document.addEventListener("pointerover", over, true);
+    document.addEventListener("pointerout", out, true);
     document.addEventListener("pointerdown", hide, true);
+    document.documentElement.addEventListener("pointerleave", leaveDoc);
+    document.documentElement.addEventListener("mouseleave", leaveDoc);
     document.addEventListener("focusin", focus, true);
     document.addEventListener("focusout", blur, true);
     document.addEventListener("keydown", key, true);
     window.addEventListener("scroll", hide, true);
-    window.addEventListener("blur", hide);
+    window.addEventListener("blur", winBlur);
     // A control that goes away (a menu closing) takes its tip with it.
     const gone = window.setInterval(() => current && !current.isConnected && hide(), 500);
     return () => {
       window.clearTimeout(timer);
       window.clearInterval(gone);
+      offDesktop();
+      delete document.documentElement.dataset.pointerOutside;
       document.removeEventListener("pointerover", over, true);
+      document.removeEventListener("pointerout", out, true);
       document.removeEventListener("pointerdown", hide, true);
+      document.documentElement.removeEventListener("pointerleave", leaveDoc);
+      document.documentElement.removeEventListener("mouseleave", leaveDoc);
       document.removeEventListener("focusin", focus, true);
       document.removeEventListener("focusout", blur, true);
       document.removeEventListener("keydown", key, true);
       window.removeEventListener("scroll", hide, true);
-      window.removeEventListener("blur", hide);
+      window.removeEventListener("blur", winBlur);
     };
   }, []);
   // Kept inside the window: nudged in from either edge once its width is known, before it is drawn.

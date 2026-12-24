@@ -491,11 +491,16 @@ export const workspaceApi = {
  * After a change, the Canvas catches up: the static preview builds again, unless the Canvas shows
  * the site's dev server (the desktop app with the site's folder), which has already reloaded the page.
  */
-export function refreshPreview(opts: { content?: boolean } = {}): Promise<unknown> {
+export function refreshPreview(_opts: { content?: boolean } = {}): Promise<unknown> {
   if (hasDevServer() && !isCloudMode()) {
-    // Code changes reload by themselves; content from Core shows on the next load of the page.
-    if (opts.content !== false) reloadCanvases();
+    // Reload the browser canvas cleanly after code or content updates.
+    reloadCanvases();
     return Promise.resolve();
   }
-  return workspaceApi.build("preview").catch(() => undefined);
+  return workspaceApi
+    .build("preview")
+    .then((res) => {
+      if (res.ok) reloadCanvases();
+    })
+    .catch(() => undefined);
 }

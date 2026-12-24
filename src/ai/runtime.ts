@@ -10,6 +10,7 @@
  * Threads stay in this browser (./threads: localStorage, per site, with a size cap) and never go
  * to Core.
  */
+import { reloadCanvases } from "../desktop/browser";
 import { desktop, isDesktop } from "../desktop/desktop";
 import { isCloudMode } from "../lib/cloud";
 import { mediaSrc, siteApi } from "../lib/api";
@@ -17,6 +18,7 @@ import { looseEqual } from "../lib/patch";
 import { store } from "../lib/store";
 import { setSiteEnvVar } from "../lib/siteEnv";
 import { isWorkspaceAvailable, workspaceApi, refreshPreview } from "../lib/workspace";
+import { isLocalDocPath } from "../lib/workspaceRules";
 import { BUILD_BRIEF, digestOf, systemPrompt } from "./context";
 import { approvalForAsk } from "./agentAsks";
 import { steerAgentTurn } from "./agents";
@@ -122,6 +124,8 @@ interface Turn {
   changes: number;
   /** True when a draft or workspace edit landed after the last build_preview so we refresh the live canvas cleanly. */
   needsPreviewRebuild?: boolean;
+  /** True when publishable site code changed since the last verified Astro build. */
+  siteCodeChanged?: boolean;
   /** Content or schema in Core changed (not only the site's code): the Canvas loads its page again. */
   contentChanged?: boolean;
   /** True when code under src/ changed since the last visual review (review_page / browser_screenshot). */
@@ -715,8 +719,12 @@ export class ChatRuntime {
     for (const a of attachments) {
       if (a.kind !== "file") continue;
       if (a.localPath) {
-        const parent = a.localPath.includes("/") ? a.localPath.slice(0, a.localPath.lastIndexOf("/")) : a.localPath;
-        if (parent) this.approvedFolders.add(parent);
+        if (a.mimeType === "inode/directory") {
+          this.approvedFolders.add(a.localPath);
+        } else {
+          const parent = a.localPath.includes("/") ? a.localPath.slice(0, a.localPath.lastIndexOf("/")) : a.localPath;
+          if (parent) this.approvedFolders.add(parent);
+        }
         fileAttachments.push({ filename: a.label, localPath: a.localPath, mimeType: a.mimeType });
       } else if (a.textContent) {
         fileAttachments.push({ filename: a.label, textContent: a.textContent, mimeType: a.mimeType });
@@ -733,7 +741,9 @@ export class ChatRuntime {
         ? `an element picked in the Canvas, "${a.label}" on ${a.path ?? "the page"}:\n${a.detail ?? ""}`
         : a.kind === "file"
           ? a.localPath
-            ? `local file "${a.label}" at ${a.localPath} (read with ${cfg.provider === "agent" ? "studio_read_local_file" : "read_local_file"})`
+            ? a.mimeType === "inode/directory"
+              ? `local folder "${a.label}" at ${a.localPath} (explore with ${cfg.provider === "agent" ? "studio_list_local_dir and studio_read_local_file" : "list_local_dir and read_local_file"})`
+              : `local file "${a.label}" at ${a.localPath} (read with ${cfg.provider === "agent" ? "studio_read_local_file" : "read_local_file"})`
             : `attached file "${a.label}"`
           : a.reference
             ? `reference image "${a.label}" (attached for visual inspiration only — study its layout, palette, typography, and mood; it is not in Core Media)`
@@ -893,6 +903,7 @@ export class ChatRuntime {
     let retryNote: string | null = null;
     let askedAgain = false;
     let reviewRounds = 0;
+    let buildFixRounds = 0;
     let retriedStaleSession = false;
     for (let step = 0; step < MAX_TURNS; step++) {
       if (signal.aborted) {
@@ -1146,6 +1157,10 @@ export class ChatRuntime {
         turn.firstWorkspacePrevCommit ??= sha;
         const afterSha = reply.agentMeta.commit ?? null;
         const kept = reply.agentMeta.keptFiles;
+        if (reply.agentMeta.siteCodeChanged !== false) {
+          turn.siteCodeChanged = true;
+          turn.needsPreviewRebuild = true;
+        }
         turn.compensations.push({
           label: reply.agentMeta.siteCodeChanged === false ? "Revert local document edits" : "Revert site code edits",
           undo: async () => {
@@ -1208,6 +1223,30 @@ export class ChatRuntime {
         return;
       }
       if (!calls.length) {
+        if (turn.siteCodeChanged && isWorkspaceAvailable() && !signal.aborted) {
+          const build = await workspaceApi
+            .build("preview")
+            .catch((err) => ({ ok: false, mode: "preview", durationMs: 0, error: err instanceof Error ? err.message : String(err), output: undefined }));
+          if (!build.ok) {
+            if (buildFixRounds < 2 && step + 1 < MAX_TURNS) {
+              buildFixRounds++;
+              const errText = (build.output || build.error || "Astro build failed.").trim().slice(-3000);
+              this.thread.messages = [
+                ...this.thread.messages,
+                {
+                  role: "user",
+                  text: `The site build failed after your changes. Fix the build error in the site code and make sure it builds cleanly before finishing:\n\n${errText}`,
+                },
+              ];
+              continue;
+            }
+            this.notice("The site build still has an error. Ask me to fix it.", "error");
+            return;
+          }
+          turn.siteCodeChanged = false;
+          turn.needsPreviewRebuild = false;
+          reloadCanvases();
+        }
         if (canAutoReview && turn.needsVisualReview && reviewRounds < 2 && !signal.aborted && step + 1 < MAX_TURNS) {
           reviewRounds++;
           turn.needsVisualReview = false;
@@ -1424,11 +1463,20 @@ export class ChatRuntime {
       const o = outcome.outcome;
       if (def?.tier === "draft" || def?.tier === "schema") {
         turn.changes++;
-        if (c.name === "build_preview") turn.needsPreviewRebuild = false;
-        else turn.needsPreviewRebuild = true;
+        if (c.name === "build_preview") {
+          const builtOk = (o.output as { ok?: boolean } | null)?.ok !== false;
+          if (builtOk) {
+            turn.needsPreviewRebuild = false;
+            turn.siteCodeChanged = false;
+            reloadCanvases();
+          }
+        } else {
+          turn.needsPreviewRebuild = true;
+        }
         if (!["write_file", "edit_file", "delete_file", "build_preview", "request_env_var"].includes(c.name)) turn.contentChanged = true;
         if (["write_file", "edit_file", "delete_file"].includes(c.name)) {
           const p = typeof c.input.path === "string" ? c.input.path.trim() : "";
+          if (p && !isLocalDocPath(p)) turn.siteCodeChanged = true;
           // Standalone Markdown documents preview in a doc tab and do not need a browser screenshot review (B7).
           if (p.startsWith("src/") && !/\.(md|markdown)$/i.test(p)) turn.needsVisualReview = true;
         }

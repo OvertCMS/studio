@@ -41,7 +41,6 @@ import { ImageLightbox } from "./ImageLightbox";
 import { Markdown } from "./Markdown";
 import { PreviewBrowser } from "./PreviewBrowser";
 import { SelectionQuoteBar } from "./SelectionQuoteBar";
-import { TurnDiffDrawer } from "./TurnDiffDrawer";
 import { useRuntime } from "./useRuntime";
 import { CanvasToggle, startChat } from "./WorkspaceView";
 import "../../styles/browser.css";
@@ -451,7 +450,7 @@ function Line({
     case "edits":
       return <EditedCard item={item} onChanges={onChanges} />;
     case "diff":
-      return <TurnDiffDrawer summary={item.summary} undone={item.undone} />;
+      return null;
     case "notice":
       return (
         <p className={cx("msg-notice", item.tone === "error" && "error")} data-notice={item.tone ?? "info"}>
@@ -852,10 +851,42 @@ function ChatPane({
     };
   }, [rt]);
   const version = rt?.getVersion() ?? 0;
+  const syncScrollPill = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const overflow = el.scrollHeight - el.clientHeight;
+    const dist = overflow - el.scrollTop;
+    const canScroll = overflow > 80;
+    const away = canScroll && dist > 80;
+    if (!away) {
+      if (scrollPillTimer.current) {
+        clearTimeout(scrollPillTimer.current);
+        scrollPillTimer.current = null;
+      }
+      if (!canScroll) stick.current = true;
+      setShowScrollEnd(false);
+    }
+  }, []);
+  useEffect(() => {
+    stick.current = true;
+    if (scrollPillTimer.current) {
+      clearTimeout(scrollPillTimer.current);
+      scrollPillTimer.current = null;
+    }
+    setShowScrollEnd(false);
+  }, [threadKey]);
+  useEffect(() => {
+    const el = list.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => syncScrollPill(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncScrollPill]);
   useLayoutEffect(() => {
     const el = list.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [version]);
+    if (!el) return;
+    if (stick.current) el.scrollTop = el.scrollHeight;
+    syncScrollPill(el);
+  }, [version, threadKey, syncScrollPill]);
   const consumeComposer = (prompt = text) => {
     setText("");
     clearDraft(site, threadKey);
@@ -989,9 +1020,11 @@ function ChatPane({
           ref={list}
           onScroll={(e) => {
             const el = e.currentTarget;
-            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-            stick.current = dist < 48;
-            if (dist < 80) {
+            const overflow = el.scrollHeight - el.clientHeight;
+            const dist = overflow - el.scrollTop;
+            const canScroll = overflow > 80;
+            stick.current = !canScroll || dist < 48;
+            if (!canScroll || dist < 80) {
               if (scrollPillTimer.current) {
                 clearTimeout(scrollPillTimer.current);
                 scrollPillTimer.current = null;
@@ -1000,7 +1033,10 @@ function ChatPane({
             } else if (!showScrollEnd && !scrollPillTimer.current) {
               scrollPillTimer.current = setTimeout(() => {
                 scrollPillTimer.current = null;
-                setShowScrollEnd(true);
+                const cur = list.current;
+                if (!cur) return;
+                const curOverflow = cur.scrollHeight - cur.clientHeight;
+                if (curOverflow > 80 && curOverflow - cur.scrollTop >= 80) setShowScrollEnd(true);
               }, 150);
             }
           }}

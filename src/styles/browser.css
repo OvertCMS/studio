@@ -137,7 +137,7 @@
     background var(--dur) var(--ease),
     color var(--dur) var(--ease);
 }
-.chrome-btn:hover:not(:disabled) {
+:root:not([data-pointer-outside]) .chrome-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--ink);
 }

@@ -484,6 +484,7 @@ function AttachButton({
   onFiles,
   onReferenceFiles,
   onPickLocalFiles,
+  onPickLocalFolder,
   canUpload,
 }: {
   site: string;
@@ -491,6 +492,7 @@ function AttachButton({
   onFiles: (files: File[]) => void;
   onReferenceFiles: (files: File[]) => void;
   onPickLocalFiles?: () => void;
+  onPickLocalFolder?: () => void;
   canUpload: boolean;
 }) {
   const s = useStore();
@@ -506,13 +508,35 @@ function AttachButton({
   const items: (Attachment & { group: string })[] = [];
   if (at && ready) {
     for (const pt of s.schema.postTypes) {
-      const list = pt.kind === "singleton" ? [s.singleton(pt.slug)].filter(Boolean) : s.list(pt.slug).slice(0, 60);
+      const list =
+        pt.kind === "singleton"
+          ? [s.singleton(pt.slug)].filter(Boolean)
+          : [...s.list(pt.slug)]
+              .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
+              .slice(0, 60);
       for (const e of list) items.push({ kind: "entry", id: e!.id, label: s.label(e!), group: pt.kind === "singleton" ? "Site" : pt.pluralName });
     }
     for (const c of s.schema.components) items.push({ kind: "component", id: c.slug, label: c.label, group: "Sections" });
-    for (const a of s.assets.slice(0, 60)) items.push({ kind: "media", id: a.id, label: a.filename, group: "Media" });
+    for (const a of [...s.assets].sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")).slice(0, 60)) {
+      items.push({ kind: "media", id: a.id, label: a.filename, group: "Media" });
+    }
   }
-  const shown = items.filter((i) => !q || i.label.toLowerCase().includes(q.toLowerCase())).slice(0, 80);
+  const query = q.trim().toLowerCase();
+  const matched = query ? items.filter((i) => i.label.toLowerCase().includes(query) || i.group.toLowerCase().includes(query)) : items;
+  const shown = (() => {
+    if (query) return matched.slice(0, 12);
+    const perGroup = new Map<string, number>();
+    const compact: (Attachment & { group: string })[] = [];
+    for (const item of matched) {
+      const count = perGroup.get(item.group) ?? 0;
+      if (count >= 3) continue;
+      perGroup.set(item.group, count + 1);
+      compact.push(item);
+      if (compact.length >= 8) break;
+    }
+    return compact;
+  })();
+  const hiddenCount = Math.max(0, matched.length - shown.length);
   const groups = [...new Set(shown.map((i) => i.group))];
   return (
     <>
@@ -561,18 +585,34 @@ function AttachButton({
       {at && (
         <Popover anchor={at} onClose={() => setAt(null)} className="menu attach-pop" placement="top-start" width={scaled(300)} label="Attach">
           {isDesktop() && onPickLocalFiles ? (
-            <button
-              type="button"
-              className="menu-item"
-              onClick={() => {
-                setAt(null);
-                onPickLocalFiles();
-              }}
-              data-attach-local-file=""
-            >
-              <Icon name="folder" size={14} />
-              <span>Share local file (PDF, doc, code)…</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  setAt(null);
+                  onPickLocalFiles();
+                }}
+                data-attach-local-file=""
+              >
+                <Icon name="file" size={14} />
+                <span>Share local file (PDF, doc, code)…</span>
+              </button>
+              {onPickLocalFolder && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    setAt(null);
+                    onPickLocalFolder();
+                  }}
+                  data-attach-local-folder=""
+                >
+                  <Icon name="folder" size={14} />
+                  <span>Share local folder…</span>
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
@@ -643,6 +683,11 @@ function AttachButton({
                     ))}
                 </div>
               ))}
+              {hiddenCount > 0 && (
+                <p className="menu-label muted">
+                  {hiddenCount} more — type above to search
+                </p>
+              )}
               {!shown.length && <p className="menu-label">Nothing found</p>}
             </div>
           )}
@@ -654,7 +699,7 @@ function AttachButton({
 
 // The composer ---------------------------------------------------------------------------------------
 
-const chipIcon = (a: Attachment) => (a.kind === "media" ? "image" : a.kind === "component" ? "component" : a.kind === "block" ? "cursor" : a.kind === "element" ? "crosshair" : "file");
+const chipIcon = (a: Attachment) => (a.mimeType === "inode/directory" ? "folder" : a.kind === "media" ? "image" : a.kind === "component" ? "component" : a.kind === "block" ? "cursor" : a.kind === "element" ? "crosshair" : "file");
 const sameAttachment = (a: Attachment, b: Attachment) => a.kind === b.kind && a.id === b.id && a.path === b.path;
 
 /** The text's height, from one line (28px) to 200px; past that it scrolls. */
@@ -1180,6 +1225,32 @@ export function Composer({
     }
   };
 
+  /** Native local folder picker on desktop (lets the assistant read any shared folder on disk). */
+  const pickLocalFolder = async () => {
+    try {
+      const res = await desktop.pickLocalFolder();
+      if (res.skippedSecret) {
+        s.toast("Skipped sensitive or credential folder for safety.", "info");
+        return;
+      }
+      if (res.folder) {
+        const id = `localdir:${res.folder.path}`;
+        onAttachments((list) =>
+          withAttachment(list, {
+            kind: "file",
+            id,
+            label: `${res.folder!.name}/`,
+            localPath: res.folder!.path,
+            mimeType: "inode/directory",
+          }),
+        );
+      }
+      ref.current?.focus();
+    } catch (err) {
+      s.toast(err instanceof Error ? err.message : "Could not open folder picker.", "error");
+    }
+  };
+
   /** Handles dropped or picked files: images go to Media (or reference), text/code files attach cleanly. */
   const upload = async (files: File[]) => {
     const images = files.filter((f) => f.type.startsWith("image/"));
@@ -1531,6 +1602,7 @@ export function Composer({
                 onFiles={(f) => void upload(f)}
                 onReferenceFiles={(f) => void attachReference(f)}
                 onPickLocalFiles={isDesktop() ? () => void pickLocalFiles() : undefined}
+                onPickLocalFolder={isDesktop() ? () => void pickLocalFolder() : undefined}
                 canUpload={canUpload}
               />
             )}

@@ -121,6 +121,7 @@ export const desktop = {
   activate: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}/activate`, { method: "POST" }),
   forget: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   pickFolder: () => call<PickedFolder>("/pick-folder", { method: "POST" }),
+  pickLocalFolder: () => call<{ folder: { path: string; name: string } | null; skippedSecret?: boolean }>("/pick-local-folder", { method: "POST" }),
   pickFiles: () => call<{ files: PickedLocalFile[]; skippedSecrets?: number }>("/pick-files", { method: "POST" }),
   readLocalFile: (path: string, startLine?: number, endLine?: number) =>
     call<LocalFileReadResult>("/local-file/read", {

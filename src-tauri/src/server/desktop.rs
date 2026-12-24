@@ -413,6 +413,42 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             json_response(StatusCode::OK, json!({ "path": path, "folder": info }))
         }
 
+        (Method::POST, ["pick-local-folder"]) => {
+            let app = st.app.clone();
+            let picked = tokio::task::spawn_blocking(move || {
+                app.dialog()
+                    .file()
+                    .set_title("Share a folder with OvertCMS Studio")
+                    .blocking_pick_folder()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(item) = picked else {
+                return json_response(StatusCode::OK, json!({ "folder": null }));
+            };
+            let Ok(path) = item.into_path() else {
+                return json_response(StatusCode::OK, json!({ "folder": null }));
+            };
+            if super::local_files::is_denied_secret_path(&path) {
+                return json_response(StatusCode::OK, json!({ "folder": null, "skippedSecret": true }));
+            }
+            let Ok(canon) = std::fs::canonicalize(&path) else {
+                return json_response(StatusCode::OK, json!({ "folder": null }));
+            };
+            if super::local_files::is_denied_secret_path(&canon) {
+                return json_response(StatusCode::OK, json!({ "folder": null, "skippedSecret": true }));
+            }
+            let name = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "folder".into());
+            json_response(
+                StatusCode::OK,
+                json!({ "folder": { "path": canon.to_string_lossy().to_string(), "name": name } }),
+            )
+        }
+
         (Method::POST, ["open-external"]) => {
             let body: Value = match read_json(req).await {
                 Ok(b) => b,
