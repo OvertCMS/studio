@@ -1,12 +1,12 @@
 /**
- * New site (OvertCMS Cloud only):
+ * New site (local Core and OvertCMS Cloud):
  * - Step 1: name, optional slug/address, and "Start from" (`Blank` or `Start from template`).
  *   Choosing `Blank` creates immediately; choosing `Start from template` advances with "Next"
- *   to Step 2 (a 2-column grid of Studio-compatible templates from OvertCMS/templates).
- * - When the account already has a running Project (Core engine), creates an isolated site directly
- *   inside that Core via `POST /v1/studio/projects/{projectId}/sites` (instant, no new container).
- * - When the account has 0 Projects yet (or chooses "New project"), creates a new Core project via
- *   `POST /v1/studio/projects`.
+ *   to Step 2 (a 2-column grid of Studio-compatible templates from OvertCMS/templates with live demos).
+ * - In local desktop mode, creates an isolated site in the bundled Core and unpacks the selected
+ *   template from OvertCMS/templates (with offline fallback).
+ * - In Cloud mode, creates an isolated site inside an existing running Project via
+ *   `POST /v1/studio/projects/{projectId}/sites`, or creates a new Project via `POST /v1/studio/projects`.
  */
 import { useEffect, useState } from "react";
 import { isSyncRunning } from "../lib/sync/engine";
@@ -240,7 +240,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
                         )}
                         {showDemo && tpl.demoUrl && (
                           <a className="template-card-link" href={tpl.demoUrl} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
-                            Preview ↗
+                            Live demo ↗
                           </a>
                         )}
                       </span>

@@ -1,9 +1,11 @@
 /**
- * Packages local starter templates (`blank`, `ledger`, `dock`) into `src-tauri/templates/*.zip`
- * so creating unlimited local sites works offline with zero server dependency.
+ * Packages local starter templates (`blank`, `dock`, `docs`, `ledger`) and the
+ * `OvertCMS/templates` registry snapshot (`src-tauri/templates/registry.json`)
+ * into `src-tauri/templates/` so creating sites works online (latest from
+ * `OvertCMS/templates`) and offline with zero drift.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -42,10 +44,19 @@ if (!existsSync(join(blankSrc, "package.json"))) {
 }
 zipDir(blankSrc, join(outDir, "blank.zip"));
 
-// 2. First-party templates from OvertCMS/templates (`ledger`, `dock`).
+// 2. Official static Astro client templates + registry snapshot from OvertCMS/templates.
 const templatesBase = process.env.STUDIO_TEMPLATES_DIR ? resolve(process.env.STUDIO_TEMPLATES_DIR) : resolve(root, "..", "overt-cms-templates");
+const registrySrc = join(templatesBase, "registry.json");
+const registryOut = join(outDir, "registry.json");
+if (existsSync(registrySrc)) {
+  copyFileSync(registrySrc, registryOut);
+} else if (!existsSync(registryOut)) {
+  throw new Error(`OvertCMS templates registry.json not found at ${registrySrc}`);
+}
+
 const templatesRoot = join(templatesBase, "clients");
-for (const slug of ["ledger", "dock"]) {
+const bundledSlugs = ["dock", "docs", "ledger"];
+for (const slug of bundledSlugs) {
   const src = join(templatesRoot, slug);
   const out = join(outDir, `${slug}.zip`);
   if (existsSync(join(src, "package.json"))) {
@@ -54,4 +65,4 @@ for (const slug of ["ledger", "dock"]) {
     throw new Error(`Template "${slug}" not found at ${src}`);
   }
 }
-console.log("Packaged local Studio starter templates: blank, ledger, dock");
+console.log(`Packaged local Studio starter templates: blank, ${bundledSlugs.join(", ")} + registry.json`);

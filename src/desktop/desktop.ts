@@ -98,7 +98,21 @@ export const desktop = {
   forget: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   pickFolder: () => call<PickedFolder>("/pick-folder", { method: "POST" }),
   openExternal: (url: string) => call<{ ok: boolean }>("/open-external", { method: "POST", body: JSON.stringify({ url }) }),
-  templates: () => call<{ templates: Array<{ slug: string; name: string; summary: string; category?: string; framework?: string; inspiredBy?: Array<{ name: string; url: string }>; demoUrl?: string }> }>("/templates").then((r) => r.templates ?? []),
+  templates: () =>
+    call<{
+      templates: Array<{
+        slug: string;
+        name: string;
+        summary: string;
+        category?: string;
+        tags?: string[];
+        framework?: string;
+        authorName?: string;
+        authorUrl?: string;
+        inspiredBy?: Array<{ name: string; url: string }>;
+        demoUrl?: string;
+      }>;
+    }>("/templates").then((r) => r.templates ?? []),
   setActiveSite: (slug: string) => call<{ ok: boolean; slug: string; hasFolder: boolean; folder?: string }>("/active-site", { method: "POST", body: JSON.stringify({ slug }) }),
   createLocalSite: (input: { name: string; slug?: string; template?: string; dir?: string }) =>
     call<{ ok: boolean; slug: string; name: string; folder: string }>("/local-sites", { method: "POST", body: JSON.stringify(input) }),

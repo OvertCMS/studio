@@ -202,7 +202,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
         }
         (m, ["cloud-link"]) => super::sync::link(st, &m, req).await,
         (Method::POST, ["clone-site"]) => clone_site(st, req).await,
-        (Method::GET, ["templates"]) => json_response(StatusCode::OK, json!({ "templates": super::templates::list() })),
+        (Method::GET, ["templates"]) => json_response(StatusCode::OK, json!({ "templates": super::templates::list_live(&st.http).await })),
         (Method::POST, ["active-site"]) => set_active_site(st, req).await,
         (Method::POST, ["local-sites"]) => create_local_site(st, req).await,
         (Method::POST, ["local-sites", slug, "trash"]) => trash_local_site(st, slug).await,
@@ -765,16 +765,11 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
         }
     };
 
-    let (tpl, d_clone) = (template.clone(), dest.clone());
-    let unpacked = match tokio::task::spawn_blocking(move || super::templates::unpack_template(&tpl, &d_clone)).await {
-        Ok(Ok(u)) => u,
-        Ok(Err(e)) => {
-            rollback_created(core_url, created_slug, dest, conn.builtin).await;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e);
-        }
+    let unpacked = match super::templates::unpack_template_live(&st.http, &template, &dest).await {
+        Ok(u) => u,
         Err(e) => {
             rollback_created(core_url, created_slug, dest, conn.builtin).await;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e.to_string());
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e);
         }
     };
 
