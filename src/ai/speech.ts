@@ -31,6 +31,7 @@ export function cleanSpokenTranscript(raw: string, vocabulary: string[] = []): s
 export function encodeWav16k(chunks: Float32Array[], sourceSampleRate: number): Uint8Array {
   let total = 0;
   for (const c of chunks) total += c.length;
+  if (total === 0) return new Uint8Array(0);
   const merged = new Float32Array(total);
   let off = 0;
   for (const c of chunks) {
@@ -92,6 +93,7 @@ export async function startMicRecorder(onLevel: (rms: number) => void): Promise<
   });
   const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new Ctx();
+  if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
   const source = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
   const chunks: Float32Array[] = [];

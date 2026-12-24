@@ -240,3 +240,27 @@ describe("what the page's helpers are given", () => {
     expect(argsOf(undefined)).toBe("");
   });
 });
+
+describe("voice and rapid stop safety", () => {
+  it("an empty recording encodes to zero bytes instead of sending silence", async () => {
+    const { encodeWav16k } = await import("../src/ai/speech");
+    expect(encodeWav16k([], 48000).length).toBe(0);
+    expect(encodeWav16k([new Float32Array(1600)], 16000).length).toBe(44 + 3200);
+  });
+
+  it("stopping during image attachment persistence exits cleanly without calling the model", async () => {
+    let streamed = false;
+    const rt = runtime(thread(), async (): Promise<AssistantTurn> => {
+      streamed = true;
+      return done("ok");
+    });
+    const statuses: string[] = [];
+    rt.subscribe(() => statuses.push(rt.status));
+    const sendPromise = rt.send("Look at this", [{ kind: "media", id: "ref:1", label: "shot.png", reference: true, image: { data: "AAAA", mediaType: "image/png" } }]);
+    expect(statuses[0]).toBe("running");
+    rt.stop();
+    await sendPromise;
+    expect(streamed).toBe(false);
+    expect(rt.status).toBe("idle");
+  });
+});

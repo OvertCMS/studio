@@ -671,6 +671,7 @@ export class ChatRuntime {
     this.status = "running";
     this.abort = new AbortController();
     const signal = this.abort.signal;
+    this.emit();
     if (isDesktop()) void desktop.setBusy(true).catch(() => undefined);
     const prompt = text.trim();
     const isFirstTurn = !this.thread.items.some((i) => i.kind === "user") && !this.thread.renamed;
@@ -690,6 +691,13 @@ export class ChatRuntime {
       } else if (a.kind === "media" && !a.reference && store.assets.some((x) => x.id === a.id && x.kind === "image")) {
         persistedImages.push({ url: mediaSrc(a.id), label: a.label });
       }
+    }
+    if (signal.aborted || this.disposed) {
+      this.status = "idle";
+      this.abort = null;
+      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
+      this.emit();
+      return;
     }
     this.push({
       kind: "user",
@@ -753,6 +761,13 @@ export class ChatRuntime {
           else unread++;
         }
       }
+    }
+    if (signal.aborted || this.disposed) {
+      this.status = "idle";
+      this.abort = null;
+      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
+      this.touch();
+      return;
     }
     if (unread) this.notice(`${unread === 1 ? "1 image" : `${unread} images`} could not be shown to the model${userImages.length >= MAX_IMAGES ? ` (at most ${MAX_IMAGES} go with one message)` : ""}.`);
     this.thread.messages = [

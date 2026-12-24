@@ -285,7 +285,8 @@ fn unpack_subdir(zip_bytes: &[u8], subdir: &str, dest: &Path) -> Result<(), Stri
         if f.is_dir() || is_link {
             continue;
         }
-        if f.name().split(['/', '\\']).any(|seg| seg == "..") {
+        let Ok(name) = f.name() else { continue };
+        if name.split(['/', '\\']).any(|seg| seg == "..") {
             continue;
         }
         let Some(p) = f.enclosed_name() else { continue };

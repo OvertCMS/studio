@@ -821,7 +821,8 @@ function ChatPane({
   useEffect(() => setFindIdx(0), [findQuery]);
   useEffect(() => {
     if (!activeMatchId || !list.current) return;
-    const node = list.current.querySelector(`[data-find-item="${CSS.escape(activeMatchId)}"]`);
+    const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(activeMatchId) : activeMatchId.replace(/["\\]/g, "\\$&");
+    const node = list.current.querySelector(`[data-find-item="${safeId}"]`);
     node?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [activeMatchId, findIdx]);
 

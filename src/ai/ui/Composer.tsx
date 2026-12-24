@@ -1041,6 +1041,10 @@ export function Composer({
     setTranscribing(true);
     try {
       const wav = await rec.stop();
+      if (wav.length <= 44) {
+        if (run === micRun.current) s.toast("Recording was too short.", "info");
+        return;
+      }
       const vocab = [
         s.site?.name || "",
         ...[...s.entries.values()].slice(0, 30).map((e) => s.label(e)),

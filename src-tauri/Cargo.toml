@@ -24,14 +24,14 @@ tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 globset = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 rust-embed = "8"
 mime_guess = "2"
@@ -42,7 +42,7 @@ percent-encoding = "2"
 bytes = "1"
 http-body-util = "0.1"
 libc = "0.2"
-base64 = "0.22"
+base64 = "0.23"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # Already in the build (rustls uses it): SHA-256 for sync manifests and the sign-in PKCE challenge.
 ring = "0.17"
