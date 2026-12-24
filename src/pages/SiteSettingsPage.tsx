@@ -4,14 +4,14 @@
  * and the agent kill switch). Each section shows only to accounts that can act on it
  * (lib/surfaces.ts). The site's own content (brand, navigation...) changes in the chat.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { sites as sitesApi } from "../lib/api";
 import { isCloudMode, trashCloudSite, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import { navigate } from "../router";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
-import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
+import { isWorkspaceAvailable, refreshPreview, workspaceApi } from "../lib/workspace";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { useSyncStatus } from "../lib/sync/engine";
 import { desktop, isLocalCore } from "../desktop/desktop";
@@ -46,6 +46,17 @@ function General() {
   const [trashConfirmSlug, setTrashConfirmSlug] = useState("");
   const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
+  const siteUpdated = site?.updatedAt ?? "";
+  const siteBase = site?.baseUrl ?? "";
+  useEffect(() => {
+    if (!site) return;
+    setName(site.name);
+    setBaseUrl(site.baseUrl ?? "");
+    setTimezone(site.timezone ?? "UTC");
+    setDefaultLocale(site.defaultLocale ?? "en");
+    setLocales(site.locales?.length ? site.locales : [site.defaultLocale ?? "en"]);
+    setInstruction(site.instruction ?? "");
+  }, [site?.slug, siteUpdated, siteBase]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!site) return <Loading />;
   const can = s.allows("site.update");
   const allLocales = locales.includes(defaultLocale) ? locales : [defaultLocale, ...locales];
@@ -72,6 +83,7 @@ function General() {
       store.site = next;
       store.sites = store.sites.map((x) => (x.slug === next.slug ? { ...x, ...next } : x));
       store.emit();
+      void refreshPreview({ content: true });
       store.toast("Saved.", "success");
     } catch (err) {
       if (cancelled(err)) return;

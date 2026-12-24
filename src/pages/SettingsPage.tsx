@@ -50,8 +50,8 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
   const all = [...site, ...ai, ...workspace];
   const alias = tab ? SETTINGS_ALIASES[tab] : undefined;
   const wanted = alias?.tab ?? tab;
-  // No tab named: AI models first (what a new workspace needs), else the first there is.
-  const current = all.find((t) => t.id === wanted) ?? ai.find((t) => t.id === "ai") ?? all[0];
+  // No tab named: General site settings first, else the first available tab.
+  const current = all.find((t) => t.id === wanted) ?? site.find((t) => t.id === "site") ?? all[0];
   useEffect(() => {
     if (current && tab !== current.id) navigate(`/settings/${current.id}`, { replace: true });
   }, [tab, current]);

@@ -16,6 +16,8 @@ import {
   type SiteEnvSummary,
 } from "../../lib/siteEnv";
 import { store, useStore } from "../../lib/store";
+import { scheduleSyncRefresh } from "../../lib/sync/engine";
+import { refreshPreview } from "../../lib/workspace";
 import { Button, Empty, FieldShell, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Loading, Section } from "./kit";
@@ -86,6 +88,8 @@ export function EnvVarsSettings() {
         delete copy[check.key];
         return copy;
       });
+      scheduleSyncRefresh();
+      void refreshPreview({ content: true });
       store.toast(`Saved ${check.key}`, "success");
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Could not save variable.");
@@ -113,6 +117,8 @@ export function EnvVarsSettings() {
       setBulkText("");
       setMode("single");
       setRevealed({});
+      scheduleSyncRefresh();
+      void refreshPreview({ content: true });
       store.toast(`Saved ${pairs.length} ${pairs.length === 1 ? "variable" : "variables"}`, "success");
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Could not import variables.");
@@ -167,6 +173,8 @@ export function EnvVarsSettings() {
         delete copy[key];
         return copy;
       });
+      scheduleSyncRefresh();
+      void refreshPreview({ content: true });
       store.toast(`Removed ${key}`, "success");
     } catch (err) {
       store.toast(err instanceof Error ? err.message : "Could not remove variable.", "error");

@@ -187,11 +187,11 @@
 }
 .composer-site {
   display: inline-flex;
-  flex: none;
+  flex: 0 1 auto;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 45%;
+  max-width: 34%;
   overflow: hidden;
   white-space: nowrap;
 }

@@ -11,6 +11,7 @@
 import { Fragment, useEffect, useId, useState } from "react";
 import { mediaSrc, sites as sitesApi, siteApi } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
+import { refreshPreview } from "../../lib/workspace";
 import type { Visibility, VisibilityArtifact, VisibilityPreview, VisibilityView } from "../../lib/types";
 import { MediaLibrary } from "../../panels/MediaPanels";
 import { CodeViewer } from "../../ui/CodeViewer";
@@ -160,7 +161,8 @@ export function VisibilitySettings() {
       const next = await sitesApi.updateVisibility({ seo: draft.seo, aeo: draft.aeo, models: draft.models });
       setView(next);
       setVersion((v) => v + 1);
-      store.toast("Saved. The site picks it up on its next build.", "success");
+      void refreshPreview({ content: true });
+      store.toast("Saved.", "success");
     } catch (err) {
       if (cancelled(err)) return;
       const e = err as { issues?: { field?: string; message: string }[] };

@@ -261,10 +261,35 @@ interface CallOptions extends Omit<Options, "method"> {
   query?: Record<string, string | number | boolean | undefined | null>;
 }
 
+const mutationListeners = new Set<(endpointName: string) => void>();
+
+/** Fires after any non-read Core site mutation (settings, visibility, entries, schema, media, redirects, forms). */
+export function onCoreMutation(fn: (endpointName: string) => void): () => void {
+  mutationListeners.add(fn);
+  return () => mutationListeners.delete(fn);
+}
+
+const NON_SITE_MUTATION_PREFIXES = ["auth.", "mfa.", "sessions.", "users.", "org.", "audit.", "system."];
+
+function notifyCoreMutation(name: string) {
+  if (!mutationListeners.size) return;
+  if (NON_SITE_MUTATION_PREFIXES.some((p) => name.startsWith(p))) return;
+  if (name.endsWith(".previewToken") || name.endsWith(".collabToken") || name.endsWith(".dryRun")) return;
+  for (const fn of mutationListeners) fn(name);
+}
+
 /** Calls a named Admin API route (see `endpoints.ts`). */
 export function call<T, N extends EndpointName = EndpointName>(name: N, params: EndpointParams<N>, options: CallOptions = {}): Promise<T> {
   const { query, ...rest } = options;
-  return api<T>(endpoint(name, params, query), { method: methodOf(name), ...rest });
+  const method = methodOf(name);
+  const promise = api<T>(endpoint(name, params, query), { method, ...rest });
+  if (method !== "GET" && !query?.dryRun) {
+    return promise.then((res) => {
+      notifyCoreMutation(name);
+      return res;
+    });
+  }
+  return promise;
 }
 
 /** A file Core sends back (an export, NDJSON unless `ext` says otherwise): its bytes and the name Core suggests. */
@@ -567,7 +592,10 @@ function siteScoped(slug: () => string) {
       return xhr()
         .then(async (res) => (res.status === 401 && (await refresh()) ? xhr() : res))
         .then(async (res) => {
-          if (res.status >= 200 && res.status < 300) return (JSON.parse(res.body) as { asset: MediaAsset }).asset;
+          if (res.status >= 200 && res.status < 300) {
+            notifyCoreMutation("media.upload");
+            return (JSON.parse(res.body) as { asset: MediaAsset }).asset;
+          }
           throw await failure(new Response(res.body, { status: res.status }));
         });
     },

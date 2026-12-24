@@ -815,12 +815,6 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { id: "publish", label: "/publish", hint: "Open Publish for pending changes", icon: "upload" },
 ];
 
-function formatTokensCompact(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${Math.round(n / 1000)}K`;
-  return String(n);
-}
-
 export function Composer({
   site,
   value,
@@ -842,7 +836,6 @@ export function Composer({
   onFreshContext,
   onOpenPublish,
   promptHistory = [],
-  usage,
   onInspectImage,
   chatKey = "new",
   children,
@@ -1732,40 +1725,6 @@ export function Composer({
           </span>
         )}
         <span className="composer-foot-fill" />
-        {usage && usage.usedTokens > 0 && (
-          <span
-            className={cx(
-              "context-meter num",
-              usage.maxTokens && usage.usedTokens / usage.maxTokens >= 0.9
-                ? "danger"
-                : usage.maxTokens && usage.usedTokens / usage.maxTokens >= 0.8
-                  ? "warn"
-                  : undefined,
-            )}
-            data-tip={
-              usage.maxTokens
-                ? `Context: ${formatTokensCompact(usage.usedTokens)} of ${formatTokensCompact(usage.maxTokens)} tokens${usage.cachedInputTokens ? ` (${formatTokensCompact(usage.cachedInputTokens)} cached)` : ""}`
-                : `Tokens used: ${formatTokensCompact(usage.usedTokens)}`
-            }
-            data-context-meter=""
-          >
-            {usage.maxTokens ? (
-              <>
-                <span className="context-meter-bar">
-                  <span
-                    className="context-meter-fill"
-                    style={{ width: `${Math.min(100, Math.round((usage.usedTokens / usage.maxTokens) * 100))}%` }}
-                  />
-                </span>
-                <span>
-                  {formatTokensCompact(usage.usedTokens)} / {formatTokensCompact(usage.maxTokens)}
-                </span>
-              </>
-            ) : (
-              <span>{formatTokensCompact(usage.usedTokens)} tokens</span>
-            )}
-          </span>
-        )}
         <PermissionPill />
         <ModelSelect onConnect={onConnect} />
       </div>

@@ -5,10 +5,10 @@
  * - Published with local updates ready: "Publish · N"
  * Clicking opens the streamlined Publish dialog (sign-in is only asked here).
  */
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useStore } from "../lib/store";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
-import { refreshSyncStatus, useSyncStatus } from "../lib/sync/engine";
+import { refreshSyncStatus, scheduleSyncRefresh, useSyncStatus } from "../lib/sync/engine";
 import { isWorkspaceAvailable, useWorkspacePreview } from "../lib/workspace";
 import { cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
@@ -22,6 +22,7 @@ export function CloudPill() {
   const available = cloudLinkAvailable();
   const dialogOpen = s.ui.cloudSyncOpen;
   const activeSlug = s.slug || "default";
+  const lastRevision = useRef(wsPreview.revision);
 
   useEffect(() => {
     if (!available || lookedSite === activeSlug) return;
@@ -32,6 +33,12 @@ export function CloudPill() {
   useEffect(() => {
     if (available && !dialogOpen && lookedSite === activeSlug) void refreshSyncStatus();
   }, [available, dialogOpen, activeSlug]);
+
+  useEffect(() => {
+    if (wsPreview.revision === lastRevision.current) return;
+    lastRevision.current = wsPreview.revision;
+    if (available && !dialogOpen) scheduleSyncRefresh();
+  }, [available, dialogOpen, wsPreview.revision]);
 
   if (!available || st.phase === "unavailable") return null;
   const open = () => s.setUi({ cloudSyncOpen: true });
@@ -48,7 +55,7 @@ export function CloudPill() {
 
   if (st.link) {
     const host = st.link.liveUrl?.replace(/^https?:\/\//, "") || st.link.siteName;
-    if (st.phase === "checking" || st.phase === "loading") {
+    if ((st.phase === "checking" || st.phase === "loading") && !st.summary && localChanges === 0) {
       label = "Checking…";
       tip = `Checking ${host}`;
     } else if (st.phase === "signed-out") {

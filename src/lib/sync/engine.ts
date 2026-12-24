@@ -14,7 +14,7 @@
  * The base is saved after every sync, so the next one only moves what changed since.
  */
 import { useSyncExternalStore } from "react";
-import { content as contentApi, currentSite, media, mediaSrc, portable, sites as sitesApi } from "../api";
+import { content as contentApi, currentSite, media, mediaSrc, onCoreMutation, portable, sites as sitesApi } from "../api";
 import type { CloudProject } from "../cloud";
 import { store } from "../store";
 import { getLocalSyncEnvVars } from "../siteEnv";
@@ -773,7 +773,15 @@ export function refreshSyncStatus(): Promise<void> {
       const contentSum = summarizeContent(check.contentPlan);
       const pushContentKeys = new Set(check.contentPlan.push.map((i) => i.key));
       const unpublishedDrafts = draftEntries(check.localContent).filter((d) => !pushContentKeys.has(d.key)).length;
-      const toCloud = codeSum.toCloud + contentSum.toCloud + unpublishedDrafts;
+      let envChanges = 0;
+      if (check.caps.siteEnvVars) {
+        const localEnv = await getLocalSyncEnvVars().catch(() => []);
+        const localKeys = new Set(localEnv.map((v) => v.key));
+        const syncedKeys = new Set(link.syncedEnvKeys ?? []);
+        for (const k of localKeys) if (!syncedKeys.has(k)) envChanges++;
+        for (const k of syncedKeys) if (!localKeys.has(k)) envChanges++;
+      }
+      const toCloud = codeSum.toCloud + contentSum.toCloud + unpublishedDrafts + envChanges;
       const toHere = codeSum.toHere + contentSum.toHere;
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
@@ -795,6 +803,22 @@ export async function linkSite(site: string, input: { orgId?: string; projectId:
   setState({ link: saved, phase: "ready", summary: null });
   return saved;
 }
+
+let syncRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Debounced Cloud sync status re-check after local settings, content, env var, or code edits. */
+export function scheduleSyncRefresh(delayMs = 400): void {
+  if (!cloudLinkAvailable() || isSyncRunning()) return;
+  if (syncRefreshTimer) clearTimeout(syncRefreshTimer);
+  syncRefreshTimer = setTimeout(() => {
+    syncRefreshTimer = null;
+    if (!isSyncRunning()) void refreshSyncStatus();
+  }, delayMs);
+}
+
+onCoreMutation(() => {
+  scheduleSyncRefresh();
+});
 
 export async function unlinkSite() {
   await linkStore.remove(currentSite());
