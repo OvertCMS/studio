@@ -350,7 +350,7 @@
 .nav-row.on {
   background: var(--bg-active);
 }
-/* The shortcut shows on hover (and keyboard focus) only, as Claude's rows. */
+/* The shortcut shows on hover (and keyboard focus) only. */
 .nav-row kbd {
   margin-left: auto;
   color: var(--ink-secondary);
@@ -1235,7 +1235,7 @@ textarea.input {
 /* ------------------------------------------------------------------ Select, Combobox (ui/Select.tsx) */
 
 /* The button. "field": boxed like an input. "inline": muted text and a chevron, boxed on hover
-   only (Settings rows, as Claude's "Select ⌄"). */
+   only (inline borderless Settings selects). */
 .select-trigger {
   display: inline-flex;
   align-items: center;

@@ -1,5 +1,5 @@
 /**
- * Studio's side of the Studio Canvas Protocol (CANVAS.md): one `CanvasLink` per canvas iframe. It
+ * Studio's side of the Studio Canvas Protocol: one `CanvasLink` per canvas iframe. It
  * says `hello` until the site's canvas page answers `ready`, then keeps the page's copy of the
  * drafts in step (a full `snapshot` once, `patch`es after) and asks it to `render`. Messages are
  * accepted only from that iframe's window and the canvas origin; they are sent to that origin only.
@@ -61,7 +61,7 @@ function liveEntries(s: Store, all: boolean): Map<string, Entry> {
 }
 
 /**
- * Everything the canvas renders from (CANVAS.md §5). With `all` (a canvas that renders every
+ * Everything the canvas renders from. With `all` (a canvas that renders every
  * language), collections hold the entries of every language, the default language's first, and
  * `singletonsByLocale` every language's singleton; otherwise the default language only.
  */

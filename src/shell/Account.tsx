@@ -1,6 +1,6 @@
 /**
  * The account button at the foot of the sidebar (a coloured initial, the name and the role) and
- * its menu, as Claude Code's: the email, Settings, Appearance (System, Light, Dark), Keyboard
+ * its menu: the email, Settings, Appearance (System, Light, Dark), Keyboard
  * shortcuts, Help & docs, then Sign out. Password, two-step sign-in, security keys and signing out
  * everywhere live in Settings › Account.
  */

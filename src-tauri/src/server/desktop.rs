@@ -1171,7 +1171,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(req: Request<Body>) -> Result
 // already signed in to Google or GitHub) and comes back to an address on this computer, the app's
 // own server (RFC 8252). The state ties the return to this sign-in; PKCE keeps the code useless to
 // anyone but this app. Cloud's side (the `desktop` client, the loopback return and the exchange) is
-// described in DESKTOP.md.
+// Local desktop project workspace metadata and persistence.
 
 const AUTH_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 

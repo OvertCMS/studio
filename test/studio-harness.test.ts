@@ -1,15 +1,15 @@
 /**
- * End-to-end regression suite for the Studio AI harness:
- * - T1: JSON-LD escaping prevents </script> injection in built HTML.
- * - T3: Starter getCollection() follows hasMore + nextCursor past 20 items (45 items -> 45 returned).
- * - T4: Publish build throws when Core is unreachable; dev fallback sets allowIndexing: false.
- * - T7: Canonical URL normalization matches trailingSlash: "never".
- * - F3: CLI agent prompt is truthful for MCP vs non-MCP CLIs and preserves Core status on trim.
- * - F5: Auto-title never starts a second CLI agent.
- * - F6: User reference images reach Anthropic, OpenAI, and Gemini message payloads and never hit localStorage.
- * - F7: Anthropic uses 64K max_tokens for Claude 4/5 and runtime auto-continues once on max_tokens.
- * - F8: System prompt is frozen across tool loop steps and Anthropic sets a second cache breakpoint.
- * - §8/§10: Core status sits before Models in digest, never includes submissions, and Studio load_skill uses <skill source="studio">.
+ * Regression suite for the Studio AI harness and blank starter:
+ * - JSON-LD escaping prevents </script> injection in built HTML.
+ * - Starter getCollection() follows hasMore + nextCursor past 20 items.
+ * - Publish build throws when Core is unreachable; dev fallback sets allowIndexing: false.
+ * - Canonical URL normalization matches trailingSlash: "never".
+ * - CLI agent prompt reflects MCP vs non-MCP capabilities and preserves Core status on trim.
+ * - Auto-title never spawns a second CLI agent.
+ * - User reference images reach Anthropic, OpenAI, and Gemini message payloads.
+ * - Anthropic adapts max_tokens by model and runtime auto-continues once on max_tokens.
+ * - System prompt stays frozen across tool loop steps with prompt caching.
+ * - Core status sits before Models in digest, never includes submissions, and Studio load_skill uses <skill source="studio">.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildDigest } from "../src/ai/context";
@@ -31,8 +31,8 @@ afterEach(() => {
   delete process.env.OVERTCMS_DELIVERY_URL;
 });
 
-describe("Blank starter template cms.ts fixes (T1, T3, T4, T7)", () => {
-  it("T1: safeJsonLd escapes </script> and angle brackets so descriptions cannot execute code", async () => {
+describe("Blank starter template cms.ts", () => {
+  it("safeJsonLd escapes </script> and angle brackets so descriptions cannot execute code", async () => {
     const mod = await import("../templates/blank/src/lib/cms");
     const serialized = mod.safeJsonLd({
       "@context": "https://schema.org",
@@ -44,7 +44,7 @@ describe("Blank starter template cms.ts fixes (T1, T3, T4, T7)", () => {
     expect(JSON.parse(serialized).description).toBe('Hello </script><script>alert("xss")</script>');
   });
 
-  it("T3: getCollection follows hasMore + nextCursor past 20 items (45 entries across 3 pages)", async () => {
+  it("getCollection follows hasMore + nextCursor past 20 items (45 entries across 3 pages)", async () => {
     const pages = [
       { items: Array.from({ length: 20 }, (_, i) => ({ id: `p${i + 1}`, postType: "posts", slug: `post-${i + 1}`, data: { title: `Post ${i + 1}` } })), hasMore: true, nextCursor: "cur_2" },
       { items: Array.from({ length: 20 }, (_, i) => ({ id: `p${i + 21}`, postType: "posts", slug: `post-${i + 21}`, data: { title: `Post ${i + 21}` } })), hasMore: true, nextCursor: "cur_3" },
@@ -66,7 +66,7 @@ describe("Blank starter template cms.ts fixes (T1, T3, T4, T7)", () => {
     expect(all[44]?.slug).toBe("post-45");
   });
 
-  it("T4: publish build fails loudly when Core is unreachable; dev fallback marks allowIndexing false", async () => {
+  it("publish build fails loudly when Core is unreachable; dev fallback marks allowIndexing false", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
     vi.resetModules();
     process.env.OVERTCMS_BUILD_MODE = "publish";
@@ -81,7 +81,7 @@ describe("Blank starter template cms.ts fixes (T1, T3, T4, T7)", () => {
     expect(fallback.seo?.allowIndexing).toBe(false);
   });
 
-  it("T7: resolveCanonical normalizes root and inner trailing slashes consistently", async () => {
+  it("resolveCanonical normalizes root and inner trailing slashes consistently", async () => {
     const mod = await import("../templates/blank/src/lib/cms");
     expect(mod.resolveCanonical("https://acme.com/", "/")).toBe("https://acme.com/");
     expect(mod.resolveCanonical("https://acme.com/", "/blog/post-1/")).toBe("https://acme.com/blog/post-1");
@@ -89,15 +89,15 @@ describe("Blank starter template cms.ts fixes (T1, T3, T4, T7)", () => {
   });
 });
 
-describe("Vision attachments, caching, and output budgets (F6, F7, F8)", () => {
+describe("Vision attachments, caching, and output budgets", () => {
   const msgs: ChatMessage[] = [{ role: "user", text: "Match this screenshot", images: [SAMPLE_IMG] }];
 
-  it("F6: sends user reference images to Anthropic, OpenAI, and Gemini", () => {
+  it("sends user reference images to Anthropic, OpenAI, and Gemini", () => {
     const aMsgs = toAnthropicMessages(msgs, true);
     expect(Array.isArray(aMsgs[0]?.content)).toBe(true);
     const aBlocks = aMsgs[0]!.content as { type: string; cache_control?: { type: string } }[];
     expect(aBlocks.some((b) => b.type === "image")).toBe(true);
-    // F8: second ephemeral cache breakpoint on the latest user turn.
+    // Second ephemeral cache breakpoint on the latest user turn.
     expect(aBlocks.at(-1)?.cache_control).toEqual({ type: "ephemeral" });
 
     const oMsgs = toOpenAiMessages("sys", msgs, undefined, true);
@@ -109,7 +109,7 @@ describe("Vision attachments, caching, and output budgets (F6, F7, F8)", () => {
     expect(gContents[0]!.parts.some((p) => Boolean(p.inlineData))).toBe(true);
   });
 
-  it("F7: Anthropic defaults to the 128K a Claude 5 model can write and caps legacy 3.5 models", () => {
+  it("Anthropic defaults to the 128K a Claude 5 model can write and caps legacy 3.5 models", () => {
     const req5 = buildAnthropicRequest({ provider: "anthropic", key: "k", model: "claude-sonnet-5-5" }, { system: "s", messages: msgs, tools: [] });
     expect(JSON.parse(req5.init.body as string).max_tokens).toBe(128000);
 
@@ -119,8 +119,8 @@ describe("Vision attachments, caching, and output budgets (F6, F7, F8)", () => {
   });
 });
 
-describe("Runtime freezing, auto-continue, CLI autotitle guard, and Studio skill trust (F5, F7, F8, §10)", () => {
-  it("F5: appDeps().generateTitle returns null immediately for CLI agent providers without spawning a CLI", async () => {
+describe("Runtime freezing, auto-continue, CLI autotitle guard, and Studio skill trust", () => {
+  it("appDeps().generateTitle returns null immediately for CLI agent providers without spawning a CLI", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const deps = appDeps();
     const title = await deps.generateTitle?.({ provider: "agent", agentId: "claude", model: "claude-sonnet-5-5" }, "Build site", "Done");
@@ -128,7 +128,7 @@ describe("Runtime freezing, auto-continue, CLI autotitle guard, and Studio skill
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("F8 & F7: runtime freezes system prompt across loop steps and auto-continues once on max_tokens", async () => {
+  it("runtime freezes system prompt across loop steps and auto-continues once on max_tokens", async () => {
     let sysCalls = 0;
     const seenSystems: string[] = [];
     let streamCalls = 0;
@@ -164,7 +164,7 @@ describe("Runtime freezing, auto-continue, CLI autotitle guard, and Studio skill
     expect(streamCalls).toBe(2);
   });
 
-  it("§10: load_skill supports batched ids and marks Studio playbooks for <skill source=\"studio\"> wrapping", async () => {
+  it("load_skill supports batched ids and marks Studio playbooks for <skill source=\"studio\"> wrapping", async () => {
     const loadSkill = skillTools[0]!;
     const out = await loadSkill.run(
       { store: new Store(), api: {} as never, listSites: async () => [], compensate: () => {} },
@@ -177,8 +177,8 @@ describe("Runtime freezing, auto-continue, CLI autotitle guard, and Studio skill
   });
 });
 
-describe("Digest Core status & CLI truthfulness (F3, §8)", () => {
-  it("§8: places Core status before Models and never leaks form submissions", () => {
+describe("Digest Core status & CLI capabilities", () => {
+  it("places Core status before Models and never leaks form submissions", () => {
     const schema = {
       postTypes: [{ slug: "posts", singularName: "Post", pluralName: "Posts", kind: "collection", displayField: "title", fields: [{ key: "title", label: "Title", type: "string" }] }],
       components: [],
@@ -200,7 +200,7 @@ describe("Digest Core status & CLI truthfulness (F3, §8)", () => {
     expect(digest).toContain("blank starter, not designed yet");
   });
 
-  it("F3: buildAgentSystem is truthful for non-MCP CLIs and fitAgentSystem preserves Core status when trimming", () => {
+  it("buildAgentSystem reflects non-MCP CLIs and fitAgentSystem preserves Core status when trimming", () => {
     const agySys = buildAgentSystem("BASE", "antigravity");
     expect(agySys).toContain("site code edits only");
     expect(agySys).not.toContain("OVERTCMS_API_KEY");

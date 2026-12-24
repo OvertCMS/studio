@@ -161,7 +161,7 @@ export function Confirm({ title, children, action, danger = true, onConfirm, onC
 }
 
 /**
- * One setting, as Claude's rows: the label (and a muted line under it) at the left, the control
+ * One setting row: the label (and a muted line under it) at the left, the control
  * at the right, a hairline below. `wide` puts a long control (a textarea, a list) under the label.
  */
 export function Row({ label, desc, htmlFor, error, wide = false, children, id }: { label: ReactNode; desc?: ReactNode; htmlFor?: string; error?: string; wide?: boolean; children?: ReactNode; id?: string }) {

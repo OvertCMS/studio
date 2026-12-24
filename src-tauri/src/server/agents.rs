@@ -14,7 +14,7 @@
 //! - `POST   /agents/{id}/sign-out`
 //!
 //! Chatting through an agent (its turns, streaming, Studio's tools offered to it) is the next step:
-//! see DESKTOP.md, "AI through the person's own accounts".
+//! local coding agents connected through the user's own accounts.
 
 use super::{error, json_response};
 use crate::state::Shared;

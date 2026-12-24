@@ -1,6 +1,6 @@
 /**
- * Settings, a large dialog over the page it was opened on (⌘, or the account menu), as Claude
- * Code's: "Settings" and × in its head; a search field and the tabs on the left, in groups split by
+ * Settings, a large dialog over the page it was opened on (⌘, or the account menu):
+ * "Settings" and × in its head; a search field and the tabs on the left, in groups split by
  * inset hairlines (the site's, Domains among them; AI; the workspace's), a link to the developer
  * docs pinned at its foot; the open tab beside them, scrolling on its own. Its address is
  * `/settings/:tab`, so every tab deep-links; moving between tabs replaces the address, and ×, Esc,

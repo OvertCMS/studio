@@ -1,5 +1,5 @@
 /**
- * Settings › Account, for the signed-in account, in Claude's row grammar: the profile (photo from
+ * Settings › Account, for the signed-in account: the profile (photo from
  * Media, name, title, bio, time zone, language, the author entry it writes as, its ID), the
  * password (and Core's suggestion to change it), two-step sign-in with an authenticator app,
  * security keys and passkeys, and signing out of every device. Core keeps no list of one's own

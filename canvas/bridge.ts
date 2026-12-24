@@ -1,10 +1,10 @@
 /**
  * Studio Canvas Protocol v1: the canvas side, and the message types both sides share.
  *
- * Canonical copy: admins/studio/canvas/bridge.ts. Every client template that offers a Studio canvas
+ * Canonical copy: canvas/bridge.ts. Every client template that offers a Studio canvas
  * keeps an identical copy (for example src/studio/bridge.ts), refreshed and checked by
  * `node scripts/sync-studio-bridge.mjs [--check]`. Never edit a copy; change this file and sync.
- * The protocol is documented in admins/studio/CANVAS.md.
+ * Shared Studio canvas bridge runtime and postMessage protocol types.
  *
  * A site's canvas page imports this file and calls `startCanvas(adapter)`. The adapter is the only
  * site-specific part: it builds the site's model from a draft snapshot (shaped like Delivery
@@ -459,7 +459,7 @@ export interface CanvasAdapter {
   previewBlock?(content: Snapshot, block: Data, context: RenderContext): Promise<CanvasPage>;
   routes?(content: Snapshot): Promise<RouteInfo[]> | RouteInfo[];
   /**
-   * Annotates freshly parsed markup before it enters the document (section 7 of CANVAS.md), for
+   * Annotates freshly parsed markup before it enters the document, for
    * sites whose render code marks blocks and fields its own way. `region` says where it goes.
    */
   annotate?(root: DocumentFragment, region: "head" | "main" | "tail" | "shell", page: CanvasPage): void;

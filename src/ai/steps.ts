@@ -1,5 +1,5 @@
 /**
- * How the chat words its tool steps, the way Claude Code does: a run of calls reads as one line
+ * Formats assistant tool runs into concise single-line summaries and expandable step rows.
  * built from the receipts ("Listed 5 pages, read Home, updated Home"), a running call as its verb
  * in -ing ("Updating Home · Hero…"), a failed one as "Could not update Home · Hero". And the words
  * a turn added and removed, counted over the text of the entries it changed ("+4 −1").

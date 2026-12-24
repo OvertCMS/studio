@@ -58,7 +58,7 @@ describe("the demo assistant", () => {
     expect(demoReply(req("Rewrite the Home hero")).calls).toEqual([{ name: "list_entries", input: { postType: "pages" } }]);
     expect(demoReply(req("Rewrite the Home hero", [[pages]])).calls).toEqual([{ name: "get_entry", input: { id: "p-home" } }]);
     const draft = demoReply(req("Rewrite the Home hero", [[pages], [home]]));
-    // Like Claude: narration, a run of steps, a sentence, the next run, then the answer.
+    // Narration, a run of steps, a sentence, the next run, then the answer.
     expect(demoReply(req("Rewrite the Home hero")).text).toBe("Let me find the Home page first.");
     expect(demoReply(req("Rewrite the Home hero", [[pages]])).text).toBeUndefined();
     expect(draft.text).toBe("Found it. Now the hero:");

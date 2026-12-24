@@ -5,7 +5,7 @@
  * fields and tabs, 12 for the composer, menus and dialogs. 17px line icons on a 1.5px stroke; one
  * motion (140ms, --ease).
  *
- * The sizes are Claude Code's measured ones drawn 8% larger (UI_SCALE in ui/scale.ts), for a calmer,
+ * Base UI dimensions scaled slightly upward (UI_SCALE in ui/scale.ts) for a calmer,
  * easier-to-click interface: the tokens below, the pixel sizes in the other sheets, and the icons,
  * dialogs and menus sized in code all follow it. The 40px header bars stay (the macOS window's
  * traffic lights are placed for them).

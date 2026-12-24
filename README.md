@@ -22,7 +22,6 @@
     <a href="https://docs.overtcms.com"><strong>Documentation</strong></a> ·
     <a href="https://x.com/overtcms"><strong>X (@overtcms)</strong></a> ·
     <a href="https://github.com/OvertCMS/studio/releases"><strong>Releases</strong></a> ·
-    <a href="./ARCHITECTURE.md"><strong>Architecture</strong></a> ·
     <a href="./CONTRIBUTING.md"><strong>Contributing</strong></a>
   </p>
 </div>
@@ -73,8 +72,6 @@ npm test                  # Unit tests (Vitest)
 npm run build             # Production frontend bundle
 cd src-tauri && cargo test --locked   # Rust desktop server & sync tests
 ```
-
-For architectural details, see [ARCHITECTURE.md](./ARCHITECTURE.md), [DESKTOP.md](./DESKTOP.md), and [CANVAS.md](./CANVAS.md).
 
 ## License & Governance
 

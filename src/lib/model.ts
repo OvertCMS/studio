@@ -1,6 +1,6 @@
 /**
  * What Studio knows about the site it edits, from two sources only: Core's schema, and the
- * optional canvas manifest the site's canvas page sends (admins/studio/CANVAS.md §9). Nothing
+ * optional canvas manifest the site's canvas page sends. Nothing
  * about any particular template lives in Studio's code; where the manifest is silent, the shape of
  * the schema decides:
  *

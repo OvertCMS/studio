@@ -1,4 +1,4 @@
-/** The chat's steps in Claude Code's grammar: run summaries, running and failed labels, and word counts. */
+/** Chat tool-run step formatting: run summaries, running and failed labels, and word counts. */
 import { describe, expect, it } from "vitest";
 import { activeLabel, countDiff, editedTitle, entryWords, stepLabel, summarize, textWords, wordsOf, workedLabel, type StepItem } from "../src/ai/steps";
 

@@ -1,5 +1,5 @@
 /**
- * A person as Claude Code draws one: a coloured circle with one white initial, the colour derived
+ * User avatar: a coloured circle with one white initial, the colour derived
  * from the name (or given, as Core's presence does). Every colour keeps the white initial at AA.
  */
 import { mediaSrc } from "../lib/api";

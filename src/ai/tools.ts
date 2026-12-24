@@ -1,6 +1,6 @@
 /**
  * The assistant's tools: every one acts through Studio's own API client and store, with the
- * signed-in person's session and role. Four tiers (STUDIO_ARCHITECTURE.md §5.3):
+ * signed-in person's session and role. Four approval tiers:
  *
  * - Read: runs at once.
  * - Draft: runs at once and can be undone; every draft write of one assistant turn is one undo
@@ -13,7 +13,7 @@
  *
  * Tools the person's role cannot use are never offered to the model (`toolsFor`).
  *
- * The tools for Core features added after §5.3 (versions, the trash and archive, schedules,
+ * Additional tools for Core features (versions, the trash and archive, schedules,
  * batches, reference options, media import and deletion, webhook deliveries, the audit log, forms) live
  * in ./tools/*.ts, built from the shared pieces in ./tools/kit.ts; this file lists them all.
  */
@@ -91,7 +91,7 @@ export type { Prepared, Scope, ToolDef, ToolEnv, ToolOutcome } from "./tools/kit
 
 // The table -------------------------------------------------------------------------------------
 
-/** Every tool by tier: §5.3 of the architecture, then the tools for Core features added since (./tools/*). */
+/** Every tool grouped by approval tier (Read, Draft, Schema, High-Impact) plus modular tools (./tools/*). */
 export const TOOL_TABLE: Record<ToolTier, readonly string[]> = {
   read: [
     "list_sites", "get_site", "get_schema", "list_entries", "get_entry", "get_singleton", "list_media", "view_media", "get_visibility", "preview_visibility_artifact", "list_redirects", "list_webhooks", "list_versions", "diff_versions",

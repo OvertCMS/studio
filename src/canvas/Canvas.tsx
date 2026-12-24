@@ -3,7 +3,7 @@
  * iframe, like a normal browser: on desktop the page is as wide as the pane at 100%, and zoom works
  * as a browser's does (the page is laid out at pane width ÷ zoom, then scaled by the zoom, so it
  * reflows); on mobile it is a 390 × 844 device, scaled down only when the pane is smaller. Drafts reach it as they change (a snapshot,
- * then patches, then a render); its links move between the site's pages here. See CANVAS.md: the
+ * then patches, then a render); its links move between the site's pages here. The
  * protocol is unchanged, Studio only uses less of it.
  *
  * "Point to ask": while it is on, the page renders in edit mode only so that it reports what is

@@ -155,7 +155,7 @@
 
 /* The address: an input as a browser's, the whole width (#222, radius 8, 26px): the page's path
    (or another site's address) centred; to the left as it is typed. Open live ↗ sits inside it at
-   the right end, as Claude's. */
+   the right end. */
 .address-field {
   position: relative;
   display: flex;

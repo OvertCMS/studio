@@ -1,5 +1,5 @@
 /**
- * The canvas: the site itself, live, beside the chat, chromed as Claude Code's browser
+ * The canvas: the site itself, live, beside the chat, with browser navigation controls
  * pane. Row one (40px, level with the chat's head): Canvas | Changes | Files as tabs, who else is
  * editing, Expand (the canvas takes the whole width; Esc gives the chat back) and Publish (or a
  * quiet "Live"). Row two: Back, Forward, Reload, the address (the site's domain and the page's

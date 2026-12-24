@@ -5,7 +5,7 @@
  * account stays the agent's and Studio never sees a token (src-tauri/src/server/agents.rs).
  *
  * These come first in Connect AI and Settings → AI & models; an API key is the second way.
- * `chat` says whether Studio can chat through them yet (the next step: DESKTOP.md, "AI through the
+ * `chat` says whether Studio can run interactive chat turns through the agent.
  * person's own accounts").
  */
 import { useEffect, useSyncExternalStore } from "react";

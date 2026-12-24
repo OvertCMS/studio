@@ -145,7 +145,7 @@ export const desktop = {
  * Google or GitHub sign-in to OvertCMS Cloud from the app: `start` opens the person's browser at
  * Cloud with a return address on this computer (`/__desktop/oauth`) and a PKCE challenge; `result`
  * is "pending" until the browser comes back, then hands over the one-time code and its verifier
- * once. See DESKTOP.md, "Signing in to Cloud with Google or GitHub".
+ * once during Cloud OAuth sign-in.
  */
 export interface CloudAuthResult {
   status: "idle" | "pending" | "done" | "error" | "expired";

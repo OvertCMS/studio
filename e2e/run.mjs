@@ -80,7 +80,7 @@ import { qrPath } from "../src/lib/qr.ts";
 
 const STUDIO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // The templates' sites (clients/dock, clients/ledger): TEMPLATES_DIR, else the templates checkout
-// beside Studio's own, else the one Studio used to live in (admins/studio).
+// beside Studio's own, else fallback sibling templates checkout.
 const TEMPLATES = resolve(
   process.env.TEMPLATES_DIR ?? [resolve(STUDIO, "..", "overt-cms-templates"), resolve(STUDIO, "..", "..")].find((dir) => existsSync(join(dir, "clients"))) ?? resolve(STUDIO, "..", "overt-cms-templates"),
 );

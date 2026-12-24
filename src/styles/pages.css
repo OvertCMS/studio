@@ -358,7 +358,7 @@
 /* ------------------------------------------------------------------ settings */
 
 /*
- * Settings, a large dialog over the page, as Claude Code's: "Settings" and × in its head; a column
+ * Settings, a large dialog over the page: "Settings" and × in its head; a column
  * with a search field, the tabs (rows with icons, groups split by inset hairlines, no labels) and a
  * link pinned at its foot, on the dialog's darker nav plane; the open tab beside it, scrolling on
  * its own, in a column about 740px wide: sections of rows, each with its label at the left and its
@@ -560,7 +560,7 @@
   }
 }
 
-/* The open tab: its name is for assistive tech (the dialog's head says Settings, as Claude's), then
+/* The open tab: its name is for assistive tech (the dialog's head says Settings), then
    its sections, 15px in from the edges. */
 .set-page {
   padding: 0 20px 32px;
@@ -742,7 +742,7 @@
 }
 
 /*
- * A setting is a row, as Claude's: its label (13px) and a muted line at the left, its control at
+ * A setting is a row: its label (13px) and a muted line at the left, its control at
  * the right (short inputs 206px, right-aligned; selects as words and a chevron with no box until
  * hovered), a #262626 hairline below. Long controls (text areas, lists of tags) sit under the label.
  */

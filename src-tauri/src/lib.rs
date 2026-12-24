@@ -2,7 +2,7 @@
 //!
 //! The window shows Studio, served by the app's own server on 127.0.0.1 (`server/`), which also
 //! runs the site's code, builds and preview on this computer and passes everything else to Core or
-//! OvertCMS Cloud. See DESKTOP.md in the repository for the whole picture.
+//! OvertCMS Cloud.
 
 mod canvas;
 mod menu;

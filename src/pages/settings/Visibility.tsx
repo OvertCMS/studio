@@ -1,6 +1,6 @@
 /**
  * Site settings → Search & AI: everything Core's visibility settings hold (core
- * domain/visibility.go), in Claude's row grammar. Search engines (indexing, titles, the sharing
+ * domain/visibility.go). Search engines (indexing, titles, the sharing
  * image), the sitemap (default change frequency and priority), robots.txt (the sitemap line,
  * kept-out paths, custom rules), the RSS feed, the site's identity for structured data (type, name,
  * logo, profiles), AI files (llms.txt, llms-full.txt and how many entries it holds, the summary,

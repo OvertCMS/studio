@@ -9,7 +9,7 @@
  *
  * Studio's own skills are compiled in here, the same for every provider and every site. A site's
  * template may add one more, describing its own design language, as `skill` in its canvas manifest
- * (admins/studio/canvas/bridge.ts). It is listed as "template · <Name>" and loaded the same way. It
+ * (`canvas/bridge.ts`). It is listed as "template · <Name>" and loaded the same way. It
  * comes from the site's code, so only its cleaned, shortened name reaches the system prompt, beside
  * a fixed line written here; its text reaches the model only as a tool result, which is data.
  *

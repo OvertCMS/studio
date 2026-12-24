@@ -1,5 +1,5 @@
 /**
- * Tooltips, Claude's way: a small dark label (12px, radius 6) under an icon button after a short
+ * Custom tooltips: a small dark label (12px, radius 6) under an icon button after a short
  * wait (400ms), or at once when another was just showing. One listener for the whole app reads
  * `data-tip` from whatever the pointer rests on, or what keyboard focus lands on, so a control
  * only says `data-tip="Reload"` (and `data-tip-kbd="⌘R"` for its shortcut, shown muted), and a

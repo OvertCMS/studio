@@ -1,5 +1,5 @@
 /**
- * The AI's tools: exactly the §5.3 table; High-Impact tools never run without a human approval;
+ * The AI's tools: approval tiers; High-Impact tools never run without a human approval;
  * Schema tools ask first unless set to run at once; an account is never offered a tool its role
  * cannot use; arguments are checked before anything runs.
  */
@@ -11,7 +11,7 @@ import { ALL_TOOLS, needsApproval, runTool, TOOL_TABLE, toolNamed, toolsFor, upl
 import type { MediaAsset } from "../src/lib/types";
 import type { Approval, JsonSchema, ToolTier } from "../src/ai/types";
 
-/** STUDIO_ARCHITECTURE.md §5.3, tier by tier, then the tools for Core features added since. */
+/** Tool catalog grouped by approval tier (Read, Draft, Schema, High-Impact). */
 const SPEC: Record<ToolTier, string[]> = {
   read: [
     ...["list_sites", "get_site", "get_schema", "list_entries", "get_entry", "get_singleton", "list_media", "view_media", "get_visibility", "preview_visibility_artifact", "list_redirects", "list_webhooks", "list_versions", "diff_versions"],
@@ -55,7 +55,7 @@ const env = (store = new Store()): ToolEnv => ({ store, api: {} as ToolEnv["api"
 afterEach(() => vi.restoreAllMocks());
 
 describe("the tool table", () => {
-  it("is exactly §5.3", () => {
+  it("matches the expected approval tiers", () => {
     expect(Object.fromEntries(Object.entries(TOOL_TABLE).map(([k, v]) => [k, [...v]]))).toEqual(SPEC);
   });
 
