@@ -204,7 +204,7 @@ jobs:
           rm -f "$CERT_PATH"
 
       - name: Build Tauri bundle and upload to draft release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STUDIO_CORE_DIR: ${{ github.workspace }}/_overt-cms-core
