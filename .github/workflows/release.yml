@@ -20,7 +20,7 @@ jobs:
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify tag matches package.json, Cargo.toml, and tauri.conf.json
         if: startsWith(github.ref, 'refs/tags/v')
@@ -62,7 +62,7 @@ jobs:
           EOF
 
       - name: Checkout OvertCMS Templates
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/templates
           path: _overt-cms-templates
@@ -147,17 +147,17 @@ jobs:
             target: x86_64-apple-darwin
             updater_platform: darwin-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Checkout OvertCMS Core (pinned v0.4.1)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/overt-cms-core
           ref: v0.4.1
           path: _overt-cms-core
 
       - name: Checkout OvertCMS Templates
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/templates
           path: _overt-cms-templates
