@@ -14,6 +14,8 @@ export const webPerformance: Skill = {
 - Layout shift: target 0.00 CLS in local lab review (review_page).
 
 ## Zero JavaScript by default in Astro
+- Always keep output: "static" in astro.config.mjs (pre-render every page to pure static HTML at build time; never switch to SSR or server adapters).
+- Enable Astro's built-in link prefetching (prefetch: { prefetchAll: true } in astro.config.mjs or data-astro-prefetch on internal links) so page-to-page navigation feels instant without adding a client router.
 - Render headers, grids, pricing tables, testimonials, footers, and articles as pure static HTML and CSS.
 - Use native HTML elements first: details/summary for FAQs and disclosures, dialog for modals, CSS scroll-snap for carousels, and plain CSS for hover states and sticky nav transitions.
 - When genuine client interactivity is required (such as CoreForm submission or a lightweight mobile menu toggle), ship a tiny scoped script; defer any framework island with client:visible or client:idle.

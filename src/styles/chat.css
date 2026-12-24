@@ -1856,19 +1856,23 @@
   box-shadow: 0 0 0 2px var(--bg-elevated);
 }
 .annotator-stage {
-  max-height: 60vh;
+  max-height: 62vh;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--r-field);
   background: var(--bg-subtle);
   display: flex;
+  align-items: center;
   justify-content: center;
+  padding: 8px;
 }
 .annotator-canvas {
+  display: block;
   max-width: 100%;
+  max-height: calc(62vh - 18px);
+  width: auto;
   height: auto;
   cursor: crosshair;
-  display: block;
 }
 .annotator-text-form {
   display: flex;

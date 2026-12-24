@@ -94,6 +94,7 @@ export function ImageAnnotatorModal({
   const [shapes, setShapes] = useState<Shape[]>([]);
   const [draft, setDraft] = useState<Shape | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const [textInput, setTextInput] = useState<{ x: number; y: number; value: string } | null>(null);
 
   useEffect(() => {
@@ -107,6 +108,7 @@ export function ImageAnnotatorModal({
         const scale = img.naturalWidth > maxW ? maxW / img.naturalWidth : 1;
         canvas.width = Math.round(img.naturalWidth * scale);
         canvas.height = Math.round(img.naturalHeight * scale);
+        setDims({ w: canvas.width, h: canvas.height });
       }
       setLoaded(true);
     };
@@ -227,6 +229,7 @@ export function ImageAnnotatorModal({
           <canvas
             ref={canvasRef}
             className="annotator-canvas"
+            style={dims ? { aspectRatio: `${dims.w} / ${dims.h}` } : undefined}
             onPointerDown={onDown}
             onPointerMove={onMove}
             onPointerUp={onUp}
