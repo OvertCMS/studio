@@ -126,14 +126,13 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
             out.append(name, val);
         }
     }
+    let mut used_builtin_cookie: Option<String> = None;
     if up.builtin_core {
-        let cookie = match st.local_core.cookie_header() {
-            Some(c) => Some(c),
-            None => st.local_core.refresh_auth(&st.http).await,
-        };
+        let cookie = st.local_core.ensure_fresh_auth(&st.http).await;
         if let Some(c) = cookie {
             if let Ok(v) = reqwest::header::HeaderValue::from_str(&c) {
                 out.insert(reqwest::header::COOKIE, v);
+                used_builtin_cookie = Some(c);
             }
         }
     } else if let Some(c) = upstream_cookies(&parts.headers, &up.scope) {
@@ -155,17 +154,44 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
     let no_body = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS | Method::DELETE)
         && !parts.headers.contains_key(header::CONTENT_LENGTH)
         && !parts.headers.contains_key(header::TRANSFER_ENCODING);
-    let mut rb = st.http.request(method, &target).headers(out);
-    if !no_body {
-        if let Some(len) = parts.headers.get(header::CONTENT_LENGTH) {
-            if let Ok(v) = reqwest::header::HeaderValue::from_bytes(len.as_bytes()) {
-                rb = rb.header(reqwest::header::CONTENT_LENGTH, v);
-            }
-        }
-        rb = rb.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    }
+    const MAX_RETRY_BUFFER: usize = 4 * 1024 * 1024;
+    let content_len = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    let should_buffer = up.builtin_core && !no_body && content_len.is_none_or(|n| n <= MAX_RETRY_BUFFER);
 
-    let res = match rb.send().await {
+    let (buffered_body, stream_body): (Option<axum::body::Bytes>, Option<Body>) = if should_buffer {
+        match axum::body::to_bytes(body, MAX_RETRY_BUFFER).await {
+            Ok(b) => (Some(b), None),
+            Err(_) => return super::error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Request body is too large."),
+        }
+    } else if no_body {
+        (None, None)
+    } else {
+        (None, Some(body))
+    };
+
+    let build_req = |headers: reqwest::header::HeaderMap, body_bytes: Option<axum::body::Bytes>, stream_b: Option<Body>| {
+        let mut rb = st.http.request(method.clone(), &target).headers(headers);
+        if let Some(bytes) = body_bytes {
+            rb = rb.header(reqwest::header::CONTENT_LENGTH, bytes.len()).body(bytes);
+        } else if let Some(b) = stream_b {
+            if let Some(len) = parts.headers.get(header::CONTENT_LENGTH) {
+                if let Ok(v) = reqwest::header::HeaderValue::from_bytes(len.as_bytes()) {
+                    rb = rb.header(reqwest::header::CONTENT_LENGTH, v);
+                }
+            }
+            rb = rb.body(reqwest::Body::wrap_stream(b.into_data_stream()));
+        }
+        rb
+    };
+
+    let can_retry = up.builtin_core && (no_body || buffered_body.is_some());
+    let first_rb = build_req(out.clone(), buffered_body.clone(), stream_body);
+
+    let mut res = match first_rb.send().await {
         Ok(r) => r,
         Err(e) => {
             let what = if up.strip.is_empty() { "Core" } else { "OvertCMS Cloud" };
@@ -174,12 +200,34 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
         }
     };
 
+    // Transparently re-authenticate local Core on 401 and replay once so local Admin & Studio
+    // never bounce to a login wall after Core's 15-minute access cookie expires.
+    if can_retry && res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh_cookie) = st.local_core.refresh_auth_if_stale(&st.http, used_builtin_cookie.as_deref()).await {
+            let mut retry_headers = out;
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(&fresh_cookie) {
+                retry_headers.insert(reqwest::header::COOKIE, v);
+            }
+            if let Ok(retry_res) = build_req(retry_headers, buffered_body, None).send().await {
+                res = retry_res;
+            }
+        }
+    }
+
+    if up.builtin_core {
+        st.local_core.merge_set_cookies(res.headers());
+    }
+
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let h = resp.headers_mut();
     for (k, v) in res.headers().iter() {
         let name = k.as_str();
         if matches!(name, "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer" | "upgrade" | "proxy-authenticate" | "proxy-connection") {
+            continue;
+        }
+        if up.builtin_core && name == "set-cookie" {
+            // Session cookies for the bundled local Core are owned by `st.local_core` above.
             continue;
         }
         let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) else { continue };
@@ -203,14 +251,72 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
 
 /// Site-scoped loopback Delivery API proxy for multi-site local Astro dev & builds.
 pub async fn delivery_for_site(st: &Shared, req: Request<Body>, up: Upstream, site_slug: &str, target_path: &str) -> Response {
+    delivery_for_site_inner(st, req, up, site_slug, target_path, false).await
+}
+
+/// Site-scoped loopback Draft Preview Delivery proxy for local Canvas dev & preview builds.
+/// Injects Studio's read-only loopback draft-preview key + `X-OvertCMS-Preview: draft` on GET/HEAD
+/// so draft entries and singletons appear immediately in the Canvas without publishing.
+pub async fn delivery_draft_for_site(st: &Shared, req: Request<Body>, up: Upstream, site_slug: &str, target_path: &str) -> Response {
+    delivery_for_site_inner(st, req, up, site_slug, target_path, true).await
+}
+
+async fn delivery_for_site_inner(st: &Shared, req: Request<Body>, up: Upstream, site_slug: &str, target_path: &str, inject_draft: bool) -> Response {
     let qs = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let target = format!("{}{}{}", up.base, target_path, qs);
-    let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let (parts, body) = req.into_parts();
+    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let attach_draft = inject_draft && matches!(parts.method, Method::GET | Method::HEAD);
     let mut rb = st.http.request(method, &target).header("X-OvertCMS-Site", site_slug);
-    for name in ["accept", "if-none-match", "if-modified-since", "range", "authorization"] {
-        if let Some(v) = req.headers().get(name) {
+    for name in [
+        "accept",
+        "content-type",
+        "if-none-match",
+        "if-modified-since",
+        "range",
+        "authorization",
+        "idempotency-key",
+        "origin",
+        "referer",
+        "user-agent",
+        "x-overtcms-visitor-ip",
+        "access-control-request-method",
+        "access-control-request-headers",
+    ] {
+        if attach_draft && (name == "authorization" || name == "if-none-match" || name == "if-modified-since") {
+            continue;
+        }
+        if let Some(v) = parts.headers.get(name) {
             if let (Ok(hn), Ok(hv)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_bytes(v.as_bytes())) {
                 rb = rb.header(hn, hv);
+            }
+        }
+    }
+    if attach_draft {
+        let Some(key) = st.local_core.ensure_draft_preview_api_key(&st.http, site_slug).await else {
+            return super::error(
+                StatusCode::BAD_GATEWAY,
+                "draft_preview_unavailable",
+                "Could not obtain a local Core draft preview key. Drafts cannot be previewed until local Core is ready.",
+            );
+        };
+        rb = rb
+            .header("Authorization", format!("Bearer {key}"))
+            .header("X-OvertCMS-Preview", "draft");
+    }
+    let has_body = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || parts.headers.contains_key(header::CONTENT_LENGTH)
+        || parts.headers.contains_key(header::TRANSFER_ENCODING);
+    if has_body {
+        const MAX_DELIVERY_BODY: usize = 256 * 1024;
+        match axum::body::to_bytes(body, MAX_DELIVERY_BODY).await {
+            Ok(bytes) => {
+                if !bytes.is_empty() {
+                    rb = rb.body(bytes);
+                }
+            }
+            Err(_) => {
+                return super::error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", "Request body exceeds maximum allowed size.");
             }
         }
     }
@@ -218,6 +324,22 @@ pub async fn delivery_for_site(st: &Shared, req: Request<Body>, up: Upstream, si
         Ok(r) => r,
         Err(e) => return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &format!("Local Core delivery error: {e}")),
     };
+    // Verify Core actually honored authenticated draft preview on content reads rather than
+    // silently falling back to published-only data (P0-2).
+    if attach_draft && res.status().is_success() && is_draft_preview_content_path(target_path) {
+        let echoed = res
+            .headers()
+            .get("x-overtcms-preview")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("draft"));
+        if !echoed {
+            return super::error(
+                StatusCode::BAD_GATEWAY,
+                "draft_preview_unsupported",
+                "Local OvertCMS Core ignored X-OvertCMS-Preview: draft (requires Core v0.4.1 or newer).",
+            );
+        }
+    }
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let h = resp.headers_mut();
@@ -234,34 +356,61 @@ pub async fn delivery_for_site(st: &Shared, req: Request<Body>, up: Upstream, si
     resp
 }
 
+fn is_draft_preview_content_path(path: &str) -> bool {
+    path.starts_with("/delivery/v1/content")
+        || path.starts_with("/delivery/v1/entries")
+        || path.starts_with("/delivery/v1/singletons")
+        || path.starts_with("/delivery/v1/collections")
+        || path.starts_with("/delivery/v1/pages")
+}
+
 /// A WebSocket (Core's live presence, Cloud's): opened upstream first, so the window is answered
 /// with the subprotocol the upstream chose, then relayed both ways.
 pub async fn websocket(st: &Shared, ws: WebSocketUpgrade, parts: Parts, up: Upstream) -> Response {
     let pq = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     let target = up.target(&pq).replacen("http://", "ws://", 1).replacen("https://", "wss://", 1);
-    let mut request = match target.clone().into_client_request() {
-        Ok(r) => r,
-        Err(_) => return super::error(StatusCode::BAD_REQUEST, "bad_websocket", "Invalid WebSocket address."),
-    };
-    let h = request.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&up.present_origin) {
-        h.insert(header::ORIGIN, v);
-    }
-    if up.builtin_core {
-        if let Some(c) = st.local_core.cookie_header().and_then(|c| HeaderValue::from_str(&c).ok()) {
-            h.insert(header::COOKIE, c);
+    let build_ws_req = |cookie_override: Option<&str>| {
+        let mut request = target.clone().into_client_request().ok()?;
+        let h = request.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&up.present_origin) {
+            h.insert(header::ORIGIN, v);
         }
-    } else if let Some(c) = upstream_cookies(&parts.headers, &up.scope).and_then(|c| HeaderValue::from_str(&c).ok()) {
-        h.insert(header::COOKIE, c);
-    }
-    if let Some(p) = parts.headers.get(header::SEC_WEBSOCKET_PROTOCOL) {
-        h.insert(header::SEC_WEBSOCKET_PROTOCOL, p.clone());
-    }
-    if let Some(a) = parts.headers.get(header::AUTHORIZATION) {
-        h.insert(header::AUTHORIZATION, a.clone());
-    }
+        if let Some(c) = cookie_override.and_then(|c| HeaderValue::from_str(c).ok()) {
+            h.insert(header::COOKIE, c);
+        } else if !up.builtin_core {
+            if let Some(c) = upstream_cookies(&parts.headers, &up.scope).and_then(|c| HeaderValue::from_str(&c).ok()) {
+                h.insert(header::COOKIE, c);
+            }
+        }
+        if let Some(p) = parts.headers.get(header::SEC_WEBSOCKET_PROTOCOL) {
+            h.insert(header::SEC_WEBSOCKET_PROTOCOL, p.clone());
+        }
+        if let Some(a) = parts.headers.get(header::AUTHORIZATION) {
+            h.insert(header::AUTHORIZATION, a.clone());
+        }
+        Some(request)
+    };
+
+    let used_cookie = if up.builtin_core {
+        st.local_core.ensure_fresh_auth(&st.http).await
+    } else {
+        None
+    };
+    let Some(request) = build_ws_req(used_cookie.as_deref()) else {
+        return super::error(StatusCode::BAD_REQUEST, "bad_websocket", "Invalid WebSocket address.");
+    };
     let (upstream, response) = match tokio_tungstenite::connect_async(request).await {
         Ok(x) => x,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) if up.builtin_core && resp.status() == StatusCode::UNAUTHORIZED => {
+            let fresh = st.local_core.refresh_auth_if_stale(&st.http, used_cookie.as_deref()).await;
+            let Some(retry_req) = build_ws_req(fresh.as_deref()) else {
+                return super::error(StatusCode::BAD_REQUEST, "bad_websocket", "Invalid WebSocket address.");
+            };
+            match tokio_tungstenite::connect_async(retry_req).await {
+                Ok(x) => x,
+                Err(e) => return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &format!("Could not open the live connection: {e}")),
+            }
+        }
         Err(e) => return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &format!("Could not open the live connection: {e}")),
     };
     let chosen = response.headers().get(header::SEC_WEBSOCKET_PROTOCOL).and_then(|v| v.to_str().ok()).map(str::to_string);

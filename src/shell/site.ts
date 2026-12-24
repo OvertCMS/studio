@@ -4,12 +4,14 @@
  * in this browser (or one an old address named), else Core's default site.
  */
 import { useEffect } from "react";
+import { stopRuntimesExceptSite } from "../ai/runtime";
 import { desktop, desktopInfo, isDesktop } from "../desktop/desktop";
 import { activeCloudProject, isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
-import { refreshSyncStatus } from "../lib/sync/engine";
+import { isSyncRunning, refreshSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
 import { resetWorkspacePreview } from "../lib/workspace";
+import { navigate } from "../router";
 
 const KEY = "studio:site";
 
@@ -85,13 +87,42 @@ export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready"
   return { tone: "none", text: "Not published anywhere" };
 }
 
-/** Switches the active site. False when the site open now has changes that could not be saved. */
-export async function switchSite(slug: string): Promise<boolean> {
-  if (isDesktop() && !isCloudMode()) {
-    await desktop.setActiveSite(slug).catch(() => undefined);
+/** Switches the active site. False when a sync is running or the site open now has changes that could not be saved. */
+export async function switchSite(slug: string, options?: { keepRoute?: boolean }): Promise<boolean> {
+  if (isSyncRunning()) {
+    store.toast("Wait for Cloud sync to finish before switching sites.", "info");
+    return false;
+  }
+  const prevSlug = store.slug;
+  const switchingAway = Boolean(prevSlug && prevSlug !== slug);
+  // Save/validate pending drafts BEFORE mutating the desktop server's active site (B4).
+  if (switchingAway) {
+    const saved = await store.flush().catch(() => false);
+    if (!saved) {
+      store.toast("Some changes could not be saved yet. Fix or save them before switching sites.", "error");
+      return false;
+    }
+  }
+  stopRuntimesExceptSite(slug);
+  const desktopSwitch = isDesktop() && !isCloudMode();
+  if (desktopSwitch) {
+    try {
+      await desktop.setActiveSite(slug);
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : `Could not switch to site "${slug}".`, "error");
+      return false;
+    }
   }
   const ok = await store.openSite(slug);
+  if (!ok && desktopSwitch && prevSlug && prevSlug !== slug) {
+    // Roll back desktop active site so UI and server never diverge (B4).
+    await desktop.setActiveSite(prevSlug).catch(() => undefined);
+  }
   if (ok) {
+    // Leave an open chat belonging to the previous site so a follow-up never edits the wrong project (N2).
+    if (switchingAway && !options?.keepRoute && typeof location !== "undefined" && /^\/chat\//.test(location.pathname)) {
+      navigate("/");
+    }
     if (isCloudMode() && activeCloudProject()?.status === "running") {
       resetWorkspacePreview();
     } else if (isDesktop()) {

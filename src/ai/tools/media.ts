@@ -5,7 +5,40 @@
 import { ApiError, mediaSrc } from "../../lib/api";
 import { references } from "../../lib/refs";
 import type { Store } from "../../lib/store";
+import { fetchMediaAsToolImage } from "../providers/images";
 import { by, call, coreError, focalPoint, obj, quote, roleIn, scoped, str, text, ToolError, type Scope, type ToolDef } from "./kit";
+
+export const viewMedia: ToolDef = {
+  name: "view_media",
+  tier: "read",
+  description:
+    "View an image from the site's Media library so you can see its pixels directly — use this to write accurate alt text, choose focal points, verify hero crops, or match brand colors and mood from an uploaded screenshot or photo.",
+  input_schema: obj({ assetId: str("The media id (from list_media or an attached media chip).") }, ["assetId"]),
+  allowed: by("media.read"),
+  describe: (env, i) => `Viewing ${env.store.assets.find((a) => a.id === text(i.assetId))?.filename ?? "an image"}`,
+  run: async (env, i) => {
+    const id = text(i.assetId).trim();
+    const asset = env.store.assets.find((x) => x.id === id);
+    if (!asset) throw new ToolError(`No media file "${id}". Use list_media to see available ids.`);
+    if (asset.kind !== "image") throw new ToolError(`${asset.filename} is a ${asset.kind} (${asset.mimeType}), not an image.`);
+    const img = await fetchMediaAsToolImage(asset.id, asset.url || mediaSrc(asset.id));
+    if (!img) throw new ToolError(`Could not load pixels for ${asset.filename} (${asset.mimeType}).`);
+    return {
+      output: {
+        id: asset.id,
+        filename: asset.filename,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        alt: asset.defaultAlt ?? "",
+        url: asset.url || mediaSrc(asset.id),
+        note: "The image is attached for visual inspection.",
+      },
+      summary: `Viewed ${asset.filename}`,
+      images: [img],
+    };
+  },
+};
 
 export const importMediaFromUrl: ToolDef = {
   name: "import_media_from_url",

@@ -1,0 +1,283 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: studio-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Version, Web, Blank Starter & Rust Tests
+    runs-on: macos-latest
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package.json, Cargo.toml, and tauri.conf.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const tagVer = process.env.TAG.replace(/^v/, "");
+          const pkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+          const tauriVer = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+          const cargoToml = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+          const cargoMatch = /^version\s*=\s*"([^"]+)"/m.exec(cargoToml);
+          const cargoVer = cargoMatch ? cargoMatch[1] : "";
+          if (pkgVer !== tagVer || tauriVer !== tagVer || cargoVer !== tagVer) {
+            throw new Error(`Version mismatch for ${process.env.TAG}: package.json=${pkgVer}, tauri.conf.json=${tauriVer}, Cargo.toml=${cargoVer}`);
+          }
+          const requiredSecrets = [
+            "TAURI_SIGNING_PRIVATE_KEY",
+            "APPLE_CERTIFICATE",
+            "APPLE_CERTIFICATE_PASSWORD",
+            "APPLE_SIGNING_IDENTITY",
+            "APPLE_ID",
+            "APPLE_PASSWORD",
+            "APPLE_TEAM_ID",
+          ];
+          const missing = requiredSecrets.filter((k) => !process.env[k]);
+          if (missing.length) {
+            throw new Error(`Missing required release signing/notarization secret(s): ${missing.join(", ")}`);
+          }
+          console.log(`Verified release version ${tagVer} and signing secrets across package.json, tauri.conf.json, and Cargo.toml.`);
+          EOF
+
+      - name: Checkout OvertCMS Templates
+        uses: actions/checkout@v4
+        with:
+          repository: OvertCMS/templates
+          path: _overt-cms-templates
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+      - run: npm ci --prefix templates/blank
+      - env:
+          OVERTCMS_BUILD_MODE: preview
+        run: npm run build --prefix templates/blank
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: node scripts/css-classes.mjs
+      - env:
+          STUDIO_TEMPLATES_DIR: ${{ github.workspace }}/_overt-cms-templates
+        run: |
+          mkdir -p src-tauri/admin-dist src-tauri/resources/bin src-tauri/resources/npm
+          touch src-tauri/resources/bin/.ci-placeholder src-tauri/resources/npm/.ci-placeholder
+          node scripts/desktop-templates.mjs
+      - working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Ensure single draft release exists (avoids parallel matrix race)
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          RELEASE_ID="$(node - <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const repo = process.env.REPO;
+          const tag = process.env.TAG;
+          const list = JSON.parse(execFileSync("gh", ["api", `repos/${repo}/releases`], { encoding: "utf8" }));
+          let rel = list.find((r) => r.tag_name === tag);
+          if (!rel) {
+            rel = JSON.parse(
+              execFileSync(
+                "gh",
+                [
+                  "api",
+                  "--method", "POST",
+                  `repos/${repo}/releases`,
+                  "-f", `tag_name=${tag}`,
+                  "-f", `name=OvertCMS Studio ${tag}`,
+                  "-f", "body=See the changelog below for what's new in OvertCMS Studio.",
+                  "-F", "draft=true",
+                  "-F", "prerelease=false",
+                ],
+                { encoding: "utf8" },
+              ),
+            );
+          }
+          process.stdout.write(String(rel.id));
+          EOF
+          )"
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
+  publish-tauri:
+    name: Build (${{ matrix.target }})
+    needs: [verify]
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            updater_platform: darwin-aarch64
+          - platform: macos-15-intel
+            target: x86_64-apple-darwin
+            updater_platform: darwin-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout OvertCMS Core (pinned v0.4.1)
+        uses: actions/checkout@v4
+        with:
+          repository: OvertCMS/overt-cms-core
+          ref: v0.4.1
+          path: _overt-cms-core
+
+      - name: Checkout OvertCMS Templates
+        uses: actions/checkout@v4
+        with:
+          repository: OvertCMS/templates
+          path: _overt-cms-templates
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: _overt-cms-core/go.mod
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Build Default Admin UI
+        working-directory: _overt-cms-templates/admins/default
+        run: npm ci && npm run build
+
+      - name: Import Apple Signing Certificate (before Core resource signing)
+        if: env.APPLE_CERTIFICATE != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/studio-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+      - name: Build Tauri bundle and upload to draft release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STUDIO_CORE_DIR: ${{ github.workspace }}/_overt-cms-core
+          STUDIO_TEMPLATES_DIR: ${{ github.workspace }}/_overt-cms-templates
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.verify.outputs.release_id }}
+          tagName: ${{ github.ref_name }}
+          releaseName: "OvertCMS Studio ${{ github.ref_name }}"
+          releaseBody: "See the changelog below for what's new in OvertCMS Studio."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          args: --target ${{ matrix.target }}
+
+      - name: Verify macOS code signature and notarization ticket
+        if: env.APPLE_SIGNING_IDENTITY != ''
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          APP_PATH="src-tauri/target/${{ matrix.target }}/release/bundle/macos/OvertCMS Studio.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          spctl --assess --type execute -vv "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+
+  verify-updater-manifest:
+    name: Verify latest.json covers both Mac architectures
+    needs: [verify, publish-tauri]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate uploaded latest.json on draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_ID: ${{ needs.verify.outputs.release_id }}
+        run: |
+          node - <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const repo = process.env.REPO;
+          const tag = process.env.TAG;
+          const expectedVersion = tag.replace(/^v/, "");
+          const rel = JSON.parse(
+            execFileSync("gh", ["api", `repos/${repo}/releases/${process.env.RELEASE_ID}`], { encoding: "utf8" }),
+          );
+          const latestAsset = (rel.assets || []).find((a) => a.name === "latest.json");
+          if (!latestAsset) {
+            throw new Error(`latest.json was not uploaded to draft release ${tag}`);
+          }
+          const raw = execFileSync(
+            "gh",
+            ["api", "-H", "Accept: application/octet-stream", `repos/${repo}/releases/assets/${latestAsset.id}`],
+            { encoding: "utf8" },
+          );
+          const manifest = JSON.parse(raw);
+          if (manifest.version !== expectedVersion) {
+            throw new Error(`latest.json version "${manifest.version}" != "${expectedVersion}"`);
+          }
+          for (const plat of ["darwin-aarch64", "darwin-x86_64"]) {
+            const entry = manifest.platforms?.[plat];
+            if (!entry || !entry.signature || !entry.url) {
+              throw new Error(`latest.json missing required platform "${plat}"`);
+            }
+            if (!entry.url.includes(`/releases/download/${tag}/`)) {
+              throw new Error(`latest.json URL for "${plat}" is not a published tag download link: ${entry.url}`);
+            }
+          }
+          console.log(`Verified latest.json v${manifest.version} with darwin-aarch64 and darwin-x86_64.`);
+          EOF

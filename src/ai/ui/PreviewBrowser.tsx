@@ -20,6 +20,7 @@
  * opens Files. Publishing and imports stay in their approval cards; the schema stays out of sight.
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { frameOf, PHONE, ZOOMS, zoomStep, type LinkMenu } from "../../canvas/Canvas";
 import { activeCloudProject, cloudState, isCloudMode, useCloud } from "../../lib/cloud";
 import { mediaSrc } from "../../lib/api";
@@ -27,6 +28,7 @@ import { variantsOf } from "../../lib/blocks";
 import { variantFields } from "../../lib/model";
 import { isObject } from "../../lib/patch";
 import { localeOfView, pageOf, siteHref, siteRoutes, viewForPath, viewKey } from "../../lib/routes";
+import { isCommandMod } from "../../lib/shortcuts";
 import { store, useStore, type Store, type View } from "../../lib/store";
 import { asThemePair, parseColor, toHex } from "../../lib/theme";
 import type { Data, Field, VisibilityArtifact } from "../../lib/types";
@@ -43,7 +45,7 @@ import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isVie
 import type { ChatRuntime } from "../runtime";
 import type { Attachment } from "../types";
 import { ChangesView } from "./Changes";
-import { Markdown } from "./Markdown";
+import { Markdown, splitFrontmatter } from "./Markdown";
 import { NativeCanvas } from "./NativeCanvas";
 import { CloudPill } from "../../desktop/CloudPill";
 import { isLocalCore } from "../../desktop/desktop";
@@ -209,9 +211,13 @@ function AddressBar({ shown, full, address, draft, liveHref, focusKey, onGo }: {
         onChange={(e) => setText(e.target.value)}
         onFocus={(e) => {
           if (text !== null) return;
-          setText(full);
           const el = e.currentTarget;
-          requestAnimationFrame(() => el.select());
+          flushSync(() => setText(full));
+          el.select();
+          // A click puts its caret in after this: select again, unless typing has begun.
+          requestAnimationFrame(() => {
+            if (document.activeElement === el && el.value === full) el.select();
+          });
         }}
         onBlur={() => setText(null)}
         onKeyDown={(e) => {
@@ -240,10 +246,186 @@ function AddressBar({ shown, full, address, draft, liveHref, focusKey, onGo }: {
   );
 }
 
-/** A new canvas, before it goes anywhere: the site's pages and files to start from (the address bar has the focus). */
-function NewTabPage({ onOpen }: { onOpen: (address: string) => void }) {
+/** True when an address names a local Markdown file (not an http(s) URL). */
+export function isMarkdownDocPath(raw: string): boolean {
+  const t = raw.trim();
+  if (!t || /^https?:\/\//i.test(t)) return false;
+  return /\.(md|markdown)$/i.test(t.replace(/[?#].*$/, ""));
+}
+
+/**
+ * Resolves a typed Canvas address to a workspace Markdown path when applicable:
+ * - explicit `.md`/`.markdown` path (e.g. `src/docs/content-calendar.md`, `/README.md`)
+ * - exact match or unique basename match in `workspaceFiles` (e.g. `content-calendar.md`)
+ */
+export function resolveMarkdownPath(typed: string, workspaceFiles: string[]): string | null {
+  const t = typed.trim();
+  if (!t || /^https?:\/\//i.test(t)) return null;
+  const clean = t.replace(/[?#].*$/, "").replace(/^\/+/, "");
+  if (!clean) return null;
+  const mdFiles = workspaceFiles.filter((f) => /\.(md|markdown)$/i.test(f));
+  const exact = mdFiles.find((f) => f === clean || f.toLowerCase() === clean.toLowerCase());
+  if (exact) return exact;
+  if (isMarkdownDocPath(clean)) {
+    // Only fall back to basename matching when the user typed a bare filename (no subfolder) (P3).
+    if (!clean.includes("/")) {
+      const base = clean.toLowerCase();
+      const byBase = mdFiles.find((f) => f.split("/").pop()?.toLowerCase() === base);
+      if (byBase) return byBase;
+    }
+    return clean;
+  }
+  return null;
+}
+
+const mdTitleOf = (path: string) => path.split("/").pop() || path;
+
+/** Full rendered Markdown preview (with Source toggle & copy) inside a Canvas tab. Follows Studio's active light/dark theme tokens. */
+function MarkdownFileView({ path, reloadKey, zoom, active = true }: { path: string; reloadKey: number; zoom: number; active?: boolean }) {
+  const [content, setContent] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
+  const [copied, setCopied] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    void workspaceApi
+      .readFileRaw(path)
+      .then((res) => {
+        if (!alive) return;
+        setContent(res.content);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setContent(null);
+        setError(err instanceof Error ? err.message : `Could not read ${path}.`);
+        setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [path, reloadKey, retry]);
+
+  // Support ⌘R / Ctrl+R while reading a Markdown document even when focus is inside the article (P3).
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!isCommandMod(e) || e.altKey || e.shiftKey || e.defaultPrevented) return;
+      if (e.key.toLowerCase() !== "r") return;
+      if (document.querySelector(".modal-backdrop")) return;
+      e.preventDefault();
+      setRetry((n) => n + 1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active]);
+
+  const parsed = useMemo(() => splitFrontmatter(content ?? ""), [content]);
+
+  const copyRaw = () => {
+    if (content === null) return;
+    void navigator.clipboard?.writeText(content).then(
+      () => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      },
+      () => undefined,
+    );
+  };
+
+  return (
+    <div className="md-doc" data-md-doc={path}>
+      <div className="md-doc-bar">
+        <div className="md-doc-path mono" data-tip={path} data-tip-overflow="span">
+          <Icon name="file" size={14} />
+          <span>{path}</span>
+        </div>
+        <div className="md-doc-actions">
+          <div className="md-doc-seg" role="tablist" aria-label="Markdown view">
+            <button type="button" role="tab" aria-selected={viewMode === "preview"} className={cx("md-doc-seg-btn", viewMode === "preview" && "on")} onClick={() => setViewMode("preview")} data-md-mode="preview">
+              Preview
+            </button>
+            <button type="button" role="tab" aria-selected={viewMode === "source"} className={cx("md-doc-seg-btn", viewMode === "source" && "on")} onClick={() => setViewMode("source")} data-md-mode="source">
+              Source
+            </button>
+          </div>
+          {content !== null && (
+            <Button size="sm" kind="ghost" onClick={copyRaw} data-md-copy="">
+              <Icon name={copied ? "check" : "copy"} size={13} />
+              {copied ? "Copied" : "Copy"}
+            </Button>
+          )}
+        </div>
+      </div>
+      <div className="md-doc-scroll">
+        {loading && content === null ? (
+          <Loading />
+        ) : error ? (
+          <div className="md-doc-error" role="alert">
+            <Icon name="warning" size={18} />
+            <p>{error}</p>
+            <Button size="sm" kind="outline" onClick={() => setRetry((n) => n + 1)}>
+              Retry
+            </Button>
+          </div>
+        ) : viewMode === "source" ? (
+          <pre className="md-doc-source mono" style={zoom === 1 ? undefined : { zoom }}>
+            <code>{content}</code>
+          </pre>
+        ) : (
+          <article className="md-doc-article" style={zoom === 1 ? undefined : { zoom }}>
+            {parsed.meta.length > 0 && (
+              <dl className="md-doc-meta" data-md-meta="">
+                {parsed.meta.map(([k, v]) => (
+                  <div key={k} className="md-doc-meta-item">
+                    <dt>{k}</dt>
+                    <dd>{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            {parsed.body.trim() ? <Markdown text={parsed.body} className="md-doc-body" headingOffset={0} /> : <p className="md-doc-empty">This Markdown file is empty.</p>}
+          </article>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** A new canvas, before it goes anywhere: the site's pages, Markdown docs and files to start from (the address bar has the focus). */
+function NewTabPage({ onOpen, expectedSiteKey }: { onOpen: (address: string) => void; expectedSiteKey: string }) {
   const s = useStore();
+  const wsPreview = useWorkspacePreview();
   const routes = useMemo(() => siteRoutes(s), [s, s.getTick()]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [liveMdFiles, setLiveMdFiles] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    if (!isWorkspaceAvailable()) return;
+    let alive = true;
+    void workspaceApi
+      .listFiles()
+      .then((files) => {
+        if (!alive) return;
+        const paths = files.map((f) => f.path);
+        setWorkspaceFiles(expectedSiteKey, paths);
+        setLiveMdFiles(paths.filter((p) => /\.(md|markdown)$/i.test(p)));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [expectedSiteKey, wsPreview.revision]);
+
+  const mdFiles = useMemo(() => {
+    const src = liveMdFiles ?? wsPreview.files.filter((p) => /\.(md|markdown)$/i.test(p));
+    return [...src].sort((a, b) => a.localeCompare(b));
+  }, [liveMdFiles, wsPreview.files]);
+
   let group = "";
   return (
     <div className="new-tab" data-new-tab="">
@@ -262,6 +444,19 @@ function NewTabPage({ onOpen }: { onOpen: (address: string) => void }) {
             </div>
           );
         })}
+        {mdFiles.length > 0 && (
+          <>
+            <p className="menu-label" data-tip="Saved locally in this site folder (not in the CMS)">
+              Local documents
+            </p>
+            {mdFiles.map((f) => (
+              <button key={f} type="button" className="new-tab-row" onClick={() => onOpen(f)} data-new-tab-doc={f}>
+                <span className="new-tab-label">{mdTitleOf(f)}</span>
+                <span className="new-tab-path mono">{f}</span>
+              </button>
+            ))}
+          </>
+        )}
         <p className="menu-label">Files</p>
         {ARTIFACTS.map((f) => (
           <button key={f} type="button" className="new-tab-row" onClick={() => onOpen(`/${f}`)} data-new-tab-page={`/${f}`}>
@@ -276,12 +471,12 @@ function NewTabPage({ onOpen }: { onOpen: (address: string) => void }) {
 
 /** A canvas tab: its page's own title in the browser, else the page's name in Studio. Hovering it
  * names the page only when the title is cut short (never its path). */
-function CanvasTabButton({ viewId, fallback, blank, ...props }: { viewId: string | null; fallback: string; blank?: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement> & Record<`data-${string}`, string | undefined>) {
+function CanvasTabButton({ viewId, fallback, blank, doc, ...props }: { viewId: string | null; fallback: string; blank?: boolean; doc?: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement> & Record<`data-${string}`, string | undefined>) {
   const st = useCanvasState(viewId);
-  const title = blank ? "New tab" : st?.title || fallback;
+  const title = blank ? "New tab" : doc ? fallback : st?.title || fallback;
   return (
     <button type="button" role="tab" {...props} data-tip={title} data-tip-overflow=".tab-title">
-      <Icon name="globe" size={14} />
+      <Icon name={doc ? "file" : "globe"} size={14} />
       <span className="tab-title">{title}</span>
     </button>
   );
@@ -852,8 +1047,8 @@ const MAIN = "canvas";
 /** The most canvases open at once, the main one included: each is the whole site, live. */
 const MAX_CANVASES = 6;
 
-/** A canvas tab: the page it shows; `blank` until it goes somewhere; `url`, the address it first opened (another site's). */
-type CanvasTab = { id: string; view: View; reload: number; blank?: boolean; url?: string };
+/** A canvas tab: the page it shows; `blank` until it goes somewhere; `url`, the address it first opened (another site's); `markdownPath`, a rendered workspace `.md` file. */
+type CanvasTab = { id: string; view: View; reload: number; blank?: boolean; url?: string; markdownPath?: string };
 
 /** Where the admin is, asked once when Studio cannot find it (a Core whose admin runs elsewhere). */
 function AdminAddressDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (url: string) => void }) {
@@ -1385,7 +1580,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     if (id === MAIN) {
       s.setUi({ view: v });
       rt?.rememberView(v, tabTitle(s, v));
-    } else setTabs((all) => all.map((t) => (t.id === id ? { ...t, view: v, blank: false } : t)));
+    } else setTabs((all) => all.map((t) => (t.id === id ? { ...t, view: v, blank: false, markdownPath: undefined } : t)));
   };
   const history = useHistory(front, view, (v) => showIn(front, v));
 
@@ -1414,6 +1609,25 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     if (toFront) pick(id);
     return id;
   };
+  /** Opens a workspace Markdown file in a rendered Canvas tab (reusing an existing tab for that path or the current blank tab). */
+  const openMarkdownTab = (rawPath: string) => {
+    const clean = rawPath.trim().replace(/^\/+/, "");
+    if (!clean) return;
+    setMode("browser");
+    onReveal?.();
+    const existing = tabs.find((t) => t.markdownPath === clean);
+    if (existing) {
+      setTabs((all) => all.map((t) => (t.id === existing.id ? { ...t, reload: t.reload + 1 } : t)));
+      pick(existing.id);
+      return;
+    }
+    if (tab?.blank) {
+      setTabs((all) => all.map((t) => (t.id === tab.id ? { ...t, blank: false, url: undefined, markdownPath: clean, reload: t.reload + 1 } : t)));
+      pick(tab.id);
+      return;
+    }
+    openTab(mainView, true, { markdownPath: clean });
+  };
   /** A new, empty canvas in front, the address bar ready for an address (as a browser's new tab). */
   const openBlank = () => {
     if (openTab(viewForPath(s, s.localePath(s.viewLocale, "/")), true, { blank: true })) setAddressFocus((n) => n + 1);
@@ -1432,35 +1646,78 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     else if ("ask" in a) setAskAdmin(true);
     else store.toast(a.error, "error");
   };
-  const plusKeys = useRef({ browser: openBlank, admin: openAdmin });
-  plusKeys.current = { browser: openBlank, admin: openAdmin };
+  // ⌘T / ⌘W + native desktop menu actions for Canvas tabs, zoom, and history (P1-13).
+  const canvasMenuRef = useRef({
+    newTab: openBlank,
+    closeActive: () => closeTab(front),
+    zoomIn: () => setZoom(zoomStep(zoom, 1)),
+    zoomOut: () => setZoom(zoomStep(zoom, -1)),
+    zoomReset: () => setZoom(1),
+    back: () => {
+      if (native) void canvasApi.back(frontView).catch(() => undefined);
+    },
+    forward: () => {
+      if (native) void canvasApi.forward(frontView).catch(() => undefined);
+    },
+  });
+  canvasMenuRef.current = {
+    newTab: openBlank,
+    closeActive: () => closeTab(front),
+    zoomIn: () => setZoom(zoomStep(zoom, 1)),
+    zoomOut: () => setZoom(zoomStep(zoom, -1)),
+    zoomReset: () => setZoom(1),
+    back: () => {
+      if (native) void canvasApi.back(frontView).catch(() => undefined);
+    },
+    forward: () => {
+      if (native) void canvasApi.forward(frontView).catch(() => undefined);
+    },
+  };
   useEffect(() => {
-    if (!plus) return;
-    // B or A while the menu is open, as its letters show.
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!isCommandMod(e) || e.altKey || e.shiftKey || e.defaultPrevented) return;
+      if (document.querySelector(".modal-backdrop")) return;
       const k = e.key.toLowerCase();
-      if (k !== "b" && k !== "a") return;
-      e.preventDefault();
-      e.stopPropagation();
-      setPlus(null);
-      if (k === "b") plusKeys.current.browser();
-      else void plusKeys.current.admin();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [plus]);
-  // ⌘T: a new tab, wherever the focus is while the Canvas is open (as in a browser).
-  const newTab = useRef(openBlank);
-  newTab.current = openBlank;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "t" || e.defaultPrevented) return;
-      e.preventDefault();
-      newTab.current();
+      if (k === "t") {
+        e.preventDefault();
+        canvasMenuRef.current.newTab();
+      } else if (k === "w") {
+        e.preventDefault();
+        canvasMenuRef.current.closeActive();
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const offMenu = onDesktopEvent((ev) => {
+      if (ev.type !== "menu-action") return;
+      if (document.querySelector(".modal-backdrop") && (ev.action === "close-tab" || ev.action === "new-canvas-tab")) return;
+      switch (ev.action) {
+        case "new-canvas-tab":
+          canvasMenuRef.current.newTab();
+          break;
+        case "close-tab":
+          canvasMenuRef.current.closeActive();
+          break;
+        case "zoom-in":
+          canvasMenuRef.current.zoomIn();
+          break;
+        case "zoom-out":
+          canvasMenuRef.current.zoomOut();
+          break;
+        case "zoom-reset":
+          canvasMenuRef.current.zoomReset();
+          break;
+        case "nav-back":
+          canvasMenuRef.current.back();
+          break;
+        case "nav-forward":
+          canvasMenuRef.current.forward();
+          break;
+      }
+    });
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      offMenu();
+    };
   }, []);
   const closeTab = (id: string) => {
     const open = [...(mainOpen ? [MAIN] : []), ...tabs.map((t) => t.id)];
@@ -1491,12 +1748,15 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   };
 
   // Tools drive the main canvas: each tab a tool opens (or a pill focuses) once, brought to the front.
-  const seen = useRef<{ rt: ChatRuntime | null; seq: number }>({ rt, seq: rt?.focus?.seq ?? 0 });
+  // Start at seq=0 for an already-queued document focus so a doc opened while Canvas was closed still appears (P2-20).
+  const initialFocusIsDoc = Boolean(rt?.focus && rt.thread.tabs.some((x) => x.id === rt.focus!.id && x.kind === "document"));
+  const seen = useRef<{ rt: ChatRuntime | null; seq: number }>({ rt, seq: initialFocusIsDoc ? 0 : (rt?.focus?.seq ?? 0) });
   const seq = rt?.focus?.seq ?? 0;
   useEffect(() => {
     if (seen.current.rt !== rt) {
-      seen.current = { rt, seq };
-      return;
+      const nextIsDoc = Boolean(rt?.focus && rt.thread.tabs.some((x) => x.id === rt.focus!.id && x.kind === "document"));
+      seen.current = { rt, seq: nextIsDoc ? 0 : seq };
+      if (!nextIsDoc) return;
     }
     if (!rt?.focus || seq <= seen.current.seq) return;
     seen.current.seq = seq;
@@ -1507,6 +1767,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       s.setUi({ view: t.view });
     } else if (t.kind === "diff") setMode("changes");
     else if (t.kind === "visibility") showFile(t.artifact);
+    else if (t.kind === "document") openMarkdownTab(t.path);
     // Publishing and imports wait in their approval cards; the schema stays out of sight.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rt, seq]);
@@ -1594,9 +1855,9 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       setTabs((all) => all.map((t) => ({ ...t, reload: t.reload + 1 })));
     });
   }, [native]);
-  // A canvas closed, or another site: its views go (the app keeps a view's history while it lives).
+  // A canvas closed, converted to Markdown, or another site: its native views go (the app keeps a view's history while it lives).
   const openIds = useRef(new Set<string>());
-  const liveIds = [...(mainOpen ? [viewIdOf(MAIN)] : []), ...tabs.map((t) => viewIdOf(t.id))];
+  const liveIds = [...(mainOpen ? [viewIdOf(MAIN)] : []), ...tabs.filter((t) => !t.blank && !t.markdownPath).map((t) => viewIdOf(t.id))];
   const liveKey = liveIds.join(" ");
   useEffect(() => {
     if (!native) return;
@@ -1665,17 +1926,20 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   };
   const urlOf = (v: View) => (nativeBase ? `${nativeBase.replace(/\/+$/, "")}${pathOfView(s, v)}` : null);
   /** The page in front is on another site (a link the person followed): the address shows it. */
-  const offsite = nativeOn && onCanvas && nat?.url && /^https?:/i.test(nat.url) && sitePathOf(nat.url) === null ? nat.url : null;
+  const mdPath = onCanvas ? (tab?.markdownPath ?? null) : null;
+  const isMdTab = Boolean(mdPath);
+  const nativeFront = nativeOn && !tab?.blank && !isMdTab;
+  const offsite = nativeFront && onCanvas && nat?.url && /^https?:/i.test(nat.url) && sitePathOf(nat.url) === null ? nat.url : null;
   const blank = Boolean(tab?.blank) && onCanvas;
-  /** The page's path on the site, for scripts and tests ("" on a new tab, the address on another site). */
-  const sitePath = mode === "files" ? `/${file}` : blank ? "" : offsite ? offsite : nativeOn && nat?.url && sitePathOf(nat.url) !== null ? sitePathOf(nat.url)! + (nat.url.match(/[?#].*$/)?.[0] ?? "") : path;
+  /** The page's path on the site, for scripts and tests ("" on a new tab, the address on another site, or the workspace path on a Markdown tab). */
+  const sitePath = mode === "files" ? `/${file}` : blank ? "" : mdPath ? mdPath : offsite ? offsite : nativeFront && nat?.url && sitePathOf(nat.url) !== null ? sitePathOf(nat.url)! + (nat.url.match(/[?#].*$/)?.[0] ?? "") : path;
   /** The page's whole address, as a browser has it: the one loaded in front, else the site's address and the path. */
-  const fullAddress = blank ? "" : offsite ? offsite : mode === "browser" && nativeOn && nat?.url && /^https?:/i.test(nat.url) ? nat.url : siteBase ? `${siteBase.replace(/\/+$/, "")}${sitePath}` : sitePath;
+  const fullAddress = blank ? "" : mdPath ? mdPath : offsite ? offsite : mode === "browser" && nativeFront && nat?.url && /^https?:/i.test(nat.url) ? nat.url : siteBase ? `${siteBase.replace(/\/+$/, "")}${sitePath}` : sitePath;
   /** What the address bar shows while not typed in: the address without its scheme, or a trailing slash. */
-  const shownAddress = fullAddress.replace(/^https?:\/\//i, "").replace(/\/(?=$|[?#])/, "");
+  const shownAddress = mdPath ? mdPath : fullAddress.replace(/^https?:\/\//i, "").replace(/\/(?=$|[?#])/, "");
   const focusAddress = () => setAddressFocus((n) => n + 1);
   latest.current = {
-    on: nativeOn,
+    on: nativeFront,
     view: frontView,
     point,
     mobile,
@@ -1700,6 +1964,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       if (mod && k === "r") return void canvasApi.reload(frontView, e.shift).catch(() => undefined);
       if (mod && k === "[") return void canvasApi.back(frontView).catch(() => undefined);
       if (mod && k === "]") return void canvasApi.forward(frontView).catch(() => undefined);
+      if (mod && k === "w" && !e.shift) return closeTab(front);
       void focusStudio().then(() => {
         if (mod && k === "l") return focusAddress();
         if (mod && k === "t") return openBlank();
@@ -1712,18 +1977,26 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     },
     reveal: () => {
       setMode("browser");
+      // Browser tools need a website Canvas view: if a Markdown or blank tab is in front, switch back to the site tab (B7).
+      if (tab?.markdownPath || tab?.blank) {
+        const webTab = tabs.find((x) => !x.markdownPath && !x.blank);
+        pick(mainOpen ? MAIN : (webTab?.id ?? MAIN));
+      }
       onReveal?.();
     },
   };
   /**
-   * An address typed in the address bar: a path of the site (`/about`), any web address
-   * (`https://…`, `example.com`), or a page's name (`About`). A file of the site opens in Files.
+   * An address typed in the address bar: a path of the site (`/about`), a workspace Markdown file
+   * (`README.md`, `src/docs/content-calendar.md`), any web address (`https://…`, `example.com`),
+   * or a page's name (`About`). A visibility file opens in Files.
    */
   const goTo = (typed: string) => {
     const t = typed.trim();
     setMode("browser");
     const file = ARTIFACTS.find((f) => t === `/${f}` || t === f);
     if (file) return showFile(file);
+    const mdTarget = isWorkspaceAvailable() ? resolveMarkdownPath(t, wsPreview.files) : null;
+    if (mdTarget) return openMarkdownTab(mdTarget);
     let full: string | null = null;
     if (/^https?:\/\//i.test(t)) full = t;
     else if (t.startsWith("/")) full = siteBase ? `${siteBase.replace(/\/+$/, "")}${t}` : null;
@@ -1734,22 +2007,25 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       const routes = siteRoutes(s);
       const r = routes.find((o) => o.label.toLowerCase() === q) ?? routes.find((o) => o.label.toLowerCase().includes(q));
       if (r) full = siteBase ? `${siteBase.replace(/\/+$/, "")}${r.path}` : null;
-      if (!r) return store.toast("Type a path like /about, or a web address.", "info");
+      if (!r) return store.toast("Type a path like /about, a .md file, or a web address.", "info");
       if (!full) return showIn(front, r.view);
     }
     if (!full) return showIn(front, viewForPath(s, t.replace(/[?#].*$/, "") || "/"));
     const onSite = sitePathOf(full);
     if (nativeOn) {
-      // A new tab opens where it was told; an open one goes there, as a browser does.
-      if (tab?.blank) setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, blank: false, url: full!, view: onSite !== null ? viewForPath(s, onSite) : x.view } : x)));
-      else void canvasApi.navigate(frontView, full).catch((err) => store.toast(err instanceof Error ? err.message : "Could not open that address.", "error"));
+      // A new tab or Markdown tab switches to the requested page; an open web tab navigates directly.
+      if (tab?.blank || tab?.markdownPath) {
+        setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, blank: false, markdownPath: undefined, url: full!, view: onSite !== null ? viewForPath(s, onSite) : x.view } : x)));
+      } else {
+        void canvasApi.navigate(frontView, full).catch((err) => store.toast(err instanceof Error ? err.message : "Could not open that address.", "error"));
+      }
       return;
     }
     // The built preview in a frame shows the site's own pages; another site opens in the web browser.
     if (onSite !== null) showIn(front, viewForPath(s, onSite));
     else window.open(full, "_blank", "noopener");
   };
-  const loading = nativeOn && onCanvas && Boolean(nat?.loading);
+  const loading = nativeFront && onCanvas && Boolean(nat?.loading);
 
   const reloadPage = () => {
     setMode("browser");
@@ -1763,6 +2039,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     if (e.key.toLowerCase() === "l") {
       e.preventDefault();
       return focusAddress();
+    }
+    if (e.key.toLowerCase() === "r" && isMdTab) {
+      e.preventDefault();
+      return reloadPage();
     }
     const next = e.key === "-" || e.key === "_" ? zoomStep(zoom, -1) : e.key === "=" || e.key === "+" ? zoomStep(zoom, 1) : e.key === "0" ? 1 : null;
     if (next === null) return;
@@ -1785,7 +2065,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
         <div className="view-switch canvas-tabs" role="tablist" aria-label="Tabs">
           {canvases.map((t, i) => {
             const on = onCanvas && t.id === front;
-            const title = t.blank ? "New tab" : tabTitle(s, t.view);
+            const title = t.blank ? "New tab" : t.markdownPath ? mdTitleOf(t.markdownPath) : tabTitle(s, t.view);
             return (
               <div
                 key={t.id}
@@ -1797,9 +2077,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                 }}
               >
                 <CanvasTabButton
-                  viewId={nativeOn && !t.blank ? viewIdOf(t.id) : null}
+                  viewId={nativeOn && !t.blank && !t.markdownPath ? viewIdOf(t.id) : null}
                   fallback={title}
                   blank={t.blank}
+                  doc={Boolean(t.markdownPath)}
                   aria-selected={on}
                   className={cx(on && "on")}
                   onClick={() => pick(t.id)}
@@ -1853,7 +2134,6 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             >
               <Icon name="globe" size={14} />
               <span>Browser</span>
-              <kbd>B</kbd>
             </button>
             <button
               type="button"
@@ -1867,7 +2147,6 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             >
               <Icon name="layers" size={14} />
               <span>Admin</span>
-              <kbd>A</kbd>
             </button>
           </Popover>
         )}
@@ -1906,10 +2185,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       {/* Row two: where (Back, Forward, Reload, the address with Open live in it), then how the page shows. */}
       <div className="browser-chrome">
         <div className="chrome-nav">
-          <button type="button" className="chrome-btn" onClick={nativeOn ? () => void canvasApi.back(frontView).catch(() => undefined) : history.back} disabled={!(nativeOn ? nat?.canBack : history.canBack) || !onCanvas} data-tip="Back" aria-label="Back" data-browser-back="">
+          <button type="button" className="chrome-btn" onClick={nativeFront ? () => void canvasApi.back(frontView).catch(() => undefined) : history.back} disabled={isMdTab || !(nativeFront ? nat?.canBack : history.canBack) || !onCanvas} data-tip="Back" aria-label="Back" data-browser-back="">
             <Icon name="arrow-left" size={16} />
           </button>
-          <button type="button" className="chrome-btn" onClick={nativeOn ? () => void canvasApi.forward(frontView).catch(() => undefined) : history.forward} disabled={!(nativeOn ? nat?.canForward : history.canForward) || !onCanvas} data-tip="Forward" aria-label="Forward" data-browser-forward="">
+          <button type="button" className="chrome-btn" onClick={nativeFront ? () => void canvasApi.forward(frontView).catch(() => undefined) : history.forward} disabled={isMdTab || !(nativeFront ? nat?.canForward : history.canForward) || !onCanvas} data-tip="Forward" aria-label="Forward" data-browser-forward="">
             <Icon name="arrow-right" size={16} />
           </button>
           {loading ? (
@@ -1922,10 +2201,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             </button>
           )}
         </div>
-        <AddressBar shown={shownAddress} full={fullAddress} address={sitePath} draft={onCanvas && !blank && !offsite && s.pending.some((p) => viewKey(view) === `${view.kind}:${p.entry.id}`)} liveHref={blank ? null : liveHref} focusKey={addressFocus} onGo={goTo} />
+        <AddressBar shown={shownAddress} full={fullAddress} address={sitePath} draft={onCanvas && !blank && !isMdTab && !offsite && s.pending.some((p) => viewKey(view) === `${view.kind}:${p.entry.id}`)} liveHref={blank || isMdTab ? null : liveHref} focusKey={addressFocus} onGo={goTo} />
         <div className="chrome-tools">
-          {onCanvas && <LanguageSwitch view={view} onShow={show} />}
-          {nativeOn && onCanvas && (
+          {onCanvas && !isMdTab && <LanguageSwitch view={view} onShow={show} />}
+          {nativeFront && onCanvas && (
             <button type="button" className={cx("chrome-btn", point && "on")} aria-pressed={point} aria-label="Point to ask" data-tip={point ? "Stop pointing" : "Point to ask"} data-tip-kbd={point ? "Esc" : undefined} onClick={() => setPoint((p) => !p)} data-point-to-ask="">
               <Icon name="crosshair" size={16} />
             </button>
@@ -1936,9 +2215,9 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             onZoom={setZoom}
             dark={dark}
             onTheme={(d) => s.setUi({ canvasTheme: d ? "dark" : "light" })}
-            liveHref={liveHref}
+            liveHref={isMdTab ? null : liveHref}
             onReload={reloadPage}
-            onInspect={nativeOn ? () => void canvasApi.devtools(frontView).catch(() => undefined) : undefined}
+            onInspect={nativeFront ? () => void canvasApi.devtools(frontView).catch(() => undefined) : undefined}
             onRestartDev={
               devOn
                 ? () =>
@@ -1965,7 +2244,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       </div>
       <div className={cx("browser-stage", mobile && "device-mobile")} data-device-frame={mobile ? "mobile" : "desktop"} data-site-theme={dark ? "dark" : "light"}>
         <div className={cx("browser-page", !onCanvas && "behind")} aria-hidden={!onCanvas || undefined}>
-          {useDev && !nativeBase ? (
+          {useDev && !nativeBase && !isMdTab && !blank ? (
             <DevServerState dev={dev} onBuilt={dev.state === "error" && previewBase ? () => setBuilt(true) : undefined} onAsk={onAsk} />
           ) : nativeOn ? (
             // The site in real browser views: links, scripts, forms and the dev server's reloads, as in a browser.
@@ -1974,14 +2253,16 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
               return (
                 <div key={`${site}:${t.id}`} className={cx("page-tab", !on && "behind")} aria-hidden={!on || undefined} inert={!on || undefined} data-canvas-page={t.id}>
                   {t.blank ? (
-                    <NewTabPage onOpen={goTo} />
+                    <NewTabPage onOpen={goTo} expectedSiteKey={expectedSiteKey} />
+                  ) : t.markdownPath ? (
+                    <MarkdownFileView path={t.markdownPath} reloadKey={(useDev ? dev.generation : 0) + wsPreview.revision + t.reload} zoom={zoom} active={on && onCanvas} />
                   ) : (
                     <NativeCanvas id={viewIdOf(t.id)} url={t.url ?? urlOf(t.view)} front={on && onCanvas} device={mobile ? PHONE.w : "fill"} zoom={zoom} mobile={mobile} theme={s.ui.canvasTheme} reloadKey={(useDev ? dev.generation : wsPreview.revision) + t.reload} />
                   )}
                 </div>
               );
             })
-          ) : waitingForStaticPreview ? (
+          ) : waitingForStaticPreview && !isMdTab && !blank ? (
             <Loading />
           ) : live && previewBase ? (
             // Direct interactive live preview of the real built static site (no canvas bridge required).
@@ -1990,7 +2271,9 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
               return (
                 <div key={`${site}:${t.id}`} className={cx("page-tab", !on && "behind")} aria-hidden={!on || undefined} inert={!on || undefined} data-canvas-page={t.id}>
                   {t.blank ? (
-                    <NewTabPage onOpen={goTo} />
+                    <NewTabPage onOpen={goTo} expectedSiteKey={expectedSiteKey} />
+                  ) : t.markdownPath ? (
+                    <MarkdownFileView path={t.markdownPath} reloadKey={wsPreview.revision + t.reload} zoom={zoom} active={on && onCanvas} />
                   ) : (
                     <LiveSiteFrame
                       baseUrl={previewBase}
@@ -2016,7 +2299,9 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
               );
             })
           ) : blank ? (
-            <NewTabPage onOpen={goTo} />
+            <NewTabPage onOpen={goTo} expectedSiteKey={expectedSiteKey} />
+          ) : mdPath ? (
+            <MarkdownFileView path={mdPath} reloadKey={wsPreview.revision + (tab?.reload ?? reload)} zoom={zoom} active={onCanvas} />
           ) : (
             <div className="fallback-frame" key={`${front}:${tab ? tab.reload : reload}`}>
               <div className="fallback-scroll" style={zoom === 1 ? undefined : { zoom }} data-zoom={Math.round(zoom * 100)}>

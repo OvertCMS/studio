@@ -14,22 +14,27 @@ import type { Approval, JsonSchema, ToolTier } from "../src/ai/types";
 /** STUDIO_ARCHITECTURE.md §5.3, tier by tier, then the tools for Core features added since. */
 const SPEC: Record<ToolTier, string[]> = {
   read: [
-    ...["list_sites", "get_site", "get_schema", "list_entries", "get_entry", "get_singleton", "list_media", "get_visibility", "preview_visibility_artifact", "list_redirects", "list_webhooks", "list_versions", "diff_versions"],
+    ...["list_sites", "get_site", "get_schema", "list_entries", "get_entry", "get_singleton", "list_media", "view_media", "get_visibility", "preview_visibility_artifact", "list_redirects", "list_webhooks", "list_versions", "diff_versions"],
     ...["load_skill", "list_schema_versions", "list_trash", "list_scheduled", "search_reference_options", "list_webhook_deliveries", "recent_activity"],
     ...["list_translations"],
+    ...["list_forms", "get_form", "list_form_submissions"],
+    ...["list_env_vars"],
     ...["list_files", "read_file", "search_files", "get_build_status", "web_fetch"],
-    ...["browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs"],
+    ...["review_page", "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs"],
   ],
   draft: [
     ...["create_page", "create_entry", "update_entry_draft", "update_singleton_draft", "add_block", "update_block", "move_block", "remove_block", "upload_media", "update_media_meta", "create_redirect", "update_visibility", "update_site_details"],
     ...["restore_version", "restore_entry", "import_media_from_url"],
     ...["translate_entry"],
     ...["schedule_entry", "cancel_schedule", "archive_entry", "trash_entry", "delete_redirect", "create_webhook", "update_webhook", "test_webhook", "replay_webhook_delivery"],
+    ...["create_form", "update_form"],
+    ...["request_env_var"],
     ...["write_file", "edit_file", "delete_file", "build_preview"],
   ],
   schema: ["create_component", "update_component", "create_post_type", "update_post_type"],
   high: [
     ...["publish_entries", "unpublish_entry", "purge_entry", "delete_post_type", "delete_component", "delete_media", "delete_webhook", "pause_agent_writes", "resume_agent_writes", "batch_entries", "import_site_ndjson"],
+    ...["delete_form"],
   ],
 };
 
@@ -76,7 +81,7 @@ describe("approvals", () => {
   const high = ALL_TOOLS.filter((t) => t.tier === "high");
 
   it.each(["confirm", "auto"] as const)("High-Impact tools never run when the person declines (schema setting %s)", async (schemaTier) => {
-    expect(high).toHaveLength(11);
+    expect(high).toHaveLength(12);
     for (const def of high) {
       const run = vi.spyOn(def, "run").mockResolvedValue({ output: null, summary: "ran" });
       expect(def.prepare, def.name).toBeDefined();
@@ -299,10 +304,11 @@ describe("rights", () => {
   });
 
   it("an owner gets every tool (but the language tools on a one-language site, workspace tools when no workspace is attached and the browser's tools outside the desktop app); nobody signed in gets none; an unknown role gets none", () => {
-    expect(names(user("owner")).length).toBe(ALL_TOOLS.length - 11 - 14);
+    expect(names(user("owner")).length).toBe(ALL_TOOLS.length - 11 - 15 - 2);
     expect(names(user("owner"))).not.toContain("browser_screenshot");
     expect(names(user("owner"))).not.toContain("translate_entry");
     expect(names(user("owner"))).not.toContain("write_file");
+    expect(names(user("owner"))).not.toContain("request_env_var");
     expect(names(null)).toEqual([]);
     expect(names(user("superuser"))).toEqual([]);
   });

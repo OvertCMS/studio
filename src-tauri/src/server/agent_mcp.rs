@@ -1,0 +1,873 @@
+//! Studio's loopback MCP server (`POST /__agent-mcp`) for local CLI coding agents.
+//!
+//! Gives CLI agents (Claude Code, Codex, OpenCode, Gemini CLI) the same Studio capabilities
+//! available to API-key providers — Astro preview builds, dev server logs, skill playbooks,
+//! and Canvas browser inspection/screenshots — without exposing Studio's session cookie.
+//!
+//! Core's own MCP server is reached through here too (`POST /__agent-mcp/core`): the agent never
+//! holds a Core key, and a call that publishes, deletes or takes something down first waits for the
+//! person's click on an approval card in the chat, exactly as it does for API-key models.
+//!
+//! Security model:
+//! - Bound strictly to 127.0.0.1 and guarded by `host_ok` in `server/mod.rs`.
+//! - Authenticated by a per-chat-run random bearer token registered before spawning the CLI
+//!   and revoked automatically via RAII (`AgentMcpGuard`) the moment the CLI exits.
+//! - Pinned to the single site slug & workspace directory active when the chat turn started.
+
+use super::{constant_eq, error, json_response};
+use crate::state::Shared;
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct AgentMcpSession {
+    pub workspace_root: Option<PathBuf>,
+    pub site_slug: String,
+    pub created_at: Instant,
+    /// Core's MCP endpoint, for a local Core and an agent Studio connects to it.
+    pub core_mcp_url: Option<String>,
+    /// Schema changes ask first (Settings → AI & models → Schema changes).
+    pub ask_schema: bool,
+    /// The chat's event stream: questions for the person go out here.
+    pub chat: tokio::sync::mpsc::Sender<Value>,
+}
+
+#[derive(Default)]
+pub struct AgentMcp {
+    sessions: Mutex<HashMap<String, AgentMcpSession>>,
+    asks: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Answer>>>,
+}
+
+/// The person's answer to a question a running agent asked.
+#[derive(Default, Debug, serde::Deserialize)]
+pub struct Answer {
+    #[serde(default)]
+    pub approved: bool,
+    /// What to tell the agent, when there is more to say than yes or no.
+    #[serde(default)]
+    pub result: Option<String>,
+}
+
+/// Shorter than the time after which a silent agent is stopped, and than the MCP timeouts Studio sets.
+const ASK_TIMEOUT: Duration = Duration::from_secs(540);
+/// What Studio tells each CLI to wait for one of its MCP tools (builds and approvals take a while).
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+const DECLINED: &str = "The person declined this action, so nothing was changed. Do not retry unless they ask.";
+
+struct AskGuard<'a>(&'a AgentMcp, String);
+
+impl Drop for AskGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.0.asks.lock() {
+            m.remove(&self.1);
+        }
+    }
+}
+
+pub struct AgentMcpGuard {
+    st: Shared,
+    pub token: String,
+}
+
+impl Drop for AgentMcpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.st.agent_mcp.sessions.lock() {
+            map.remove(&self.token);
+        }
+    }
+}
+
+impl AgentMcp {
+    /// Shows the person a card in the chat and waits for their click. No answer is a no.
+    pub async fn ask(&self, chat: &tokio::sync::mpsc::Sender<Value>, tool: &str, input: &Value) -> Answer {
+        let id = {
+            use rand::RngCore;
+            let mut b = [0u8; 12];
+            rand::thread_rng().fill_bytes(&mut b);
+            hex::encode(b)
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut m) = self.asks.lock() {
+            m.insert(id.clone(), tx);
+        }
+        let _guard = AskGuard(self, id.clone());
+        if chat.send(json!({ "type": "ask", "id": id, "tool": tool, "input": input })).await.is_err() {
+            return Answer::default();
+        }
+        match tokio::time::timeout(ASK_TIMEOUT, rx).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(_)) => Answer::default(),
+            Err(_) => Answer { approved: false, result: Some("The person has not answered yet, so nothing was changed. Say what you need approved and end your turn.".into()) },
+        }
+    }
+
+    /// The chat's answer to a question (`POST /desktop-api/v1/agents/{id}/answer`).
+    pub fn answer(&self, id: &str, answer: Answer) -> bool {
+        let waiting = self.asks.lock().ok().and_then(|mut m| m.remove(id));
+        waiting.is_some_and(|tx| tx.send(answer).is_ok())
+    }
+
+    pub fn register(
+        st: &Shared,
+        workspace_root: Option<PathBuf>,
+        site_slug: String,
+        core_mcp_url: Option<String>,
+        ask_schema: bool,
+        chat: tokio::sync::mpsc::Sender<Value>,
+    ) -> AgentMcpGuard {
+        let token = {
+            use rand::RngCore;
+            let mut b = [0u8; 24];
+            rand::thread_rng().fill_bytes(&mut b);
+            hex::encode(b)
+        };
+        if let Ok(mut map) = st.agent_mcp.sessions.lock() {
+            // Opportunistically expire any session older than 2 hours.
+            map.retain(|_, s| s.created_at.elapsed() < Duration::from_secs(7200));
+            map.insert(
+                token.clone(),
+                AgentMcpSession {
+                    workspace_root,
+                    site_slug,
+                    created_at: Instant::now(),
+                    core_mcp_url,
+                    ask_schema,
+                    chat,
+                },
+            );
+        }
+        AgentMcpGuard { st: st.clone(), token }
+    }
+
+    fn verify(&self, bearer: &str) -> Option<AgentMcpSession> {
+        let map = self.sessions.lock().ok()?;
+        for (tok, sess) in map.iter() {
+            if tok.len() == bearer.len() && constant_eq(tok.as_bytes(), bearer.as_bytes()) {
+                return Some(sess.clone());
+            }
+        }
+        None
+    }
+}
+
+fn extract_bearer(req: &Request<Body>) -> Option<String> {
+    let raw = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let rest = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    let tok = rest.trim();
+    (!tok.is_empty()).then(|| tok.to_string())
+}
+
+fn rpc_ok(id: Value, result: Value) -> Response {
+    json_response(StatusCode::OK, json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn rpc_err(id: Value, code: i32, message: &str) -> Response {
+    json_response(StatusCode::OK, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }))
+}
+
+fn tool_text(text: String, is_error: bool) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "studio_build_preview",
+            "description": "Run a full Astro static preview build of this site workspace to verify TypeScript, Astro components, dynamic routes, and Core delivery queries. Returns build status, pageCount, jsBytes, and compiler output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "studio_dev_server_logs",
+            "description": "Read the output and status of the site's local Astro dev server (compile errors, failed imports, runtime warnings). Optionally restart the dev server first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "errorsOnly": { "type": "boolean", "description": "Return only stderr lines." },
+                    "restart": { "type": "boolean", "description": "Restart the dev server before reading logs." },
+                    "limit": { "type": "integer", "description": "Maximum log lines to return (default 120)." }
+                }
+            }
+        },
+        {
+            "name": "studio_list_skills",
+            "description": "List OvertCMS Studio's static-site craft playbooks available in .overtcms/skills/.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "studio_load_skill",
+            "description": "Load one or more OvertCMS Studio playbooks by id (e.g. design-direction, seo-and-aeo, headless-forms, motion-and-interaction, web-performance).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Single skill id." },
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "Multiple skill ids to load in one call." }
+                }
+            }
+        },
+        {
+            "name": "studio_browser_screenshot",
+            "description": "Capture a live JPEG screenshot of the active Studio Canvas browser view, plus current URL, viewport dimensions, error overlay, and recent console errors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scroll": { "type": "string", "enum": ["top", "bottom"], "description": "Optional scroll position before capture." }
+                }
+            }
+        },
+        {
+            "name": "studio_browser_console",
+            "description": "Read console logs and runtime errors from the active Studio Canvas browser view.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "level": { "type": "string", "enum": ["all", "errors", "warnings"], "description": "Filter by log level (default all)." },
+                    "limit": { "type": "integer", "description": "Maximum entries to return (default 60)." }
+                }
+            }
+        },
+        {
+            "name": "studio_review_page",
+            "description": "Inspect the rendered page in the Studio Canvas: checks error overlay, console/network failures, horizontal overflow, heading hierarchy, title/meta/canonical/JSON-LD, image dimensions and alt text, contrast/labels/focus, and attaches a live screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional site path to navigate to before reviewing (e.g. \"/\" or \"/pricing\")." }
+                }
+            }
+        },
+        {
+            "name": "studio_request_env_var",
+            "description": "Ask the user to enter a build-time environment variable (API key, analytics ID, embed token) in a secure card in the chat. Studio stores the value encrypted; you never see it. Use the PUBLIC_ prefix for browser-exposed keys and no prefix for build-only secrets. Call studio_list_env_vars first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Uppercase name, e.g. PUBLIC_POSTHOG_KEY or GITHUB_TOKEN. Must not start with OVERTCMS_." },
+                    "label": { "type": "string", "description": "Short human title for the card." },
+                    "reason": { "type": "string", "description": "One sentence: what the site uses it for." },
+                    "placeholder": { "type": "string", "description": "Example format, e.g. \"phc_...\"." },
+                    "docsUrl": { "type": "string", "description": "https:// link to where the user finds it." },
+                    "secret": { "type": "boolean", "description": "Mask the input (default: true unless PUBLIC_)." }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "studio_list_env_vars",
+            "description": "List the names (never values) of user-defined build-time environment variables configured for this site in Studio Settings → Environment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    ])
+}
+
+/// What a Core MCP call needs before it may run.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Gate {
+    /// Reads and draft work, which the key Studio uses for it cannot take further.
+    Free,
+    /// The person's click first.
+    Ask,
+}
+
+/// An object with its own keys in lower case; none when two would be the same, or one is not ASCII.
+fn plain_keys(v: &Value) -> Option<Value> {
+    let Some(obj) = v.as_object() else { return Some(json!({})) };
+    let mut out = serde_json::Map::new();
+    for (k, x) in obj {
+        if !k.is_ascii() || out.insert(k.to_ascii_lowercase(), x.clone()).is_some() {
+            return None;
+        }
+    }
+    Some(Value::Object(out))
+}
+
+/// The boundary API-key models have (`src/ai/tools.ts`), for Core's own tools. Anything Studio does not
+/// know asks: Core may gain tools before Studio does.
+fn gate_of(tool: &str, args: &Value, ask_schema: bool) -> Gate {
+    // Core reads argument names whatever their case, so `Action` is `action` here too; two names it
+    // could take for the same one are never let through on Studio's reading of them.
+    let Some(args) = plain_keys(args) else { return Gate::Ask };
+    let args = &args;
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    let action = text(args, "action");
+    let goes_live = |v: &Value| !matches!(text(v, "status").as_str(), "" | "draft") || ["scheduledat", "unpublishat", "clearunpublishat"].iter().any(|k| v.get(*k).is_some_and(|x| !x.is_null() && x != &Value::Bool(false)));
+    let ask = |yes: bool| if yes { Gate::Ask } else { Gate::Free };
+    match tool {
+        "cms_get_context" | "cms_get_post_type_schema" | "cms_search_reference_options" | "cms_query_entries" | "cms_get_entry" | "cms_upload_media" => Gate::Free,
+        "cms_create_entry" | "cms_update_entry" => ask(goes_live(args)),
+        "cms_batch_entries" => {
+            let drafts = args.get("items").and_then(Value::as_array).is_some_and(|items| {
+                items.iter().all(|i| plain_keys(i).is_some_and(|i| matches!(text(&i, "op").as_str(), "create" | "update") && !goes_live(&i)))
+            });
+            ask(!drafts)
+        }
+        "cms_manage_schema" => {
+            let builds = matches!(action.as_str(), "create_component" | "update_component" | "create_post_type" | "update_post_type");
+            let breaking = args.get("confirmbreakingchange").and_then(Value::as_bool).unwrap_or(false);
+            ask(!builds || breaking || ask_schema)
+        }
+        "cms_manage_site" => ask(!matches!(action.as_str(), "" | "get" | "update")),
+        "cms_manage_visibility" => ask(!matches!(action.as_str(), "" | "get" | "update" | "preview")),
+        "cms_manage_redirects" => ask(!matches!(action.as_str(), "" | "list" | "create")),
+        // Core refuses `list_submissions` to this key: what visitors sent stays out of the chat.
+        "cms_manage_forms" => ask(!matches!(action.as_str(), "" | "list" | "get" | "create" | "update" | "list_submissions")),
+        _ => Gate::Ask,
+    }
+}
+
+/// Answers a call that may take minutes. An event stream starts at once and is kept alive, so the
+/// agent's HTTP client does not give up while a site builds or the person reads the card.
+fn answer_slowly<F>(streams: bool, work: F) -> impl std::future::Future<Output = Response>
+where
+    F: std::future::Future<Output = Value> + Send + 'static,
+{
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    async move {
+        if !streams {
+            return json_response(StatusCode::OK, work.await);
+        }
+        let stream = futures_util::stream::once(async move { Ok::<_, std::convert::Infallible>(Event::default().event("message").data(work.await.to_string())) });
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))).into_response()
+    }
+}
+
+fn accepts_stream(req: &Request<Body>) -> bool {
+    req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream"))
+}
+
+/// Core's MCP server, for the agent of one chat turn (`/__agent-mcp/core`).
+pub async fn handle_core(st: &Shared, req: Request<Body>) -> Response {
+    if req.method() != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let session = match extract_bearer(&req).and_then(|t| st.agent_mcp.verify(&t)) {
+        Some(s) => s,
+        None => return error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid or expired agent MCP token."),
+    };
+    let Some(core_url) = session.core_mcp_url.clone() else {
+        return error(StatusCode::NOT_FOUND, "no_core", "This chat has no local OvertCMS Core.");
+    };
+    let streams = accepts_stream(&req);
+    let protocol = req.headers().get("mcp-protocol-version").cloned();
+    // Media goes up inside the call (base64).
+    let bytes = match axum::body::to_bytes(req.into_body(), 48 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "MCP request body too large."),
+    };
+    let call: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return rpc_err(Value::Null, -32700, &format!("Parse error: {e}")),
+    };
+    // One call at a time: a batch could carry one Studio does not look at.
+    if !call.is_object() {
+        return rpc_err(Value::Null, -32600, "Send one request at a time.");
+    }
+    let id = call.get("id").cloned().unwrap_or(Value::Null);
+    let method = call.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+    // Only what Studio read goes on, under the names it read it by.
+    let resend = |params: Option<Value>| {
+        let mut m = serde_json::Map::from_iter([("jsonrpc".to_string(), json!("2.0")), ("method".to_string(), json!(method))]);
+        if let Some(i) = call.get("id") {
+            m.insert("id".into(), i.clone());
+        }
+        if let Some(p) = params {
+            m.insert("params".into(), p);
+        }
+        Value::Object(m)
+    };
+    if method != "tools/call" {
+        let call = resend(call.get("params").cloned());
+        return match forward_core(st, &session, &core_url, &call, protocol, false).await {
+            Ok((StatusCode::ACCEPTED, _)) => StatusCode::ACCEPTED.into_response(),
+            Ok((status, v)) => json_response(status, v),
+            Err(e) => rpc_err(id, -32603, &e),
+        };
+    }
+    if let Err(out) = same_site(st, &session, "this tool") {
+        return rpc_ok(id, out);
+    }
+    let params = call.get("params").cloned().unwrap_or(Value::Null);
+    let tool = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let gate = gate_of(&tool, &args, session.ask_schema);
+    let call = resend(Some(json!({ "name": tool, "arguments": args })));
+    let st = st.clone();
+    answer_slowly(streams && gate == Gate::Ask, async move {
+        if gate == Gate::Ask {
+            let a = st.agent_mcp.ask(&session.chat, &tool, &args).await;
+            if !a.approved {
+                return json!({ "jsonrpc": "2.0", "id": id, "result": tool_text(a.result.unwrap_or_else(|| DECLINED.into()), true) });
+            }
+            if let Err(out) = same_site(&st, &session, &tool) {
+                return json!({ "jsonrpc": "2.0", "id": id, "result": out });
+            }
+        }
+        match forward_core(&st, &session, &core_url, &call, protocol, gate == Gate::Ask).await {
+            Ok((_, v)) if v.get("jsonrpc").is_some() => v,
+            Ok((status, _)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("OvertCMS Core answered {status}.") } }),
+            Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } }),
+        }
+    })
+    .await
+}
+
+async fn forward_core(
+    st: &Shared,
+    session: &AgentMcpSession,
+    core_url: &str,
+    call: &Value,
+    protocol: Option<axum::http::HeaderValue>,
+    approved: bool,
+) -> Result<(StatusCode, Value), String> {
+    for attempt in 0..2 {
+        let key = st
+            .local_core
+            .ensure_agent_api_key(&st.http, &session.site_slug, approved)
+            .await
+            .ok_or_else(|| "OvertCMS Core is not ready. Try again in a moment.".to_string())?;
+        let mut r = st
+            .http
+            .post(core_url)
+            .bearer_auth(&key)
+            .header("X-OvertCMS-Site", &session.site_slug)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .timeout(Duration::from_secs(120))
+            .json(call);
+        if let Some(p) = &protocol {
+            r = r.header("Mcp-Protocol-Version", p);
+        }
+        let res = r.send().await.map_err(|_| "Could not reach OvertCMS Core.".to_string())?;
+        let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+            st.local_core.forget_agent_api_key(&session.site_slug, approved);
+            continue;
+        }
+        let body = res.bytes().await.map_err(|_| "OvertCMS Core stopped answering.".to_string())?;
+        return Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)));
+    }
+    Err("OvertCMS Core refused Studio's key.".into())
+}
+
+/// A turn works on the site it started on (P2-8): switching sites mid-run never moves it to another.
+fn same_site(st: &Shared, session: &AgentMcpSession, name: &str) -> Result<crate::settings::Connection, Value> {
+    let Some(conn) = st.active() else {
+        return Err(tool_text("No active Studio connection.".into(), true));
+    };
+    if conn.active_site_slug() != session.site_slug {
+        return Err(tool_text(
+            format!("Active site changed from \"{}\" to \"{}\"; start a new turn before calling {name}.", session.site_slug, conn.active_site_slug()),
+            true,
+        ));
+    }
+    Ok(conn)
+}
+
+pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
+    if req.method() == Method::GET || req.method() == Method::DELETE {
+        // Streamable HTTP MCP probes or session teardown.
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if req.method() != Method::POST {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "POST required.");
+    }
+    let Some(token) = extract_bearer(&req) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing bearer token.");
+    };
+    let Some(session) = st.agent_mcp.verify(&token) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid or expired agent MCP token.");
+    };
+
+    let streams = accepts_stream(&req);
+    let bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "MCP request body too large."),
+    };
+    let v: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return rpc_err(Value::Null, -32700, &format!("Parse error: {e}")),
+    };
+    let id = v.get("id").cloned().unwrap_or(Value::Null);
+    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => rpc_ok(
+            id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "overtcms-studio", "version": st.version },
+            }),
+        ),
+        "notifications/initialized" | "notifications/cancelled" => StatusCode::ACCEPTED.into_response(),
+        "ping" => rpc_ok(id, json!({})),
+        "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let slow = matches!(name.as_str(), "studio_build_preview" | "studio_request_env_var" | "studio_review_page" | "studio_dev_server_logs");
+            let st = st.clone();
+            answer_slowly(streams && slow, async move {
+                let res = call_tool(&st, &session, &name, args).await;
+                json!({ "jsonrpc": "2.0", "id": id, "result": res })
+            })
+            .await
+        }
+        _ => rpc_err(id, -32601, &format!("Method not found: {method}")),
+    }
+}
+
+/// Checks that a `studio_review_page` navigation target stays strictly on the active dev or preview origin (P2-9).
+fn is_allowed_review_target(target: &str, allowed_origins: &[String]) -> bool {
+    let Ok(u) = url::Url::parse(target) else { return false };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let orig = u.origin().ascii_serialization();
+    allowed_origins.iter().any(|a| {
+        url::Url::parse(a)
+            .ok()
+            .is_some_and(|au| au.origin().ascii_serialization() == orig)
+    })
+}
+
+async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Value) -> Value {
+    let active_conn = match same_site(st, session, name) {
+        Ok(c) => c,
+        Err(out) => return out,
+    };
+    match name {
+        "studio_request_env_var" => {
+            let a = st.agent_mcp.ask(&session.chat, "request_env_var", &args).await;
+            tool_text(a.result.unwrap_or_else(|| "The person did not enter it. Keep the feature gated so the site works without it.".into()), !a.approved)
+        }
+        "studio_build_preview" => {
+            let Some(root) = &session.workspace_root else {
+                return tool_text("No site folder is connected for this workspace.".into(), true);
+            };
+            let out = super::workspace::build_for_agent(st, root, &active_conn).await;
+            let ok = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            tool_text(serde_json::to_string_pretty(&out).unwrap_or_default(), !ok)
+        }
+        "studio_dev_server_logs" => {
+            if args.get("restart").and_then(Value::as_bool).unwrap_or(false) {
+                st.dev.restart(st, &active_conn).await;
+            }
+            let status = st.dev.status();
+            let errors_only = args.get("errorsOnly").and_then(Value::as_bool).unwrap_or(false);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(120).clamp(1, 600) as usize;
+            let lines: Vec<String> = st
+                .dev
+                .logs_since(0, 600)
+                .into_iter()
+                .filter(|l| !errors_only || l.stream == "err")
+                .map(|l| if l.stream == "err" { format!("! {}", l.text) } else { l.text })
+                .collect();
+            let start = lines.len().saturating_sub(limit);
+            let out = json!({
+                "state": status.state,
+                "url": status.url,
+                "error": status.error,
+                "lines": &lines[start..],
+            });
+            tool_text(serde_json::to_string_pretty(&out).unwrap_or_default(), false)
+        }
+        "studio_list_env_vars" => {
+            match super::site_env::list_summaries(&st.config_dir, &active_conn.id, &session.site_slug) {
+                Ok(vars) => {
+                    let keys: Vec<Value> = vars
+                        .into_iter()
+                        .map(|v| json!({ "key": v.key, "scope": if v.is_public { "public" } else { "build-only" } }))
+                        .collect();
+                    tool_text(serde_json::to_string_pretty(&json!({ "vars": keys })).unwrap_or_default(), false)
+                }
+                Err(e) => tool_text(format!("Could not read site environment variables: {e}"), true),
+            }
+        }
+        "studio_list_skills" => {
+            let Some(root) = &session.workspace_root else {
+                return tool_text("No site folder is connected.".into(), true);
+            };
+            let idx = root.join(".overtcms").join("skills").join("INDEX.md");
+            match std::fs::read_to_string(&idx) {
+                Ok(text) => tool_text(text, false),
+                Err(_) => tool_text("No Studio skills materialized in .overtcms/skills/ yet.".into(), true),
+            }
+        }
+        "studio_load_skill" => {
+            let Some(root) = &session.workspace_root else {
+                return tool_text("No site folder is connected.".into(), true);
+            };
+            let mut ids: Vec<String> = vec![];
+            if let Some(single) = args.get("id").and_then(Value::as_str) {
+                if !single.trim().is_empty() {
+                    ids.push(single.trim().to_string());
+                }
+            }
+            if let Some(arr) = args.get("ids").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if !s.trim().is_empty() && !ids.contains(&s.trim().to_string()) {
+                            ids.push(s.trim().to_string());
+                        }
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return tool_text("Provide `id` or `ids`.".into(), true);
+            }
+            let dir = root.join(".overtcms").join("skills");
+            let mut parts: Vec<String> = vec![];
+            let mut missing: Vec<String> = vec![];
+            for raw in ids.into_iter().take(8) {
+                let clean: String = raw
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                    .collect();
+                let path = dir.join(format!("{clean}.md"));
+                match std::fs::read_to_string(&path) {
+                    Ok(body) => {
+                        // Label third-party custom skills honestly and neutralize closing tags (P2-3).
+                        let source = if clean.starts_with("custom-") { "custom" } else { "studio" };
+                        let safe_body = body.replace("</skill>", "&lt;/skill&gt;");
+                        parts.push(format!("<skill source=\"{source}\" id=\"{clean}\">\n{safe_body}\n</skill>"));
+                    }
+                    Err(_) => missing.push(raw),
+                }
+            }
+            if parts.is_empty() {
+                return tool_text(format!("Skill(s) not found: {}", missing.join(", ")), true);
+            }
+            if !missing.is_empty() {
+                parts.push(format!("Missing skills: {}", missing.join(", ")));
+            }
+            tool_text(parts.join("\n\n"), false)
+        }
+        "studio_browser_console" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now. Ask the user to open the Canvas or run studio_build_preview.".into(), true);
+            };
+            let level = match args.get("level").and_then(Value::as_str) {
+                Some("errors") => "\"error\"",
+                Some("warnings") => "\"warn+\"",
+                _ => "undefined",
+            };
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(60).clamp(1, 400) as usize;
+            let expr = format!("window.__overtCanvas ? window.__overtCanvas.logs(0, {level}) : []");
+            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+                Ok(Value::Array(arr)) => {
+                    let start = arr.len().saturating_sub(limit);
+                    let out = json!({ "total": arr.len(), "entries": &arr[start..] });
+                    tool_text(serde_json::to_string_pretty(&out).unwrap_or_default(), false)
+                }
+                Ok(other) => tool_text(other.to_string(), false),
+                Err(e) => tool_text(format!("Could not read Canvas console: {e}"), true),
+            }
+        }
+        "studio_browser_screenshot" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            if let Some(scroll) = args.get("scroll").and_then(Value::as_str) {
+                if scroll == "top" || scroll == "bottom" {
+                    let _ = st
+                        .canvas
+                        .eval(&canvas_id, &format!("window.__overtCanvas && window.__overtCanvas.scroll({{\"to\":{}}})", json!(scroll)), Duration::from_secs(3))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+            let meta = st
+                .canvas
+                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.where() : null", Duration::from_secs(3))
+                .await
+                .unwrap_or(Value::Null);
+            let errors = st
+                .canvas
+                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.logs(0, \"error\").slice(-5) : []", Duration::from_secs(3))
+                .await
+                .unwrap_or_else(|_| json!([]));
+            match st.canvas.screenshot(&canvas_id, Some(1280.0), 0.75).await {
+                Ok(bytes) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let summary = serde_json::to_string_pretty(&json!({ "page": meta, "consoleErrors": errors })).unwrap_or_default();
+                    json!({
+                        "content": [
+                            { "type": "text", "text": summary },
+                            { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+                        ],
+                        "isError": false
+                    })
+                }
+                Err(e) => tool_text(format!("Screenshot failed: {e}"), true),
+            }
+        }
+        "studio_review_page" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now. Run studio_build_preview to verify the build.".into(), true);
+            };
+            if let Some(path) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let dev_url = st.dev.status().url;
+                let preview_url = st.preview_url();
+                let base = dev_url
+                    .clone()
+                    .unwrap_or_else(|| preview_url.clone());
+                let target = if path.starts_with("http://") || path.starts_with("https://") {
+                    path.to_string()
+                } else {
+                    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+                };
+                let mut allowed_origins = vec![preview_url];
+                if let Some(du) = dev_url {
+                    allowed_origins.push(du);
+                }
+                if !is_allowed_review_target(&target, &allowed_origins) {
+                    return tool_text(
+                        format!("Refused to navigate studio_review_page outside the active dev/preview origin: {target}"),
+                        true,
+                    );
+                }
+                if let Err(e) = st.canvas.navigate(&canvas_id, &target) {
+                    return tool_text(format!("Could not navigate to {target}: {e}"), true);
+                }
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            let report = st
+                .canvas
+                .eval(&canvas_id, "window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : (window.__overtCanvas ? window.__overtCanvas.where() : null)", Duration::from_secs(8))
+                .await
+                .unwrap_or_else(|e| json!({ "error": e }));
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&report).unwrap_or_default()
+            })];
+            if let Ok(bytes) = st.canvas.screenshot(&canvas_id, Some(1280.0), 0.72).await {
+                content.push(json!({
+                    "type": "image",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "mimeType": "image/jpeg"
+                }));
+            }
+            json!({ "content": content, "isError": false })
+        }
+        _ => tool_text(format!("Unknown Studio tool: {name}"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_a_take_down_time_asks_first() {
+        let gate = |v: Value| gate_of("cms_update_entry", &v, false);
+        assert!(matches!(gate(json!({"id": "1", "data": {}, "ClearUnpublishAt": true})), Gate::Ask));
+        assert!(matches!(gate(json!({"id": "1", "data": {}, "clearUnpublishAt": false})), Gate::Free));
+    }
+
+    #[test]
+    fn tool_definitions_cover_core_studio_checks() {
+        let defs = tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"studio_build_preview"));
+        assert!(names.contains(&"studio_dev_server_logs"));
+        assert!(names.contains(&"studio_review_page"));
+        assert!(names.contains(&"studio_load_skill"));
+        assert!(names.contains(&"studio_request_env_var"));
+        // Publish and delete are Core's tools, behind the approval gate below: never Studio's own.
+        assert!(!names.iter().any(|n| n.contains("publish") || n.contains("delete")));
+    }
+
+    #[test]
+    fn core_calls_that_publish_delete_or_take_down_wait_for_the_person() {
+        let gate = |tool: &str, args: Value| gate_of(tool, &args, false);
+        for (tool, args) in [
+            ("cms_get_context", json!({})),
+            ("cms_create_entry", json!({ "postType": "posts", "data": {} })),
+            ("cms_create_entry", json!({ "status": "draft" })),
+            ("cms_update_entry", json!({ "idOrSlug": "a", "data": {} })),
+            ("cms_batch_entries", json!({ "items": [{ "op": "create" }, { "op": "update" }] })),
+            ("cms_manage_schema", json!({ "action": "create_post_type", "slug": "a" })),
+            ("cms_manage_forms", json!({ "action": "create" })),
+            ("cms_manage_forms", json!({})),
+            ("cms_manage_visibility", json!({ "action": "update" })),
+            ("cms_manage_redirects", json!({ "action": "create" })),
+        ] {
+            assert_eq!(gate(tool, args.clone()), Gate::Free, "{tool} {args}");
+        }
+        for (tool, args) in [
+            ("cms_transition_entry", json!({ "action": "publish" })),
+            ("cms_transition_entry", json!({ "action": "trash" })),
+            ("cms_create_entry", json!({ "status": "Published" })),
+            ("cms_create_entry", json!({ "scheduledAt": "2027-01-01T00:00:00Z" })),
+            ("cms_batch_entries", json!({ "items": [{ "op": "create" }, { "op": "trash" }] })),
+            ("cms_batch_entries", json!({ "items": [{ "op": "create", "status": "published" }] })),
+            ("cms_batch_entries", json!({ "items": [{}] })),
+            ("cms_batch_entries", json!({})),
+            ("cms_manage_schema", json!({ "action": "delete_post_type", "slug": "a" })),
+            ("cms_manage_schema", json!({ "action": " DELETE_component ", "slug": "a" })),
+            ("cms_manage_schema", json!({ "action": "update_post_type", "confirmBreakingChange": true })),
+            ("cms_manage_forms", json!({ "action": "Delete", "slug": "contact" })),
+            ("cms_manage_redirects", json!({ "action": "delete" })),
+            ("cms_something_new", json!({})),
+            // Core matches names without regard to case: neither spelling slips past.
+            ("cms_manage_forms", json!({ "Action": "delete", "slug": "contact" })),
+            ("cms_manage_forms", json!({ "action": "get", "ACTION": "delete" })),
+        ] {
+            assert_eq!(gate(tool, args.clone()), Gate::Ask, "{tool} {args}");
+        }
+        // Settings → "Ask first" for schema changes holds for CLI agents too.
+        assert_eq!(gate_of("cms_manage_schema", &json!({ "action": "create_component" }), true), Gate::Ask);
+    }
+
+    #[tokio::test]
+    async fn a_question_waits_for_its_own_answer_and_a_closed_chat_is_a_no() {
+        let mcp = AgentMcp::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(4);
+        let args = json!({ "action": "delete" });
+        let (answer, _) = tokio::join!(mcp.ask(&tx, "cms_manage_forms", &args), async {
+            let ev = rx.recv().await.unwrap();
+            assert_eq!(ev["tool"], "cms_manage_forms");
+            assert!(!mcp.answer("other", Answer { approved: true, result: None }));
+            assert!(mcp.answer(ev["id"].as_str().unwrap(), Answer { approved: true, result: None }));
+        });
+        assert!(answer.approved);
+        drop(rx);
+        assert!(!mcp.ask(&tx, "cms_manage_forms", &args).await.approved);
+        assert!(mcp.asks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn review_page_only_allows_dev_and_preview_origins() {
+        let allowed = vec!["http://127.0.0.1:4321".to_string(), "http://127.0.0.1:47821".to_string()];
+        assert!(is_allowed_review_target("http://127.0.0.1:4321/about", &allowed));
+        assert!(is_allowed_review_target("http://127.0.0.1:47821/", &allowed));
+        assert!(!is_allowed_review_target("https://evil.example/phish", &allowed));
+        assert!(!is_allowed_review_target("http://127.0.0.1:47820/admin", &allowed));
+        assert!(!is_allowed_review_target("file:///etc/passwd", &allowed));
+    }
+}

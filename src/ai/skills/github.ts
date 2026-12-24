@@ -1,6 +1,6 @@
 /**
- * Skills from GitHub, read in the browser without signing in: the public skills library
- * (github.com/anthropics/skills) and any public repository, folder or markdown file.
+ * Skills from GitHub, read in the browser without signing in: the curated OvertCMS skills library
+ * (github.com/OvertCMS/skills) and any public repository, folder or markdown file.
  *
  * - The library's skill folders come from the contents API (api.github.com, one request); a
  *   repository's from its tree (one request). GitHub allows 60 such requests an hour per network
@@ -12,7 +12,7 @@
  */
 import { parseSkillText, SkillImportError, type CustomSkillOrigin, type CustomSkillSource, type ParsedSkill } from "../../lib/customSkills";
 
-export const LIBRARY = { owner: "anthropics", repo: "skills", path: "skills" } as const;
+export const LIBRARY = { owner: "OvertCMS", repo: "skills", path: "skills" } as const;
 export const LIBRARY_URL = `https://github.com/${LIBRARY.owner}/${LIBRARY.repo}`;
 const API = "https://api.github.com";
 const RAW = "https://raw.githubusercontent.com";
@@ -169,17 +169,23 @@ async function candidate(f: Fetch, kind: CustomSkillOrigin, owner: string, repo:
   return { path, parsed: parseSkillText(text, isSkillFile ? `${folder || repo}/SKILL.md` : path), source: { kind, url: page, raw } };
 }
 
-/** Candidates for several paths: the ones that read, in order (a broken one is left out). */
+/** Candidates for several paths: the ones that read, in order (a broken one is left out; if all fail on network, surface the error: P2-26). */
 async function candidates(f: Fetch, kind: CustomSkillOrigin, owner: string, repo: string, ref: string, paths: string[]): Promise<Candidate[]> {
+  let networkFailure: SkillImportError | null = null;
   const found = await pool(paths.slice(0, MAX_FOUND), 6, async (p) => {
     try {
       return await candidate(f, kind, owner, repo, ref, p);
     } catch (err) {
       if (err instanceof GithubLimitError) throw err;
+      if (err instanceof SkillImportError && /could not be reached|GitHub answered/i.test(err.message)) {
+        networkFailure ??= err;
+      }
       return null;
     }
   });
-  return found.filter((c): c is Candidate => c !== null);
+  const ok = found.filter((c): c is Candidate => c !== null);
+  if (!ok.length && networkFailure) throw networkFailure;
+  return ok;
 }
 
 /** Every SKILL.md in a repository (under `under`, when given), from its tree: one API request. */
@@ -192,11 +198,40 @@ async function skillPaths(f: Fetch, owner: string, repo: string, ref: string, un
     .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
 }
 
-/** The public skills library: each skill folder's SKILL.md, read for its name and description. */
+/** Filters candidate skills by case-insensitive multi-word match across name, description, and folder slug (excluding `SKILL.md` filename: P3). */
+export function filterSkillCandidates(list: Candidate[], query: string): Candidate[] {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!tokens.length) return list;
+  return list.filter((c) => {
+    const slugPath = c.path.replace(/(^|\/)SKILL\.md$/i, "").replace(/^skills\//i, "");
+    const haystack = `${c.parsed.name} ${c.parsed.description} ${slugPath}`.toLowerCase();
+    return tokens.every((t) => haystack.includes(t));
+  });
+}
+
+/** The curated OvertCMS skills library: each skill folder's SKILL.md, read for its name and description. */
 export async function browseLibrary(f: Fetch = fetch): Promise<Candidate[]> {
   const { owner, repo, path } = LIBRARY;
-  const list = (await getJson(f, `/repos/${owner}/${repo}/contents/${path}`, "The skills library could not be found on GitHub.")) as { name?: string; type?: string; path?: string }[];
-  const dirs = (Array.isArray(list) ? list : []).filter((x) => x.type === "dir" && typeof x.path === "string").map((x) => `${x.path}/SKILL.md`);
+  const missingMsg = `The OvertCMS skills library at github.com/${owner}/${repo} is not available yet. You can still add skills from a GitHub link, file, or pasted text.`;
+  let list: { name?: string; type?: string; path?: string }[];
+  try {
+    list = (await getJson(f, `/repos/${owner}/${repo}/contents/${path}`, "__missing__")) as { name?: string; type?: string; path?: string }[];
+  } catch (err) {
+    if (err instanceof SkillImportError && err.message === "__missing__") {
+      // Fallback: if skills live at repo root instead of under `skills/`, read root dirs cleanly.
+      list = (await getJson(f, `/repos/${owner}/${repo}/contents`, missingMsg)) as { name?: string; type?: string; path?: string }[];
+    } else {
+      throw err;
+    }
+  }
+  const dirs = (Array.isArray(list) ? list : [])
+    .filter((x) => x.type === "dir" && typeof x.path === "string" && !x.path.startsWith("."))
+    .map((x) => `${x.path}/SKILL.md`);
+  if (!dirs.length) return [];
   return candidates(f, "library", owner, repo, "HEAD", dirs);
 }
 

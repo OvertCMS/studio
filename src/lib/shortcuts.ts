@@ -15,7 +15,13 @@ function typing(target: EventTarget | null): boolean {
 export const SHORTCUTS: { keys: string; what: string }[] = [
   { keys: "⌘K", what: "Find a chat, a site, a setting" },
   { keys: "⌘N / ⇧⌘O", what: "New chat" },
+  { keys: "⇧⌘N", what: "New site" },
   { keys: "⌘\\", what: "Show or hide the sidebar" },
+  { keys: "⇧⌘B", what: "Show or hide the preview" },
+  { keys: "⌘T / ⌘W", what: "New / close Canvas tab" },
+  { keys: "⇧⌘R", what: "Reload preview" },
+  { keys: "⌘.", what: "Stop running agent" },
+  { keys: "⇧⌘M / ⇧⌘F", what: "Open Media / Forms" },
   { keys: "⌘,", what: "Settings" },
   { keys: "⌘P", what: "Publish" },
   { keys: "Enter / ⇧Enter", what: "Send / new line" },
@@ -30,8 +36,14 @@ export interface ShortcutContext {
   sidebarOpen: boolean;
 }
 
+/** True when the primary platform command modifier is pressed (⌘ only on macOS so Ctrl+P/N/K text editing stays native, N21). */
+export function isCommandMod(e: Pick<KeyboardEvent, "metaKey" | "ctrlKey">): boolean {
+  const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
 export function onKeyDown(e: KeyboardEvent, ctx: ShortcutContext) {
-  const mod = e.metaKey || e.ctrlKey;
+  const mod = isCommandMod(e);
   const key = e.key.toLowerCase();
   if (e.defaultPrevented) return;
   if (mod && key === "k" && !e.shiftKey) {

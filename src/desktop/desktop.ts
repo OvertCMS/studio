@@ -191,32 +191,45 @@ export function restartStudio() {
 
 const KEYCHAIN = "ai-keys";
 let keychainValue: string | null = null;
+let keychainUnreadable = false;
 let keychainWrite: Promise<unknown> = Promise.resolve();
+
+/** True when the initial macOS Keychain read was refused or failed, so writes must not overwrite existing keys (P2-5). */
+export const isKeychainUnreadable = () => keychainUnreadable;
 
 async function loadKeychain() {
   try {
     const res = await call<{ value: string | null }>(`/secrets/${KEYCHAIN}`);
     keychainValue = res.value ?? null;
+    keychainUnreadable = false;
   } catch {
     keychainValue = null;
+    keychainUnreadable = true;
   }
 }
 
 function persistKeychain() {
+  if (keychainUnreadable) return;
   const value = keychainValue;
   keychainWrite = keychainWrite.then(() =>
     (value === null ? call(`/secrets/${KEYCHAIN}`, { method: "DELETE" }) : call(`/secrets/${KEYCHAIN}`, { method: "PUT", body: JSON.stringify({ value }) })).catch(() => undefined),
   );
 }
 
-/** A Storage for the saved AI keys, kept in the keychain. */
+/** A Storage for the saved AI keys, kept in the keychain. Refuses writes when the keychain could not be read (P2-5). */
 export const keychainStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
   getItem: () => keychainValue,
   setItem: (_key, value) => {
+    if (keychainUnreadable) {
+      throw new DesktopError("Could not save AI keys because macOS Keychain access was denied or unavailable. Unlock Keychain and restart Studio.", "keychain_unreadable");
+    }
     keychainValue = value;
     persistKeychain();
   },
   removeItem: () => {
+    if (keychainUnreadable) {
+      throw new DesktopError("Could not clear AI keys because macOS Keychain access was denied or unavailable.", "keychain_unreadable");
+    }
     keychainValue = null;
     persistKeychain();
   },

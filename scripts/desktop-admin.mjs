@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "src-tauri", "admin-dist");
-const adminRepo = resolve(root, "..", "overt-cms-templates", "admins", "default");
+const templatesBase = process.env.STUDIO_TEMPLATES_DIR ? resolve(process.env.STUDIO_TEMPLATES_DIR) : resolve(root, "..", "overt-cms-templates");
+const adminRepo = join(templatesBase, "admins", "default");
 const adminDist = join(adminRepo, "dist");
 
 if (existsSync(join(adminRepo, "package.json"))) {

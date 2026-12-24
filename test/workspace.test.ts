@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { turnsOf } from "../src/ai/ui/ChatPane";
 import { wordDiff } from "../src/ai/ui/PreviewBrowser";
-import { quickIntents } from "../src/ai/ui/WorkspaceView";
 import type { TranscriptItem } from "../src/ai/types";
 
 const user = (id: string): TranscriptItem => ({ kind: "user", id, text: id });
@@ -52,11 +51,5 @@ describe("Changes: the word diff", () => {
       { t: "del", s: long },
       { t: "add", s: `${long}more` },
     ]);
-  });
-});
-
-describe("the new chat's starts", () => {
-  it("wait for the site's model instead of changing under the pointer", () => {
-    expect(quickIntents(null)).toEqual([]);
   });
 });

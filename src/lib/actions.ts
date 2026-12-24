@@ -73,6 +73,23 @@ const ACTIONS: Record<string, string> = {
   "redirect.updated": "Redirect saved",
   "redirect.deleted": "Redirect removed",
   "export.ndjson": "Content exported",
+  // Forms
+  "form.created": "Form created",
+  "form.create": "Form created",
+  "form.updated": "Form edited",
+  "form.update": "Form edited",
+  "form.deleted": "Form deleted",
+  "form.delete": "Form deleted",
+  "form.submitted": "Form submission received",
+  "form_submission.update": "Submission updated",
+  "form_submission.delete": "Submission deleted",
+  "form_submission.bulk_mark_new": "Submissions marked new",
+  "form_submission.bulk_mark_read": "Submissions marked read",
+  "form_submission.bulk_mark_spam": "Submissions marked spam",
+  "form_submission.bulk_archive": "Submissions archived",
+  "form_submission.bulk_star": "Submissions starred",
+  "form_submission.bulk_unstar": "Submissions unstarred",
+  "form_submission.bulk_delete": "Submissions deleted",
   // Webhooks
   "webhook.created": "Webhook created",
   "webhook.updated": "Webhook edited",
@@ -99,6 +116,8 @@ const RECORDS: Record<string, string> = {
   media_asset: "Media",
   site: "Site",
   redirect: "Redirect",
+  form: "Form",
+  form_submission: "Form submission",
   webhook: "Webhook",
   webhook_delivery: "Webhook delivery",
   api_key: "API key",
@@ -126,7 +145,10 @@ export const recordLabel = (type: string) => RECORDS[type] ?? sentence(type);
 /** Every kind of record the audit log can filter by, in Core's order. */
 export const RECORD_TYPES = Object.keys(RECORDS);
 
+/** Form events only webhooks send; the audit log has its own names for them ("form.create"). */
+const WEBHOOK_ONLY = new Set(["form.created", "form.updated", "form.deleted", "form.submitted"]);
+
 /** Every audit action Studio has a name for, as filter choices sorted by their words. */
 export const AUDIT_ACTIONS = Object.keys(ACTIONS)
-  .filter((a) => a !== "*" && a !== "webhook.test" && a !== "redirect.updated" && a !== "redirect.deleted" && a !== "entry.saved" && a !== "media.created" && a !== "media.updated")
+  .filter((a) => !WEBHOOK_ONLY.has(a) && a !== "*" && a !== "webhook.test" && a !== "redirect.updated" && a !== "redirect.deleted" && a !== "entry.saved" && a !== "media.created" && a !== "media.updated")
   .sort((a, b) => ACTIONS[a]!.localeCompare(ACTIONS[b]!));

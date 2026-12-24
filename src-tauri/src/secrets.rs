@@ -3,7 +3,7 @@
 //! store; today that is the AI provider keys the person brings.
 
 const SERVICE: &str = "com.overtcms.studio";
-const ALLOWED: &[&str] = &["ai-keys"];
+const ALLOWED: &[&str] = &["ai-keys", "site-env-key"];
 
 pub fn allowed(name: &str) -> bool {
     ALLOWED.contains(&name)

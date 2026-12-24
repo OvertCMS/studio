@@ -154,15 +154,16 @@ function SiteCard({ c }: { c: Card }) {
           {c.host}
         </span>
         <span className="site-card-foot">
-          <span className={cx("status-dot", `status-${c.tone}`)} aria-hidden="true" />
-          <span data-site-card-state={c.tone}>{c.state}</span>
+          <span className="site-card-state">
+            <span className={cx("status-dot", `status-${c.tone}`)} aria-hidden="true" />
+            <span data-site-card-state={c.tone} data-tip={c.state} data-tip-overflow="">
+              {c.state}
+            </span>
+          </span>
           {updated && (
-            <>
-              <span aria-hidden="true">·</span>
-              <time dateTime={c.updatedAt} data-tip={new Date(c.updatedAt!).toLocaleString()}>
-                {updated}
-              </time>
-            </>
+            <time dateTime={c.updatedAt} data-tip={new Date(c.updatedAt!).toLocaleString()}>
+              {updated}
+            </time>
           )}
         </span>
       </button>

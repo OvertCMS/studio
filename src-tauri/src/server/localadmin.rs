@@ -55,7 +55,8 @@ pub async fn serve(State(st): State<Shared>, req: Request<Body>) -> Response {
     }
     let path = req.uri().path().to_string();
     if path == "/__admin/enter" {
-        return enter(&st, &req);
+        let query = req.uri().query().map(str::to_string);
+        return enter(&st, query.as_deref()).await;
     }
     if !has_session(&st, req.headers()) {
         return error(StatusCode::UNAUTHORIZED, "admin_session", "Open the local Admin from OvertCMS Studio.");
@@ -83,13 +84,29 @@ pub async fn serve(State(st): State<Shared>, req: Request<Body>) -> Response {
         };
     }
 
+    // Local Admin is always pre-authenticated via LocalCore: never let a stale or cached
+    // navigation to /login, /setup, or password recovery trap the user on an auth wall.
+    if matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(
+            path.trim_end_matches('/'),
+            "/login" | "/setup" | "/signin" | "/forgot-password" | "/reset-password"
+        )
+    {
+        st.local_core.ensure_fresh_auth(&st.http).await;
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::FOUND;
+        res.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/"));
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return res;
+    }
+
     serve_asset(&path, req.method())
 }
 
-fn enter(st: &Shared, req: &Request<Body>) -> Response {
+async fn enter(st: &Shared, query: Option<&str>) -> Response {
     let mut given_token: Option<String> = None;
     let mut site: Option<String> = None;
-    if let Some(q) = req.uri().query() {
+    if let Some(q) = query {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
             if k == "t" {
                 given_token = Some(v.into_owned());
@@ -107,6 +124,8 @@ fn enter(st: &Shared, req: &Request<Body>) -> Response {
     if !ok {
         return error(StatusCode::FORBIDDEN, "admin_session", "Open the local Admin from OvertCMS Studio.");
     }
+    // Guarantee the bundled local Core session cookie is fresh before the Admin SPA boots.
+    let _ = st.local_core.ensure_fresh_auth(&st.http).await;
     let location = match site.as_deref() {
         Some(slug) if slug != "default" => format!("/?site={slug}"),
         _ => "/".to_string(),
@@ -118,7 +137,7 @@ fn enter(st: &Shared, req: &Request<Body>) -> Response {
         h.insert(header::LOCATION, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(v) = HeaderValue::from_str(&format!("{ADMIN_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", st.admin_token)) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{ADMIN_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", st.admin_token)) {
         h.insert(header::SET_COOKIE, v);
     }
     res

@@ -1,38 +1,51 @@
-/** How OvertCMS Core is structured: sites, models, built-in Visibility, instructions, and Delivery wiring. */
+/** Idiomatic OvertCMS Core schemas: native feature ownership, exact field/reference/variant shapes, and Delivery pagination. */
 import type { Skill } from "./index";
 
 export const overtcmsCore: Skill = {
   id: "overtcms-core-architecture",
   title: "OvertCMS Core architecture",
-  summary: "Use when designing content models, components, site settings, Visibility or Delivery wiring.",
-  body: `Design clean, idiomatic OvertCMS Core schemas and content that stay effortless for both human editors and AI agents. Always inspect what already exists with get_schema, get_site and get_visibility before creating models or fields.
+  summary: "Use when designing content models, components, forms, site settings, Visibility or Delivery wiring.",
+  body: `Design clean, idiomatic OvertCMS Core setups that leverage every native Core capability instead of reinventing them in custom collections or hardcoded files. Always inspect the digest's Core status and Models (or call get_schema, get_site, get_visibility, list_forms) before adding models or fields.
 
-## Leverage built-in Core features first
-- Site identity and locales belong on the site record itself (update_site_details): site name, public website address, timezone, default locale, enabled locales, and site-wide editorial instruction. Never duplicate these inside a custom settings model.
-- Technical SEO and AEO belong in Core Visibility (get_visibility, update_visibility, preview_visibility_artifact): default site title, title template, meta description, Open Graph image, JSON-LD organization and website schema, robots rules, sitemap switches, RSS and Atom feeds, llms.txt and llms-full.txt. Never create a duplicate site_seo object inside a settings singleton.
-- Per-page SEO stays lightweight: a small optional seo object on routable collections (meta title, meta description, canonical override, noindex) that overrides Core Visibility defaults only when filled.
-- Keep a settings singleton strictly for brand and chrome data Core does not own natively: navigation links, footer links, announcement bar, contact details, or theme preferences.
+## Native Core feature ownership
+- Site identity and locales: update_site_details (name, baseUrl, timezone, defaultLocale, locales, site instruction). Never duplicate site name or baseUrl inside a custom model.
+- Technical SEO & AEO: get_visibility, update_visibility, preview_visibility_artifact (allowIndexing, titleTemplate, defaultDescription, defaultOgImageUrl/Asset, twitterHandle, robots, sitemap, RSS, llms.txt, llms-full.txt, crawlerPolicy, JSON-LD entity, per-model rules; see seo-and-aeo). Never create a duplicate site_seo singleton.
+- Visitor forms: list_forms, get_form, create_form, update_form (headless-forms). Never model visitor submissions as a CMS collection.
+- URL redirects: list_redirects, create_redirect whenever a published path moves.
+- Media assets: list_media, view_media, upload_media, update_media_meta (alt text, caption, credit, focalPoint).
+- Custom singletons are strictly for brand/chrome content Core does not own natively (homepage sections, header/footer links, announcement bar).
 
-## Choose the right model kind
-- Collection (create_post_type with kind collection): repeatable items with their own slugs and pages such as pages, posts, projects, case_studies, team_members, or testimonials.
-- Singleton (create_post_type with kind singleton): one global record per site such as site_settings or homepage_config. Never model a singleton as a collection with one entry.
-- Helper collections that never render standalone pages (testimonials, logos, faqs) leave urlTemplate empty so Core excludes them from sitemaps and llms.txt.
-- Routable collections always set urlTemplate (for example /blog/{slug} or /work/{slug}), displayField, and slugSourceField so preview links, sitemaps, and search indexes stay accurate.
+## Exact schema shapes (collections, singletons, components, references, variants)
+- Collection (create_post_type, kind: "collection"): repeatable items (posts, projects, authors, case_studies). Set urlTemplate (e.g. "/blog/{slug}"), displayField, and slugSourceField for routable models; leave urlTemplate empty for helper collections (testimonials, faqs) and exclude them from sitemap/llms in Visibility.
+- Singleton (create_post_type, kind: "singleton"): one global record per site (homepage, navigation).
+- Reusable component (create_component): repeated structured objects (seo, cta_banner, pricing_tier, faq_item).
+- Example create_post_type call showing exact reference, component, select, and polymorphic block list shapes:
 
-## Structure fields cleanly
-- Use reusable components (create_component, update_component) for repeated structured blocks such as hero sections, feature items, pricing tiers, metric callouts, and CTA bands.
-- Prefer typed list fields with component references or variants over giant unstructured HTML blobs. Use rich_html with explicit allowedComponents when editors need inline formatting alongside structured embeds.
-- Use reference fields to link related collections (such as post author, category, or featured work) instead of duplicating names or slugs as plain strings.
-- Use media fields for images and files so assets flow through Media (upload_media, list_media) with alt text, focal points, and responsive URLs.
-- Keep field keys short, lowercase snake_case, and semantic (hero_heading, published_at, cover_image). Never invent throwaway field names or deeply nested redundant wrappers.
+\`\`\`json
+{
+  "slug": "posts",
+  "singularName": "Post",
+  "pluralName": "Posts",
+  "kind": "collection",
+  "displayField": "title",
+  "slugSourceField": "title",
+  "urlTemplate": "/blog/{slug}",
+  "fields": [
+    { "key": "title", "label": "Title", "type": "string", "required": true, "instruction": "Clear article headline under 65 chars." },
+    { "key": "summary", "label": "Summary", "type": "string", "required": true, "instruction": "1-2 factual sentences for cards and meta description." },
+    { "key": "author", "label": "Author", "type": "reference", "constraints": { "targets": ["authors"] } },
+    { "key": "category", "label": "Category", "type": "select", "constraints": { "options": [{ "value": "guide", "label": "Guide" }, { "value": "release", "label": "Release" }] } },
+    { "key": "seo", "label": "SEO", "type": "object", "constraints": { "componentRef": "seo" } },
+    { "key": "body", "label": "Body", "type": "markdown", "required": true }
+  ]
+}
+\`\`\`
 
-## Write high-signal instructions everywhere
-- Every post type, component, and field should carry a crisp instruction explaining its editorial purpose, tone, target length, and formatting rules. Core surfaces these instructions in the Admin UI, Studio, and MCP schema so future edits stay on brand.
-- On select fields, document when to pick each option. On media fields, specify the preferred aspect ratio and framing.
-- Avoid bloat: add only the fields the site genuinely renders or needs. Unused optional fields clutter the editor.
+- For polymorphic page sections, use a list field with constraints.of.variants: [{ type, label, componentRef | fields }].
+- Keep every site, model, component, and field documented with a crisp instruction explaining editorial purpose and target length.
 
-## Content lifecycle and Delivery wiring
-- Always write drafts first with create_entry, update_entry_draft, or update_singleton_draft. Verify entries and preview output before requesting approval for publish_entries or schedule_entry.
-- When wiring an Astro frontend to Core, read from the Delivery API endpoints for entries, singletons, and visibility, and always provide graceful empty states so builds succeed even before collections are populated.
-- When a site is headless and the person only asks to update models, entries, media, or visibility, stay strictly in Core tools without modifying frontend code.`,
+## Delivery API pagination & drafts
+- Core Delivery defaults to 20 items per page (limit=20, max 100) and returns { items, hasMore, nextCursor }. Always use src/lib/cms.ts getCollection() (which follows nextCursor automatically) or getCollectionPage() for paginated archives — never assume one GET returns every item.
+- Draft entries created via create_entry or update_entry_draft appear immediately in Studio's local Canvas preview; publish_entries remains behind the user's approval card.
+- On pure headless content/schema requests, stay strictly in Core tools without touching Astro files.`,
 };

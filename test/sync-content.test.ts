@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildPortablePatch, nextContentBase, parsePortableNDJSON, planContentSync, resolveContent, summarizeContent } from "../src/lib/sync/contentPlan";
+import { buildPortablePatch, importedKeys, nextContentBase, parsePortableNDJSON, planContentSync, resolveContent, summarizeContent } from "../src/lib/sync/contentPlan";
 
 function ndjson(...lines: Record<string, unknown>[]): string {
   return [{ type: "header", data: { format: "overtcms-portable", formatVersion: 1 } }, ...lines].map((x) => JSON.stringify(x)).join("\n") + "\n";
@@ -153,5 +153,64 @@ describe("3-way content sync planner", () => {
     expect(plan.push.map((i) => i.key)).toEqual(["entry:ent-a"]);
     expect(plan.pull).toHaveLength(0);
     expect(plan.conflicts).toHaveLength(0);
+  });
+});
+
+describe("forms in the content sync", () => {
+  const form = (data: Record<string, unknown> = {}) => ({ type: "form", data: { id: "f-here", siteId: "here", slug: "contact", name: "Contact", status: "active", version: 2, fields: [{ key: "email", type: "email", required: true }], settings: { honeypotField: "_gotcha" }, ...data } });
+  const submission = (id: string, email: string) => ({ type: "form_submission", data: { id, formId: "f-here", formSlug: "contact", data: { email }, status: "new" } });
+  const snap = (...lines: Record<string, unknown>[]) => parsePortableNDJSON(ndjson(...lines));
+
+  it("the same definition on two Cores is the same, whatever each keeps about it", () => {
+    const here = snap(form());
+    const cloud = snap(form({ id: "f-cloud", siteId: "cloud", version: 9, createdBy: "u", createdAt: "x", hasCaptchaSecret: true, submissionCounts: { total: 900 }, lastSubmissionAt: "y", settings: { honeypotField: "_gotcha", successMessage: "Thank you for your submission.", rateLimitPerMinute: 10, allowedOrigins: [], strictFields: false } }));
+    expect(planContentSync(here, cloud, null)).toMatchObject({ push: [], pull: [], conflicts: [], unchanged: 1 });
+  });
+
+  it("creates, updates, pulls and flags a form changed on both sides", () => {
+    const base = snap(form()).hashes;
+    const old = snap(form());
+    const mine = snap(form({ name: "Mine" }));
+    const theirs = snap(form({ status: "paused" }));
+    expect(planContentSync(old, snap(), null).push).toMatchObject([{ key: "form:contact", kind: "form", change: "added" }]);
+    expect(planContentSync(mine, old, base).push).toMatchObject([{ key: "form:contact", change: "changed" }]);
+    expect(planContentSync(old, theirs, base).pull).toMatchObject([{ key: "form:contact", change: "changed" }]);
+    expect(planContentSync(mine, theirs, base).conflicts).toMatchObject([{ key: "form:contact", label: "Mine" }]);
+  });
+
+  it("a form deleted on one side is never deleted on the other", () => {
+    const old = snap(form());
+    expect(planContentSync(snap(), old, old.hashes)).toMatchObject({ push: [], pull: [], conflicts: [] });
+    expect(planContentSync(old, snap(), old.hashes)).toMatchObject({ push: [], pull: [], conflicts: [] });
+  });
+
+  it("never plans or sends a submission, in either direction", () => {
+    const here = snap(form({ name: "New", submissions: [{ data: { email: "in@form.test" } }] }), submission("s1", "local@test.test"));
+    const cloud = snap(form(), submission("s1", "real@visitor.test"), submission("s2", "other@visitor.test"));
+    expect(Object.keys(here.records)).toEqual(["form:contact"]);
+    for (const base of [null, cloud.hashes, { ...cloud.hashes, "form_submission:s1": "x" }]) {
+      const plan = planContentSync(here, cloud, base);
+      expect([...plan.push, ...plan.pull, ...plan.conflicts].every((i) => i.key === "form:contact")).toBe(true);
+    }
+    const { ndjson: out, counts } = buildPortablePatch(here, ["form:contact", "form_submission:s1", "s1"]);
+    expect(counts.forms).toBe(1);
+    expect(out).not.toContain("form_submission");
+    expect(out).not.toMatch(/@/);
+  });
+
+  it("a patch carries the definition without secrets, counts or ids", () => {
+    const { ndjson: out } = buildPortablePatch(snap(form({ hasCaptchaSecret: true, captchaSecret: "s3cret", submissionCounts: { total: 3 }, settings: { captchaProvider: "turnstile", captchaSiteKey: "pub", captchaSecret: "s3cret" } })), ["form:contact"]);
+    const line = out.trim().split("\n").map((l) => JSON.parse(l) as { type: string; data: Record<string, unknown> }).find((l) => l.type === "form")!;
+    expect(Object.keys(line.data).sort()).toEqual(["fields", "name", "settings", "slug", "status"]);
+    expect(line.data.settings).toEqual({ captchaProvider: "turnstile", captchaSiteKey: "pub" });
+    expect(out).not.toContain("s3cret");
+  });
+
+  it("a Cloud Core without forms does not count them as synced, so they go once it is updated", () => {
+    const here = snap(form());
+    const keys = planContentSync(here, snap(), { "site:settings": "x" }).push.map((i) => i.key);
+    const base = nextContentBase({ "site:settings": "x" }, here, snap(), importedKeys(keys, 0), []);
+    expect(planContentSync(here, snap(), base).push).toMatchObject([{ key: "form:contact" }]);
+    expect(importedKeys(keys, 1)).toEqual(["form:contact"]);
   });
 });

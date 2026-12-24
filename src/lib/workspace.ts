@@ -11,6 +11,7 @@ import { useSyncExternalStore } from "react";
 import { currentSite } from "./api";
 import { activeCloudProject, cloudJson, cloudRequest, isCloudMode } from "./cloud";
 import { store } from "./store";
+import { isLocalDocPath } from "./workspaceRules";
 
 export interface WorkspaceFileEntry {
   path: string;
@@ -54,6 +55,10 @@ export interface WorkspaceBuildResult {
   liveUrl?: string;
   hasUnpublishedCode?: boolean;
   durationMs: number;
+  pageCount?: number;
+  jsBytes?: number;
+  /** What is wrong across the built site (broken links, missing titles…): never a failed build. */
+  problems?: string[];
   output?: string;
   error?: string;
 }
@@ -188,7 +193,7 @@ let lastCodeChange = 0;
 /** When the site's code last changed through Studio (a write, an edit, a delete, an undo): the dev server reloads the Canvas just after. */
 export const lastWorkspaceCodeChange = () => lastCodeChange;
 
-export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: string; edited?: string }) {
+export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: string; edited?: string; siteCodeChanged?: boolean; docs?: string[] }) {
   lastCodeChange = Date.now();
   let nextFiles = previewState.files;
   if (changedPath?.add && !nextFiles.includes(changedPath.add)) {
@@ -196,13 +201,33 @@ export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: st
   } else if (changedPath?.remove && nextFiles.includes(changedPath.remove)) {
     nextFiles = nextFiles.filter((f) => f !== changedPath.remove);
   }
+  if (changedPath?.docs?.length) {
+    const merged = new Set(nextFiles);
+    for (const d of changedPath.docs) {
+      if (d) merged.add(d);
+    }
+    nextFiles = [...merged].sort();
+  }
   const touched = changedPath?.edited ?? changedPath?.add ?? changedPath?.remove;
+  const affectsPublishedSite =
+    changedPath?.siteCodeChanged !== undefined
+      ? changedPath.siteCodeChanged
+      : touched
+        ? !isLocalDocPath(touched)
+        : true;
   let nextChanged = previewState.changedFiles;
-  if (touched && !nextChanged.includes(touched)) {
+  if (affectsPublishedSite && touched && !nextChanged.includes(touched)) {
     nextChanged = [...nextChanged, touched].sort();
   }
-  if (previewState.hasUnpublishedCode && nextFiles === previewState.files && nextChanged === previewState.changedFiles) return;
-  previewState = { ...previewState, hasUnpublishedCode: true, changedFiles: nextChanged, files: nextFiles };
+  // Always bump revision so open Canvas Markdown tabs auto-refresh after CLI or tool edits (P2-21),
+  // but only flip `hasUnpublishedCode` when actual publishable site code changed (not local .md docs).
+  previewState = {
+    ...previewState,
+    revision: previewState.revision + 1,
+    hasUnpublishedCode: affectsPublishedSite ? true : previewState.hasUnpublishedCode,
+    changedFiles: nextChanged,
+    files: nextFiles,
+  };
   emit();
 }
 
@@ -235,11 +260,13 @@ export function isWorkspaceAvailable(): boolean {
 }
 
 async function localJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const site = (store.slug || currentSite()).trim();
   const res = await fetch(`/workspace-api/v1${path}`, {
     ...init,
     credentials: "same-origin",
     headers: {
       Accept: "application/json",
+      ...(site ? { "X-OvertCMS-Site": site } : {}),
       ...(init.body ? { "Content-Type": "application/json" } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
@@ -294,6 +321,11 @@ export const workspaceApi = {
     if (endLine) q.set("endLine", String(endLine));
     return wsRequest<WorkspaceReadResult>(`/file?${q.toString()}`);
   },
+  /** Reads raw, unnumbered file text (no 600-line AI cap) for Canvas document previews (B5). */
+  readFileRaw: (path: string) => {
+    const q = new URLSearchParams({ path, raw: "1" });
+    return wsRequest<WorkspaceReadResult>(`/file?${q.toString()}`);
+  },
   writeFile: (path: string, content: string) =>
     wsRequest<WorkspaceWriteResult>("/file", {
       method: "PUT",
@@ -335,10 +367,10 @@ export const workspaceApi = {
         ...(options?.contextLines ? { contextLines: options.contextLines } : {}),
       }),
     }).then((r) => r.hits ?? []),
-  revert: (commit: string) =>
+  revert: (commit: string, afterCommit?: string | null, force = false, keep: string[] = []) =>
     wsRequest<WorkspaceStatus>("/revert", {
       method: "POST",
-      body: JSON.stringify({ commit }),
+      body: JSON.stringify({ commit, ...(afterCommit ? { afterCommit } : {}), ...(force ? { force: true } : {}), ...(keep.length ? { keep } : {}) }),
     }).then((st) => {
       lastCodeChange = Date.now();
       previewState = {
@@ -390,11 +422,7 @@ export const workspaceApi = {
   },
   webFetch: (url: string) => {
     if (isCloudMode()) {
-      return cloudJson<WebFetchResult>("/v1/studio/web/fetch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
-      });
+      return Promise.reject(new Error("Web fetch is only available in OvertCMS Studio desktop mode."));
     }
     return localJson<WebFetchResult>("/web-fetch", {
       method: "POST",

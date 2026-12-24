@@ -2,9 +2,10 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { Markdown, safeHref } from "../src/ai/ui/Markdown";
+import { Markdown, safeHref, splitFrontmatter } from "../src/ai/ui/Markdown";
+import { isMarkdownDocPath, resolveMarkdownPath } from "../src/ai/ui/PreviewBrowser";
 
-const html = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
+const html = (text: string, headingOffset?: number) => renderToStaticMarkup(createElement(Markdown, { text, ...(headingOffset !== undefined ? { headingOffset } : {}) }));
 
 describe("safe Markdown", () => {
   it("shows raw HTML as text", () => {
@@ -42,5 +43,64 @@ describe("safe Markdown", () => {
     expect(out).toContain("&lt;b&gt;");
     expect(out).toContain("<hr/>");
     expect(out).toMatch(/<h\d[^>]*>Done<\/h\d>/);
+  });
+
+  it("renders GFM tables, task lists, strikethrough, and headingOffset=0 safely for Canvas documents", () => {
+    const md = [
+      "# Q1 Content Calendar",
+      "",
+      "| Week | Topic | Status |",
+      "| :--- | :---: | ---: |",
+      "| W1 | **Launch post** | `ready` |",
+      "| W2 | ~~Old draft~~ `<script>x</script>` | [Brief](https://example.com/brief) |",
+      "",
+      "- [x] Outline key topics",
+      "- [ ] Draft hero copy",
+    ].join("\n");
+    const out = html(md, 0);
+    expect(out).toContain("<h1>Q1 Content Calendar</h1>");
+    expect(out).toContain('<div class="md-table-wrap"><table><thead><tr>');
+    expect(out).toContain('style="text-align:center"');
+    expect(out).toContain('style="text-align:right"');
+    expect(out).toContain("<strong>Launch post</strong>");
+    expect(out).toContain("<del>Old draft</del>");
+    expect(out).toContain("&lt;script&gt;x&lt;/script&gt;");
+    expect(out).not.toContain("<script>");
+    expect(out).toContain('class="md-task-list"');
+    expect(out).toContain('data-checked="true"');
+    expect(out).toContain('data-checked="false"');
+    expect(out).toContain('type="checkbox"');
+  });
+
+  it("splits YAML frontmatter cleanly without breaking body markdown", () => {
+    const res = splitFrontmatter("---\ntitle: \"Q1 Calendar\"\nowner: Editorial\n---\n\n# Calendar\nBody");
+    expect(res.meta).toEqual([
+      ["title", "Q1 Calendar"],
+      ["owner", "Editorial"],
+    ]);
+    expect(res.body).toBe("# Calendar\nBody");
+    expect(splitFrontmatter("# Just a heading")).toEqual({ meta: [], body: "# Just a heading" });
+  });
+
+  it("resolves workspace Markdown paths for Canvas preview tabs", () => {
+    const files = ["README.md", "src/docs/content-calendar.md", "src/pages/index.astro"];
+    expect(isMarkdownDocPath("README.md")).toBe(true);
+    expect(isMarkdownDocPath("https://example.com/doc.md")).toBe(false);
+    expect(resolveMarkdownPath("README.md", files)).toBe("README.md");
+    expect(resolveMarkdownPath("/content-calendar.md", files)).toBe("src/docs/content-calendar.md");
+    // Wrong subfolder must NOT silently match an unrelated root file of the same basename.
+    expect(resolveMarkdownPath("other/README.md", files)).toBe("other/README.md");
+    expect(resolveMarkdownPath("docs/new-plan.md", files)).toBe("docs/new-plan.md");
+    expect(resolveMarkdownPath("/about", files)).toBeNull();
+  });
+
+  it("handles nested lists, short table separators, and extreme blockquote nesting safely", () => {
+    const nested = html("- Parent\n  - Child A\n  - Child B\n\n| A | B |\n| - | - |\n| 1 | 2 |", 0);
+    expect(nested).toContain("<ul><li>Parent<ul><li>Child A</li><li>Child B</li></ul></li></ul>");
+    expect(nested).toContain("<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>");
+
+    const deepQuotes = "> ".repeat(2000) + "deep";
+    expect(() => html(deepQuotes, 0)).not.toThrow();
+    expect(html(deepQuotes, 0)).toContain("deep");
   });
 });

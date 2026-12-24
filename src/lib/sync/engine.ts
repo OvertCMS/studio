@@ -14,15 +14,17 @@
  * The base is saved after every sync, so the next one only moves what changed since.
  */
 import { useSyncExternalStore } from "react";
-import { media, mediaSrc, portable, sites as sitesApi } from "../api";
+import { currentSite, media, mediaSrc, portable, sites as sitesApi } from "../api";
 import type { CloudProject } from "../cloud";
 import { store } from "../store";
+import { getLocalSyncEnvVars } from "../siteEnv";
 import { markWorkspaceCodeDirty, refreshPreview } from "../workspace";
 import { call as desktopCall, DesktopError } from "../../desktop/desktop";
 import { cloudLink, cloudLinkAvailable, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
 import {
   buildPortablePatch,
   nextContentBase,
+  importedKeys,
   parsePortableNDJSON,
   planContentSync,
   resolveContent,
@@ -50,9 +52,13 @@ export interface CloudLinkRecord {
   base: Base;
   /** What both Cores agreed on at the last content sync (record key → canonical SHA-256). */
   contentBase?: ContentBase;
+  /** Env var key names (never values) last synced by this link so local deletions also delete on Cloud. */
+  syncedEnvKeys?: string[];
 }
 
 export interface SyncCheck {
+  /** The site here that was compared: a sync never touches another one opened since. */
+  site: string;
   link: CloudLinkRecord;
   here: Manifest;
   cloud: Manifest;
@@ -64,6 +70,8 @@ export interface SyncCheck {
   cloudContent: ContentSnapshot;
   localContentRaw: string;
   contentPlan: ContentSyncPlan;
+  /** Set when either local or Cloud content export failed; prevents overwriting edits against an empty export. */
+  contentExportError?: string;
 }
 
 export interface SyncResult {
@@ -74,9 +82,14 @@ export interface SyncResult {
   contentPushed?: number;
   contentPulled?: number;
   contentPullError?: string;
+  contentPullWarnings?: string[];
   mediaUploaded?: number;
   mediaPulled?: number;
   mediaFailed?: number;
+  /** Media of the live content that could not be brought here. */
+  mediaPullFailed?: number;
+  /** Stopped by the person before it was done. */
+  cancelled?: boolean;
   liveUrl?: string;
   publishError?: string;
   builtLocally?: boolean;
@@ -86,8 +99,11 @@ export type SyncProgress = { step: "code" | "content" | "publish"; done: number;
 
 // This computer -----------------------------------------------------------------------------------
 
-async function local<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(`/workspace-api/v1/sync${path}`, { credentials: "same-origin", ...init, headers: { Accept: "application/json", ...init.headers } });
+/** Names the site a request is for: the app refuses it once another site is open. */
+const forSite = (site: string): Record<string, string> => (site ? { "X-OvertCMS-Site": site } : {});
+
+async function local<T>(site: string, path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`/workspace-api/v1/sync${path}`, { credentials: "same-origin", ...init, headers: { Accept: "application/json", ...forSite(site), ...init.headers } });
   const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } } & T;
   if (!res.ok) throw new DesktopError(body.error?.message ?? `The app could not do that (${res.status}).`);
   return body;
@@ -95,29 +111,31 @@ async function local<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 const toManifest = (files: FileInfo[]): Manifest => Object.fromEntries(files.map((f) => [f.path, f]));
 
-const here = {
-  manifest: () => local<{ files: FileInfo[] }>("/manifest").then((r) => toManifest(r.files)),
+/** This computer's copy of `site`. */
+const hereFor = (site: string) => ({
+  manifest: () => local<{ files: FileInfo[] }>(site, "/manifest").then((r) => toManifest(r.files)),
   async raw(path: string): Promise<Blob> {
-    const res = await fetch(`/workspace-api/v1/sync/raw?path=${encodeURIComponent(path)}`, { credentials: "same-origin" });
+    const res = await fetch(`/workspace-api/v1/sync/raw?path=${encodeURIComponent(path)}`, { credentials: "same-origin", headers: forSite(site) });
     if (!res.ok) throw new DesktopError(`Could not read ${path}.`);
     return res.blob();
   },
-  remote: (zip: Blob) => local<{ snapshot: string; files: FileInfo[] }>("/remote", { method: "POST", body: zip, headers: { "Content-Type": "application/zip" } }),
-  pull: (snapshot: string, paths: string[], remove: string[]) =>
-    local<{ written: string[]; removed: string[]; skipped: { path: string; reason: string }[] }>("/pull", {
+  remote: (zip: Blob) => local<{ snapshot: string; files: FileInfo[] }>(site, "/remote", { method: "POST", body: zip, headers: { "Content-Type": "application/zip" } }),
+  pull: (snapshot: string, paths: string[], remove: string[], expected: Record<string, string | null>) =>
+    local<{ written: string[]; removed: string[]; skipped: { path: string; reason: string }[] }>(site, "/pull", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ snapshot, paths, remove, message: "studio: sync from OvertCMS Cloud" }),
+      body: JSON.stringify({ snapshot, paths, remove, expected, message: "studio: sync from OvertCMS Cloud" }),
     }),
-  async build(opts: { deliveryUrl?: string; siteSlug?: string } = {}): Promise<{ ok: boolean; error?: string; output?: string }> {
+  async build(opts: { deliveryUrl?: string; siteSlug?: string; siteUrl?: string } = {}): Promise<{ ok: boolean; error?: string; output?: string }> {
     const res = await fetch("/workspace-api/v1/build", {
       method: "POST",
       credentials: "same-origin",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      headers: { Accept: "application/json", "Content-Type": "application/json", ...forSite(site) },
       body: JSON.stringify({
         mode: "publish",
         ...(opts.deliveryUrl ? { deliveryUrl: opts.deliveryUrl } : {}),
         ...(opts.siteSlug ? { siteSlug: opts.siteSlug } : {}),
+        ...(opts.siteUrl ? { siteUrl: opts.siteUrl } : {}),
       }),
     });
     const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string | { message?: string }; output?: string };
@@ -135,7 +153,7 @@ const here = {
     const res = await fetch("/workspace-api/v1/sync/pack-dist", {
       method: "POST",
       credentials: "same-origin",
-      headers: { Accept: "application/zip, application/json" },
+      headers: { Accept: "application/zip, application/json", ...forSite(site) },
     });
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
@@ -144,30 +162,49 @@ const here = {
     return res.blob();
   },
   async backupContent(ndjson: string): Promise<void> {
-    await fetch("/workspace-api/v1/sync/backup-content", {
+    const res = await fetch("/workspace-api/v1/sync/backup-content", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/x-ndjson" },
+      headers: { "Content-Type": "application/x-ndjson", ...forSite(site) },
       body: ndjson,
-    }).catch(() => undefined);
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+      throw new DesktopError(body.error?.message ?? `Could not save local content backup before pulling (${res.status}).`);
+    }
   },
-};
+});
 
 export const linkStore = {
   get: () => desktopCall<{ link: CloudLinkRecord | null }>("/cloud-link").then((r) => r.link),
-  save: (link: CloudLinkRecord) => desktopCall<{ link: CloudLinkRecord }>("/cloud-link", { method: "PUT", body: JSON.stringify(link) }).then((r) => r.link),
-  remove: () => desktopCall<{ link: null }>("/cloud-link", { method: "DELETE" }),
+  /** `site`: the site here the link belongs to. */
+  save: (link: CloudLinkRecord, site: string) => desktopCall<{ link: CloudLinkRecord }>("/cloud-link", { method: "PUT", headers: forSite(site), body: JSON.stringify(link) }).then((r) => r.link),
+  remove: (site: string) => desktopCall<{ link: null }>("/cloud-link", { method: "DELETE", headers: forSite(site) }),
 };
+
+let pendingProjectId: string | null = null;
 
 /**
  * Provisions a brand-new Cloud project for a user who has none yet and waits until its managed
  * Core is running, so first-time publishers go live in one click without leaving Studio.
  */
-export async function ensureCloudProject(input: { name: string; slug?: string; onStatus?: (label: string) => void }): Promise<CloudProject> {
-  input.onStatus?.("Creating your hosting workspace…");
-  const created = await cloudLink.createProject({ name: input.name, slug: input.slug });
-  const targetId = created.project.id;
-  if (created.project.status === "running") return created.project;
+export async function ensureCloudProject(input: { name: string; slug?: string; existingProjectId?: string; onStatus?: (label: string) => void }): Promise<CloudProject> {
+  let targetId = input.existingProjectId || pendingProjectId;
+  if (!targetId) {
+    // Reuse any already-provisioning project before creating a new one so retries never double-create.
+    const existing = await cloudLink.projects().catch(() => [] as CloudProject[]);
+    const inProgress = existing.find((p) => p.status === "provisioning" || p.status === "starting" || p.status === "running");
+    if (inProgress) {
+      if (inProgress.status === "running") return inProgress;
+      targetId = inProgress.id;
+    } else {
+      input.onStatus?.("Creating your hosting workspace…");
+      const created = await cloudLink.createProject({ name: input.name, slug: input.slug });
+      targetId = created.project.id;
+      if (created.project.status === "running") return created.project;
+    }
+  }
+  pendingProjectId = targetId;
 
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
@@ -175,8 +212,12 @@ export async function ensureCloudProject(input: { name: string; slug?: string; o
     await new Promise((r) => setTimeout(r, 2000));
     const list = await cloudLink.projects().catch(() => [] as CloudProject[]);
     const found = list.find((p) => p.id === targetId);
-    if (found?.status === "running") return found;
+    if (found?.status === "running") {
+      pendingProjectId = null;
+      return found;
+    }
     if (found && (found.status === "failed" || found.status === "error" || found.status === "deleted")) {
+      pendingProjectId = null;
       throw new DesktopError("Your Cloud workspace failed to start. Try again in a moment.");
     }
   }
@@ -185,22 +226,60 @@ export async function ensureCloudProject(input: { name: string; slug?: string; o
 
 // The sync ------------------------------------------------------------------------------------------
 
+let activeSyncs = 0;
+/** True while a Cloud sync/publish is actively mutating files or content. */
+export const isSyncRunning = () => activeSyncs > 0;
+
 /** Compares this folder and local Core with the linked Cloud site (files + 3-way content). */
 export async function checkSync(link: CloudLinkRecord, prefer?: Side): Promise<SyncCheck> {
-  const [mine, zip, caps, localExport, cloudExport] = await Promise.all([
+  const site = currentSite();
+  const here = hereFor(site);
+  const [mine, zip, caps, localExportRes, cloudExportRes] = await Promise.all([
     here.manifest(),
     cloudLink.exportZip(link.projectId, link.siteSlug),
     cloudLink.capabilities(),
-    portable.export().then((r) => r.blob.text()).catch(() => ""),
-    cloudLink.exportContent(link.projectId, link.siteSlug).catch(() => ""),
+    portable
+      .export()
+      .then((r) => r.blob.text())
+      .then((text) => ({ ok: true as const, text }))
+      .catch((err) => ({ ok: false as const, error: reason(err) })),
+    cloudLink
+      .exportContent(link.projectId, link.siteSlug)
+      .then((text) => ({ ok: true as const, text }))
+      .catch((err) => ({ ok: false as const, error: reason(err) })),
   ]);
   const remote = await here.remote(zip);
   const cloud = toManifest(remote.files);
   const plan = planSync(mine, cloud, link.base, { prefer, binaryUpload: caps.workspaceRawUpload });
-  const localContent = parsePortableNDJSON(localExport);
-  const cloudContent = parsePortableNDJSON(cloudExport);
+  if (!localExportRes.ok || !cloudExportRes.ok) {
+    const which = !localExportRes.ok && !cloudExportRes.ok ? "this Mac and Cloud" : !localExportRes.ok ? "this Mac" : "Cloud";
+    const empty = parsePortableNDJSON("");
+    const emptyPlan: ContentSyncPlan = {
+      firstSync: false,
+      push: [],
+      pull: [],
+      conflicts: [],
+      unchanged: 0,
+    };
+    return {
+      site,
+      link,
+      here: mine,
+      cloud,
+      snapshot: remote.snapshot,
+      plan,
+      caps,
+      localContent: empty,
+      cloudContent: empty,
+      localContentRaw: "",
+      contentPlan: emptyPlan,
+      contentExportError: `Could not read content from ${which}; only code files were compared so no edits are overwritten.`,
+    };
+  }
+  const localContent = parsePortableNDJSON(localExportRes.text);
+  const cloudContent = parsePortableNDJSON(cloudExportRes.text);
   const contentPlan = planContentSync(localContent, cloudContent, link.contentBase, { prefer });
-  return { link, here: mine, cloud, snapshot: remote.snapshot, plan, caps, localContent, cloudContent, localContentRaw: localExport, contentPlan };
+  return { site, link, here: mine, cloud, snapshot: remote.snapshot, plan, caps, localContent, cloudContent, localContentRaw: localExportRes.text, contentPlan };
 }
 
 /** Runs `fn` over `items`, a few at a time. */
@@ -225,20 +304,48 @@ export async function runSync(
     contentChoices?: Record<string, Side>;
     content?: boolean;
     publish?: boolean;
+    signal?: AbortSignal;
+    onProgress?: (p: SyncProgress) => void;
+  },
+): Promise<SyncResult> {
+  activeSyncs++;
+  try {
+    return await runSyncInner(check, opts);
+  } finally {
+    activeSyncs = Math.max(0, activeSyncs - 1);
+  }
+}
+
+async function runSyncInner(
+  check: SyncCheck,
+  opts: {
+    choices?: Record<string, Side>;
+    contentChoices?: Record<string, Side>;
+    content?: boolean;
+    publish?: boolean;
+    signal?: AbortSignal;
     onProgress?: (p: SyncProgress) => void;
   },
 ): Promise<SyncResult> {
   const { link } = check;
-  const syncContent = opts.content ?? Boolean(opts.publish);
+  const here = hereFor(check.site);
+  const syncContent = !check.contentExportError && (opts.content ?? Boolean(opts.publish));
   const plan = resolve(check.plan, opts.choices ?? {}, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload });
   const contentPlan = resolveContent(check.contentPlan, opts.contentChoices ?? {}, check.localContent, check.cloudContent);
   const result: SyncResult = { pushed: [], pulled: [], failed: [] };
+  if (check.contentExportError && (opts.content ?? Boolean(opts.publish))) {
+    result.contentPullError = check.contentExportError;
+  }
   const total = plan.push.length + plan.pull.length;
   let done = 0;
   const tick = (label: string) => opts.onProgress?.({ step: "code", done: ++done, total, label });
 
   // Here → Cloud.
   await pool(plan.push, 3, async (item) => {
+    if (opts.signal?.aborted) {
+      result.failed.push({ path: item.path, reason: "Cancelled." });
+      return;
+    }
     try {
       if (item.change === "removed") await cloudLink.removeFile(link.projectId, link.siteSlug, item.path);
       else if (item.binary) await cloudLink.writeRaw(link.projectId, link.siteSlug, item.path, await here.raw(item.path));
@@ -251,11 +358,12 @@ export async function runSync(
   });
 
   // Cloud → here, as one Undo step.
-  if (plan.pull.length) {
+  if (plan.pull.length && !opts.signal?.aborted) {
     const take = plan.pull.filter((i) => i.change !== "removed").map((i) => i.path);
     const remove = plan.pull.filter((i) => i.change === "removed").map((i) => i.path);
     try {
-      const res = await here.pull(check.snapshot, take, remove);
+      const expected = Object.fromEntries([...take, ...remove].map((p) => [p, check.here[p]?.sha256 ?? null]));
+      const res = await here.pull(check.snapshot, take, remove, expected);
       result.pulled.push(...res.written, ...res.removed);
       result.failed.push(...res.skipped);
       if (res.written.length || res.removed.length) {
@@ -271,10 +379,21 @@ export async function runSync(
 
   const saved: CloudLinkRecord = { ...link, base: nextBase(link.base, check.here, check.cloud, result.pushed, result.pulled), lastSyncAt: new Date().toISOString() };
 
+  /** Keeps what was agreed on, however far the sync came. */
+  const finish = async () => {
+    if (opts.signal?.aborted && !result.liveUrl) result.cancelled = true;
+    await linkStore.save(saved, check.site).catch(() => undefined);
+    if (currentSite() === check.site) {
+      setState({ link: saved });
+      void refreshSyncStatus();
+    }
+    return result;
+  };
+
   // 3-way Content + Media-first sync:
   //   1. Push changed local records to Cloud (uploading missing media binaries FIRST so Core SHA-256 remaps IDs & R2 URLs).
   //   2. Pull changed Cloud records to local Core (saving a local NDJSON backup + downloading Cloud media FIRST).
-  if (syncContent) {
+  if (syncContent && !opts.signal?.aborted) {
     const pushedContentKeys: string[] = [];
     const pulledContentKeys: string[] = [];
 
@@ -287,9 +406,9 @@ export async function runSync(
 
         // Upload missing local media binaries BEFORE NDJSON import so Core deduplicates by SHA-256 and remaps URLs.
         if (check.caps.mediaSync) {
-          try {
+          {
             const [localAssets, cloudAssets] = await Promise.all([
-              media.list().catch(() => []),
+              media.list(),
               cloudLink.listMedia(link.projectId, link.siteSlug).catch(() => []),
             ]);
             const shaOf = (a: { id: string; sha256?: string }, snap: ContentSnapshot) => a.sha256 || snap.mediaById[a.id]?.sha256 || "";
@@ -319,6 +438,7 @@ export async function runSync(
               await pool(missing, 3, async (asset) => {
                 opts.onProgress?.({ step: "content", done: idx, total: missing.length, label: `Uploading media (${asset.filename})` });
                 try {
+                  if (opts.signal?.aborted) return;
                   const res = await fetch(mediaSrc(asset.id), { credentials: "same-origin" });
                   if (!res.ok) throw new Error(`HTTP ${res.status}`);
                   const bytes = await res.blob();
@@ -333,10 +453,11 @@ export async function runSync(
               result.mediaUploaded = uploaded;
               if (failedMedia) result.mediaFailed = failedMedia;
             }
-          } catch {
-            // Non-fatal: proceed with NDJSON validation & import.
           }
         }
+        // Content that points at images Cloud does not have would show them broken: it waits for them.
+        if (result.mediaFailed) throw new Error(`${result.mediaFailed === 1 ? "1 media file" : `${result.mediaFailed} media files`} could not be uploaded, so the content that uses them was not sent.`);
+        if (opts.signal?.aborted) throw new Error("Cancelled.");
 
         const patchBlob = new Blob([patch.ndjson], { type: "application/x-ndjson" });
         const dry = await cloudLink.importContent(link.projectId, link.siteSlug, patchBlob, true);
@@ -346,18 +467,19 @@ export async function runSync(
           opts.onProgress?.({ step: "content", done: 1, total: 2, label: "Applying content updates to live…" });
           result.content = await cloudLink.importContent(link.projectId, link.siteSlug, patchBlob, false);
           if (!result.content.errors?.length) {
-            pushedContentKeys.push(...pushKeys);
-            result.contentPushed = pushKeys.length;
+            const taken = importedKeys(pushKeys, result.content.forms);
+            pushedContentKeys.push(...taken);
+            result.contentPushed = taken.length;
             saved.contentSyncedAt = new Date().toISOString();
           }
         }
       } catch (err) {
-        result.content = { dryRun: true, siteSlug: link.siteSlug, components: 0, postTypes: 0, media: 0, entries: 0, redirects: 0, errors: [reason(err)] };
+        result.content = { dryRun: true, siteSlug: link.siteSlug, components: 0, postTypes: 0, media: 0, entries: 0, redirects: 0, forms: 0, errors: [reason(err)] };
       }
     }
 
     // 2. Pull Cloud -> Local (never silently overwrites; backs up local NDJSON first).
-    if (contentPlan.pull.length > 0) {
+    if (contentPlan.pull.length > 0 && !opts.signal?.aborted) {
       opts.onProgress?.({ step: "content", done: 0, total: 2, label: "Bringing live content updates here…" });
       try {
         if (check.localContentRaw.trim()) {
@@ -377,7 +499,8 @@ export async function runSync(
               await media.upload(file);
               pulledMedia++;
             } catch {
-              // Non-fatal: entry import still proceeds.
+              // The entries still come; the person is told which files did not.
+              result.mediaPullFailed = (result.mediaPullFailed ?? 0) + 1;
             }
           });
           if (pulledMedia) result.mediaPulled = pulledMedia;
@@ -392,8 +515,10 @@ export async function runSync(
           if (!liveRes.valid || liveRes.summary?.errors?.length) {
             result.contentPullError = liveRes.summary?.errors?.join(" ") || "Could not import live content locally.";
           } else {
-            pulledContentKeys.push(...pullKeys);
-            result.contentPulled = pullKeys.length;
+            const taken = importedKeys(pullKeys, liveRes.summary?.forms);
+            pulledContentKeys.push(...taken);
+            result.contentPulled = taken.length;
+            result.contentPullWarnings = liveRes.summary?.warnings ?? [];
             saved.contentSyncedAt = new Date().toISOString();
             if (store.slug) void store.openSite(store.slug).catch(() => undefined);
           }
@@ -406,16 +531,50 @@ export async function runSync(
     saved.contentBase = nextContentBase(link.contentBase, check.localContent, check.cloudContent, pushedContentKeys, pulledContentKeys);
   }
 
-  // Live on Cloud: build locally on this computer and upload the validated static bundle.
-  if (opts.publish) {
-    if (check.caps.staticPublish) {
+  // Live on Cloud: sync encrypted user env vars first (including deleting keys removed locally)
+  // so Cloud auto-rebuilds match local builds, then build locally and upload the static bundle.
+  if (opts.publish && !opts.signal?.aborted) result.publishError = notReadyToPublish(result);
+  if (opts.publish && !opts.signal?.aborted && !result.publishError) {
+    if (check.caps.siteEnvVars) {
+      try {
+        const localVars = await getLocalSyncEnvVars();
+        const localKeys = new Set(localVars.map((v) => v.key));
+        const prevSynced = new Set(link.syncedEnvKeys ?? []);
+        const removedKeys = [...prevSynced].filter((k) => !localKeys.has(k));
+        // Delete removed keys FIRST so renaming a variable at the 50-variable limit succeeds (N12).
+        const remainingFailedDeletes: string[] = [];
+        for (const removed of removedKeys) {
+          try {
+            await cloudLink.deleteSiteEnvVar(link.projectId, link.siteSlug, removed);
+            prevSynced.delete(removed);
+          } catch (delErr) {
+            remainingFailedDeletes.push(removed);
+            saved.syncedEnvKeys = [...new Set([...prevSynced, ...localKeys])].sort();
+            throw delErr;
+          }
+        }
+        if (localVars.length > 0) {
+          await cloudLink.syncSiteEnvVars(link.projectId, link.siteSlug, localVars);
+        }
+        saved.syncedEnvKeys = [...new Set([...localKeys, ...remainingFailedDeletes])].sort();
+      } catch (err) {
+        result.publishError = `Could not sync site environment variables: ${reason(err)}`;
+      }
+    }
+    if (opts.signal?.aborted) {
+      // Cancelled while the variables went: nothing goes live.
+    } else if (result.publishError) {
+      // Skip publishing if env sync failed so live site doesn't publish with missing keys.
+    } else if (check.caps.staticPublish) {
       opts.onProgress?.({ step: "publish", done: 0, total: 2, label: "Building the site on this computer…" });
       try {
         let deliveryUrl = saved.deliveryUrl;
-        if (!deliveryUrl && (opts.content || saved.contentSyncedAt)) {
+        let siteUrl = saved.liveUrl;
+        if (!siteUrl || (!deliveryUrl && (opts.content || saved.contentSyncedAt))) {
           const sites = await cloudLink.sites().catch(() => []);
           const matched = sites.find((s) => s.projectId === link.projectId && s.siteSlug === link.siteSlug);
-          if (matched?.deliveryUrl) {
+          siteUrl ||= matched?.liveSiteUrl;
+          if (!deliveryUrl && matched?.deliveryUrl) {
             deliveryUrl = matched.deliveryUrl;
             saved.deliveryUrl = deliveryUrl;
           }
@@ -424,12 +583,16 @@ export async function runSync(
         const built = await here.build({
           deliveryUrl: useCloudDelivery ? deliveryUrl : undefined,
           siteSlug: useCloudDelivery ? link.siteSlug : undefined,
+          siteUrl,
         });
-        if (!built.ok) {
+        if (opts.signal?.aborted) {
+          // Cancelled during the build: it is never uploaded.
+        } else if (!built.ok) {
           result.publishError = built.error || built.output || "Local site build failed.";
         } else {
           opts.onProgress?.({ step: "publish", done: 1, total: 2, label: "Publishing your site…" });
           const zip = await here.packDist();
+          if (opts.signal?.aborted) return await finish();
           const res = await cloudLink.publishStatic(link.projectId, link.siteSlug, zip);
           if (res.ok) {
             result.builtLocally = true;
@@ -438,7 +601,7 @@ export async function runSync(
             saved.lastPublishAt = new Date().toISOString();
             // Auto-populate local site's baseUrl on first publish so Search & AI (sitemap/robots/llms.txt)
             // immediately uses the real live address.
-            if (result.liveUrl && store.site && !store.site.baseUrl) {
+            if (result.liveUrl && currentSite() === check.site && store.site && !store.site.baseUrl) {
               void sitesApi
                 .update({ baseUrl: result.liveUrl, clearFields: [] })
                 .then((next) => {
@@ -469,10 +632,16 @@ export async function runSync(
     }
   }
 
-  await linkStore.save(saved).catch(() => undefined);
-  setState({ link: saved });
-  void refreshSyncStatus();
-  return result;
+  return finish();
+}
+
+/** Why what was just sent must not go live yet; undefined when everything went through. */
+export function notReadyToPublish(r: SyncResult): string | undefined {
+  const kept = "Your live site was left as it was. Fix this and publish again.";
+  if (r.failed.length) return `${r.failed.length === 1 ? `${r.failed[0]!.path} did not go through` : `${r.failed.length} files did not go through`}. ${kept}`;
+  if (r.content?.errors?.length) return `The content did not go through. ${kept}`;
+  if (r.contentPullError) return `The content could not be synced. ${kept}`;
+  return undefined;
 }
 
 // The status the shell shows -------------------------------------------------------------------------
@@ -501,7 +670,7 @@ function readLinkOnce() {
   void linkStore
     .get()
     .then((link) => {
-      if (state.link || checking) return;
+      if (state.link || checkingByKey.size > 0) return;
       setState(link ? { link } : { link: null, phase: "unlinked" });
     })
     .catch(() => undefined);
@@ -518,46 +687,58 @@ export function useSyncStatus(): SyncStatus {
   );
 }
 
-let checking: Promise<void> | null = null;
+const checkingByKey = new Map<string, Promise<void>>();
+let syncCheckEpoch = 0;
 
-/** Looks again: the link, the Cloud session, and what would move. Cheap enough to run on demand. */
+/** Looks again: the link, the Cloud session, and what would move. Keyed per site so switching sites drops stale checks. */
 export function refreshSyncStatus(): Promise<void> {
   if (!cloudLinkAvailable()) {
     setState({ phase: "unavailable" });
     return Promise.resolve();
   }
-  checking ??= (async () => {
+  const siteKey = store.slug || "default";
+  const existing = checkingByKey.get(siteKey);
+  if (existing) return existing;
+  const epoch = ++syncCheckEpoch;
+  let run!: Promise<void>;
+  run = (async () => {
     try {
       const link = await linkStore.get();
+      if (epoch !== syncCheckEpoch) return;
       if (!link) return setState({ phase: "unlinked", link: null, summary: null, error: null });
       setState({ link, phase: "checking" });
-      if (!(await cloudLink.session())) return setState({ phase: "signed-out", summary: null, error: null });
+      if (!(await cloudLink.session())) {
+        if (epoch === syncCheckEpoch) setState({ phase: "signed-out", summary: null, error: null });
+        return;
+      }
       const check = await checkSync(link);
+      if (epoch !== syncCheckEpoch) return;
       const codeSum = summarize(check.plan);
       const contentSum = summarizeContent(check.contentPlan);
       const toCloud = codeSum.toCloud + contentSum.toCloud;
       const toHere = codeSum.toHere + contentSum.toHere;
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
-      setState({ phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: null, checkedAt: Date.now() });
+      setState({ phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
     } catch (err) {
-      setState({ phase: "error", error: reason(err) });
+      if (epoch === syncCheckEpoch) setState({ phase: "error", error: reason(err) });
     } finally {
-      checking = null;
+      if (checkingByKey.get(siteKey) === run) checkingByKey.delete(siteKey);
     }
   })();
-  return checking;
+  checkingByKey.set(siteKey, run);
+  return run;
 }
 
 /** Links this folder to a Cloud site (new or existing). The base starts empty: the first sync decides. */
-export async function linkSite(input: { orgId?: string; projectId: string; projectName: string; siteSlug: string; siteName: string; liveUrl?: string; deliveryUrl?: string }): Promise<CloudLinkRecord> {
+export async function linkSite(site: string, input: { orgId?: string; projectId: string; projectName: string; siteSlug: string; siteName: string; liveUrl?: string; deliveryUrl?: string }): Promise<CloudLinkRecord> {
   const link: CloudLinkRecord = { version: 1, ...input, linkedAt: new Date().toISOString(), base: {} };
-  const saved = await linkStore.save(link);
+  const saved = await linkStore.save(link, site);
   setState({ link: saved, phase: "ready", summary: null });
   return saved;
 }
 
 export async function unlinkSite() {
-  await linkStore.remove();
+  await linkStore.remove(currentSite());
   setState({ link: null, phase: "unlinked", summary: null, error: null });
 }

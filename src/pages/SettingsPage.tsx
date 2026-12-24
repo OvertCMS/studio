@@ -28,7 +28,6 @@ import { SiteSettingsSection } from "./SiteSettingsPage";
 import "../styles/pages.css";
 
 const AiSettings = lazy(() => import("../ai/ui/KeySetupModal").then((m) => ({ default: m.AiSettings })));
-const SkillsSettings = lazy(() => import("../ai/ui/SkillsSettings"));
 
 /** Scrolls the open tab to a section once it has rendered (sections load their data first). */
 function scrollToSection(section: string) {
@@ -166,7 +165,6 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
                 {current.id === "ai" && (
                   <Suspense fallback={<Loading />}>
                     <AiSettings />
-                    <SkillsSettings />
                   </Suspense>
                 )}
                 {current.id === "team" && <TeamSettings />}

@@ -26,12 +26,12 @@ describe("roles (Core's roleCapabilities)", () => {
 
   it("matches each role, capability by capability", () => {
     const table: Record<string, string> = {
-      // entry r/c/own/all/pub/del, media r/u/d, schema r/m, api_key, user, audit, site, org
-      owner: "1111111111111111",
-      admin: "1111111111111110",
-      editor: "1111111111000000",
-      writer: "1110001101000000",
-      viewer: "1000001001000000",
+      // entry r/c/own/all/pub/del, media r/u/d, schema r/m, form r/m, submission r/m, api_key, user, audit, site, org
+      owner: "11111111111111111111",
+      admin: "11111111111111111110",
+      editor: "11111111110101100000",
+      writer: "11100011010101000000",
+      viewer: "10000010010101000000",
     };
     for (const [role, bits] of Object.entries(table)) expect(CAPABILITIES.map((c) => (roleHas(role, c) ? "1" : "0")).join(""), role).toBe(bits);
   });

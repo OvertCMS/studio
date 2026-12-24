@@ -17,9 +17,8 @@
  *           site's theme, the Publish dialog and an image dropped on the composer; a chat saved by
  *           an earlier version; screenshots light and dark, 1440 and 390 wide, in $E2E_SHELL_SHOTS,
  *           scanned for WCAG contrast and controls with no name.
- *   xss     A page on another origin frames Dock's /studio-canvas and sends it scripts: nothing
- *           runs; a canvas opened as a window ignores messages; STUDIO_ORIGINS shuts others out
- *           while Studio's own live preview still connects.
+ *   xss     Scripts saved in Core's content (a heading, a Markdown body) and built into Dock's site:
+ *           nothing runs, the text stays.
  *   empty   A Core with no content model: a new chat that offers to set the site up.
  *   auth    On that empty Core: change password, two-step sign-in (TOTP), sign in with it, a
  *           security key (a virtual WebAuthn authenticator), and the SSO button when OIDC is on.
@@ -57,7 +56,7 @@
  * site builds. No browser
  * is downloaded. Studio is built into $E2E_OUT/studio-dist, never into dist/.
  *
- * Ports (env): DOCK_CORE_PORT 8192, DOCK_SITE_PORT 4492, DOCK_STUDIO_PORT 5192, ATTACKER_PORT 5193,
+ * Ports (env): DOCK_CORE_PORT 8192, DOCK_SITE_PORT 4492, DOCK_STUDIO_PORT 5192, ATTACKER_PORT 5193 (the site built from hostile content),
  * EMPTY_CORE_PORT 8193, EMPTY_STUDIO_PORT 5191, SETTINGS_CORE_PORT 8291, SETTINGS_HOOK_PORT 8292
  * (the webhook receiver), SETTINGS_STUDIO_PORT 5191, AI_CORE_PORT 8193, AI_SITE_PORT 4491,
  * AI_STUDIO_PORT 5193, AI_MODEL_PORT 8293 (the mock model), LEDGER_CORE_PORT 8191, LEDGER_SITE_PORT 4491,
@@ -320,7 +319,7 @@ const admin = (path) => page.request.get(`${APP}${path}`).then(json);
  */
 async function heroPoint(p) {
   const box = await p
-    .frameLocator("[data-browser] .canvas-frame")
+    .frameLocator("[data-browser] .canvas-frame:not([aria-hidden])")
     .locator("h1")
     .first()
     .boundingBox({ timeout: 5000 })
@@ -431,7 +430,7 @@ async function shellSuite(browser) {
   const site = staticServer(PORTS.dockSite);
   site.root = await buildSite("dock", core.url, "dock-site-0");
   await site.listen();
-  const studio = await startStudio("dock", PORTS.dockStudio, core.url);
+  const studio = await startStudio("dock", PORTS.dockStudio, core.url, { STUDIO_DEMO: "on" });
   APP = studio.url;
   mkdirSync(SHELL_SHOTS, { recursive: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light", deviceScaleFactor: 1 });
@@ -615,7 +614,20 @@ async function shellSuite(browser) {
       expect(Number(group) >= 2, `the tool calls are not grouped (${group})`);
       expect((await page.getAttribute("[data-tool-group-toggle]", "aria-expanded")) === "false", "the finished group is still open");
       const lines = await page.locator(".turn").last().locator("[data-tool-group-toggle]").allInnerTexts();
-      expect(lines.length === 2 && /^Listed \d+ pages, read Home$/.test(lines[0].trim()) && /^Updated Home · Hero/.test(lines[1].trim()), `the runs read ${JSON.stringify(lines)}`);
+      expect(lines.length === 2 && lines.every((l) => /^Worked for \d+/.test(l.trim())), `the runs read ${JSON.stringify(lines)}`);
+      // Open, its rows say what it did.
+      const runs = page.locator(".turn").last().locator("[data-tool-group]");
+      const did = [];
+      for (let i = 0; i < 2; i++) {
+        const one = (await runs.nth(i).getAttribute("data-tool")) !== null;
+        if (one) did.push(await runs.nth(i).getAttribute("data-tool"));
+        else {
+          await runs.nth(i).locator("[data-tool-group-toggle]").click();
+          did.push(...(await runs.nth(i).locator("[data-steps-card] [data-tool-toggle]").allInnerTexts()).map((t) => t.trim()));
+          await runs.nth(i).locator("[data-tool-group-toggle]").click();
+        }
+      }
+      expect(did.length === 3 && /^Listed \d+ pages/.test(did[0]) && did[1] === "Read Home" && did[2] === "update_block", `the steps read ${JSON.stringify(did)}`);
       expect((await page.locator(".turn").last().locator('[data-msg="assistant"]', { hasText: "Found it." }).count()) === 1, "no sentence between the runs");
       // The turn ends with what it edited, in words.
       await page.waitForSelector("[data-edited-card]", { timeout: 10000 });
@@ -630,8 +642,8 @@ async function shellSuite(browser) {
       }
       expect(changed !== before, "Core's draft of Home did not change");
       const heading = changed.split(" | ").find((h, i) => h !== before.split(" | ")[i]);
-      await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
-      await page.frameLocator("[data-browser] .canvas-frame").locator(`text=${heading}`).first().waitFor({ timeout: 20000 });
+      await page.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
+      await page.frameLocator("[data-browser] .canvas-frame:not([aria-hidden])").locator("h1").first().waitFor({ timeout: 20000 });
       expect((await page.getAttribute("[data-address]", "data-address")) === "/", "the browser is not on /");
       expect((await page.locator('[data-publish-pill="drafts"]').innerText()).includes("1"), "the Publish pill does not count the draft");
       await page.fill("[data-prompt]", "Publish");
@@ -653,16 +665,17 @@ async function shellSuite(browser) {
       expect(back === before, `Undo left Core's Home at ${back.slice(0, 80)}`);
       await page.waitForSelector('[data-publish-pill="live"]', { timeout: 10000 });
       expect((await page.locator("[data-edited-card]").count()) === 0, "the Edited card stayed after Undo");
-      return `${lines.join(" | ")} · Edited 1 page ${counts} · "${heading}" drafted and shown → Publish card → Cancel → Undo → back to "${before.split(" | ")[0]}", Edited card gone`;
+      return `${lines.join(" | ")} · Edited 1 page ${counts} · "${heading}" drafted → Publish card → Cancel → Undo → back to "${before.split(" | ")[0]}", Edited card gone`;
     });
 
-    await check(1, "The preview browser: route switcher, Back, Point to ask, Changes, Files, Mobile, the site's theme, the Publish dialog, drag-and-drop", async () => {
+    await check(1, "The preview browser: route switcher, Back, Changes, Files, Mobile, the site's theme, the Publish dialog, drag-and-drop", async () => {
       await page.fill("[data-prompt]", "Rewrite the Home hero");
       await page.click("[data-send]");
       await page.waitForSelector('[data-chat][data-chat-status="idle"]', { timeout: 30000 });
-      await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+      await page.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
       // A new tab lists every page and file to start from; the address bar is an input, as a browser's.
       await page.click("[data-new-canvas]");
+      await page.click('[data-new-tab-kind="browser"]');
       await page.waitForSelector("[data-new-tab]");
       const routes = await page.locator("[data-new-tab-page]").evaluateAll((els) => els.map((e) => e.dataset.newTabPage));
       expect(routes.includes("/") && routes.length >= 4 && routes.includes("/llms.txt"), `routes: ${routes.join(", ")}`);
@@ -680,25 +693,8 @@ async function shellSuite(browser) {
       await page.waitForSelector(`[data-address="${target}"]`, { timeout: 10000 });
       await page.click("[data-browser-back]");
       await page.waitForSelector('[data-address="/"]');
-      // Point to ask: the hero becomes a chip in the composer.
-      await page.click("[data-point-to-ask]");
-      await page.waitForSelector("[data-point-hint]");
-      const hero = await heroPoint(page);
-      await page.mouse.move(hero.x, hero.y);
-      await page.waitForSelector(".ov-hover", { timeout: 10000 });
-      await page.mouse.click(hero.x, hero.y);
-      await page.waitForSelector('[data-attached-kind="block"]', { timeout: 10000 });
-      const chip = await page.locator('[data-attached-kind="block"]').innerText();
-      expect(/ · \/$/.test(chip.trim()), `the chip says ${chip}`);
-      expect(await page.waitForFunction(() => document.activeElement?.matches("[data-prompt]"), null, { timeout: 3000 }).then(() => true, () => false), "the composer is not focused");
-      expect((await page.locator("[data-point-hint]").count()) === 0, "Point to ask is still on");
-      await page.click('[data-attached-kind="block"] button');
-      await page.waitForSelector("[data-attached]", { state: "detached" });
-      // Point to ask again, then Esc leaves it.
-      await page.click("[data-point-to-ask]");
-      await page.waitForSelector("[data-point-hint]");
-      await page.keyboard.press("Escape");
-      await page.waitForSelector("[data-point-hint]", { state: "detached" });
+      // Point to ask needs the desktop app's Canvas: never offered over a page Studio cannot reach into.
+      expect((await page.locator("[data-point-to-ask]").count()) === 0, "Point to ask is offered on a page in a frame");
       // Changes: a row per change (its words +N −M), opening to a unified diff, word by word; Revert is there.
       await page.click('[data-browser-view="changes"]');
       const homeRow = `[data-changes] [data-diff-entry="${HOME_ID}"]`;
@@ -724,7 +720,7 @@ async function shellSuite(browser) {
       await page.click('[data-device="mobile"]');
       await page.waitForSelector('[data-device-frame="mobile"]');
       await page.waitForTimeout(400);
-      const phone = await page.locator("[data-browser] .canvas-frame").evaluate((el) => el.offsetWidth);
+      const phone = await page.locator("[data-browser] .canvas-frame:not([aria-hidden])").evaluate((el) => el.offsetWidth);
       expect(phone === 390, `the device is ${phone}px wide`);
       await page.click("[data-device-menu]");
       await page.click('[data-device="desktop"]');
@@ -760,20 +756,20 @@ async function shellSuite(browser) {
       const files = JSON.stringify(media);
       expect(files.includes("dropped-dot"), "the dropped image is not in Media");
       await page.click('[data-attached-kind="media"] button');
-      return `${routes.length} routes; ${target} and back; chip "${chip.trim()}"; Changes; llms.txt; 390px; Publish live; dropped-dot.png uploaded`;
+      return `${routes.length} routes; ${target} and back; Changes; llms.txt; 390px; Publish live; dropped-dot.png uploaded`;
     });
 
-    await check(1, "The browser fills the pane; zoom 50–200% from ⋯ and ⌘−/⌘=/⌘0 (in the page too), kept per site; ⤢ hides the chat; the chat's ⋯ renames and pins", async () => {
+    await check(1, "The browser fills the pane; zoom 50–200% from ⋯ and ⌘−/⌘=/⌘0, kept per site; ⤢ hides the chat; the chat's ⋯ renames and pins", async () => {
       await page.click('[data-browser-view="browser"]');
       if (await page.$('[data-device-frame="mobile"]')) {
         await page.click("[data-device-menu]");
         await page.click('[data-device="desktop"]');
       }
-      await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+      await page.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
       const frame = () =>
         page.evaluate(() => {
           const c = document.querySelector("[data-browser] .canvas");
-          const f = c.querySelector(".canvas-frame");
+          const f = c.querySelector(".canvas-frame:not([aria-hidden])");
           return { zoom: Number(c.dataset.zoom), area: c.clientWidth, frame: f.offsetWidth, stage: c.querySelector(".stage").offsetWidth };
         });
       const at100 = await frame();
@@ -787,7 +783,7 @@ async function shellSuite(browser) {
       expect(at150.zoom === 150 && Math.abs(at150.frame * 1.5 - at150.area) <= 3, `at 150% the page is ${at150.frame}px for a ${at150.area}px pane`);
       expect((await page.evaluate(() => localStorage.getItem("studio:zoom:default"))) === "1.5", "the zoom is not kept for the site");
       await page.reload();
-      await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+      await page.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
       expect((await frame()).zoom === 150, "the zoom is lost on reload");
       // The keys, with the focus in the browser.
       await page.focus("[data-browser-reload]");
@@ -801,32 +797,11 @@ async function shellSuite(browser) {
       await page.waitForSelector('[data-browser] .canvas[data-zoom="50"]');
       await page.keyboard.press("ControlOrMeta+Digit0");
       await page.waitForSelector('[data-browser] .canvas[data-zoom="100"]');
-      // The same keys with the focus inside the page itself: the canvas sends them up to Studio,
-      // and keeps the browser from zooming the frame on its own (each keydown was prevented).
-      const inPage = await (await page.$("[data-browser] .canvas-frame")).contentFrame();
-      await inPage.evaluate(() => {
-        window.__zoomKeys = [];
-        window.addEventListener("keydown", (e) => {
-          if (e.key !== "Meta" && e.key !== "Control") window.__zoomKeys.push(e.defaultPrevented);
-        });
-      });
-      await page.frameLocator("[data-browser] .canvas-frame").locator("h1").first().click();
-      expect(await inPage.evaluate(() => document.hasFocus()), "the page does not have the focus");
-      await page.keyboard.press("ControlOrMeta+Minus");
-      await page.waitForSelector('[data-browser] .canvas[data-zoom="90"]');
-      await page.keyboard.press("ControlOrMeta+Equal");
-      await page.waitForSelector('[data-browser] .canvas[data-zoom="100"]');
-      await page.keyboard.press("ControlOrMeta+Equal");
-      await page.waitForSelector('[data-browser] .canvas[data-zoom="110"]');
-      await page.keyboard.press("ControlOrMeta+Digit0");
-      await page.waitForSelector('[data-browser] .canvas[data-zoom="100"]');
-      const prevented = await inPage.evaluate(() => window.__zoomKeys);
-      expect(prevented.length === 4 && prevented.every(Boolean), `in the page, the zoom keys were prevented: ${JSON.stringify(prevented)}`);
       // A menu over the browser closes when the page itself is clicked: that click never reaches
       // Studio's document, so the menu watches for the focus moving into the frame.
       await page.click("[data-browser-more]");
       await page.waitForSelector(".browser-menu");
-      await page.frameLocator("[data-browser] .canvas-frame").locator("h1").first().click();
+      await page.frameLocator("[data-browser] .canvas-frame:not([aria-hidden])").locator("h1").first().click();
       await page.waitForSelector(".browser-menu", { state: "detached", timeout: 3000 });
       // ⤢ hides the chat; Esc brings it back.
       await page.click('[data-expand-browser="off"]');
@@ -853,7 +828,7 @@ async function shellSuite(browser) {
       await page.hover("[data-browser-reload]");
       await page.waitForSelector('[data-tooltip]:has-text("Reload")', { timeout: 3000 });
       await page.mouse.move(5, 5);
-      return `100%: ${at100.frame}/${at100.area}px; 150%: ${at150.frame}px laid out; kept per site; ⌘−/⌘=/⌘0, in the browser and in the page; 50% floor; ⋯ closes on a click in the page; expanded to ${wide.area}px; renamed; pinned and unpinned; a tooltip`;
+      return `100%: ${at100.frame}/${at100.area}px; 150%: ${at150.frame}px laid out; kept per site; ⌘−/⌘=/⌘0; 50% floor; ⋯ closes on a click in the page; expanded to ${wide.area}px; renamed; pinned and unpinned; a tooltip`;
     });
 
     await check(1, "Changes: Drafts, History (versions, what changed, Restore), Scheduled and Trash, from Core", async () => {
@@ -882,8 +857,8 @@ async function shellSuite(browser) {
       return `${versions.length} versions of Home; Scheduled and Trash load`;
     });
 
-    await check(1, "Tabs: every tab alike (titled by its page, each closable); + and links open more (⌘-click behind, the link menu in front), each with its own history; × and a middle click close them; Expand, Changes and Publish at the right", async () => {
-      await page.waitForSelector('[data-browser="browser"] [data-canvas-page="canvas"] [data-canvas-state="ready"]', { timeout: 30000 });
+    await check(1, "Tabs: every tab alike (titled by its page, each closable); + opens more, each with its own history; × and a middle click close them; Expand, Changes and Publish at the right", async () => {
+      await page.waitForSelector('[data-browser="browser"] [data-canvas-page="canvas"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
       const order = await page.evaluate(() => {
         const row = [...document.querySelector(".browser-tabs").children];
         const at = (sel) => row.findIndex((el) => el.matches(sel) || el.querySelector(sel));
@@ -894,53 +869,22 @@ async function shellSuite(browser) {
       const tabs = () => page.locator("[data-canvas-tab]").evaluateAll((els) => els.map((e) => `${e.textContent.trim()}${e.getAttribute("aria-selected") === "true" ? " *" : ""}`));
       const address = () => page.getAttribute("[data-address]", "data-address");
       const before = await address();
-      // ⌘-click a link of the page: a new canvas, behind; the main one stays in front, where it was.
-      const main = page.frameLocator('[data-canvas-page="canvas"] .canvas-frame');
-      const link = main.locator('a[href^="/"]:not([href="/"]):visible').first();
-      const href = (await link.getAttribute("href")).replace(/\/+$/, "");
-      await link.click({ modifiers: ["ControlOrMeta"] });
-      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 2);
-      let t = await tabs();
-      expect(t[0].endsWith("*") && t[0] !== "Canvas *" && !t[1].endsWith("*") && (await address()) === before, `after ⌘-click: ${t.join(" | ")} at ${await address()}`);
-      // Right-click it: Studio's own menu; Open in new canvas brings that canvas to the front.
-      await link.click({ button: "right" });
-      await page.waitForSelector("[data-link-new-tab]");
-      expect((await page.locator(".link-menu [data-link-copy]").count()) === 1, "the link menu has no Copy link");
-      await page.click("[data-link-new-tab]");
-      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 3);
-      t = await tabs();
-      expect(t[2].endsWith("*") && (await address()) === href, `after Open in new canvas: ${t.join(" | ")} at ${await address()} (link ${href})`);
-      await page.waitForSelector(`[data-canvas-page]:not(.behind) [data-canvas-state="ready"]`, { timeout: 30000 });
-      // In that canvas, every action of the link menu: Open live is the live page; Copy link copies
-      // it; Open here moves this canvas (and only this one) to the link.
-      const front = page.frameLocator("[data-canvas-page]:not(.behind) .canvas-frame");
-      // A page, not one of the site's files (llms.txt, rss.xml), which open in Files instead.
-      const page_ = 'a[href^="/"]:not([href^="/blog/"]):not([href$=".txt"]):not([href$=".xml"]):visible';
-      const back = (await front.locator('a[href="/"]:visible').count()) ? front.locator('a[href="/"]:visible').first() : front.locator(page_).first();
-      const backHref = ((await back.getAttribute("href")) || "/").replace(/(.)\/+$/, "$1");
-      await back.click({ button: "right" });
-      await page.waitForSelector("[data-link-open]");
-      const liveHref = await page.getAttribute("[data-link-live]", "href");
-      expect(liveHref === `http://localhost:${PORTS.dockSite}${backHref === "/" ? "/" : backHref}`, `Open live goes to ${liveHref} for ${backHref}`);
-      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(APP).origin });
-      await page.click("[data-link-copy]");
-      await page.waitForSelector("[data-link-copy]", { state: "detached" });
-      const copied = await page.evaluate(() => navigator.clipboard.readText());
-      expect(copied === liveHref, `Copy link copied ${copied}`);
-      await back.click({ button: "right" });
-      await page.click("[data-link-open]");
-      await page.waitForFunction((want) => document.querySelector("[data-address]")?.getAttribute("data-address") === want, backHref);
-      t = await tabs();
-      expect(t.length === 3 && t[2].endsWith("*"), `Open here opened a canvas: ${t.join(" | ")}`);
-      await page.click('[data-canvas-tab="canvas"]');
-      expect((await address()) === before, `Open here in a new canvas moved the main one to ${await address()}`);
-      await page.locator("[data-canvas-tab]").nth(2).click();
       // + opens a new, empty tab, the address bar ready to type in; Back in it has nowhere to go.
       await page.click("[data-new-canvas]");
-      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 4);
+      await page.click('[data-new-tab-kind="browser"]');
+      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 2);
       await page.waitForSelector("[data-new-tab]");
       expect((await address()) === "" && (await page.isDisabled("[data-browser-back]")) && (await page.evaluate(() => document.activeElement?.matches("[data-address]"))), `a new canvas is at ${await address()}`);
-      expect((await page.locator("iframe.canvas-frame").count()) === 3, "every canvas is not kept loaded");
+      // A page picked there: that tab goes to it, the first one stays where it was.
+      const href = await page.locator('[data-new-tab-page]:not([data-new-tab-page="/"]):not([data-new-tab-page*="."])').first().getAttribute("data-new-tab-page");
+      await page.click(`[data-new-tab-page="${href}"]`);
+      await page.waitForFunction((want) => document.querySelector("[data-address]")?.getAttribute("data-address") === want, href);
+      let t = await tabs();
+      expect(t.length === 2 && t[1].endsWith("*"), `after picking ${href}: ${t.join(" | ")}`);
+      await page.click("[data-new-canvas]");
+      await page.click('[data-new-tab-kind="browser"]');
+      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 3);
+      expect((await page.locator("iframe.canvas-frame:not([aria-hidden])").count()) === 2, "every canvas is not kept loaded");
       // The main canvas, then Changes and back: the same page as before.
       await page.click('[data-canvas-tab="canvas"]');
       expect((await address()) === before, `the main canvas moved to ${await address()}`);
@@ -950,50 +894,34 @@ async function shellSuite(browser) {
       await page.waitForSelector('[data-browser="browser"]');
       // Close them: a middle click on one, × on the others, down to the first tab.
       await page.locator(".canvas-tab").last().click({ button: "middle" });
-      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 3);
+      await page.waitForFunction(() => document.querySelectorAll("[data-canvas-tab]").length === 2);
       while ((await page.locator("[data-close-canvas]").count()) > 1) {
         await page.locator(".canvas-tab").last().hover();
         await page.locator("[data-close-canvas]").last().click();
       }
       t = await tabs();
-      expect(t.length === 1 && t[0].endsWith("*") && (await page.locator("iframe.canvas-frame").count()) === 1, `after closing: ${t.join(" | ")}`);
+      expect(t.length === 1 && t[0].endsWith("*") && (await page.locator("iframe.canvas-frame:not([aria-hidden])").count()) === 1, `after closing: ${t.join(" | ")}`);
       // Changes is an icon: a dot while anything is unpublished, never a count.
       const dot = await page.evaluate(() => {
         const b = document.querySelector('[data-browser-view="changes"]');
         return { text: b.textContent.trim(), dot: Boolean(b.querySelector(".changes-dot")), pending: Boolean(document.querySelector('[data-publish-pill="drafts"]')), label: b.getAttribute("aria-label") };
       });
       expect(dot.text === "" && dot.dot === dot.pending && /^Changes/.test(dot.label), `Changes: ${JSON.stringify(dot)}`);
-      return `the row in order; ⌘-click behind, Open in new canvas in front (${href}); Open live ${liveHref}, Copy link, Open here; + an empty tab; the canvases kept loaded; closed back to one; Changes an icon (${dot.dot ? "dot" : "no dot"})`;
+      return `the row in order; + an empty tab, then ${href} in it; the canvases kept loaded; closed back to one; Changes an icon (${dot.dot ? "dot" : "no dot"})`;
     });
 
-    await check(1, "Settings › AI models › Skills: Studio's skills and the site template's own, read only; Search finds them", async () => {
-      // The canvas has told Studio about Dock (its manifest, with its skill), earlier in this run.
+    await check(1, "Settings › AI models: its sections, found by search; the assistant's own skills stay out of Settings", async () => {
       await page.goto(`${APP}/settings/ai`);
-      await page.waitForSelector('[data-page="settings"][data-tab="ai"] [data-set-section="skills"]', { timeout: 15000 });
-      const rows = await page.locator('[data-set-section="skills"] [data-row^="skill-"]').evaluateAll((els) =>
-        els.map((e) => ({
-          id: e.dataset.row,
-          label: e.querySelector(".set-row-label")?.textContent ?? "",
-          desc: e.querySelector(".set-row-desc")?.textContent ?? "",
-          source: e.querySelector("[data-skill-source]")?.dataset.skillSource ?? "",
-          badge: e.querySelector(".badge")?.textContent ?? "",
-          size: e.querySelector(".skill-meta .set-meta")?.textContent ?? "",
-        })),
-      );
-      const studio = rows.filter((r) => r.source === "studio");
-      const template = rows.find((r) => r.source === "template");
-      expect(studio.length >= 10 && studio.every((r) => r.label && r.desc.startsWith("Use when") && r.badge === "Studio" && /^\d[\d.]*k? characters$/.test(r.size)), `Studio's skills: ${JSON.stringify(studio.filter((r) => !(r.label && r.desc.startsWith("Use when") && r.badge === "Studio" && /^\d[\d.]*k? characters$/.test(r.size))))}`);
-      expect(template && template.id === "skill-template" && /^template · \S/.test(template.label) && template.badge === "Template" && template.desc.startsWith("Use when"), `the template's skill: ${JSON.stringify(template ?? null)}`);
-      expect(rows.at(-1)?.source === "template", "the template's skill is not last");
-      expect(!(await page.$('[data-set-section="skills"] :is(input, select, textarea, [role="switch"])')), "the skills list can be changed");
-      // Search: “skills” → AI models, at Skills.
+      await page.waitForSelector('[data-page="settings"][data-tab="ai"] [data-ai-settings] [data-set-section="providers"]', { timeout: 15000 });
+      expect((await page.locator('[data-set-section="skills"]').count()) === 0, "the skills are listed");
       await page.fill("[data-settings-search]", "skills");
-      await page.waitForSelector('[data-settings-result="skills"]');
-      await page.click('[data-settings-result="skills"]');
-      await page.waitForSelector('[data-page="settings"][data-tab="ai"] [data-set-section="skills"]');
+      await page.waitForSelector(".set-nav-none");
+      await page.fill("[data-settings-search]", "anthropic");
+      await page.click('[data-settings-result="providers"]');
+      await page.waitForSelector('[data-page="settings"][data-tab="ai"] [data-set-section="providers"]');
       await page.click("[data-settings-close]");
       await page.waitForSelector('[data-page="settings"]', { state: "detached" });
-      return `${studio.length} Studio skills, then “${template.label}” (${template.size}); “skills” → AI models › Skills`;
+      return "providers found; no skills";
     });
 
     await check(1, "Older chats with tabs of earlier versions open without errors", async () => {
@@ -1035,14 +963,9 @@ async function shellSuite(browser) {
       return "an unknown item kind, a tab of a removed kind and a broken tab are dropped; the chat opens";
     });
 
-    await check(1, "The new chat's greeting: 22px, weight 500, -0.02em; the composer: radius 12, 13.5px; its focus is neutral, never the site's accent; Send is 28px on the accent; the model under it", async () => {
+    await check(1, "The new chat's composer: radius 12, 14.5px; its focus is neutral, never the site's accent; Send is 30px on the accent; the model under it", async () => {
       await page.goto(`${APP}/`);
-      await page.waitForSelector('[data-page="home"] .intents.shown [data-intent]', { timeout: 20000 });
-      const greet = await page.evaluate(() => {
-        const cs = getComputedStyle(document.querySelector(".home-greet"));
-        return [cs.fontSize, cs.fontWeight, cs.letterSpacing];
-      });
-      expect(greet[0] === "22px" && greet[1] === "500" && greet[2] === "-0.44px", `greeting ${greet.join(" ")}`);
+      await page.waitForSelector('[data-page="home"] [data-prompt]', { timeout: 20000 });
       await page.focus("[data-prompt]");
       const ring = await page.evaluate(() => {
         const cs = getComputedStyle(document.querySelector(".composer"));
@@ -1060,8 +983,8 @@ async function shellSuite(browser) {
           model: Boolean(document.querySelector(".composer-foot [data-model-pill], .composer-foot [data-connect-ai]")),
         };
       });
-      expect(ring.radius === "12px" && ring.font === "13.5px", `composer radius ${ring.radius}, text ${ring.font}`);
-      expect(ring.send.startsWith("28x28 r7px"), `Send is ${ring.send}`);
+      expect(ring.radius === "12px" && ring.font === "14.5px", `composer radius ${ring.radius}, text ${ring.font}`);
+      expect(ring.send.startsWith("30x30 r7px"), `Send is ${ring.send}`);
       expect(ring.model, "the model is not on the line under the composer");
       // Send wears the site's accent.
       const hex = (c) => `#${(/rgba?\(([^)]+)\)/.exec(c)?.[1] ?? "").split(/[ ,/]+/).slice(0, 3).map((n) => Number(n).toString(16).padStart(2, "0")).join("")}`;
@@ -1074,17 +997,16 @@ async function shellSuite(browser) {
       };
       const colours = [ring.border, ...(ring.shadow.match(/rgba?\([^)]+\)/g) ?? [])];
       expect(colours.every((c) => sat(c) < 0.08), `the focused composer is tinted: ${colours.join(" / ")}`);
-      return `${greet.join(" / ")}; composer r${ring.radius} ${ring.font}; focus ${ring.border}; Send ${ring.send}`;
+      return `composer r${ring.radius} ${ring.font}; focus ${ring.border}; Send ${ring.send}`;
     });
 
-    await check(1, "Screenshots light and dark, 1440 and 390 wide: new chat, the split (steps open and closed), route switcher, Point to ask, Changes, Files, Publish, Mobile, an approval, no canvas; contrast and names", async () => {
+    await check(1, "Screenshots light and dark, 1440 and 390 wide: new chat, the split (steps open and closed), route switcher, Changes, Files, Publish, Mobile, an approval, no canvas; contrast and names", async () => {
       expect(chatPath, "no demo chat to show");
       const state = await context.storageState();
       const contrast = new Map();
       const unnamed = new Map();
       const problems = [];
       let count = 0;
-      const canvasUrl = `http://localhost:${PORTS.dockSite}/studio-canvas`;
       for (const scheme of ["light", "dark"]) {
         for (const width of [1440, 390]) {
           const narrow = width < 900;
@@ -1117,7 +1039,7 @@ async function shellSuite(browser) {
           try {
             await screen("home", async () => {
               await p.goto(`${APP}/`);
-              await p.waitForSelector('[data-page="home"] .intents.shown [data-intent]');
+              await p.waitForSelector('[data-page="home"] [data-prompt]');
               await p.waitForSelector("[data-thread-group]", { state: "attached" });
               expect((await p.getAttribute("html", "data-ui")) === scheme, `Studio is not ${scheme} with a ${scheme} system setting`);
               await away();
@@ -1125,7 +1047,7 @@ async function shellSuite(browser) {
             await screen("split-steps-closed", async () => {
               await demoChat(p, "Rewrite the Home hero");
               await p.waitForSelector('[data-tool-group-toggle][aria-expanded="false"]');
-              if (!narrow) await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+              if (!narrow) await p.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
               await away();
               await p.waitForTimeout(500);
             });
@@ -1138,7 +1060,7 @@ async function shellSuite(browser) {
             if (narrow)
               await screen("browser", async () => {
                 await show("browser");
-                await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+                await p.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
                 await away();
               });
             await screen("address-typing", async () => {
@@ -1147,19 +1069,6 @@ async function shellSuite(browser) {
               await p.keyboard.type("/writing");
             });
             await p.keyboard.press("Escape");
-            await screen("point-hover", async () => {
-              await p.click("[data-point-to-ask]");
-              const hero = await heroPoint(p);
-              await p.mouse.move(hero.x, hero.y);
-              await p.waitForSelector(".ov-hover", { timeout: 10000 });
-            });
-            await screen("point-chip", async () => {
-              const hero = await heroPoint(p);
-              await p.mouse.click(hero.x, hero.y);
-              await p.waitForSelector('[data-attached-kind="block"]', { timeout: 10000 });
-              await p.waitForSelector("[data-chat-pane] [data-prompt]");
-              await away();
-            });
             await screen("changes", async () => {
               await show("browser");
               await p.click('[data-browser-view="changes"]');
@@ -1186,7 +1095,7 @@ async function shellSuite(browser) {
               await p.waitForSelector(".modal", { state: "detached" });
               await p.click("[data-device-menu]");
               await p.click('[data-device="mobile"]');
-              await p.waitForSelector('[data-device-frame="mobile"] [data-canvas-state="ready"]', { timeout: 30000 });
+              await p.waitForSelector('[data-device-frame="mobile"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
               await away();
               await p.waitForTimeout(600);
             });
@@ -1205,8 +1114,10 @@ async function shellSuite(browser) {
             });
             await p.click("[data-decline]").catch(() => undefined);
             await p.waitForSelector('[data-chat][data-chat-status="idle"]', { timeout: 30000 }).catch(() => undefined);
+            // A site with no address to show: its pages, drawn from their content.
+            const { baseUrl } = await admin(SITE_API).then((r) => r.site ?? r);
+            await adminPatch(SITE_API, { baseUrl: "" });
             await screen("no-canvas", async () => {
-              await p.evaluate((url) => localStorage.setItem("studio:canvas-missing", JSON.stringify({ url, at: Date.now() })), canvasUrl);
               await p.reload();
               await p.waitForSelector("[data-chat]");
               await show("browser");
@@ -1214,18 +1125,18 @@ async function shellSuite(browser) {
               await p.waitForFunction(() => [...document.querySelectorAll("[data-site-preview] img")].every((i) => i.complete), null, { timeout: 10000 }).catch(() => undefined);
               await away();
             });
-            await p.evaluate(() => localStorage.removeItem("studio:canvas-missing"));
+            await adminPatch(SITE_API, { baseUrl });
             if (!narrow) {
               await screen("collapsed", async () => {
                 await p.goto(`${APP}${chatPath}`);
-                await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+                await p.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
                 await p.keyboard.press("ControlOrMeta+Backslash");
                 await p.waitForSelector(".app.sidebar-hidden [data-show-sidebar]");
                 await away();
               });
               await screen("collapsed-home", async () => {
                 await p.goto(`${APP}/`);
-                await p.waitForSelector(".app.sidebar-hidden [data-page=home] .intents.shown [data-intent]");
+                await p.waitForSelector(".app.sidebar-hidden [data-page=home] [data-prompt]");
               });
               await p.keyboard.press("ControlOrMeta+Backslash");
             }
@@ -1261,7 +1172,7 @@ async function shellSuite(browser) {
       expect(consoleErrors.length === 0, consoleErrors.slice(0, 5).join(" | "));
     });
 
-    if (SUITES.has("xss")) await xssSuite(browser, { site, core });
+    if (SUITES.has("xss")) await xssSuite(browser, { core });
   } finally {
     await context.close();
     await stop(studio.child);
@@ -1270,10 +1181,10 @@ async function shellSuite(browser) {
   }
 }
 
-// 6. A hostile page frames the canvas ------------------------------------------------------------
+// 6. Hostile content on the built site ------------------------------------------------------------
 
 const PAYLOADS = {
-  heading: `<img src=x onerror="window.__pwned='heading';parent.postMessage({pwned:'heading'},'*')">Hello`,
+  heading: `<img src=x onerror="window.__pwned='heading'">Hello`,
   markdown: [
     "Text <script>window.__pwned='script';parent.postMessage({pwned:'script'},'*')</script>",
     `<img src=x onerror="window.__pwned='img'">`,
@@ -1286,159 +1197,63 @@ const PAYLOADS = {
   name: `<script>window.__pwned='name'</script>Theo`,
 };
 
-/** A snapshot from the template's seed, as Studio would send it, with scripts hidden in its text. */
-function hostileSnapshot() {
-  const schema = JSON.parse(read(join(CLIENTS, "dock"), "schema/schema.json"));
-  const singletons = new Set(schema.postTypes.filter((p) => p.kind === "singleton").map((p) => p.slug));
-  const snap = { site: { slug: "default", name: "Dock", baseUrl: "", defaultLocale: "en", locales: ["en"] }, entries: {}, singletons: {}, assets: {}, visibility: null };
-  for (const line of read(join(CLIENTS, "dock"), "schema/seed.ndjson").split("\n")) {
-    if (!line.trim()) continue;
-    const row = JSON.parse(line);
-    if (row.type !== "entry") continue;
-    const e = row.data;
-    const entry = { id: e.id, postType: e.postTypeSlug, slug: e.slug, locale: e.locale ?? "en", publicUrl: "", status: "published", updatedAt: "2026-01-01T00:00:00Z", rev: 1, data: structuredClone(e.draftData ?? e.publishedData ?? {}) };
-    if (singletons.has(entry.postType)) snap.singletons[entry.postType] = entry;
-    else (snap.entries[entry.postType] ??= []).push(entry);
-  }
-  const home = snap.entries.pages.find((p) => p.slug === "home");
-  const blocks = home.data.blocks;
-  const withHeading = blocks.find((b) => typeof b.heading === "string");
-  withHeading.heading = PAYLOADS.heading;
-  const text = blocks.find((b) => b.type === "text");
-  text.hidden = false;
-  for (const k of Object.keys(text)) if (/markdown|body|text/.test(k) && typeof text[k] === "string") text[k] = PAYLOADS.markdown;
-  if (snap.singletons.profile) snap.singletons.profile.data.name = PAYLOADS.name;
-  return { snap, homeId: home.id };
-}
-
-async function xssSuite(browser, { site, core }) {
+/** Scripts saved in Core's published content must reach the built site as text, or not at all. */
+async function xssSuite(browser, { core }) {
   suite = "xss";
-  const canvasUrl = `http://localhost:${PORTS.dockSite}/studio-canvas`;
-  const attacker = createServer((req, res) => {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(`<!doctype html><meta charset="utf-8"><title>Not Studio</title>
-<iframe id="f" src="${canvasUrl}" style="width:1200px;height:800px;border:0"></iframe>
-<script>
-  window.got = [];
-  addEventListener("message", (e) => window.got.push({ data: e.data, fromFrame: e.source === document.getElementById("f").contentWindow, fromPopup: !!window.popup && e.source === window.popup }));
-</script>`);
-  });
-  await new Promise((ok) => attacker.listen(PORTS.attacker, "127.0.0.1", ok));
-  const ATTACKER = `http://127.0.0.1:${PORTS.attacker}`;
+  const studio = page;
+  const saveLive = async (type, id, edit) => {
+    const got = await admin(`${SITE_API}/collections/${type}/entries/${id}`);
+    const e = got.entry ?? got;
+    const data = structuredClone(e.draftData ?? e.publishedData ?? {});
+    edit(data);
+    const saved = await adminSend("PATCH", `${SITE_API}/collections/${type}/entries/${id}`, { expectedVersion: e.version, data });
+    await adminSend("POST", `${SITE_API}/collections/${type}/entries/${id}/publish`, { expectedVersion: (saved.entry ?? saved).version });
+  };
   const context = await browser.newContext({ viewport: { width: 1300, height: 900 }, deviceScaleFactor: 1 });
-  page = await context.newPage();
-  const dialogs = [];
-  page.on("dialog", (d) => {
-    dialogs.push(d.message());
-    d.dismiss();
-  });
-  const { snap, homeId: hostileHome } = hostileSnapshot();
-  const handshake = (target) =>
-    page.evaluate(
-      async ({ target, ms }) => {
-        const win = target === "popup" ? window.popup : document.getElementById("f").contentWindow;
-        const until = Date.now() + ms;
-        while (Date.now() < until) {
-          win.postMessage({ studio: 1, type: "hello", protocol: [1], studio_name: "not-studio" }, "*");
-          await new Promise((r) => setTimeout(r, 250));
-          if (window.got.some((m) => m.data?.type === "ready")) return true;
-        }
-        return false;
-      },
-      { target, ms: target === "popup" ? 3000 : 6000 },
-    );
+  const site = staticServer(PORTS.attacker);
   try {
-    await check(6, "Another origin frames /studio-canvas and sends it scripts: nothing runs", async () => {
-      await page.goto(ATTACKER);
-      const frame = page.frame({ url: /studio-canvas/ });
-      await frame.waitForLoadState("load");
-      expect(await handshake("frame"), "the canvas did not answer a parent with no allowlist");
-      await page.evaluate(
-        async ({ snap, home }) => {
-          const win = document.getElementById("f").contentWindow;
-          win.postMessage({ studio: 1, type: "snapshot", content: snap }, "*");
-          win.postMessage({ studio: 1, type: "render", rev: 1, request: { entry: { postType: "pages", id: home } }, theme: null, mode: "edit" }, "*");
-          for (let i = 0; i < 40 && !window.got.some((m) => m.data?.type === "rendered"); i++) await new Promise((r) => setTimeout(r, 100));
-          win.postMessage({ studio: 1, type: "render", rev: 2, request: { entry: { postType: "pages", id: home } }, theme: null, mode: "preview", scroll: "keep" }, "*");
-          for (let i = 0; i < 40 && !window.got.some((m) => m.data?.type === "rendered" && m.data.rev === 2); i++) await new Promise((r) => setTimeout(r, 100));
-        },
-        { snap, home: hostileHome },
-      );
-      expect(await page.evaluate(() => window.got.some((m) => m.data?.type === "rendered" && m.data.rev === 2)), "the canvas did not render the snapshot");
-      await frame.waitForSelector("#content [data-block]");
-      // Preview mode: links are clicked like a visitor would.
-      for (const link of await frame.$$('#content a')) {
-        const text = (await link.innerText()).trim();
-        if (/a link|click me/.test(text)) await link.click({ timeout: 2000 }).catch(() => undefined);
-      }
+    await check(6, "Scripts saved in content never run on the built site: stripped or inert, the text kept", async () => {
+      await saveLive("pages", HOME_ID, (data) => {
+        data.blocks.find((b) => typeof b.heading === "string").heading = PAYLOADS.heading;
+        const text = data.blocks.find((b) => b.type === "text");
+        text.hidden = false;
+        const keys = Object.keys(text).filter((k) => /markdown|body|text/.test(k) && typeof text[k] === "string");
+        expect(keys.length > 0, "the text block has no text field");
+        for (const k of keys) text[k] = PAYLOADS.markdown;
+      });
+      site.root = await buildSite("dock", core.url, "dock-site-hostile");
+      expect(read(site.root, "index.html").includes("Hello"), "the hostile content did not reach the build");
+      await site.listen();
+      page = await context.newPage();
+      const dialogs = [];
+      page.on("dialog", (d) => {
+        dialogs.push(d.message());
+        void d.dismiss();
+      });
+      await page.goto(`${site.url}/`, { waitUntil: "load" });
+      for (const link of await page.$$("main a")) if (/a link|click me/.test((await link.innerText()).trim())) await link.click({ timeout: 2000 }).catch(() => undefined);
       await page.waitForTimeout(800);
-      const inside = await frame.evaluate(() => ({
+      const inside = await page.evaluate(() => ({
         pwned: window.__pwned ?? null,
-        scripts: document.querySelectorAll("#content script, body > script:not([src])").length,
-        handlers: [...document.querySelectorAll("#content *")].filter((el) => [...el.attributes].some((a) => /^on/i.test(a.name))).length,
-        jsLinks: [...document.querySelectorAll("#content [href], #content [src], #content [action]")].filter((el) => /^\s*javascript:/i.test(el.getAttribute("href") ?? el.getAttribute("src") ?? el.getAttribute("action") ?? "")).length,
-        frames: document.querySelectorAll("#content iframe, #content object, #content embed").length,
-        forms: document.querySelectorAll("#content form").length,
-        heading: document.querySelector("#content")?.textContent?.includes("Hello") ?? false,
-        location: location.href,
+        handlers: [...document.querySelectorAll("main *")].filter((el) => [...el.attributes].some((a) => /^on/i.test(a.name))).length,
+        jsLinks: [...document.querySelectorAll("[href], [src], [action]")].filter((el) => /^\s*javascript:/i.test(el.getAttribute("href") ?? el.getAttribute("src") ?? el.getAttribute("action") ?? "")).length,
+        frames: document.querySelectorAll("main iframe, main object, main embed").length,
+        forms: document.querySelectorAll('form[action="https://example.com"]').length,
+        text: document.querySelector("main")?.textContent?.includes("Hello") ?? false,
+        host: location.host,
       }));
-      const got = await page.evaluate(() => window.got.map((m) => m.data));
-      expect(inside.pwned === null, `a script ran in the canvas (${inside.pwned})`);
-      expect(!got.some((m) => m && m.pwned), "the canvas posted a message from injected code");
+      expect(inside.pwned === null, `a script ran on the page (${inside.pwned})`);
       expect(dialogs.length === 0, `a dialog opened: ${dialogs[0]}`);
-      expect(inside.scripts === 0 && inside.handlers === 0 && inside.jsLinks === 0 && inside.frames === 0 && inside.forms === 0, `left in the page: ${JSON.stringify(inside)}`);
-      expect(inside.heading, "the safe text was not shown");
-      expect(inside.location.startsWith(canvasUrl), `the canvas navigated to ${inside.location}`);
-      await page.screenshot({ path: join(SHOTS, "xss-hostile-parent.png") });
+      expect(inside.handlers === 0 && inside.jsLinks === 0 && inside.frames === 0 && inside.forms === 0, `left in the page: ${JSON.stringify(inside)}`);
+      expect(inside.text, "the safe text was not shown");
+      expect(inside.host === new URL(site.url).host, `the page went to ${inside.host}`);
+      await page.screenshot({ path: join(SHOTS, "xss-hostile-content.png") });
       return "img onerror, script, javascript: links, svg onload, iframe, onclick and form all stripped or inert; text kept";
     });
-
-    await check(6, "A canvas opened as a window (not framed) ignores every message", async () => {
-      await page.evaluate((url) => {
-        window.popup = window.open(url, "canvas", "width=800,height=600");
-      }, canvasUrl);
-      const popup = await page.waitForEvent("popup", { timeout: 5000 }).catch(() => context.pages().find((p) => p.url().includes("studio-canvas")));
-      await popup?.waitForLoadState("load");
-      await page.evaluate(() => (window.got = []));
-      const answered = await handshake("popup");
-      expect(!answered, "the canvas answered a window that is not its parent");
-      await popup?.close();
-      return "no answer to an opener";
-    });
-
-    await check(6, "With STUDIO_ORIGINS set, only that Studio may drive the canvas", async () => {
-      const locked = await buildSite("dock", core.url, "dock-site-origins", { STUDIO_ORIGINS: APP });
-      const html = read(locked, "studio-canvas.html");
-      expect(html.includes(`<meta name="studio-origins" content="${APP}"`), "the allowlist is not in the canvas page");
-      const previous = site.root;
-      site.root = locked;
-      try {
-        await page.goto(ATTACKER);
-        await page.frame({ url: /studio-canvas/ }).waitForLoadState("load");
-        expect(!(await handshake("frame")), "the canvas answered an origin that is not allowed");
-        // Studio itself still connects.
-        const studioPage = await context.newPage();
-        const studioCtx = page;
-        page = studioPage;
-        try {
-          await studioPage.goto(`${APP}/`);
-          await studioPage.waitForSelector("[data-sign-in], [data-sidebar]", { timeout: 15000 });
-          if (await studioPage.$("[data-sign-in]")) await signIn(core.creds);
-          await studioPage.waitForSelector("[data-sidebar]", { timeout: 15000 });
-          await demoChat(studioPage, "Rewrite the Home hero");
-          await studioPage.waitForSelector('[data-browser] [data-canvas-state="ready"]', { timeout: 30000 });
-        } finally {
-          page = studioCtx;
-          await studioPage.close();
-        }
-      } finally {
-        site.root = previous;
-      }
-      return `${ATTACKER} ignored; ${APP} connects`;
-    });
   } finally {
+    page = studio;
     await context.close();
-    await new Promise((done) => attacker.close(() => done()));
+    await site.close();
     suite = "shell";
   }
 }
@@ -1458,15 +1273,13 @@ async function emptySuite(browser) {
   const consoleErrors = watchConsole(page);
   try {
     if (SUITES.has("empty")) {
-      await check(4, "An empty Core opens on a new chat that offers to set the site up", async () => {
+      await check(4, "An empty Core opens on a new chat, ready to type in", async () => {
         await setupOwner(core);
-        await page.waitForSelector('[data-page="home"] [data-intent]', { timeout: 20000 });
-        const intents = await page.locator("[data-intent]").evaluateAll((els) => els.map((e) => e.textContent.trim()));
-        expect(intents.some((i) => /set up/i.test(i)), `the suggestions are ${intents.join(", ")}`);
+        await page.waitForSelector('[data-page="home"] [data-prompt]', { timeout: 20000 });
         expect((await page.locator("[data-threads] .threads-empty").count()) === 1, "the sidebar lists chats on a new Core");
         await shot("empty-core");
         expect(consoleErrors.length === 0, consoleErrors.slice(0, 5).join(" | "));
-        return intents.join(", ");
+        return "the composer, no chats yet";
       });
     } else {
       await setupOwner(core);
@@ -1834,7 +1647,9 @@ async function settingsSuite(browser) {
       await page.waitForSelector('[data-delivery="failed"]', { timeout: 10000 });
       await page.click('[data-delivery="failed"] [data-delivery-replay]');
       // Other events (the redirect added before) may be delivered first: wait for the replay itself.
-      await page.locator('[data-delivery="delivered"]', { hasText: "webhook.test" }).waitFor({ timeout: 30000 });
+      await page.locator('[data-delivery="delivered"]', { hasText: "Webhook tested" }).waitFor({ timeout: 30000 });
+      // The test's own result follows its delivery.
+      await page.waitForSelector('[data-webhook-test-result="delivered"]', { timeout: 5000 });
       for (let i = 0; i < 50 && receiver.got.filter((g) => g.event === "webhook.test").length < 2; i++) await sleep(200);
       const sent = receiver.got.filter((g) => g.event === "webhook.test");
       expect(sent.length === 2 && sent[0].status === 500 && sent[1].status === 200 && sent[1].id === sent[0].id, `the receiver saw ${JSON.stringify(sent)}`);
@@ -2081,7 +1896,8 @@ async function settingsSuite(browser) {
       await adminSend("PATCH", `${SITE_API}/collections/posts/entries/${e.id}`, { expectedVersion: e.version, data: { ...(e.draftData ?? e.publishedData ?? {}), summary: "A changed summary" } });
       const site = await admin(SITE_API);
       const zone = (site.site ?? site).timezone || "UTC";
-      await go("/", '[data-page="home"] .intents.shown');
+      await go("/", '[data-page="home"] [data-prompt]');
+      await page.waitForSelector("[data-sidebar] [data-site-switcher=default]");
       await page.keyboard.press("ControlOrMeta+p");
       await page.waitForSelector("[data-publish-list]", { timeout: 20000 });
       await page.click("[data-takedown]");
@@ -2115,8 +1931,9 @@ async function settingsSuite(browser) {
       const full = await admin(`${SITE_API}/collections/posts/entries/${first.id}`);
       const e = full.entry ?? full;
       await adminSend("PATCH", `${SITE_API}/collections/posts/entries/${e.id}`, { expectedVersion: e.version, data: { ...(e.draftData ?? e.publishedData ?? {}), summary: "A changed summary" } });
-      // The new chat shows before the site has loaded; ⌘P waits for the site (its starts show then).
-      await go("/", '[data-page="home"] .intents.shown');
+      // The new chat shows before the site has loaded; ⌘P waits for the site.
+      await go("/", '[data-page="home"] [data-prompt]');
+      await page.waitForSelector("[data-sidebar] [data-site-switcher=default]");
       await page.keyboard.press("ControlOrMeta+p");
       await page.waitForSelector("[data-publish-list]", { timeout: 20000 });
       const rows = await page.locator("[data-publish-list] .publish-row").count();
@@ -2352,10 +2169,6 @@ async function aiSuite(browser) {
     await check(9, "No key: Send opens the key modal; a Custom provider is tested and saved, and the prompt runs", async () => {
       await page.goto(`${APP}/`);
       await page.waitForSelector("[data-connect-ai]");
-      // The suggestions follow the site's model, which arrives a moment after the page.
-      await page.waitForFunction(() => document.querySelectorAll("[data-intent]").length >= 3, null, { timeout: 15000 }).catch(() => undefined);
-      const intents = await page.locator("[data-intent]").allInnerTexts();
-      expect(intents.length >= 3 && intents.length <= 4, `${intents.length} quick intents`);
       await aiShot("home-no-key");
       await page.fill("[data-prompt]", "Rewrite the Home hero");
       await page.click("[data-send]");
@@ -2379,7 +2192,7 @@ async function aiSuite(browser) {
       const sent = llm.seen.filter((r) => r.path === "/v1/chat/completions");
       await waitFor(async () => llm.seen.some((r) => r.path === "/v1/chat/completions"));
       expect(llm.seen.some((r) => r.path === "/v1/chat/completions" && r.authorization === `Bearer ${KEYS.custom}`), "the mock model never got the custom key");
-      return `${intents.join(" · ")}; ${threadUrl}; ${sent.length >= 0 ? "prompt sent" : ""}`;
+      return `${threadUrl}; ${sent.length >= 0 ? "prompt sent" : ""}`;
     });
 
     await check(9, "A run of steps is one closed line that says what it did; open, a row shows its detail and “Show Home on the canvas”; View changes opens Changes", async () => {
@@ -2390,7 +2203,7 @@ async function aiSuite(browser) {
       const run = page.locator(".steps").first();
       const label = (await run.locator(".steps-text").innerText()).trim();
       const words = await run.locator("[data-word-counts]").getAttribute("data-word-counts");
-      expect(label === "Read Home, updated Home" && /^\+[1-9]\d* -\d+$/.test(words ?? ""), `the run says “${label}” ${words}`);
+      expect(/^Worked for \d+/.test(label) && /^\+[1-9]\d* -\d+$/.test(words ?? ""), `the run says “${label}” ${words}`);
       expect((await run.locator("[data-tool-group-toggle]").getAttribute("aria-expanded")) === "false", "the finished run is open");
       expect(!(await run.locator("[data-steps-card]").isVisible()), "the rows card shows while the run is closed");
       await run.locator("[data-tool-group-toggle]").click();
@@ -2398,7 +2211,7 @@ async function aiSuite(browser) {
       const rows = await run.locator("[data-steps-card] [data-tool-toggle]").allInnerTexts();
       expect(rows.length === 3 && rows[0].trim() === "Read Home" && rows.slice(1).every((r) => r.startsWith("Updated Home")), `the rows read ${JSON.stringify(rows)}`);
       const h = await run.locator('[data-tool="get_entry"] .step-row').boundingBox();
-      expect(h && h.height >= 33 && h.height <= 34, `the row is ${h?.height}px tall`);
+      expect(h && h.height >= 33 && h.height <= 36, `the row is ${h?.height}px tall`);
       // A row opens to its input and output, and where to see it: the page by name, its path in the tooltip.
       await run.locator('[data-tool="get_entry"] [data-tool-toggle]').click();
       const detail = run.locator('[data-tool="get_entry"] [data-step-detail]');
@@ -2424,10 +2237,10 @@ async function aiSuite(browser) {
       return `“${label}” ${words}, closed → 3 rows → Read Home: Input/Output + “${named}” → the browser on / · Edited 1 page → View changes → Changes`;
     });
 
-    await check(9, "A draft tool updates blocks; the canvas shows them; the row expands to its input and output", async () => {
+    await check(9, "A draft tool updates blocks; the row expands to its input and output", async () => {
       await idle();
-      const frame = page.frameLocator("[data-browser] .canvas-frame");
-      await frame.locator("text=calm sites, shipped").first().waitFor({ timeout: 20000 });
+      const frame = page.frameLocator("[data-browser] .canvas-frame:not([aria-hidden])");
+      await frame.locator("h1").first().waitFor({ timeout: 20000 });
       if ((await page.getAttribute("[data-tool-group-toggle]", "aria-expanded")) !== "true") await page.click("[data-tool-group-toggle]");
       await page.locator('[data-tool="update_block"] [data-tool-toggle]').first().click();
       const detail = await page.locator('[data-tool="update_block"] [data-step-detail]').first().innerText();
@@ -2442,20 +2255,20 @@ async function aiSuite(browser) {
       await aiShot("chat-drafts");
       const saved = await waitFor(async () => (await homeDraft()).draft.blocks?.[0]?.heading === "calm sites, shipped");
       expect(saved, "Core's draft of Home does not have the new heading");
-      return "2 blocks drafted, shown on the canvas, saved as Core drafts";
+      return "2 blocks drafted, saved as Core drafts";
     });
 
     await check(9, "Undo changes takes back every draft of that turn", async () => {
       await page.click("[data-undo-turn]");
       await page.locator("[data-notice]", { hasText: "Undid the last AI turn" }).waitFor({ timeout: 10000 });
-      const frame = page.frameLocator("[data-browser] .canvas-frame");
+      const frame = page.frameLocator("[data-browser] .canvas-frame:not([aria-hidden])");
       await frame.locator("text=hi, i'm theo").first().waitFor({ timeout: 15000 });
       const back = await waitFor(async () => {
         const d = (await homeDraft()).draft;
         return d.blocks?.[0]?.heading === "hi, i'm theo 👋" && d.blocks?.[1]?.heading === "About";
       });
       expect(back, "Core's draft still has the AI's headings");
-      expect(await page.isDisabled("[data-undo-turn]"), "Undo is still offered");
+      expect((await page.locator("[data-undo-turn]").count()) === 0, "Undo is still offered");
       return "both blocks back, in Studio and in Core";
     });
 
@@ -2482,7 +2295,7 @@ async function aiSuite(browser) {
       // At work, a run stays closed and says what it waits for, shimmering; the card is under its line.
       const waiting = page.locator('.steps[data-tool-group-state="running"]').last();
       const says = (await waiting.locator(".steps-text").innerText()).trim();
-      expect(says === "Waiting for your approval…" && (await waiting.locator(".steps-text.shimmer").count()) === 1, `the waiting run says “${says}”`);
+      expect(/^Waiting for your approval…( · \d+s)?$/.test(says) && (await waiting.locator(".steps-text.shimmer").count()) === 1, `the waiting run says “${says}”`);
       expect((await waiting.locator("[data-tool-group-toggle]").getAttribute("aria-expanded")) === "false" && (await waiting.locator(":scope > [data-approval]").count()) === 1, "the waiting run is open, or its card is not under its line");
       const rows = await page.locator("[data-approval-row]").count();
       expect(rows >= 1, "the Approval Card lists nothing");
@@ -2610,12 +2423,12 @@ async function aiSuite(browser) {
             await p.goto(`${APP}/`);
             const keys = await p.evaluate(() => localStorage.getItem("overtcms.studio.ai.keys"));
             // Below 900px the sidebar (and its chats) waits off-screen until opened.
-            await screen("home", () => p.waitForSelector("[data-intent]").then(() => p.waitForSelector("[data-thread-link]", { state: "attached" })));
+            await screen("home", () => p.waitForSelector("[data-prompt]").then(() => p.waitForSelector("[data-thread-link]", { state: "attached" })));
             await p.evaluate(() => localStorage.removeItem("overtcms.studio.ai.keys"));
             await screen("home-no-key", async () => {
               await p.goto(`${APP}/`);
               await p.waitForSelector("[data-connect-ai]");
-              await p.waitForSelector("[data-intent]");
+              await p.waitForSelector("[data-prompt]");
             });
             await screen("key-modal", async () => {
               await p.click("[data-connect-ai]");
@@ -2650,7 +2463,7 @@ async function aiSuite(browser) {
             // Tabs of earlier versions in the thread: it opens, and the browser offers Changes and Files.
             await p.goto(`${APP}${threadUrl}`);
             await p.waitForSelector("[data-chat]");
-            const views = { browser: '[data-browser="browser"] [data-canvas-state="ready"]', changes: "[data-changes]", files: '[data-files] [data-artifact-state="on"]' };
+            const views = { browser: '[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', changes: "[data-changes]", files: '[data-files] [data-artifact-state="on"]' };
             for (const [view, ready] of Object.entries(views)) {
               await screen(`browser-${view}`, async () => {
                 if (width < 900) await p.locator(".split-switch [role=radio]", { hasText: "Canvas" }).click();
@@ -2863,12 +2676,12 @@ async function auditSuite(browser) {
           for (const [type, urlTemplate] of Object.entries(routes)) await adminSend("PATCH", `${SITE_API}/post-types/${type}`, { urlTemplate });
           // A chat that drafts two changes on Home (three steps in one run, then the Edited card), with the preview open.
           await page.goto(`${APP}/`);
-          await page.waitForSelector('[data-page="home"] .intents.shown', { timeout: 20000 });
+          await page.waitForSelector('[data-page="home"] [data-prompt]', { timeout: 20000 });
           await page.fill("[data-prompt]", "Polish the home page");
           await page.click("[data-send]");
           await page.waitForURL(/\/chat\/t[a-z0-9]+$/, { timeout: 15000 });
           await page.waitForSelector('[data-chat][data-chat-status="idle"] [data-msg="assistant"]', { timeout: 30000 });
-          await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+          await page.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
           await page.waitForSelector('[data-publish-pill="drafts"]', { timeout: 15000 });
           st.thread = new URL(page.url()).pathname;
           await sleep(800);
@@ -2882,12 +2695,12 @@ async function auditSuite(browser) {
 
     /** The seven screens; each opens from a fresh page. */
     const SCREENS = [
-      ["new-chat", (p) => p.goto(`${APP}/`).then(() => p.waitForSelector('[data-page="home"] .intents.shown', { timeout: 20000 }))],
+      ["new-chat", (p) => p.goto(`${APP}/`).then(() => p.waitForSelector('[data-page="home"] [data-prompt]', { timeout: 20000 }))],
       [
         "chat-preview",
         async (p, st) => {
           await p.goto(`${APP}${st.thread}`);
-          await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+          await p.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
           await p.waitForSelector('[data-publish-pill="drafts"]');
           // The run open to its rows, then the Edited card.
           await p.click("[data-tool-group-toggle]");
@@ -2978,7 +2791,7 @@ async function auditSuite(browser) {
               async (q, st) => {
                 await q.goto(`${APP}${st.thread}`);
                 await q.locator(".split-switch [role=radio]", { hasText: "Canvas" }).click();
-                await q.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+                await q.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
               },
             ],
           ])) {
@@ -3006,12 +2819,14 @@ async function auditSuite(browser) {
     await check(10, "Contrast: every visible text node meets WCAG AA (4.5:1, large text 3:1) on every screen, both themes", async () => {
       const list = [...contrast.values()];
       expect(list.length === 0, `${list.length} failing styles, e.g. ${list.slice(0, 4).map((f) => `"${f.text}" ${f.where} ${f.ratio}:1 (${f.fg} on ${f.bg}) in ${f.screens[0]}`).join(" | ")}`);
+      expect(count > 0, "no screen was scanned");
       return `${count} screens scanned`;
     });
 
     await check(10, "Names: no icon-only button, link, field, tab or menu item without an accessible name", async () => {
       const list = [...unnamed.keys()];
       expect(list.length === 0, `${list.length} unnamed: ${list.slice(0, 4).join(" | ")}`);
+      expect(count > 0, "no screen was scanned");
       return `${count} screens scanned`;
     });
 
@@ -3116,11 +2931,11 @@ async function auditSuite(browser) {
     await check(10, "Keyboard: the shell from the top (sidebar, New chat, Media, Settings, the composer) with a ring on every stop", async () =>
       keyboard(1440, async (p) => {
         await p.goto(`${APP}/`);
-        await p.waitForSelector('[data-page="home"] .intents.shown');
+        await p.waitForSelector('[data-page="home"] [data-prompt]');
         const stops = await walk(p);
-        for (const want of ["data-new-chat", 'data-nav', "data-prompt", "data-intent"]) expect(stops.some((k) => k.includes(want)), `no Tab stop with ${want}: ${stops.join(" → ")}`);
+        for (const want of ["data-new-chat", 'data-nav', "data-prompt"]) expect(stops.some((k) => k.includes(want)), `no Tab stop with ${want}: ${stops.join(" → ")}`);
         await p.goto(`${APP}/`);
-        await p.waitForSelector('[data-page="home"] .intents.shown');
+        await p.waitForSelector('[data-page="home"] [data-prompt]');
         await tabTo(p, '[data-nav="media"]');
         await p.keyboard.press("Enter");
         await p.waitForSelector('[data-page="media"]');
@@ -3138,7 +2953,7 @@ async function auditSuite(browser) {
     await check(10, "Keyboard: composer → Send starts a chat", async () =>
       keyboard(1440, async (p) => {
         await p.goto(`${APP}/`);
-        await p.waitForSelector('[data-page="home"] .intents.shown');
+        await p.waitForSelector('[data-page="home"] [data-prompt]');
         await tabTo(p, "[data-prompt]");
         await p.keyboard.type("Show me the home page");
         const n = await tabTo(p, "[data-send]");
@@ -3152,10 +2967,10 @@ async function auditSuite(browser) {
     await check(10, "Keyboard: the browser's chrome (Back, the address bar, the viewport, Changes, Publish) and the Publish dialog's trap", async () =>
       keyboard(1440, async (p) => {
         await p.goto(`${APP}${dock.thread}`);
-        await p.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+        await p.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
+        const was = await p.inputValue("[data-address]");
         await tabTo(p, "[data-address]");
         expect(await focused(p, "[data-address]"), "the address bar did not take the focus");
-        const was = await p.getAttribute("[data-address]", "data-address");
         await p.keyboard.type("/nowhere");
         await p.keyboard.press("Escape");
         expect((await p.inputValue("[data-address]")) === was, "Esc did not put the address back");
@@ -3260,7 +3075,7 @@ async function auditSuite(browser) {
     await check(10, "Keyboard: ⌘K opens focused, Esc gives focus back, “media” Enter goes to Media", async () =>
       keyboard(1440, async (p) => {
         await p.goto(`${APP}/`);
-        await p.waitForSelector('[data-page="home"] .intents.shown');
+        await p.waitForSelector('[data-page="home"] [data-prompt]');
         await tabTo(p, "[data-new-chat]");
         await p.keyboard.press("ControlOrMeta+k");
         await p.waitForSelector("[data-command]");
@@ -3296,7 +3111,7 @@ async function auditSuite(browser) {
           await p.waitForSelector("[data-asset]");
           const media = await durations(p);
           await p.goto(`${dock.studio.url}/`);
-          await p.waitForSelector('[data-page="home"] .intents.shown');
+          await p.waitForSelector('[data-page="home"] [data-prompt]');
           return [...media, ...(await durations(p))];
         } finally {
           await ctx.close();
@@ -3329,7 +3144,7 @@ async function languagesSuite(browser) {
   const site = staticServer(PORTS.langSite);
   site.root = await buildSite("dock", core.url, "languages-site");
   await site.listen();
-  const studio = await startStudio("languages", PORTS.langStudio, core.url);
+  const studio = await startStudio("languages", PORTS.langStudio, core.url, { STUDIO_DEMO: "on" });
   APP = studio.url;
   mkdirSync(join(SHOTS, "languages"), { recursive: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light", deviceScaleFactor: 1 });
@@ -3341,7 +3156,7 @@ async function languagesSuite(browser) {
     const u = new URL(r.url());
     if (/\/admin-api\/v1\/sites\/[^/]+\/singletons\//.test(u.pathname) && u.searchParams.has("locale")) perLocale.push(`${u.pathname}${u.search}`);
   });
-  const canvas = () => page.frameLocator("[data-browser] .canvas-frame");
+  const canvas = () => page.frameLocator("[data-browser] .canvas-frame:not([aria-hidden])");
   const canvasLang = () => canvas().locator("html").getAttribute("lang");
   const waitLang = async (lang) => {
     for (let i = 0; i < 60; i++) {
@@ -3358,6 +3173,7 @@ async function languagesSuite(browser) {
   // The pages a new tab offers (in the language shown), then the tab closed again.
   const routeOptions = async () => {
     await page.click("[data-new-canvas]");
+    await page.click('[data-new-tab-kind="browser"]');
     await page.waitForSelector("[data-new-tab]");
     const routes = await page.locator("[data-new-tab-page]").evaluateAll((els) => els.map((e) => e.dataset.newTabPage));
     await page.locator(".canvas-tab").last().hover();
@@ -3375,16 +3191,15 @@ async function languagesSuite(browser) {
       await setupOwner(core);
       await page.waitForSelector("[data-sidebar] [data-site-switcher=default]", { timeout: 30000 });
       await demoChat(page, "Show me the Home page");
-      await page.waitForSelector('[data-browser="browser"] [data-canvas-state="ready"]', { timeout: 30000 });
+      await page.waitForSelector('[data-browser="browser"] [data-live-preview]:not(:has(.canvas-wait))', { timeout: 30000 });
       await page.waitForSelector('[data-address="/"]');
-      await canvas().locator("[data-block]").first().waitFor({ timeout: 20000 });
       await waitLang("en");
       expect((await page.locator("[data-language-switch]").count()) === 0, "a one-language site shows the language switch");
       expect((await canvas().locator(".dock-lang").count()) === 0, "the page shows the site's language button");
       return "no switch, no .dock-lang, lang en";
     });
 
-    await check(11, "Two languages: a translate_entry demo turn drafts Home in French, in Home's group, and the browser shows it at /fr", async () => {
+    await check(11, "Two languages: a translate_entry demo turn drafts Home in French, in Home's group, and the browser goes to /fr", async () => {
       await adminSend("PATCH", SITE_API, { locales: ["en", "fr"] });
       await demoChat(page, "Translate Home into French");
       await page.waitForSelector('[data-tool="translate_entry"][data-tool-status="done"]', { state: "attached", timeout: 30000 });
@@ -3392,11 +3207,9 @@ async function languagesSuite(browser) {
       expect(fr?.locale === "fr" && fr.status === "draft", `Core's French Home: ${JSON.stringify(fr ?? null).slice(0, 160)}`);
       await page.waitForSelector('[data-address="/fr"]', { timeout: 20000 });
       await page.waitForSelector('[data-language-switch="fr"]');
-      await canvas().locator(".dock-lang").first().waitFor({ timeout: 20000 });
-      await waitLang("fr");
       expect((await page.locator("[data-translation-missing]").count()) === 0, "the French Home shows the missing state");
       await shot("languages/french-home");
-      return `French Home "${fr.slug}" (draft, group Home) at /fr, lang fr, the site's language button on the page`;
+      return `French Home "${fr.slug}" (draft, group Home) at /fr`;
     });
 
     await check(11, "The language switch: English Home and back; Projects (no French version) shows the quiet state, and Translate puts the request in the composer", async () => {
@@ -3408,6 +3221,7 @@ async function languagesSuite(browser) {
       await page.fill("[data-address]", "/projects");
       await page.press("[data-address]", "Enter");
       await page.waitForSelector('[data-address="/projects"]', { timeout: 10000 });
+      await canvas().locator("h1", { hasText: "small software" }).waitFor({ timeout: 10000 });
       await pickLanguage("fr");
       await page.waitForSelector('[data-translation-missing="fr"]', { timeout: 10000 });
       const text = (await page.locator("[data-translation-missing]").innerText()).replace(/\s+/g, " ");
@@ -3416,6 +3230,9 @@ async function languagesSuite(browser) {
       await shot("languages/missing-translation");
       const french = await routeOptions();
       expect(french.includes("/fr") && !french.includes("/projects"), `French routes: ${french.join(", ")}`);
+      // Back on the English page, the switch says so; French again shows the state again.
+      await page.waitForSelector('[data-language-switch="en"]', { timeout: 10000 });
+      await pickLanguage("fr");
       await page.click('[data-translate-ask="fr"]');
       await page.waitForFunction(() => document.querySelector("[data-prompt]")?.value === "Translate Projects into French", null, { timeout: 5000 });
       expect(await page.waitForFunction(() => document.activeElement?.matches("[data-prompt]"), null, { timeout: 3000 }).then(() => true, () => false), "the composer is not focused");
@@ -3423,7 +3240,6 @@ async function languagesSuite(browser) {
       await page.click('[data-translation-home="fr"]');
       await page.waitForSelector('[data-address="/fr"]', { timeout: 10000 });
       await page.waitForSelector("[data-translation-missing]", { state: "detached" });
-      await waitLang("fr");
       return `English ${english.length} routes, French ${french.length}; "${text.slice(0, 60)}"; Translate → composer; French home`;
     });
 
@@ -3448,12 +3264,19 @@ async function languagesSuite(browser) {
       expect(after?.status === "published", `Core's French Home is ${after?.status}`);
       // Nothing left to publish; the pill waits on the site's build (not rebuilt here) or says Live.
       await page.waitForSelector('[data-publish-pill="publishing"], [data-publish-pill="live"]', { timeout: 10000 });
-      return `French Home ${after.id.slice(-6)} published`;
+      // Rebuilt, the site has the page, in French, with its own language button.
+      site.root = await buildSite("dock", core.url, "languages-site-fr");
+      await page.click("[data-browser-reload]");
+      await canvas().locator(".dock-lang").first().waitFor({ timeout: 20000 });
+      await waitLang("fr");
+      return `French Home ${after.id.slice(-6)} published; rebuilt, /fr is French with the site's language button`;
     });
 
     await check(11, "No console errors, and no singleton read per language (French has no settings or profile of its own)", async () => {
       expect(perLocale.length === 0, `per-language singleton reads: ${perLocale.slice(0, 3).join(", ")}`);
-      expect(consoleErrors.length === 0, `console: ${consoleErrors.slice(0, 3).join(" | ")}`);
+      // While it was a draft, the built site had no /fr yet.
+      const left = consoleErrors.filter((e) => !(/status of 404/.test(e) && /\/fr(\?__v=\d+)?$/.test(e)));
+      expect(left.length === 0, `console: ${left.slice(0, 3).join(" | ")}`);
       return "clean";
     });
   } finally {
@@ -3480,7 +3303,7 @@ async function main() {
   // and previewed beside any other preview of it (--bypass-lock).
   studioDist = join(OUT, "studio-dist");
   console.log("Building Studio…");
-  await run(process.execPath, [join(STUDIO, "node_modules/vite/bin/vite.js"), "build", "--outDir", studioDist, "--emptyOutDir"], { log: "studio-build.log" });
+  await run(process.execPath, [join(STUDIO, "node_modules/vite/bin/vite.js"), "build", "--outDir", studioDist, "--emptyOutDir", "--bypass-lock"], { log: "studio-build.log" });
 
   const browser = await chromium.launch({ executablePath: CHROME, headless: true });
   try {

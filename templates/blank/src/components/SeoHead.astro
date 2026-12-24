@@ -1,0 +1,95 @@
+---
+import { getVisibility, mediaUrl, resolveCanonical, safeJsonLd } from "../lib/cms";
+
+interface Props {
+  title?: string;
+  /** "template" applies Core's titleTemplate (default); "absolute" uses `title` verbatim (ideal for homepages). */
+  titleMode?: "template" | "absolute";
+  description?: string;
+  path?: string;
+  ogImage?: string | null;
+  ogType?: "website" | "article";
+  noIndex?: boolean;
+  jsonLd?: Record<string, unknown> | Record<string, unknown>[];
+}
+
+const {
+  title,
+  titleMode = "template",
+  description,
+  path = Astro.url.pathname,
+  ogImage,
+  ogType = "website",
+  noIndex = false,
+  jsonLd,
+} = Astro.props;
+
+const vis = await getVisibility();
+const siteName = vis.site?.name || "My Site";
+const template = vis.seo?.titleTemplate?.trim();
+
+const resolvedTitle = !title
+  ? siteName
+  : titleMode === "absolute"
+    ? title
+    : template && template.includes("%s")
+      ? template.replace("%s", title)
+      : title === siteName
+        ? siteName
+        : `${title} | ${siteName}`;
+
+const resolvedDescription = (description || vis.seo?.defaultDescription || vis.aeo?.summary || "").trim();
+const canonical = resolveCanonical(vis.site?.baseUrl, path);
+const resolvedOgImage = mediaUrl(ogImage || vis.seo?.defaultOgImageUrl, vis.site?.baseUrl);
+const allowIndex = !vis._fallback && vis.seo?.allowIndexing !== false && !noIndex;
+const twitterHandle = vis.seo?.twitterHandle?.trim();
+
+const extraLd = Array.isArray(jsonLd) ? jsonLd : jsonLd ? [jsonLd] : [];
+const coreLd = Array.isArray(vis.jsonLd) ? vis.jsonLd : [];
+
+// Merge Core's site-level JSON-LD and page-specific JSON-LD into one clean @graph.
+const graphNodes: Record<string, unknown>[] = [];
+for (const item of [...coreLd, ...extraLd]) {
+  if (!item || typeof item !== "object") continue;
+  if (Array.isArray((item as { "@graph"?: unknown[] })["@graph"])) {
+    for (const n of (item as { "@graph": Record<string, unknown>[] })["@graph"]) {
+      if (n && typeof n === "object") graphNodes.push(n);
+    }
+  } else {
+    const { "@context": _ctx, ...rest } = item;
+    graphNodes.push(rest);
+  }
+}
+if (canonical && !graphNodes.some((n) => n["@type"] === "WebPage" && n["url"] === canonical)) {
+  graphNodes.push({
+    "@type": "WebPage",
+    "@id": `${canonical}#webpage`,
+    url: canonical,
+    name: resolvedTitle,
+    ...(resolvedDescription ? { description: resolvedDescription } : {}),
+    ...(vis.site?.baseUrl ? { isPartOf: { "@id": `${vis.site.baseUrl.replace(/\/+$/, "")}/#website` } } : {}),
+  });
+}
+
+const jsonLdPayload = graphNodes.length > 0 ? { "@context": "https://schema.org", "@graph": graphNodes } : null;
+---
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<title>{resolvedTitle}</title>
+{resolvedDescription && <meta name="description" content={resolvedDescription} />}
+{canonical && <link rel="canonical" href={canonical} />}
+<meta name="robots" content={allowIndex ? "index, follow, max-image-preview:large" : "noindex, nofollow"} />
+<meta property="og:site_name" content={siteName} />
+<meta property="og:type" content={ogType} />
+<meta property="og:title" content={resolvedTitle} />
+{resolvedDescription && <meta property="og:description" content={resolvedDescription} />}
+{canonical && <meta property="og:url" content={canonical} />}
+{resolvedOgImage && <meta property="og:image" content={resolvedOgImage} />}
+<meta name="twitter:card" content={resolvedOgImage ? "summary_large_image" : "summary"} />
+<meta name="twitter:title" content={resolvedTitle} />
+{resolvedDescription && <meta name="twitter:description" content={resolvedDescription} />}
+{resolvedOgImage && <meta name="twitter:image" content={resolvedOgImage} />}
+{twitterHandle && <meta name="twitter:site" content={twitterHandle} />}
+{vis.seo?.rssEnabled && <link rel="alternate" type="application/rss+xml" title={`${siteName} RSS`} href="/rss.xml" />}
+{jsonLdPayload && <script type="application/ld+json" set:html={safeJsonLd(jsonLdPayload)} />}

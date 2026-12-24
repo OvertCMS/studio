@@ -171,6 +171,8 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
         }
         (_, ["canvas", rest @ ..]) => super::canvas_api::handle(st, &method, rest, req).await,
         (m, ["agents", rest @ ..]) => super::agents::handle(st, &m, rest, req).await,
+        (m, ["site-env", rest @ ..]) => super::site_env::handle(st, &m, rest, req).await,
+        (m, ["update", rest @ ..]) => crate::updates::handle(st, &m, rest, req).await,
         (m, ["dev", rest @ ..]) => {
             let q = req.uri().query().map(str::to_string);
             match super::devserver::handle(st, &m, rest, q.as_deref()).await {
@@ -592,8 +594,8 @@ async fn set_active_site(st: &Shared, req: Request<Body>) -> Response {
         Err(r) => return r,
     };
     let slug = body.slug.trim().to_string();
-    if slug.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "invalid_slug", "Site slug is required.");
+    if !valid_local_slug(&slug) {
+        return error(StatusCode::BAD_REQUEST, "invalid_slug", "Invalid site slug.");
     }
     let mut ensure_dir: Option<PathBuf> = None;
     let mut updated_conn: Option<Connection> = None;
@@ -662,6 +664,13 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
     let slug = if clean_slug.len() < 2 { format!("site-{}", &new_id()[..4]) } else { clean_slug.chars().take(48).collect() };
     let template = body.template.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("blank").to_string();
 
+    // A failed creation removes the folder again, so it is only ever a new or empty one.
+    let has_files = |d: &std::path::Path| std::fs::read_dir(d).map(|mut rd| rd.next().is_some()).unwrap_or(false);
+    let custom_dir = body.dir.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);
+    if custom_dir.as_deref().is_some_and(|d| d.exists() && (!d.is_dir() || has_files(d))) {
+        return error(StatusCode::CONFLICT, "folder_not_empty", "That folder already has files in it. Choose a new or empty folder.");
+    }
+
     let Some(conn) = st.active() else {
         return error(StatusCode::CONFLICT, "no_connection", "No active local Core.");
     };
@@ -671,26 +680,33 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
 
     // 1. Create the site inside the local Core engine (unlimited local sites).
     let cookie = if conn.builtin {
-        match st.local_core.cookie_header() {
-            Some(c) => Some(c),
-            None => st.local_core.refresh_auth(&st.http).await,
-        }
+        st.local_core.ensure_fresh_auth(&st.http).await
     } else {
         None
     };
-    let mut create_req = st
-        .http
-        .post(format!("{core_url}/admin-api/v1/sites"))
-        .header("Origin", &core_url)
-        .json(&json!({ "name": name, "slug": slug }))
-        .timeout(std::time::Duration::from_secs(15));
-    if let Some(c) = &cookie {
-        create_req = create_req.header("Cookie", c);
-    }
-    let create_res = match create_req.send().await {
+    let send_create = |ck: Option<&str>| {
+        let mut req = st
+            .http
+            .post(format!("{core_url}/admin-api/v1/sites"))
+            .header("Origin", &core_url)
+            .json(&json!({ "name": name, "slug": slug }))
+            .timeout(std::time::Duration::from_secs(15));
+        if let Some(c) = ck {
+            req = req.header("Cookie", c);
+        }
+        req.send()
+    };
+    let mut create_res = match send_create(cookie.as_deref()).await {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Could not create site in local Core: {e}")),
     };
+    if conn.builtin && create_res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) = st.local_core.refresh_auth_if_stale(&st.http, cookie.as_deref()).await {
+            if let Ok(retry) = send_create(Some(&fresh)).await {
+                create_res = retry;
+            }
+        }
+    }
     let created_slug = if create_res.status().is_success() {
         let v: Value = create_res.json().await.unwrap_or(Value::Null);
         v.get("site")
@@ -710,39 +726,113 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
     };
 
     // 2. Unpack starter Astro site code into the chosen folder (default: ~/OvertCMS Studio/<slug>).
-    let dest = match body.dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        Some(custom) => PathBuf::from(custom),
+    let dest = match custom_dir {
+        Some(custom) => custom,
         None => {
             let root = st.sites_root_dir();
             let mut candidate = root.join(&created_slug);
             let mut n = 2usize;
-            while candidate.exists() && std::fs::read_dir(&candidate).map(|mut rd| rd.next().is_some()).unwrap_or(false) {
+            while has_files(&candidate) || candidate.is_file() {
                 candidate = root.join(format!("{created_slug}-{n}"));
                 n += 1;
             }
             candidate
         }
     };
-    let (tpl, d_clone) = (template.clone(), dest.clone());
-    let seed_bytes = match tokio::task::spawn_blocking(move || super::templates::unpack_template(&tpl, &d_clone)).await {
-        Ok(Ok(seed)) => seed,
-        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e),
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e.to_string()),
+    // Rollback helper so a failed template/schema/seed import never leaves an orphaned Core site or folder (P2-12).
+    let rollback_created = |core_url: String, slug: String, dest: std::path::PathBuf, builtin: bool| {
+        let http = st.http.clone();
+        let st2 = st.clone();
+        async move {
+            let _ = std::fs::remove_dir_all(&dest);
+            let cookie = if builtin { st2.local_core.ensure_fresh_auth(&http).await } else { None };
+            let mut del = http
+                .delete(format!("{core_url}/admin-api/v1/sites/{slug}"))
+                .header("Origin", &core_url)
+                .timeout(std::time::Duration::from_secs(10));
+            if let Some(c) = &cookie {
+                del = del.header("Cookie", c);
+            }
+            let _ = del.send().await;
+            let mut purge = http
+                .delete(format!("{core_url}/admin-api/v1/sites/{slug}?permanent=true"))
+                .header("Origin", &core_url)
+                .timeout(std::time::Duration::from_secs(10));
+            if let Some(c) = &cookie {
+                purge = purge.header("Cookie", c);
+            }
+            let _ = purge.send().await;
+        }
     };
 
-    // 3. Seed starter schema & content into the new local Core site if the template provides seed.ndjson.
-    if let Some(seed) = seed_bytes {
-        let mut import_req = st
-            .http
-            .post(format!("{core_url}/admin-api/v1/sites/{created_slug}/import"))
-            .header("Origin", &core_url)
-            .header("Content-Type", "application/x-ndjson")
-            .body(seed)
-            .timeout(std::time::Duration::from_secs(30));
-        if let Some(c) = &cookie {
-            import_req = import_req.header("Cookie", c);
+    let (tpl, d_clone) = (template.clone(), dest.clone());
+    let unpacked = match tokio::task::spawn_blocking(move || super::templates::unpack_template(&tpl, &d_clone)).await {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => {
+            rollback_created(core_url, created_slug, dest, conn.builtin).await;
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e);
         }
-        let _ = import_req.send().await;
+        Err(e) => {
+            rollback_created(core_url, created_slug, dest, conn.builtin).await;
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "template_failed", &e.to_string());
+        }
+    };
+
+    // 3. Apply starter schema (`schema/schema.json`) FIRST, then import `schema/seed.ndjson` (N5).
+    // Check every Core response so a broken template never silently creates an empty site.
+    if unpacked.schema_json.is_some() || unpacked.seed_ndjson.is_some() {
+        let fresh_cookie = if conn.builtin { st.local_core.ensure_fresh_auth(&st.http).await } else { None };
+        if let Some(schema_bytes) = unpacked.schema_json {
+            if let Err(msg) = apply_starter_schema(&st.http, &core_url, &created_slug, fresh_cookie.as_deref(), &schema_bytes).await {
+                rollback_created(core_url, created_slug, dest, conn.builtin).await;
+                return error(StatusCode::BAD_GATEWAY, "starter_schema_failed", &msg);
+            }
+        }
+        if let Some(seed) = unpacked.seed_ndjson {
+            // Entry ids are unique across a whole Core: a second site from the same starter needs its own.
+            let seed = super::templates::with_fresh_ids(&seed);
+            let _ = std::fs::write(dest.join("schema").join("seed.ndjson"), &seed);
+            let mut import_req = st
+                .http
+                .post(format!("{core_url}/admin-api/v1/sites/{created_slug}/import"))
+                .header("Origin", &core_url)
+                .header("Content-Type", "application/x-ndjson")
+                .body(seed)
+                .timeout(std::time::Duration::from_secs(30));
+            if let Some(c) = &fresh_cookie {
+                import_req = import_req.header("Cookie", c);
+            }
+            match import_req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: Value = resp.json().await.unwrap_or(Value::Null);
+                    if body.get("valid").and_then(Value::as_bool) == Some(false) {
+                        let errs = body
+                            .get("summary")
+                            .and_then(|s| s.get("errors"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Starter seed import validation failed.".into());
+                        rollback_created(core_url, created_slug, dest, conn.builtin).await;
+                        return error(StatusCode::BAD_GATEWAY, "starter_seed_failed", &errs);
+                    }
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    rollback_created(core_url, created_slug, dest, conn.builtin).await;
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "starter_seed_failed",
+                        &format!("Could not import starter content (Core returned {status}): {}", body.chars().take(240).collect::<String>()),
+                    );
+                }
+                Err(e) => {
+                    rollback_created(core_url, created_slug, dest, conn.builtin).await;
+                    return error(StatusCode::BAD_GATEWAY, "starter_seed_failed", &format!("Could not import starter content: {e}"));
+                }
+            }
+        }
     }
 
     if let Ok(canon) = std::fs::canonicalize(&dest) {
@@ -767,6 +857,75 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
     json_response(StatusCode::OK, json!({ "ok": true, "slug": created_slug, "name": name, "folder": dest_str }))
 }
 
+/// Applies an `overtcms-schema` v1 document (`components` in dependency order, then `postTypes`)
+/// to a newly created site before importing its starter `seed.ndjson` (N5).
+async fn apply_starter_schema(
+    http: &reqwest::Client,
+    core_url: &str,
+    site_slug: &str,
+    cookie: Option<&str>,
+    schema_bytes: &[u8],
+) -> Result<(), String> {
+    let doc: Value = serde_json::from_slice(schema_bytes).map_err(|e| format!("Invalid starter schema.json: {e}"))?;
+    let components = doc.get("components").and_then(Value::as_array).cloned().unwrap_or_default();
+    let post_types = doc.get("postTypes").and_then(Value::as_array).cloned().unwrap_or_default();
+
+    // Components can reference other components declared later in the array; retry unresolved
+    // components across passes until all succeed or no progress is made.
+    let mut pending = components;
+    while !pending.is_empty() {
+        let mut next_pending = Vec::new();
+        let mut progressed = false;
+        let mut last_err = String::new();
+        for comp in pending {
+            let mut rb = http
+                .post(format!("{core_url}/admin-api/v1/sites/{site_slug}/components"))
+                .header("Origin", core_url)
+                .json(&comp)
+                .timeout(std::time::Duration::from_secs(15));
+            if let Some(c) = cookie {
+                rb = rb.header("Cookie", c);
+            }
+            match rb.send().await {
+                Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::CONFLICT => {
+                    progressed = true;
+                }
+                Ok(r) => {
+                    let st_code = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    let slug = comp.get("slug").and_then(Value::as_str).unwrap_or("?");
+                    last_err = format!("component \"{slug}\" ({st_code}): {}", body.chars().take(200).collect::<String>());
+                    next_pending.push(comp);
+                }
+                Err(e) => return Err(format!("Could not create starter component: {e}")),
+            }
+        }
+        if !next_pending.is_empty() && !progressed {
+            return Err(format!("Could not apply starter schema components: {last_err}"));
+        }
+        pending = next_pending;
+    }
+
+    for pt in post_types {
+        let mut rb = http
+            .post(format!("{core_url}/admin-api/v1/sites/{site_slug}/post-types"))
+            .header("Origin", core_url)
+            .json(&pt)
+            .timeout(std::time::Duration::from_secs(15));
+        if let Some(c) = cookie {
+            rb = rb.header("Cookie", c);
+        }
+        let resp = rb.send().await.map_err(|e| format!("Could not create starter post type: {e}"))?;
+        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::CONFLICT {
+            let st_code = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let slug = pt.get("slug").and_then(Value::as_str).unwrap_or("?");
+            return Err(format!("Could not create starter post type \"{slug}\" ({st_code}): {}", body.chars().take(200).collect::<String>()));
+        }
+    }
+    Ok(())
+}
+
 fn valid_local_slug(slug: &str) -> bool {
     !slug.is_empty() && slug.len() <= 64 && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
@@ -784,22 +943,32 @@ async fn trash_local_site(st: &Shared, slug: &str) -> Response {
     let Some(core_url) = conn.core_url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Local Core is not running.");
     };
-    let cookie = st.local_core.cookie_header();
-    let mut del_req = st
-        .http
-        .delete(format!("{core_url}/admin-api/v1/sites/{slug}"))
-        .header("Origin", &core_url)
-        .timeout(std::time::Duration::from_secs(15));
-    if let Some(c) = &cookie {
-        del_req = del_req.header("Cookie", c);
-    }
-    match del_req.send().await {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => {
-            let txt = r.text().await.unwrap_or_default();
-            return error(StatusCode::BAD_REQUEST, "trash_failed", &format!("Could not move site to trash: {txt}"));
+    let cookie = st.local_core.ensure_fresh_auth(&st.http).await;
+    let send_del = |ck: Option<&str>| {
+        let mut req = st
+            .http
+            .delete(format!("{core_url}/admin-api/v1/sites/{slug}"))
+            .header("Origin", &core_url)
+            .timeout(std::time::Duration::from_secs(15));
+        if let Some(c) = ck {
+            req = req.header("Cookie", c);
         }
+        req.send()
+    };
+    let mut del_res = match send_del(cookie.as_deref()).await {
+        Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Local Core did not respond: {e}")),
+    };
+    if del_res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) = st.local_core.refresh_auth_if_stale(&st.http, cookie.as_deref()).await {
+            if let Ok(retry) = send_del(Some(&fresh)).await {
+                del_res = retry;
+            }
+        }
+    }
+    if !del_res.status().is_success() {
+        let txt = del_res.text().await.unwrap_or_default();
+        return error(StatusCode::BAD_REQUEST, "trash_failed", &format!("Could not move site to trash: {txt}"));
     }
 
     if conn.active_site_slug() == slug {
@@ -854,30 +1023,55 @@ async fn restore_local_site(st: &Shared, slug: &str) -> Response {
     let Some(core_url) = conn.core_url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Local Core is not running.");
     };
-    let cookie = st.local_core.cookie_header();
-    let mut restore_req = st
-        .http
-        .post(format!("{core_url}/admin-api/v1/sites/{slug}/restore"))
-        .header("Origin", &core_url)
-        .timeout(std::time::Duration::from_secs(15));
-    if let Some(c) = &cookie {
-        restore_req = restore_req.header("Cookie", c);
-    }
-    match restore_req.send().await {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => {
-            let txt = r.text().await.unwrap_or_default();
-            return error(StatusCode::BAD_REQUEST, "restore_failed", &format!("Could not restore site: {txt}"));
+    let cookie = st.local_core.ensure_fresh_auth(&st.http).await;
+    let send_restore = |ck: Option<&str>| {
+        let mut req = st
+            .http
+            .post(format!("{core_url}/admin-api/v1/sites/{slug}/restore"))
+            .header("Origin", &core_url)
+            .timeout(std::time::Duration::from_secs(15));
+        if let Some(c) = ck {
+            req = req.header("Cookie", c);
         }
+        req.send()
+    };
+    let mut restore_res = match send_restore(cookie.as_deref()).await {
+        Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Local Core did not respond: {e}")),
+    };
+    if restore_res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) = st.local_core.refresh_auth_if_stale(&st.http, cookie.as_deref()).await {
+            if let Ok(retry) = send_restore(Some(&fresh)).await {
+                restore_res = retry;
+            }
+        }
+    }
+    if !restore_res.status().is_success() {
+        let txt = restore_res.text().await.unwrap_or_default();
+        return error(StatusCode::BAD_REQUEST, "restore_failed", &format!("Could not restore site: {txt}"));
     }
 
     let trash_src = st.sites_root_dir().join(".trash").join(slug);
-    let dest = st.sites_root_dir().join(slug);
-    if trash_src.exists() && !dest.exists() {
-        let _ = std::fs::rename(&trash_src, &dest);
+    let mut restored_dest: Option<std::path::PathBuf> = None;
+    if trash_src.exists() {
+        // Restore to a free folder name; never silently adopt an unrelated existing folder (P2-7).
+        let mut dest = st.sites_root_dir().join(slug);
+        if dest.exists() {
+            let mut n = 1u32;
+            loop {
+                let candidate = st.sites_root_dir().join(if n == 1 { format!("{slug}-restored") } else { format!("{slug}-restored-{n}") });
+                if !candidate.exists() {
+                    dest = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        if std::fs::rename(&trash_src, &dest).is_ok() {
+            restored_dest = Some(dest);
+        }
     }
-    if dest.exists() {
+    if let Some(dest) = restored_dest {
         let dest_str = dest.to_string_lossy().to_string();
         st.update(|s| {
             if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
@@ -900,22 +1094,32 @@ async fn purge_local_site(st: &Shared, slug: &str) -> Response {
     let Some(core_url) = conn.core_url.as_deref().map(|u| u.trim_end_matches('/').to_string()) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Local Core is not running.");
     };
-    let cookie = st.local_core.cookie_header();
-    let mut purge_req = st
-        .http
-        .delete(format!("{core_url}/admin-api/v1/sites/{slug}?permanent=true"))
-        .header("Origin", &core_url)
-        .timeout(std::time::Duration::from_secs(20));
-    if let Some(c) = &cookie {
-        purge_req = purge_req.header("Cookie", c);
-    }
-    match purge_req.send().await {
-        Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {}
-        Ok(r) => {
-            let txt = r.text().await.unwrap_or_default();
-            return error(StatusCode::BAD_REQUEST, "purge_failed", &format!("Could not permanently delete site: {txt}"));
+    let cookie = st.local_core.ensure_fresh_auth(&st.http).await;
+    let send_purge = |ck: Option<&str>| {
+        let mut req = st
+            .http
+            .delete(format!("{core_url}/admin-api/v1/sites/{slug}?permanent=true"))
+            .header("Origin", &core_url)
+            .timeout(std::time::Duration::from_secs(20));
+        if let Some(c) = ck {
+            req = req.header("Cookie", c);
         }
+        req.send()
+    };
+    let mut purge_res = match send_purge(cookie.as_deref()).await {
+        Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_GATEWAY, "core_unreachable", &format!("Local Core did not respond: {e}")),
+    };
+    if purge_res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) = st.local_core.refresh_auth_if_stale(&st.http, cookie.as_deref()).await {
+            if let Ok(retry) = send_purge(Some(&fresh)).await {
+                purge_res = retry;
+            }
+        }
+    }
+    if !(purge_res.status().is_success() || purge_res.status() == reqwest::StatusCode::NOT_FOUND) {
+        let txt = purge_res.text().await.unwrap_or_default();
+        return error(StatusCode::BAD_REQUEST, "purge_failed", &format!("Could not permanently delete site: {txt}"));
     }
 
     let trash_dir = st.sites_root_dir().join(".trash").join(slug);

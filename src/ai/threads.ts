@@ -45,6 +45,7 @@ function activeScopePrefix(): string {
 
 let version = 0;
 const listeners = new Set<() => void>();
+const deleteListeners = new Set<(id: string) => void>();
 function changed() {
   version++;
   for (const l of listeners) l();
@@ -52,6 +53,10 @@ function changed() {
 export function subscribeThreads(fn: () => void) {
   listeners.add(fn);
   return () => listeners.delete(fn);
+}
+export function onThreadDeleted(fn: (id: string) => void) {
+  deleteListeners.add(fn);
+  return () => void deleteListeners.delete(fn);
 }
 export const threadsVersion = () => version;
 export const notifyThreadsChanged = () => changed();
@@ -138,6 +143,8 @@ function usableTab(t: unknown): t is ArtifactTab {
       return typeof t.slug === "string";
     case "visibility":
       return typeof t.artifact === "string";
+    case "document":
+      return typeof t.path === "string";
     case "publish":
       return true;
     case "import":
@@ -199,7 +206,16 @@ export function newThread(site: string): Thread {
 function storable(t: Thread): Thread {
   return {
     ...t,
-    messages: t.messages.map((m) => (m.role === "tool" && m.results.some((r) => r.images) ? { ...m, results: m.results.map(({ images: _images, ...r }) => r) } : m)),
+    messages: t.messages.map((m) => {
+      if (m.role === "tool" && m.results.some((r) => r.images)) {
+        return { ...m, results: m.results.map(({ images: _images, ...r }) => r) };
+      }
+      if (m.role === "user" && m.images?.length) {
+        const { images: _images, ...rest } = m;
+        return rest;
+      }
+      return m;
+    }),
     items: t.items.map((i) => (i.kind === "tool" && i.output && i.output.length > MAX_OUTPUT ? { ...i, output: `${i.output.slice(0, MAX_OUTPUT)}…` } : i)),
   };
 }
@@ -218,6 +234,13 @@ function trimThread(t: Thread, cap: number): Thread {
   return cur;
 }
 
+function stripHeavyOutputs(t: Thread): Thread {
+  return {
+    ...t,
+    items: t.items.map((i) => (i.kind === "tool" && i.output && i.output.length > 400 ? { ...i, output: `${i.output.slice(0, 400)}…` } : i)),
+  };
+}
+
 function writeSite(site: string, list: Thread[]) {
   const s = local();
   if (!s) return;
@@ -226,18 +249,25 @@ function writeSite(site: string, list: Thread[]) {
     s.removeItem(key);
     return;
   }
-  // Keys never reach storage: any saved key in a message (pasted by mistake) is replaced.
-  const text = redact(JSON.stringify(list), [], { patterns: false });
-  try {
-    s.setItem(key, text);
-  } catch {
-    // Storage full: keep the newest thread only.
+  const tryWrite = (items: Thread[]): boolean => {
     try {
-      s.setItem(key, redact(JSON.stringify([list[0]]), [], { patterns: false }));
+      // Keys never reach storage: any saved key in a message (pasted by mistake) is replaced.
+      s.setItem(key, redact(JSON.stringify(items), [], { patterns: false }));
+      return true;
     } catch {
-      // Not kept.
+      return false;
     }
+  };
+  if (tryWrite(list)) return;
+  // Storage full: first compact heavy tool outputs in older threads, then drop oldest one-by-one.
+  const compacted = list.map((t, i) => (i === 0 ? t : stripHeavyOutputs(t)));
+  if (tryWrite(compacted)) return;
+  let trimmed = compacted;
+  while (trimmed.length > 1) {
+    trimmed = trimmed.slice(0, -1);
+    if (tryWrite(trimmed)) return;
   }
+  tryWrite([stripHeavyOutputs(list[0]!)]);
 }
 
 export function saveThread(t: Thread) {
@@ -321,6 +351,7 @@ export function deleteThread(id: string) {
     t.site,
     readSite(t.site).filter((x) => x.id !== id),
   );
+  for (const fn of deleteListeners) fn(id);
   changed();
 }
 

@@ -1,6 +1,6 @@
 /** AI keys: where they are kept, the Session only switch, wiping, masking and redaction. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { activeConfig, configuredProviders, getKey, KEYS_KEY, mask, modelLabel, offerDemo, readSettings, redact, removeKey, saveKey, setProviderSettings, setSessionOnly, SETTINGS_KEY, stopDemo, wipeKeys, writeSettings } from "../src/ai/keys";
+import { activeConfig, configuredProviders, getKey, KEYS_KEY, listedProviders, mask, modelLabel, offerDemo, providerConfig, readSettings, redact, removeKey, saveKey, setProviderSettings, retireDemo, setSessionOnly, SETTINGS_KEY, stopDemo, wipeKeys, writeSettings } from "../src/ai/keys";
 
 class MemoryStorage implements Storage {
   private m = new Map<string, string>();
@@ -92,7 +92,7 @@ describe("AI keys", () => {
     expect(activeConfig()).toEqual({ provider: "custom", key: undefined, model: "llama", baseUrl: "http://localhost:11434/v1" });
     saveKey("anthropic", ANT);
     writeSettings({ active: "anthropic" });
-    expect(activeConfig()).toMatchObject({ provider: "anthropic", key: ANT, model: "claude-sonnet-5-5" });
+    expect(activeConfig()).toMatchObject({ provider: "anthropic", key: ANT, model: "claude-sonnet-5-6" });
     // A custom server saved with a key is not ready once the key is wiped.
     setProviderSettings("custom", { keyless: false });
     saveKey("custom", "sk-local-0000000000000000");
@@ -101,10 +101,34 @@ describe("AI keys", () => {
     expect(configuredProviders()).toEqual([]);
   });
 
+  it("providerConfig: any connected provider or local account, as activeConfig gives the active one", () => {
+    // A key with no model chosen (and no default) lists its models, but is not ready to chat.
+    saveKey("openai", OAI);
+    writeSettings({ active: "openai" });
+    expect(providerConfig("openai")).toMatchObject({ provider: "openai", key: OAI, model: "" });
+    expect(activeConfig()).toBeNull();
+    setProviderSettings("openai", { model: "gpt-5", thinkingLevel: "high" });
+    expect(activeConfig()).toEqual(providerConfig("openai"));
+    expect(activeConfig()).toMatchObject({ model: "gpt-5", thinkingLevel: "high" });
+    // Local accounts: each keeps its own model; another account never takes the one in use's.
+    setProviderSettings("agent", { enabled: true, agentId: "opencode", model: "opencode/big-pickle", agentModels: { opencode: "opencode/big-pickle", claude: "claude-opus-5-5" } });
+    expect(providerConfig("agent")).toEqual({ provider: "agent", agentId: "opencode", model: "opencode/big-pickle" });
+    expect(providerConfig("agent", "claude")).toMatchObject({ agentId: "claude", model: "claude-opus-5-5" });
+    expect(providerConfig("agent", "codex")).toMatchObject({ agentId: "codex", model: "codex" });
+  });
+
   it("model labels", () => {
     expect(modelLabel("claude-sonnet-5-5")).toBe("Claude Sonnet 5.5");
     expect(modelLabel("claude-fable-5-2")).toBe("Claude Fable 5.2");
     expect(modelLabel("models/gemini-x")).toBe("gemini-x");
+  });
+
+  it("persists schemaTier='confirm' across reloads", () => {
+    expect(readSettings().schemaTier).toBe("auto");
+    writeSettings({ schemaTier: "confirm" });
+    expect(readSettings().schemaTier).toBe("confirm");
+    writeSettings({ schemaTier: "auto" });
+    expect(readSettings().schemaTier).toBe("auto");
   });
 });
 
@@ -129,6 +153,35 @@ describe("STUDIO_DEMO: offerDemo", () => {
     offerDemo();
     expect(configuredProviders()).not.toContain("demo");
     expect(activeConfig()).toBeNull();
+  });
+});
+
+describe("the demo outside STUDIO_DEMO=on", () => {
+  it("is listed only when Studio runs with the demo", () => {
+    expect(listedProviders(false).map((p) => p.id)).not.toContain("demo");
+    expect(listedProviders(true).map((p) => p.id)).toContain("demo");
+    expect(listedProviders(false)).toHaveLength(listedProviders(true).length - 1);
+  });
+
+  it("is turned off when an earlier run left it on and in use", () => {
+    offerDemo();
+    retireDemo();
+    expect(configuredProviders()).not.toContain("demo");
+    expect(activeConfig()).toBeNull();
+  });
+
+  it("leaves a connected provider in use", () => {
+    saveKey("anthropic", ANT);
+    writeSettings({ active: "anthropic" });
+    offerDemo();
+    retireDemo();
+    expect(configuredProviders()).toEqual(["anthropic"]);
+    expect(activeConfig()?.provider).toBe("anthropic");
+  });
+
+  it("changes nothing when the demo was never on", () => {
+    retireDemo();
+    expect(readSettings().providers.demo).toBeUndefined();
   });
 });
 

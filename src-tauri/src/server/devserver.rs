@@ -189,6 +189,13 @@ impl DevServer {
             }
         }
         let _guard = self.ensure_lock.lock().await;
+        // Verify this connection & site are still active after waiting on the lock so rapid site
+        // switches never boot a stale site's dev server (N11).
+        if let Some(current) = st.active() {
+            if current.id != conn.id || current.active_site_slug() != conn.active_site_slug() {
+                return self.status();
+            }
+        }
         // Re-check under the lock in case another caller just started or finished starting the same site.
         {
             let cur_key = self.active_key.lock().ok().and_then(|k| k.clone());
@@ -212,6 +219,7 @@ impl DevServer {
 
     /// Stops it (the whole process group: Vite's own helpers too).
     pub async fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut k) = self.active_key.lock() {
             *k = None;
         }
@@ -231,15 +239,25 @@ impl DevServer {
         });
     }
 
-    /// Stops it at once, for the app quitting.
+    /// Stops it at once, for the app quitting or pre-update shutdown (N8).
     pub fn stop_now(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut k) = self.active_key.lock() {
+            *k = None;
+        }
         if let Ok(mut running) = self.running.try_lock() {
             if let Some(r) = running.take() {
                 if let Some(pid) = r.pid {
                     kill_group(pid, false);
+                    // Follow SIGTERM with SIGKILL so a wedged Node loop cannot peg CPU after quit (P2-14).
+                    std::thread::sleep(Duration::from_millis(250));
+                    kill_group(pid, true);
                 }
             }
         }
+        self.set(|s| {
+            *s = Status { state: "idle", generation: s.generation, ready_ms: s.ready_ms, ..Default::default() };
+        });
     }
 
     async fn start(&self, st: &Shared, conn: Connection, root: PathBuf, key: String) -> Status {
@@ -292,13 +310,24 @@ impl DevServer {
         let _ = std::fs::create_dir_all(&tmp_home);
         let node_dir = node.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         let site_slug = conn.active_site_slug();
-        let delivery_url = format!("{}/__site-delivery/{}/delivery/v1", st.origin(), site_slug);
+        let delivery_url = if conn.builtin {
+            format!("{}/__site-draft/{}/{}/delivery/v1", st.origin(), st.draft_secret, site_slug)
+        } else {
+            format!("{}/__site-delivery/{}/delivery/v1", st.origin(), site_slug)
+        };
+        let user_env = match super::site_env::load_for_process(&st.config_dir, &conn.id, &site_slug) {
+            Ok(v) => v,
+            Err(e) => return fail(self, format!("Could not read this site's environment variables: {e}")),
+        };
         let mut cmd = tokio::process::Command::new(&node);
         cmd.args(["--input-type=module", "-e", RUNNER])
             .current_dir(&root)
             // Scrubbed, as the build: nothing from this computer's environment reaches the site's code.
-            .env_clear()
-            .env("PATH", format!("{node_dir}:/usr/bin:/bin"))
+            .env_clear();
+        for (k, v) in &user_env {
+            cmd.env(k, v);
+        }
+        cmd.env("PATH", format!("{node_dir}:/usr/bin:/bin"))
             .env("HOME", &tmp_home)
             .env("NODE_ENV", "development")
             .env("ASTRO_TELEMETRY_DISABLED", "1")
@@ -307,6 +336,7 @@ impl DevServer {
             .env("FORCE_COLOR", "0")
             .env("BROWSER", "none")
             .env("STUDIO_DEV_PORT", port.to_string())
+            .env("OVERTCMS_BUILD_MODE", "dev")
             .env("OVERTCMS_URL", conn.core_url.clone().unwrap_or_default())
             .env("OVERTCMS_DELIVERY_URL", &delivery_url)
             .env("OVERTCMS_SITE", &site_slug)
@@ -325,26 +355,41 @@ impl DevServer {
         let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<u16>(1);
 
         let dev = st.dev.clone();
+        let scrub_out = user_env.clone();
         if let Some(out) = child.stdout.take() {
             let dev = dev.clone();
             let tx = ready_tx.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(p) = line.strip_prefix("[studio:ready] ") {
-                        let _ = tx.try_send(p.trim().parse().unwrap_or(0));
-                        continue;
+                let mut reader = BufReader::new(out);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
                     }
-                    dev.log("out", &line);
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    if let Some(p) = trimmed.strip_prefix("[studio:ready] ") {
+                        let _ = tx.try_send(p.trim().parse().unwrap_or(0));
+                    } else {
+                        dev.log("out", &super::site_env::scrub_known_secrets(trimmed, &scrub_out));
+                    }
+                    buf.clear();
                 }
             });
         }
+        let scrub_err = user_env;
         if let Some(err) = child.stderr.take() {
             let dev = dev.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    dev.log("err", &line);
+                let mut reader = BufReader::new(err);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    dev.log("err", &super::site_env::scrub_known_secrets(line.trim_end_matches(&['\r', '\n'][..]), &scrub_err));
+                    buf.clear();
                 }
             });
         }
@@ -430,7 +475,15 @@ impl DevServer {
 }
 
 fn free_port(from: u16) -> Option<u16> {
-    (from..from.saturating_add(60)).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok() && std::net::TcpListener::bind(("::1", *p)).map(|_| true).unwrap_or(true))
+    (from..from.saturating_add(60)).find(|p| {
+        if std::net::TcpListener::bind(("127.0.0.1", *p)).is_err() {
+            return false;
+        }
+        match std::net::TcpListener::bind(("::1", *p)) {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::AddrNotAvailable,
+        }
+    })
 }
 
 fn kill_group(pid: u32, hard: bool) {

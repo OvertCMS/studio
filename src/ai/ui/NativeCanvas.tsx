@@ -19,6 +19,21 @@ const TOAST_ROOM = 380;
 
 const meets = (a: DOMRect, b: DOMRect) => a.width > 0 && a.height > 0 && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 
+/**
+ * A screenshot as a pre-decoded blob URL. Should decoding ever fail, the URL is revoked here
+ * rather than left behind.
+ */
+async function decodedUrl(blob: Blob): Promise<string> {
+  const u = URL.createObjectURL(blob);
+  try {
+    await decodeImage(u);
+    return u;
+  } catch (err) {
+    URL.revokeObjectURL(u);
+    throw err;
+  }
+}
+
 /** Pre-decodes a cover blob URL so WebKit paints it on the very first frame with zero blank flash. */
 function decodeImage(url: string): Promise<void> {
   return new Promise((resolve) => {
@@ -55,7 +70,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
   const [pane, setPane] = useState({ w: 800, h: 600 });
   const [cover, setCover] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const live = useRef({ front, url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null });
+  const live = useRef({ front, url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null, epoch: 0 });
   live.current.front = front;
   live.current.url = url;
 
@@ -78,13 +93,20 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     return () => ro.disconnect();
   }, []);
 
-  // Pictures of the page (blob URLs): the latest is kept, the one on screen until it goes.
-  const keep = (u: string) => {
+  // Pictures of the page (blob URLs): the latest is kept, the one on screen until it goes. One that
+  // arrives after the stage let go of its pictures (`epoch` moved on: unmounted, another view) is
+  // revoked at once instead, as nothing would ever revoke it.
+  const keep = (u: string, epoch: number): boolean => {
     const L = live.current;
+    if (epoch !== L.epoch) {
+      URL.revokeObjectURL(u);
+      return false;
+    }
     const old = L.cache;
     L.cache = u;
     L.cacheAt = Date.now();
     if (old && old !== u && old !== L.shown) URL.revokeObjectURL(old);
+    return true;
   };
   const showCover = (u: string | null) => {
     const L = live.current;
@@ -98,13 +120,12 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     const L = live.current;
     if (!L.opened || L.picturing) return null;
     L.picturing = true;
+    const epoch = L.epoch;
     try {
       const res = await fetch(`/desktop-api/v1/canvas/${encodeURIComponent(id)}/screenshot?quality=${quality}`, { credentials: "same-origin" });
       if (!res.ok) return null;
-      const u = URL.createObjectURL(await res.blob());
-      await decodeImage(u);
-      keep(u);
-      return u;
+      const u = await decodedUrl(await res.blob());
+      return keep(u, epoch) ? u : null;
     } catch {
       // No picture: the stage shows its own background under a menu.
       return null;
@@ -180,14 +201,13 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
           return;
         }
         if (L.cache) showCover(L.cache);
+        const epoch = L.epoch;
         void (async () => {
           try {
             const res = await fetch(`/desktop-api/v1/canvas/${encodeURIComponent(id)}/screenshot?quality=0.86`, { credentials: "same-origin" });
             if (res.ok) {
-              const u = URL.createObjectURL(await res.blob());
-              await decodeImage(u);
-              keep(u);
-              if (!alive || !L.cover || L.coverGen !== gen) return;
+              const u = await decodedUrl(await res.blob());
+              if (!keep(u, epoch) || !alive || !L.cover || L.coverGen !== gen) return;
               showCover(u);
               hideAfterPaint(b, gen);
               return;
@@ -228,44 +248,73 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       L.cover = false;
       for (const u of new Set([L.cache, L.shown])) if (u) URL.revokeObjectURL(u);
       L.cache = L.shown = null;
+      L.epoch++;
     };
   }, [id]);
 
-  // Opens the view the first time there is somewhere to go.
+  // Track mount lifecycle per view id so a URL change never aborts an in-flight open (B6)
+  // and a view that finishes opening after unmount is closed immediately instead of leaking (P2-19).
+  const mountedId = useRef<string | null>(null);
+  useEffect(() => {
+    mountedId.current = id;
+    const L = live.current;
+    return () => {
+      mountedId.current = null;
+      L.opening = false;
+      L.opened = false;
+      setViewOpen(id, false);
+      setOpen(false);
+    };
+  }, [id]);
+
+  // Opens the view the first time there is somewhere to go (does NOT cancel on url changes: B6).
+  const hasUrl = Boolean(url);
   useEffect(() => {
     const L = live.current;
-    if (!url || L.opened || L.opening) return;
+    const initialUrl = L.url;
+    if (!hasUrl || !initialUrl || L.opened || L.opening) return;
     L.opening = true;
-    let cancelled = false;
     void (async () => {
       await freshStart();
+      if (mountedId.current !== id) {
+        L.opening = false;
+        return;
+      }
       const el = stage.current;
       const r = el?.getBoundingClientRect();
       const b = r ? { x: Math.round(r.left), y: Math.round(r.top), w: Math.max(1, Math.round(r.width)), h: Math.max(1, Math.round(r.height)) } : { x: 0, y: 0, w: 1, h: 1 };
+      const openUrl = L.url ?? initialUrl;
       try {
-        const r = await canvasApi.open(id, url, b, false);
-        if (cancelled) return;
+        const res = await canvasApi.open(id, openUrl, b, false);
+        if (mountedId.current !== id) {
+          L.opening = false;
+          // Close views that finished opening after the tab/page unmounted so they never hit the 8-view cap (P2-19).
+          void canvasApi.close(id).catch(() => undefined);
+          return;
+        }
+        L.opening = false;
         L.opened = true;
         L.last = "";
         setViewOpen(id, true);
         setOpen(true);
-        // A view kept from before (Studio's page reloaded) goes where Studio is now.
-        if (r.existing)
+        // Navigate to the latest requested URL if it changed while opening, or if reusing an existing view (B6).
+        const want = live.current.url;
+        if (want && !samePage(openUrl, want)) {
+          void canvasApi.navigate(id, want).catch(() => undefined);
+        } else if (res.existing) {
           void canvasApi
             .state(id)
             .then((st) => {
-              const want = live.current.url;
-              if (want && !samePage(st.url, want)) return canvasApi.navigate(id, want);
+              const latestWant = live.current.url;
+              if (latestWant && !samePage(st.url, latestWant)) return canvasApi.navigate(id, latestWant);
             })
             .catch(() => undefined);
+        }
       } catch {
         L.opening = false;
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [id, url]);
+  }, [id, hasUrl]);
 
   // Goes where Studio says (a page picked in the address bar, a tool, a link in the chat), unless it is there.
   const lastUrl = useRef<string | null>(null);

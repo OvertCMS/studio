@@ -6,14 +6,23 @@
  * truncated label adds `data-tip-overflow` to show its full text only when it is cut short (or
  * `data-tip-overflow=".part"`: only when that label inside the control is cut short or hidden). A tip
  * never takes the pointer, and goes on a click, a scroll, Escape or when the control leaves.
+ *
+ * A truncated label's tip starts where its text starts, so the full text reads on from the cut
+ * one, and wraps inside the nearest `data-tip-bounds` area (the sidebar) instead of spilling over
+ * the page beside it. Every tip wraps rather than run out of its box, and stays in the window.
  */
 import { viewRects } from "../desktop/browser";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const DELAY = 400;
 /** How long after one tip hides the next shows at once (moving along a toolbar). */
 const WARM = 300;
 const GAP = 6;
+/** The tip's own inset (padding + border), so a truncated label's tip lines its text up with the label's. */
+const INSET = 10;
+/** The least room a bounded area must leave a tip before it wraps in the window instead. */
+const MIN_BOUNDED = 160;
+const EDGE = 6;
 
 interface Tip {
   text: string;
@@ -21,6 +30,9 @@ interface Tip {
   x: number;
   y: number;
   above: boolean;
+  /** "start": the tip's left edge sits at `x` (a truncated label); otherwise it is centred on `x`. */
+  align: "center" | "start";
+  maxWidth?: number;
 }
 
 const tipOf = (el: EventTarget | null): HTMLElement | null => (el instanceof Element ? (el.closest("[data-tip]") as HTMLElement | null) : null);
@@ -39,10 +51,14 @@ export function Tooltips() {
       // `data-tip-overflow`: the tip is the text itself, shown only when an ellipsis cut it short;
       // with a selector, only when that label inside the control is cut short or not shown at all.
       const overflow = el.dataset.tipOverflow;
+      let start: number | null = null;
       if (overflow !== undefined) {
         const label = overflow ? el.querySelector<HTMLElement>(overflow) : el;
         const cut = !label || label.getClientRects().length === 0 || label.scrollWidth > label.clientWidth || label.scrollHeight > label.clientHeight;
         if (!cut) return;
+        // Where the label's text begins: its box plus its own left padding (a hidden label: the control's).
+        const host = label && label.getClientRects().length > 0 ? label : el;
+        start = host.getBoundingClientRect().left + (parseFloat(getComputedStyle(host).paddingLeft) || 0) - INSET;
       }
       const r = el.getBoundingClientRect();
       // Above when there is no room below, or when below is the Canvas's browser (nothing draws over it).
@@ -50,8 +66,23 @@ export function Tooltips() {
       const under = { left: cx0 - 120, right: cx0 + 120, top: r.bottom + GAP, bottom: r.bottom + GAP + 30 };
       const overView = viewRects().some((v) => under.left < v.right && under.right > v.left && under.top < v.bottom && under.bottom > v.top);
       const above = r.bottom + 34 > window.innerHeight || overView;
+      let maxWidth: number | undefined;
+      if (start !== null) {
+        const area = el.closest<HTMLElement>("[data-tip-bounds]")?.getBoundingClientRect();
+        const right = area && area.right - start >= MIN_BOUNDED ? area.right - EDGE : window.innerWidth - EDGE;
+        start = Math.max(EDGE, start);
+        maxWidth = Math.max(MIN_BOUNDED, right - start);
+      }
       setShift(0);
-      setTip({ text, kbd: el.dataset.tipKbd, x: r.left + r.width / 2, y: above ? r.top - GAP : r.bottom + GAP, above });
+      setTip({
+        text,
+        kbd: el.dataset.tipKbd,
+        x: start ?? r.left + r.width / 2,
+        y: above ? r.top - GAP : r.bottom + GAP,
+        above,
+        align: start === null ? "center" : "start",
+        maxWidth,
+      });
     };
     const hide = () => {
       window.clearTimeout(timer);
@@ -107,18 +138,23 @@ export function Tooltips() {
       window.removeEventListener("blur", hide);
     };
   }, []);
-  // Kept inside the window: nudged in from either edge once its width is known.
-  useEffect(() => {
+  // Kept inside the window: nudged in from either edge once its width is known, before it is drawn.
+  useLayoutEffect(() => {
     const el = box.current;
     if (!tip || !el) return;
     const r = el.getBoundingClientRect();
-    const pad = 6;
-    if (r.left < pad) setShift(pad - r.left);
-    else if (r.right > window.innerWidth - pad) setShift(window.innerWidth - pad - r.right);
+    if (r.left < EDGE) setShift(EDGE - r.left);
+    else if (r.right > window.innerWidth - EDGE) setShift(Math.max(EDGE - r.left, window.innerWidth - EDGE - r.right));
   }, [tip]);
   if (!tip) return null;
   return (
-    <div ref={box} className="tip" role="tooltip" style={{ left: tip.x + shift, top: tip.y, transform: `translate(-50%, ${tip.above ? "-100%" : "0"})` }} data-tooltip="">
+    <div
+      ref={box}
+      className="tip"
+      role="tooltip"
+      style={{ left: tip.x + shift, top: tip.y, maxWidth: tip.maxWidth, transform: `translate(${tip.align === "start" ? "0" : "-50%"}, ${tip.above ? "-100%" : "0"})` }}
+      data-tooltip=""
+    >
       {tip.text}
       {tip.kbd && <kbd className="tip-kbd">{tip.kbd}</kbd>}
     </div>

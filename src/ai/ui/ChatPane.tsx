@@ -6,18 +6,22 @@
  * pages, read Home, updated Home +4 −1 ›"). Open, the run's steps are rows of a quiet card, and a
  * row opens to its input, output and "Show Home on the canvas". Approval cards and errors always
  * stay in view. A turn that changed entries ends with an "Edited 2 pages" card and View changes.
- * The header has the chat's title, Undo changes (a quiet text button) and a ⋯ menu: Rename (the
- * title becomes a field), Pin and Delete chat, as the sidebar's row menu has them.
+ * Under the latest reply: Copy, Undo changes (while that turn can still be taken back) and when it
+ * ended. The header has the chat's title and a ⋯ menu: Rename (the title becomes a field), Pin and
+ * Delete chat, as the sidebar's row menu has them.
  *
  * The split: the conversation (about 42%) beside the canvas, with a divider that drags,
  * answers the arrow keys and remembers where it was; below 900px a Chat | Browser switch.
  */
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { onDesktopEvent } from "../../desktop/browser";
+import { isCommandMod } from "../../lib/shortcuts";
 import { pageOf, viewKey } from "../../lib/routes";
 import { store, useStore, type Store } from "../../lib/store";
 import { Confirm, OneTimeSecret } from "../../pages/settings/kit";
 import { follow, navigate } from "../../router";
 import { setSplitOpen } from "../../shell/split";
+import { switchSite } from "../../shell/site";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { Badge, Button, Empty, Popover, Segmented, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -26,12 +30,12 @@ import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
 import { deleteThread, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
 import { activeLabel, editedTitle, formatWorkedDuration, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
-import type { Approval, ArtifactTab, Attachment, TranscriptItem } from "../types";
+import type { Approval, ArtifactTab, Attachment, EnvRequest, TranscriptItem } from "../types";
 import { Composer, withAttachment } from "./Composer";
 import { Markdown } from "./Markdown";
 import { PreviewBrowser } from "./PreviewBrowser";
 import { useRuntime } from "./useRuntime";
-import { CanvasToggle, quickIntents, startChat } from "./WorkspaceView";
+import { CanvasToggle, startChat } from "./WorkspaceView";
 import "../../styles/browser.css";
 
 const KeySetupModal = lazy(() => import("./KeySetupModal").then((m) => ({ default: m.KeySetupModal })));
@@ -158,6 +162,90 @@ function ApprovalCard({ approval, tab, onApprove, onDecline }: { approval: Appro
   );
 }
 
+/** Inline encrypted input card when the AI needs a build-time API key or embed variable. */
+function EnvRequestCard({
+  req,
+  onSubmit,
+  onSkip,
+}: {
+  req: EnvRequest;
+  onSubmit: (value: string) => Promise<void>;
+  onSkip: () => void;
+}) {
+  const [value, setValue] = useState("");
+  const [show, setShow] = useState(!req.secret);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!value.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit(value.trim());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save environment variable.");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="approval env-req" role="group" aria-label={req.label} onSubmit={(e) => void save(e)} data-env-request={req.key}>
+      <div className="approval-head">
+        <p className="approval-title">
+          <Icon name="key" size={14} />
+          <span>{req.label}</span>
+        </p>
+        <span className={cx("env-req-scope", req.isPublic && "public")}>{req.isPublic ? "Public" : "Build-only"}</span>
+      </div>
+      <p className="env-req-reason small muted">
+        {req.reason}{" "}
+        {req.docsUrl && (
+          <a href={req.docsUrl} target="_blank" rel="noreferrer" className="link-btn">
+            Where to find this
+          </a>
+        )}
+      </p>
+      <div className="env-req-keyline">
+        <code className="mono small">{req.key}</code>
+        <span className="small muted">Saved encrypted · never shown to the AI</span>
+      </div>
+      <div className="env-req-field">
+        <input
+          type={show ? "text" : "password"}
+          className="input mono"
+          placeholder={req.placeholder ?? "Paste value…"}
+          aria-label={req.label}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          disabled={busy}
+          autoFocus
+          autoComplete="off"
+          spellCheck={false}
+          data-env-request-input={req.key}
+        />
+        <Button type="button" size="sm" kind="ghost" onClick={() => setShow((v) => !v)} disabled={busy}>
+          {show ? "Hide" : "Show"}
+        </Button>
+      </div>
+      {error && (
+        <p className="field-error small" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="approval-actions">
+        <Button type="button" kind="ghost" onClick={onSkip} disabled={busy} data-env-request-skip={req.key}>
+          Skip
+        </Button>
+        <Button type="submit" kind="primary" disabled={busy || !value.trim()} data-env-request-save={req.key}>
+          {busy ? "Saving…" : "Save & continue"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 // Steps ---------------------------------------------------------------------------------------------
 
 /** The page a finished step showed or changed (by name, its address on hover), its changes, or its file. Schema stays out of sight. */
@@ -174,6 +262,8 @@ function showOf(s: Store, tab: ArtifactTab | undefined): { text: string; title: 
       return { text: "Show the changes", title: "Show the changes", page: false };
     case "visibility":
       return { text: `Show ${tab.artifact}`, title: `Show ${tab.artifact} in Files`, page: false };
+    case "document":
+      return { text: `Preview ${tab.title} in Canvas`, title: `Preview ${tab.path} in Canvas`, page: false };
     default:
       return null;
   }
@@ -294,6 +384,7 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
   const label = busy ? (elapsed ? `${activeText} · ${elapsed}` : activeText) : workedLabel(items);
   const words = wordsOf(items.filter((i) => i.status === "done"));
   const waiting = items.filter((i) => i.status === "awaiting" && i.approval);
+  const envWaiting = items.filter((i) => i.status === "awaiting" && i.envRequest);
   const receipts = !busy ? items.filter((i) => i.status === "done" && RECEIPT_TOOLS.has(i.name)) : [];
   const secrets = items.flatMap((i) => {
     const secret = rt.secrets.get(i.id);
@@ -321,6 +412,14 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
         const tab = i.tab ? rt.thread.tabs.find((t) => t.id === i.tab) : undefined;
         return <ApprovalCard key={i.id} approval={i.approval!} tab={tab} onApprove={() => rt.approve(i.id)} onDecline={() => rt.decline(i.id)} />;
       })}
+      {envWaiting.map((i) => (
+        <EnvRequestCard
+          key={i.id}
+          req={i.envRequest!}
+          onSubmit={(val) => rt.submitEnvVar(i.id, i.envRequest!.key, val)}
+          onSkip={() => rt.skipEnvVar(i.id, i.envRequest!.key)}
+        />
+      ))}
       {secrets.map((x) => (
         <OneTimeSecret key={x.id} label={x.label} value={x.value} />
       ))}
@@ -391,11 +490,11 @@ export function turnsOf(items: TranscriptItem[]): Row[][] {
   return turns;
 }
 
-/** Under a turn's last reply, shown on hover or focus: Copy, and for the latest turn when it ended. */
-function ReplyActions({ text, at }: { text: string; at?: number }) {
+/** At a turn's end, shown on hover or focus: Copy its reply; for the latest turn, always shown, also Undo changes and when it ended. */
+function ReplyActions({ text, at, onUndo }: { text?: string; at?: number; onUndo?: () => void }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    void navigator.clipboard?.writeText(text).then(
+    void navigator.clipboard?.writeText(text ?? "").then(
       () => {
         setCopied(true);
         setTimeout(() => setCopied(false), 1400);
@@ -405,9 +504,16 @@ function ReplyActions({ text, at }: { text: string; at?: number }) {
   };
   return (
     <div className={cx("msg-actions", at !== undefined && "latest")} data-reply-actions="">
-      <button type="button" className="msg-action" onClick={copy} aria-label={copied ? "Copied" : "Copy reply"} data-tip={copied ? "Copied" : "Copy"} data-copy-reply="">
-        <Icon name={copied ? "check" : "copy"} size={14} />
-      </button>
+      {text !== undefined && (
+        <button type="button" className="msg-action" onClick={copy} aria-label={copied ? "Copied" : "Copy reply"} data-tip={copied ? "Copied" : "Copy"} data-copy-reply="">
+          <Icon name={copied ? "check" : "copy"} size={14} />
+        </button>
+      )}
+      {onUndo && (
+        <button type="button" className="msg-action" onClick={onUndo} aria-label="Undo changes" data-tip="Undo changes" data-undo-turn="">
+          <Icon name="undo" size={14} />
+        </button>
+      )}
       {at !== undefined && (
         <time className="msg-time" dateTime={new Date(at).toISOString()}>
           {new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}
@@ -488,7 +594,7 @@ function Transcript({ rt, onPill }: { rt: ChatRuntime; onPill: (id: string) => v
                 <span className="shimmer">Thinking…</span>
               </p>
             )}
-            {reply && <ReplyActions text={reply.item.text} at={latest ? rt.thread.updatedAt : undefined} />}
+            {(reply || (latest && rt.canUndo)) && <ReplyActions text={reply?.item.text} at={latest ? rt.thread.updatedAt : undefined} onUndo={latest && rt.canUndo ? () => void rt.undoLastTurn() : undefined} />}
           </div>
         );
       })}
@@ -496,22 +602,9 @@ function Transcript({ rt, onPill }: { rt: ChatRuntime; onPill: (id: string) => v
   );
 }
 
-/** Before the first message (the preview opened on a new chat): the greeting and the starts. */
-function Welcome({ onIntent }: { onIntent: (text: string) => void }) {
-  const s = useStore();
-  const intents = useMemo(() => quickIntents(s.ready ? s.schema : null), [s.ready, s.schema]);
-  return (
-    <div className="chat-welcome">
-      <h1 className="home-greet small">{s.site?.name ? `What should we make for ${s.site.name}?` : "What should we make?"}</h1>
-      <div className={cx("intents", intents.length > 0 && "shown")} aria-label="Suggestions">
-        {intents.map((i) => (
-          <button key={i} type="button" className="intent" onClick={() => onIntent(i)} data-intent={i}>
-            {i}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
+/** Before the first message (the preview opened on a new chat): keep the space calm and blank. */
+function Welcome() {
+  return <div className="chat-welcome" />;
 }
 
 /** The chat's title, and its ⋯ menu: Rename (in place), Pin, Delete chat. */
@@ -679,6 +772,24 @@ function ChatPane({
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const running = rt?.status === "running";
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isCommandMod(e) && !e.altKey && !e.shiftKey && e.key === "." && rt?.status === "running") {
+        e.preventDefault();
+        rt.stop();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    const offMenu = onDesktopEvent((ev) => {
+      if (ev.type === "menu-action" && ev.action === "stop-agent" && rt?.status === "running") {
+        rt.stop();
+      }
+    });
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      offMenu();
+    };
+  }, [rt]);
   const version = rt?.getVersion() ?? 0;
   useLayoutEffect(() => {
     const el = list.current;
@@ -711,16 +822,7 @@ function ChatPane({
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
       >
-        {rt && rt.thread.items.length > 0 ? (
-          <Transcript rt={rt} onPill={onPill} />
-        ) : (
-          <Welcome
-            onIntent={(i) => {
-              setText(i);
-              textareaRef.current?.focus();
-            }}
-          />
-        )}
+        {rt && rt.thread.items.length > 0 ? <Transcript rt={rt} onPill={onPill} /> : <Welcome />}
       </div>
       <div className="chat-compose">
         <Composer
@@ -832,11 +934,18 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const [view, setView] = useState<"chat" | "browser">("chat");
   // Expand: the browser takes the whole width, the chat steps aside (the button again, or Esc).
   const [expanded, setExpanded] = useState(false);
-  // Closing the last (default) Canvas tab collapses the Canvas pane; clicking Canvas, a pill, ⌘K or a tool opens it again.
+  // Closing the last (default) Canvas tab collapses the Canvas pane; clicking Canvas, a pill, ⌘K, ⇧⌘B or a tool opens it again.
   const [canvasClosed, setCanvasClosed] = useState(false);
   useEffect(() => {
     setCanvasClosed(false);
   }, [rt?.thread.id, site]);
+  useEffect(() => {
+    return onDesktopEvent((ev) => {
+      if (ev.type === "menu-action" && ev.action === "toggle-preview") {
+        setCanvasClosed((c) => !c);
+      }
+    });
+  }, []);
   const focusSeq = rt?.focus?.seq ?? 0;
   const lastFocusSeq = useRef(focusSeq);
   useEffect(() => {
@@ -864,9 +973,9 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const prompt = useRef<HTMLTextAreaElement>(null);
   const narrow = useNarrow();
   const box = useRef<HTMLDivElement>(null);
-  // The thread's site is the active one, so draft writes, the preview and the sidebar agree.
+  // The thread's site is the active one (UI + desktop server in lockstep, N2).
   useEffect(() => {
-    if (s.slug !== site || (!s.ready && !s.loadError)) void store.openSite(site);
+    if (s.slug !== site || (!s.ready && !s.loadError)) void switchSite(site, { keepRoute: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [site]);
   // A chat that last looked at a page opens on it.

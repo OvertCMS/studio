@@ -326,12 +326,16 @@ kbd {
   color: var(--ink-tip);
   font-size: 13px;
   line-height: 17px;
-  white-space: nowrap;
+  /* As wide as its text up to the max, then wrapped: never text running out of the box. */
+  width: max-content;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
   pointer-events: none;
   animation: tip-in 120ms var(--ease) both;
 }
 .tip-kbd {
   margin-left: 8px;
+  white-space: nowrap;
   color: color-mix(in srgb, var(--ink-tip) 60%, transparent);
   font: inherit;
 }

@@ -105,12 +105,25 @@ export function HistoryList({ entryId }: { entryId: string | null }) {
   const [busy, setBusy] = useState<number | null>(null);
   const key = e ? `${e.postType}:${e.id}:${e.version}` : "";
   useEffect(() => {
-    if (!e) return;
+    if (!e) {
+      setList(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    setList(null);
     setError(null);
     content.versions(e.postType, e.id).then(
-      (v) => setList([...v].sort((a, b) => b.version - a.version)),
-      (err: unknown) => setError(errorText(err)),
+      (v) => {
+        if (!cancelled) setList([...v].sort((a, b) => b.version - a.version));
+      },
+      (err: unknown) => {
+        if (!cancelled) setError(errorText(err));
+      },
     );
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   if (!e) return <Empty icon="history" title="Open a page to see its history" />;

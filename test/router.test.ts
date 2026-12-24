@@ -7,11 +7,13 @@ describe("router", () => {
     ["/sites", { name: "sites" }],
     ["/chat/t1", { name: "chat", threadId: "t1" }],
     ["/media", { name: "media" }],
+    ["/forms", { name: "forms", slug: null }],
+    ["/forms/contact", { name: "forms", slug: "contact" }],
     ["/settings", { name: "settings", tab: null }],
     ["/settings/ai", { name: "settings", tab: "ai" }],
   ];
 
-  it("has five places, and writes each address back", () => {
+  it("has six places, and writes each address back", () => {
     for (const [path, route] of cases) {
       expect(parse(path), path).toEqual(route);
       expect(href(route), path).toBe(path);
@@ -38,6 +40,7 @@ describe("router", () => {
 
   it("refuses unknown places", () => {
     expect(parse("/elsewhere").name).toBe("notFound");
+    expect(parse("/forms/contact/extra").name).toBe("notFound");
     expect(parse("/media/extra").name).toBe("notFound");
     expect(parse("/chat/t1/extra").name).toBe("notFound");
     expect(parse("/settings/ai/extra").name).toBe("notFound");

@@ -12,6 +12,7 @@ export const ADMIN_API = "/admin-api/v1";
 const A = ADMIN_API;
 const SITE = `${A}/sites/{siteSlug}`;
 const ENTRY = `${SITE}/collections/{postType}/entries/{id}`;
+const FORM = `${SITE}/forms/{id}`;
 
 export const ENDPOINTS = {
   // Probes and the API description.
@@ -69,8 +70,12 @@ export const ENDPOINTS = {
 
   // Sites.
   "sites.list": ["GET", `${A}/sites`],
+  "sites.create": ["POST", `${A}/sites`],
+  "sites.trash": ["GET", `${A}/sites/trash`],
   "sites.get": ["GET", SITE],
   "sites.update": ["PATCH", SITE],
+  "sites.delete": ["DELETE", SITE],
+  "sites.restore": ["POST", `${SITE}/restore`],
   "sites.visibility": ["GET", `${SITE}/visibility`],
   "sites.updateVisibility": ["PATCH", `${SITE}/visibility`],
   "sites.visibilityPreview": ["GET", `${SITE}/visibility/preview/{artifact}`],
@@ -139,6 +144,19 @@ export const ENDPOINTS = {
   "media.get": ["GET", `${SITE}/media/{id}`],
   "media.update": ["PATCH", `${SITE}/media/{id}`],
   "media.delete": ["DELETE", `${SITE}/media/{id}`],
+
+  // Forms and what visitors sent (Core 0.4). `{id}` is a form's id or slug.
+  "forms.list": ["GET", `${SITE}/forms`],
+  "forms.create": ["POST", `${SITE}/forms`],
+  "forms.get": ["GET", FORM],
+  "forms.update": ["PATCH", FORM],
+  "forms.delete": ["DELETE", FORM],
+  "forms.submissions": ["GET", `${FORM}/submissions`],
+  "forms.submission": ["GET", `${FORM}/submissions/{submissionId}`],
+  "forms.updateSubmission": ["PATCH", `${FORM}/submissions/{submissionId}`],
+  "forms.deleteSubmission": ["DELETE", `${FORM}/submissions/{submissionId}`],
+  "forms.bulkSubmissions": ["POST", `${FORM}/submissions/bulk`],
+  "forms.exportSubmissions": ["GET", `${FORM}/submissions/export`],
 
   // Webhooks.
   "webhooks.list": ["GET", `${SITE}/webhooks`],

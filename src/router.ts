@@ -7,6 +7,7 @@
  *   /sites             every site (Cloud projects, or this Core's sites): open one, export its code
  *   /chat/:threadId    a chat and the site's live preview
  *   /media             the active site's media
+ *   /forms/:slug?      the active site's forms, or one form's submissions
  *   /settings/:tab?    the site's and the workspace's settings, a dialog over the page it was opened on
  *
  * Addresses of earlier versions (`/sites/:site/...`, `/publish`, `/chat`) go to `/`,
@@ -19,6 +20,7 @@ export type Route =
   | { name: "sites" }
   | { name: "chat"; threadId: string }
   | { name: "media" }
+  | { name: "forms"; slug: string | null }
   | { name: "settings"; tab: string | null }
   | { name: "redirect"; to: string; site?: string }
   | { name: "notFound"; path: string };
@@ -40,6 +42,7 @@ export function parse(pathname: string): Route {
   if (head === "chat" && rest.length === 1 && rest[0]) return { name: "chat", threadId: seg(rest[0])! };
   if (head === "sites" && rest.length === 0) return { name: "sites" };
   if (head === "media" && rest.length === 0) return { name: "media" };
+  if (head === "forms" && rest.length <= 1) return { name: "forms", slug: seg(rest[0]) ?? null };
   if (head === "settings" && rest.length <= 1) return { name: "settings", tab: seg(rest[0]) ?? null };
   // Earlier versions' addresses.
   if (head === "chat" && rest.length === 0) return { name: "redirect", to: "/" };
@@ -64,6 +67,8 @@ export function href(route: Route): string {
       return `/chat/${enc(route.threadId)}`;
     case "media":
       return "/media";
+    case "forms":
+      return route.slug ? `/forms/${enc(route.slug)}` : "/forms";
     case "settings":
       return route.tab ? `/settings/${enc(route.tab)}` : "/settings";
     case "redirect":

@@ -15,7 +15,7 @@
  * Loaded on its own (Settings imports it lazily), so the skills' text never weighs on Studio's first
  * load.
  */
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import {
   CUSTOM_BODY_LIMIT,
   CUSTOM_ENABLED_LIMIT,
@@ -36,7 +36,7 @@ import { CodeViewer } from "../../ui/CodeViewer";
 import { Badge, Button, Empty, HelpTip, MenuButton, Modal, Switch, TextInput, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Confirm, Row } from "../../pages/settings/kit";
-import { GithubLimitError, LIBRARY_URL, browseLibrary, refetchSkill, skillsAt, type Candidate } from "../skills/github";
+import { GithubLimitError, LIBRARY, LIBRARY_URL, browseLibrary, filterSkillCandidates, refetchSkill, skillsAt, type Candidate } from "../skills/github";
 import { listSkills } from "../skills/tool";
 import "../../styles/skills.css";
 
@@ -137,7 +137,7 @@ function CustomSkills() {
         <h3>Your skills</h3>
         <span className="set-meta">Saved in this browser</span>
         <HelpTip label="About your skills">
-          Skills in the open Agent Skills format: a SKILL.md with a name and a description, then markdown. They are kept in this browser for every site and are never sent to OvertCMS. The assistant reads one only when a task matches it; only its text is added, never the scripts or files it mentions. They never change the assistant's rules or what needs your approval.
+          Skills in the open Agent Skills format: a SKILL.md with a name and a description, then markdown. On desktop they stay on this device; in OvertCMS Cloud web they sync with your account across sessions. The assistant reads one only when a task matches it; only its text is added, never the scripts or files it mentions. They never change the assistant's rules or what needs your approval.
         </HelpTip>
         <div className="set-actions" data-skill-add="">
           {addMenu}
@@ -278,9 +278,12 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
   const [error, setError] = useState<{ text: string; quiet: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [link, setLink] = useState<string | undefined>();
+  const [query, setQuery] = useState("");
   const [paste, setPaste] = useState("");
   const [over, setOver] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const file = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const alive = useRef(true);
   // Re-render when the list changes, so "Added" shows on what was just added.
   useSyncExternalStore(subscribeCustomSkills, readCustomSkills, readCustomSkills);
@@ -289,7 +292,9 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
 
   useEffect(() => {
     alive.current = true;
+    setQuery("");
     if (mode === "library") {
+      setError(null);
       setLoading(true);
       browseLibrary().then(
         (list) => alive.current && setFound(list),
@@ -299,13 +304,16 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
     return () => {
       alive.current = false;
     };
-  }, [mode]);
+  }, [mode, reloadSeq]);
+
+  const filtered = useMemo(() => (found ? filterSkillCandidates(found, query) : []), [found, query]);
 
   const find = async (e?: FormEvent) => {
     e?.preventDefault();
     if (!link?.trim()) return;
     setError(null);
     setFound(null);
+    setQuery("");
     setLoading(true);
     try {
       const list = await skillsAt(link);
@@ -354,9 +362,14 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
 
   const back = found && picked ? () => setPicked(null) : null;
   const errorLine = error && (
-    <p className={error.quiet ? "uskill-quiet" : "field-error"} role={error.quiet ? "status" : "alert"} data-skill-error={error.quiet ? "limit" : "error"}>
-      {error.text}
-    </p>
+    <div className={error.quiet ? "uskill-quiet" : "uskill-no-match"} role={error.quiet ? "status" : "alert"} data-skill-error={error.quiet ? "limit" : "error"}>
+      <span className={error.quiet ? undefined : "field-error"}>{error.text}</span>
+      {mode === "library" && !error.quiet && (
+        <Button size="sm" kind="outline" onClick={() => setReloadSeq((n) => n + 1)} data-skill-retry="">
+          Retry
+        </Button>
+      )}
+    </div>
   );
 
   return (
@@ -395,9 +408,10 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
         {picked ? (
           <div className="uskill-preview" data-skill-preview="">
             <Facts name={picked.parsed.name} description={picked.parsed.description} source={picked.source} size={picked.parsed.size} truncated={picked.parsed.truncated} references={picked.parsed.references} />
+            <CodeViewer label="Skill instructions" text={picked.parsed.body} maxHeight={260} wrap />
             <p className="uskill-saved">
               <Icon name="lock" size={13} />
-              Saved in this browser, for every site. Only this text is added; the assistant reads it when a task matches, and it never changes what needs your approval.
+              Only this text is added; the assistant reads it when a task matches, and it never changes what needs your approval.
             </p>
             {errorLine}
           </div>
@@ -405,9 +419,9 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
           <>
             {mode === "library" && (
               <p className="set-row-desc">
-                The public skills library at{" "}
+                The curated OvertCMS skills library at{" "}
                 <a href={LIBRARY_URL} target="_blank" rel="noreferrer noopener" className="uskill-link">
-                  github.com/anthropics/skills
+                  github.com/{LIBRARY.owner}/{LIBRARY.repo}
                 </a>
                 , read live. Only each skill's SKILL.md is added.
               </p>
@@ -474,27 +488,79 @@ function AddSkill({ mode, onClose }: { mode: Mode; onClose: () => void }) {
               </div>
             )}
             {errorLine}
-            {found && (
-              <ul className="uskill-list" data-skill-candidates={found.length}>
-                {found.map((c) => {
-                  const added = customSkillFrom(c.source.raw);
-                  return (
-                    <li key={c.path} className="uskill-item" data-skill-candidate={c.parsed.name}>
-                      <div className="uskill-item-text">
-                        <span className="uskill-item-name">{c.parsed.name}</span>
-                        <span className="uskill-item-desc">{c.parsed.description || "No description"}</span>
-                      </div>
-                      {added ? (
-                        <Badge tone="live">Added</Badge>
-                      ) : (
-                        <Button size="sm" kind="outline" onClick={() => setPicked({ parsed: c.parsed, source: c.source })} data-skill-pick={c.parsed.name}>
-                          Add
-                        </Button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+            {found && found.length === 0 && !loading && !error && (
+              <p className="uskill-no-match" data-skill-empty="">
+                No skills are published in{" "}
+                <a href={LIBRARY_URL} target="_blank" rel="noreferrer noopener" className="uskill-link">
+                  github.com/{LIBRARY.owner}/{LIBRARY.repo}
+                </a>{" "}
+                yet. You can contribute skills there, or add one from a GitHub link, file, or pasted text.
+              </p>
+            )}
+            {found && found.length > 0 && (
+              <>
+                <div className="uskill-search">
+                  <div className="uskill-search-wrap">
+                    <Icon name="search" size={14} />
+                    <input
+                      ref={searchRef}
+                      type="search"
+                      className="uskill-search-input"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="Search skills by name or description…"
+                      aria-label="Search skills"
+                      autoFocus={mode === "library"}
+                      data-skill-search=""
+                    />
+                    {query && (
+                      <button
+                        type="button"
+                        className="uskill-search-clear"
+                        onClick={() => {
+                          setQuery("");
+                          searchRef.current?.focus();
+                        }}
+                        aria-label="Clear search"
+                      >
+                        <Icon name="x" size={12} />
+                      </button>
+                    )}
+                  </div>
+                  <span className="uskill-search-count" aria-live="polite">
+                    {query.trim() ? `${filtered.length} of ${found.length}` : `${found.length} ${found.length === 1 ? "skill" : "skills"}`}
+                  </span>
+                </div>
+                {filtered.length === 0 ? (
+                  <div className="uskill-no-match" data-skill-no-match="">
+                    <span>No skills match “{query.trim()}”.</span>
+                    <Button size="sm" kind="ghost" onClick={() => setQuery("")}>
+                      Clear search
+                    </Button>
+                  </div>
+                ) : (
+                  <ul className="uskill-list" data-skill-candidates={filtered.length}>
+                    {filtered.map((c) => {
+                      const added = customSkillFrom(c.source.raw);
+                      return (
+                        <li key={c.path} className="uskill-item" data-skill-candidate={c.parsed.name}>
+                          <div className="uskill-item-text">
+                            <span className="uskill-item-name">{c.parsed.name}</span>
+                            <span className="uskill-item-desc">{c.parsed.description || "No description"}</span>
+                          </div>
+                          {added ? (
+                            <Badge tone="live">Added</Badge>
+                          ) : (
+                            <Button size="sm" kind="outline" aria-label={`Add ${c.parsed.name}`} onClick={() => setPicked({ parsed: c.parsed, source: c.source })} data-skill-pick={c.parsed.name}>
+                              Add
+                            </Button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </>
             )}
           </>
         )}

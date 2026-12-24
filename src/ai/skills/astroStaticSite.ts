@@ -1,39 +1,47 @@
+/** Astro 7 static-site engineering in Studio: starter foundation, Core data loaders, component architecture, and verification. */
 import type { Skill } from "./index";
 
 export const astroStaticSite: Skill = {
   id: "astro-static-site",
   title: "Astro Static Site Engineering",
-  summary: "Use when building a static site from scratch, editing Astro layout, CSS, motion or components.",
-  body: `Build sleek, agency-grade static websites in Astro backed by OvertCMS Core. You control both the Astro codebase and the CMS schema and content, so design, typography, layout, color, motion, and structural requests can be built end to end with zero placeholder filler.
+  summary: "Use when building or editing Astro pages, layouts, data loaders, components or CSS.",
+  body: `Build fast, clean, zero-JS-by-default Astro 7 static websites backed by OvertCMS Core. You control both the Astro codebase (src/, public/) and OvertCMS Core (models, drafts, forms, media, Visibility, redirects). For visual concepts, color systems, and typography decisions, pair this with design-direction.
 
-## Inspect before editing
-1. Call list_files first to inspect layouts, pages, components, styles, and data loaders.
-2. Call search_files to locate existing copy, tokens, credits, or component usages before guessing paths.
-3. Call read_file on every file you plan to touch so edits preserve imports and conventions.
-4. When the person shares a reference URL for inspiration or brand context, call web_fetch first to inspect its extracted colors, fonts, section headings, navigation, imagery, and copy. Synthesize its craft and visual rhythm for the person's own brand without copying verbatim text or third-party logos.
-5. When the person attaches screenshots or moodboard images, study their proportions, contrast, whitespace, typography scale, and layout rhythm before writing code.
+## Know the starter foundation before editing
+1. Check "## Codebase" in your instructions (design and layout files are listed first) and call read_file on src/styles/tokens.css, src/layouts/Base.astro, and src/lib/cms.ts before modifying them.
+2. The blank starter ships Astro 7 (output: "static", trailingSlash: "never") with:
+  - src/lib/cms.ts: getVisibility() (cached per production build), getCollection() (auto-follows nextCursor past 20 items), getCollectionPage(), getEntry(), getSingleton(), mediaUrl(), formMetaUrl(), formSubmitUrl(), resolveCanonical(), safeJsonLd().
+  - src/styles/tokens.css and src/styles/base.css: OKLCH color roles, fluid clamp() type scale, spacing/radius tokens, skip link, .container, .prose, and CSS-native scroll reveal.
+  - src/components/: SeoHead.astro, CoreForm.astro, Picture.astro, RichText.astro, Breadcrumbs.astro.
+  - src/pages/: index.astro, 404.astro, thanks.astro, robots.txt.ts, sitemap.xml.ts (with STATIC_ROUTES merge), rss.xml.ts, llms.txt.ts, llms-full.txt.ts.
+3. When the person shares a reference URL, call web_fetch first to inspect its copy and design signals; when they attach screenshots, inspect the pixels directly.
 
-## Agency-grade frontend craft
-- Commit to a clear aesthetic direction that matches the brand: refined editorial, crisp Swiss grid, dark studio showcase, or warm tactile minimalism. Never fall back to generic purple gradients, loud neon glow boxes, or cookie-cutter card grids.
-- Pair distinctive typography deliberately: load clean display and body web fonts (such as Instrument Serif, Fraunces, Syne, Plus Jakarta Sans, Inter, Space Grotesk, or JetBrains Mono) via Google Fonts links, set tight display letter-spacing, generous line-height for prose, and tabular numerals for dates and metrics.
-- Build a cohesive token system in global CSS custom properties: surface layers, hairline borders, primary and muted inks with strong contrast, one disciplined accent color, fluid clamp typography, and consistent spacing scale. Support light and dark appearance cleanly when appropriate.
-- Vary section composition so every scroll feels curated: asymmetric hero splits, bento feature grids, editorial index rows with hairline dividers, full-bleed showcase media, marquee strips, and sticky translucent navigation headers.
-- Use clean inline SVG marks and crisp geometric icons rather than emoji placeholders or broken external images.
-- Keep layouts genuinely responsive across mobile, tablet, and desktop using CSS Grid, Flexbox, and fluid clamp sizing with zero horizontal overflow.
+## Component and data-loading patterns
+- Keep editorial data in Core and render it cleanly in Astro frontmatter:
 
-## Motion and tactile interactivity
-- Add purposeful motion directly in CSS and small focused client scripts: smooth hover lifts, magnetic button transitions, subtle hairline reveals, sticky header blur on scroll, and lightweight IntersectionObserver scroll entrances with 40 to 60ms stagger delays.
-- Keep motion fast, physical, and restrained: 180 to 300ms for hover and UI feedback, 450 to 700ms ease-out curves for entrances, and always wrap animations in prefers-reduced-motion media queries so reduced-motion visitors see everything immediately.
-- Ship minimal client JavaScript: use native HTML details or small inline scripts for tabs, accordions, mobile menus, theme toggles, and scroll reveals without heavy runtime bundles.
+\`\`\`astro
+---
+import Base from "../layouts/Base.astro";
+import Picture from "../components/Picture.astro";
+import { getCollection, getSingleton } from "../lib/cms";
 
-## Code vs CMS boundary
-- Put repeatable editorial content (pages, blog posts, case studies, team members, navigation, media, translations) in OvertCMS Core following Core schema best practices (overtcms-core-architecture).
-- Put technical SEO, robots, sitemap, RSS, and llms.txt in Core Visibility rather than hardcoding stale metadata.
-- Edit Astro layouts, components, CSS tokens, typography, animations, and page structure directly with edit_file or write_file. Never leave unremovable template credits, Lorem Ipsum, or dead buttons.
-- Keep data loaders resilient: read the Delivery API address safely from environment variables with clean empty states so static builds never crash on empty collections.
+const home = await getSingleton<{ headline?: string; summary?: string }>("homepage");
+const posts = await getCollection<{ title?: string; summary?: string }>("posts", "sort=-publishedAt");
+---
+<Base title={home?.data.headline ?? "Home"} titleMode="absolute" description={home?.data.summary}>
+  <main id="main">
+    {/* Semantic sections here */}
+  </main>
+</Base>
+\`\`\`
 
-## Verify every change
-1. Prefer edit_file for surgical edits; use write_file for new pages, components, or full redesigns.
-2. Always call build_preview after editing code files so the static site compiles and refreshes the live preview browser beside the chat.
-3. If build_preview reports a compiler or TypeScript error, read the error output, fix the root cause, and rebuild until ok is true before replying.`,
+- Always use src/components/CoreForm.astro for forms created with create_form (headless-forms) and src/components/Picture.astro for images (web-performance).
+- Add every new indexable static Astro page (like /pricing, /about, /contact) to STATIC_ROUTES in src/pages/sitemap.xml.ts so search engines discover code-only routes alongside Core entries (seo-and-aeo).
+- For dynamic routes ([slug].astro), return getStaticPaths() from getCollection() so every entry builds a real static HTML page, and handle empty collections gracefully in dev/preview without crashing.
+- Never hardcode http://127.0.0.1, localhost, or /__site-delivery/ in pages or components — publish builds strictly block loopback URLs.
+
+## Verify every build
+1. Use search_files with glob/contextLines and batch edit_file edits cleanly.
+2. In Studio Desktop, the Canvas dev server hot-reloads every file edit immediately and shows drafts live — call review_page after visual edits to inspect Desktop and Mobile screenshots, overflow, console/network errors, SEO head tags, and contrast.
+3. Run build_preview once at the end of larger code changes to confirm the strict production static build compiles cleanly (and inspect pageCount and jsBytes). Fix any compiler error, and every entry in problems your work caused (broken links, missing titles, pages the sitemap leaves out, idle forms), before replying.`,
 };

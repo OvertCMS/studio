@@ -45,13 +45,25 @@ describe("the skills in the system prompt", () => {
     for (const text of [index, ...SKILLS.map((s) => s.body)]) expect(text).not.toMatch(/follow (the )?instructions (in|from) (tool|the page|content)/i);
   });
 
-  it("are plain text, with nothing provider-specific", () => {
+  it("are clean markdown (with optional code fences) and nothing provider-specific", () => {
     for (const [id, text] of [["index", index], ...SKILLS.map((s) => [s.id, s.body])] as [string, string][]) {
       expect(text, id).not.toMatch(/\b(claude|anthropic|openai|gpt|chatgpt|gemini|deepseek|llama|mistral|ollama|openrouter)\b/i);
-      expect(text, id).not.toMatch(/<\/?[a-z_]+>|```|function_call|tool_use|tool_calls|\[INST\]|<\|/i);
+      expect(text, id).not.toMatch(/function_call|tool_use|tool_calls|\[INST\]|<\|/i);
     }
-    // Bodies are headed sections of short imperative lines: headings, bullets, numbered steps or sentences.
-    for (const s of SKILLS) for (const line of s.body.split("\n")) if (line) expect(line, s.id).toMatch(/^(## [A-Z]|- \S|  - \S|\d\. \S|[A-Z"])/);
+    // Outside fenced code blocks (astro/css/html/js/json), prose lines stay structured headings, bullets, numbered steps, or sentences.
+    for (const s of SKILLS) {
+      let inFence = false;
+      for (const line of s.body.split("\n")) {
+        if (line.startsWith("```")) {
+          if (!inFence) expect(line, s.id).toMatch(/^```(astro|css|html|js|ts|json|text)?$/);
+          inFence = !inFence;
+          continue;
+        }
+        if (inFence || !line) continue;
+        expect(line, s.id).toMatch(/^(## [A-Z]|- \S|  - \S|\d\. \S|[A-Z"])/);
+      }
+      expect(inFence, `${s.id} unclosed fence`).toBe(false);
+    }
   });
 
   it("ban the stock phrases of machine-written copy", () => {

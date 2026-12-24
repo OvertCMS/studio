@@ -1,20 +1,21 @@
 /**
  * The sidebar (256px; a slide-over below 900px; hidden with ⌘\): the site switcher, New chat, the
  * active site's chats grouped by when they last changed (rename and delete on hover), and at the
- * foot Media, Settings and the account. The chats are read from this browser's storage only
+ * foot Media, Forms, Settings and the account. The chats are read from this browser's storage only
  * (ai/threads.ts), so the AI runtime loads with the first chat, not with the sidebar.
  */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { activeConfig, keysVersion, subscribeKeys } from "../ai/keys";
 import { deleteThread, groupThreads, pinThread, renameThread, useThreads, type ThreadMeta } from "../ai/threads";
-import { isLocalCore } from "../desktop/desktop";
+import { isDesktop, isLocalCore } from "../desktop/desktop";
 import { isCloudMode, useCloud } from "../lib/cloud";
-import { useStore } from "../lib/store";
+import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
 import { Confirm } from "../pages/settings/kit";
 import { follow, navigate, type Route } from "../router";
 import { Popover, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
+import { downloadUpdate, installUpdate, useAppUpdate } from "../desktop/updates";
 import { AccountMenu } from "./Account";
 import { openCloudStudioSite } from "./cloudSession";
 import { NewSiteDialog } from "./NewSite";
@@ -344,7 +345,7 @@ export function Sidebar({
   useSyncExternalStore(subscribeKeys, keysVersion);
   const noAi = !activeConfig();
   return (
-    <aside className={cx("sidebar", open && "open")} aria-label="Sidebar" data-sidebar="">
+    <aside className={cx("sidebar", open && "open")} aria-label="Sidebar" data-sidebar="" data-tip-bounds="">
       <div className="sidebar-head" data-tauri-drag-region="deep">
         <button type="button" className="icon-btn" data-tip="Hide sidebar" data-tip-kbd="⌘\" aria-label="Hide sidebar" onClick={onCollapse} data-collapse-sidebar="">
           <Icon name="sidebar" size={16} />
@@ -368,6 +369,10 @@ export function Sidebar({
               <Icon name="media" size={16} />
               <span>Media</span>
             </a>
+            <a href="/forms" className={cx("nav-row", route.name === "forms" && "on")} aria-current={route.name === "forms" ? "page" : undefined} onClick={follow} data-nav="forms">
+              <Icon name="forms" size={16} />
+              <span>Forms</span>
+            </a>
             <a href="/settings" className={cx("nav-row", route.name === "settings" && "on")} aria-current={route.name === "settings" ? "page" : undefined} onClick={follow} data-nav="settings">
               <Icon name="settings" size={16} />
               <span>Settings</span>
@@ -379,6 +384,7 @@ export function Sidebar({
       </div>
       {!noCloudSite && <Threads site={s.slug} current={route.name === "chat" ? route.threadId : null} />}
       <div className="sidebar-foot">
+        <SidebarUpdatePill />
         <AccountMenu />
       </div>
       {onResizeStart && (
@@ -393,5 +399,67 @@ export function Sidebar({
         />
       )}
     </aside>
+  );
+}
+
+function SidebarUpdatePill() {
+  const upd = useAppUpdate();
+  const s = useStore();
+  const [confirmBusy, setConfirmBusy] = useState<string | null>(null);
+  if (!isDesktop()) return null;
+  if (!["available", "downloading", "ready", "installing"].includes(upd.status)) return null;
+  const ver = upd.version ? `v${upd.version}` : "";
+  const label =
+    upd.status === "downloading"
+      ? `Downloading${typeof upd.percent === "number" ? ` ${upd.percent}%` : "…"}`
+      : upd.status === "ready"
+        ? "Restart to update"
+        : upd.status === "installing"
+          ? "Installing update…"
+          : `Update ${ver}`.trim();
+  const busy = upd.status === "downloading" || upd.status === "installing";
+  const onClick = async () => {
+    if (busy) return;
+    try {
+      if (upd.status === "available") {
+        await downloadUpdate();
+      } else if (upd.status === "ready") {
+        await store.flush().catch(() => undefined);
+        const res = await installUpdate(false);
+        if (res.busy) {
+          setConfirmBusy(res.message || "Work is still in progress. Restarting stops it immediately.");
+        }
+      }
+    } catch (err) {
+      s.toast(err instanceof Error ? err.message : "Could not update OvertCMS Studio.", "error");
+    }
+  };
+  return (
+    <>
+      <button
+        type="button"
+        className={cx("update-pill", upd.status === "ready" && "ready")}
+        disabled={busy}
+        onClick={() => void onClick()}
+        data-update-pill={upd.status}
+      >
+        <Icon name={upd.status === "ready" ? "refresh" : "download"} size={13} />
+        <span className="ellipsis">{label}</span>
+      </button>
+      {confirmBusy && (
+        <Confirm
+          title="Restart to update?"
+          action="Restart now"
+          danger
+          onClose={() => setConfirmBusy(null)}
+          onConfirm={() => {
+            setConfirmBusy(null);
+            void installUpdate(true).catch((err) => s.toast(err instanceof Error ? err.message : "Could not update OvertCMS Studio.", "error"));
+          }}
+        >
+          {confirmBusy}
+        </Confirm>
+      )}
+    </>
   );
 }

@@ -3,7 +3,6 @@
  * Core's routes check it (lib/permissions.ts): an editor or a viewer never meets a screen whose
  * every button Core would refuse. Kept free of React so it is tested on its own.
  */
-import { readCustomSkills } from "./customSkills";
 import { allows, type Action } from "./permissions";
 import type { User } from "./types";
 
@@ -25,6 +24,7 @@ export interface Surface {
 export const SITE_SETTINGS: readonly Surface[] = [
   { id: "site", label: "General", icon: "globe", action: "site.update" },
   { id: "domains", label: "Domains", icon: "link", action: "site.update" },
+  { id: "env", label: "Environment", icon: "key", action: "site.update" },
   { id: "visibility", label: "Search & AI", icon: "search", action: "site.updateVisibility" },
   { id: "redirects", label: "Redirects & webhooks", icon: "swap", action: "redirects.change", any: ["webhooks.read", "site.portable"] },
 ];
@@ -92,6 +92,9 @@ export const SETTINGS_INDEX: Readonly<Record<string, readonly { section: string;
     { section: "default", title: "Site addresses", words: "domain overtcms.app address url live site admin cloud dashboard delivery api routing route" },
     { section: "custom", title: "Custom domains", words: "custom domain hostname www apex dns cname txt record verify provider https ssl plan" },
   ],
+  env: [
+    { section: "env", title: "Environment variables", words: "env environment variables secrets keys tokens api build public posthog stripe turnstile" },
+  ],
   visibility: [
     { section: "seo", title: "Search engines", words: "seo title template description indexing noindex og image social sharing twitter" },
     { section: "sitemap", title: "Sitemap", words: "sitemap.xml change frequency priority" },
@@ -108,11 +111,10 @@ export const SETTINGS_INDEX: Readonly<Record<string, readonly { section: string;
     { section: "export", title: "Export & import", words: "export import backup ndjson portability" },
   ],
   ai: [
+    { section: "ai-accounts", title: "Your AI accounts", words: "accounts claude code codex antigravity opencode sign in login cli subscription" },
     { section: "providers", title: "Providers", words: "anthropic openai gemini deepseek openrouter custom model key provider" },
     { section: "ai-keys", title: "Keys", words: "session saved keys wipe browser" },
-    { section: "ai-tools", title: "Tools", words: "schema changes approval ask first" },
-    { section: "skills", title: "Skills", words: "skills playbooks load_skill template design language composition hierarchy motion typography copy imagery navigation seo accessibility conversion publishing localization landing" },
-    { section: "custom-skills", title: "Your skills", words: "add skill custom own skills library anthropic github link upload md markdown paste skill.md agent skills" },
+    { section: "ai-tools", title: "Tools", words: "schema changes approval ask first web search" },
   ],
   connect: [
     { section: "mcp", title: "MCP", words: "mcp claude chatgpt cursor endpoint oauth connector agent" },
@@ -150,12 +152,7 @@ export function searchSettings(q: string, tabs: readonly Surface[]): { tab: Surf
   const out: { tab: Surface; section?: string; title: string }[] = [];
   for (const tab of tabs) {
     if (has(tab.label)) out.push({ tab, title: tab.label });
-    for (const row of [...(SETTINGS_INDEX[tab.id] ?? []), ...(tab.id === "ai" ? customSkillRows() : [])]) if (has(`${row.title} ${row.words}`)) out.push({ tab, section: row.section, title: row.title });
+    for (const row of SETTINGS_INDEX[tab.id] ?? []) if (has(`${row.title} ${row.words}`)) out.push({ tab, section: row.section, title: row.title });
   }
   return out;
-}
-
-/** The skills added in this browser, each found by its name and description (AI models › Skills). */
-function customSkillRows(): { section: string; title: string; words: string }[] {
-  return readCustomSkills().map((k) => ({ section: `skill-${k.id}`, title: k.name, words: `skill custom ${k.id} ${k.description}` }));
 }

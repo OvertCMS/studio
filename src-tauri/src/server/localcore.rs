@@ -7,13 +7,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 const FIRST_CORE_PORT: u16 = 47825;
+/// Proactively refresh the local Core owner session before Core's 15-minute access cookie expires.
+const SESSION_FRESH_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,20 +29,32 @@ struct CoreCreds {
 
 pub struct LocalCore {
     base_url: RwLock<Option<String>>,
-    cookie: RwLock<String>,
+    cookies: RwLock<HashMap<String, String>>,
+    authenticated_at: RwLock<Option<Instant>>,
     creds: RwLock<Option<CoreCreds>>,
+    agent_api_keys: RwLock<HashMap<String, String>>,
+    draft_preview_keys: RwLock<HashMap<String, String>>,
     pid: Mutex<Option<u32>>,
+    lifecycle_lock: tokio::sync::Mutex<()>,
     auth_lock: tokio::sync::Mutex<()>,
+    agent_key_lock: tokio::sync::Mutex<()>,
+    draft_key_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for LocalCore {
     fn default() -> Self {
         Self {
             base_url: RwLock::new(None),
-            cookie: RwLock::new(String::new()),
+            cookies: RwLock::new(HashMap::new()),
+            authenticated_at: RwLock::new(None),
             creds: RwLock::new(None),
+            agent_api_keys: RwLock::new(HashMap::new()),
+            draft_preview_keys: RwLock::new(HashMap::new()),
             pid: Mutex::new(None),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
             auth_lock: tokio::sync::Mutex::new(()),
+            agent_key_lock: tokio::sync::Mutex::new(()),
+            draft_key_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -92,7 +107,8 @@ pub fn core_binary() -> Option<PathBuf> {
     dirs.push(dir.join("bin"));
     dirs.push(dir.join("resources").join("bin"));
     dirs.push(dir.to_path_buf());
-    // Dev build fallback
+    // Dev build fallback (never embed developer build path in release binaries)
+    #[cfg(debug_assertions)]
     dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("bin"));
     for d in dirs {
         for name in ["overtcms", "overtcms.exe"] {
@@ -109,15 +125,39 @@ fn free_port(from: u16) -> Option<u16> {
     (from..from.saturating_add(40)).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
 }
 
-fn extract_cookies(headers: &reqwest::header::HeaderMap) -> String {
-    headers
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|raw| raw.split(';').next().map(str::trim))
-        .filter(|pair| pair.contains('='))
-        .collect::<Vec<_>>()
-        .join("; ")
+fn parse_set_cookies(headers: &reqwest::header::HeaderMap) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        let mut parts = raw.split(';');
+        let Some(first) = parts.next().map(str::trim) else { continue };
+        let Some((name, value)) = first.split_once('=') else { continue };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let expired = value.is_empty()
+            || parts.any(|attr| {
+                let low = attr.trim().to_ascii_lowercase();
+                low == "max-age=0" || low.starts_with("max-age=-")
+            });
+        out.push((name.to_string(), (!expired).then(|| value.to_string())));
+    }
+    out
+}
+
+fn format_cookie_jar(jar: &HashMap<String, String>) -> Option<String> {
+    if jar.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<(&String, &String)> = jar.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    Some(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+}
+
+fn agent_key_name(slug: &str, approved: bool) -> String {
+    format!("{slug}{}", if approved { "#approved" } else { "" })
 }
 
 impl LocalCore {
@@ -126,11 +166,57 @@ impl LocalCore {
     }
 
     pub fn cookie_header(&self) -> Option<String> {
-        self.cookie.read().ok().map(|g| g.clone()).filter(|s| !s.is_empty())
+        self.cookies.read().ok().and_then(|g| format_cookie_jar(&g))
+    }
+
+    /// Merges any `Set-Cookie` headers from local Core into the in-memory session jar so rotated
+    /// access/refresh tokens stay current instead of going stale.
+    pub fn merge_set_cookies(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        let updates = parse_set_cookies(headers);
+        if updates.is_empty() {
+            return false;
+        }
+        let mut inserted_any = false;
+        if let Ok(mut jar) = self.cookies.write() {
+            for (name, value) in updates {
+                match value {
+                    Some(v) => {
+                        jar.insert(name, v);
+                        inserted_any = true;
+                    }
+                    None => {
+                        jar.remove(&name);
+                    }
+                }
+            }
+        }
+        if inserted_any {
+            if let Ok(mut ts) = self.authenticated_at.write() {
+                *ts = Some(Instant::now());
+            }
+        }
+        inserted_any
+    }
+
+    fn is_session_fresh(&self) -> bool {
+        let has_cookies = self.cookies.read().ok().is_some_and(|g| !g.is_empty());
+        if !has_cookies {
+            return false;
+        }
+        self.authenticated_at
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < SESSION_FRESH_TTL)
     }
 
     /// Starts the bundled local OvertCMS Core, waits until healthy, and signs in automatically.
-    pub async fn start(&self, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
+    pub async fn start(self: &Arc<Self>, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.start_locked(config_dir, http).await
+    }
+
+    async fn start_locked(self: &Arc<Self>, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
         if let Some(existing) = self.base_url() {
             return Ok(existing);
         }
@@ -179,9 +265,22 @@ impl LocalCore {
         if let Ok(mut g) = self.pid.lock() {
             *g = pid;
         }
-        // Keep child reaped if it exits unexpectedly.
+        // Reap child and clear stale pid / base_url if Core exits unexpectedly so we never signal a recycled PID.
+        let this = Arc::clone(self);
         tokio::spawn(async move {
             let _ = child.wait().await;
+            let mut cleared = false;
+            if let Ok(mut g) = this.pid.lock() {
+                if *g == pid {
+                    *g = None;
+                    cleared = true;
+                }
+            }
+            if cleared {
+                if let Ok(mut b) = this.base_url.write() {
+                    *b = None;
+                }
+            }
         });
 
         let base = format!("http://{bind}");
@@ -213,6 +312,10 @@ impl LocalCore {
 
     async fn authenticate(&self, http: &reqwest::Client) -> Result<String, String> {
         let _guard = self.auth_lock.lock().await;
+        self.authenticate_locked(http).await
+    }
+
+    async fn authenticate_locked(&self, http: &reqwest::Client) -> Result<String, String> {
         let Some(base) = self.base_url() else {
             return Err("Local Core is not running.".into());
         };
@@ -244,12 +347,15 @@ impl LocalCore {
                 .send()
                 .await
                 .map_err(|e| format!("Local Core setup failed: {e}"))?;
-            let cookies = extract_cookies(setup_res.headers());
-            if setup_res.status().is_success() && !cookies.is_empty() {
-                if let Ok(mut g) = self.cookie.write() {
-                    *g = cookies.clone();
+            if setup_res.status().is_success() {
+                if let Ok(mut jar) = self.cookies.write() {
+                    jar.clear();
                 }
-                return Ok(cookies);
+                if self.merge_set_cookies(setup_res.headers()) {
+                    if let Some(c) = self.cookie_header() {
+                        return Ok(c);
+                    }
+                }
             }
         }
 
@@ -265,31 +371,230 @@ impl LocalCore {
             .send()
             .await
             .map_err(|e| format!("Local Core login failed: {e}"))?;
-        let cookies = extract_cookies(login_res.headers());
-        if !login_res.status().is_success() || cookies.is_empty() {
+        if !login_res.status().is_success() {
             return Err(format!("Local Core authentication failed ({}).", login_res.status().as_u16()));
         }
-        if let Ok(mut g) = self.cookie.write() {
-            *g = cookies.clone();
+        if let Ok(mut jar) = self.cookies.write() {
+            jar.clear();
         }
-        Ok(cookies)
+        if !self.merge_set_cookies(login_res.headers()) {
+            return Err("Local Core login returned no session cookies.".into());
+        }
+        self.cookie_header().ok_or_else(|| "Local Core login returned empty session cookies.".into())
     }
 
-    pub async fn refresh_auth(&self, http: &reqwest::Client) -> Option<String> {
-        self.authenticate(http).await.ok()
+    /// Returns a fresh local Core cookie header, proactively re-authenticating if the session is
+    /// missing or older than `SESSION_FRESH_TTL`.
+    pub async fn ensure_fresh_auth(&self, http: &reqwest::Client) -> Option<String> {
+        if self.is_session_fresh() {
+            if let Some(c) = self.cookie_header() {
+                return Some(c);
+            }
+        }
+        let _guard = self.auth_lock.lock().await;
+        if self.is_session_fresh() {
+            if let Some(c) = self.cookie_header() {
+                return Some(c);
+            }
+        }
+        self.authenticate_locked(http).await.ok().or_else(|| self.cookie_header())
+    }
+
+    /// Returns a loopback-locked API key for the Core MCP calls of local CLI coding agents, cached in
+    /// memory per site slug. Only Studio's own MCP proxy (`agent_mcp.rs`) uses it: the agent never
+    /// gets it. It cannot publish or delete entries, delete media, or read form submissions.
+    /// `approved` returns the key for one call the person approved, which can publish and delete.
+    pub async fn ensure_agent_api_key(&self, http: &reqwest::Client, site_slug: &str, approved: bool) -> Option<String> {
+        let slug = site_slug.trim();
+        let slug = if slug.is_empty() { "default" } else { slug };
+        let cached = agent_key_name(slug, approved);
+        if let Ok(g) = self.agent_api_keys.read() {
+            if let Some(existing) = g.get(&cached) {
+                return Some(existing.clone());
+            }
+        }
+        let _guard = self.agent_key_lock.lock().await;
+        if let Ok(g) = self.agent_api_keys.read() {
+            if let Some(existing) = g.get(&cached) {
+                return Some(existing.clone());
+            }
+        }
+        let mut scopes = vec![
+            "delivery:read",
+            "schema:read",
+            "schema:write",
+            "site:read",
+            "site:write",
+            "entries:read",
+            "entries:write",
+            "media:read",
+            "media:write",
+            "forms:read",
+            "forms:write",
+            "forms:submit",
+        ];
+        if approved {
+            scopes.extend(["entries:publish", "entries:delete"]);
+        }
+        let plaintext = self
+            .mint_site_api_key(
+                http,
+                slug,
+                if approved { "OvertCMS Studio Approved Actions" } else { "OvertCMS Studio Local Agent" },
+                "schema_admin",
+                &scopes,
+                600,
+                10000,
+            )
+            .await?;
+        if let Ok(mut g) = self.agent_api_keys.write() {
+            g.insert(cached, plaintext.clone());
+        }
+        Some(plaintext)
+    }
+
+    /// Forgets a key Core no longer accepts, so the next call makes a new one.
+    pub fn forget_agent_api_key(&self, site_slug: &str, approved: bool) {
+        if let Ok(mut g) = self.agent_api_keys.write() {
+            g.remove(&agent_key_name(site_slug, approved));
+        }
+    }
+
+    /// Returns a loopback-locked read-only API key for Studio's local Canvas draft-preview proxy
+    /// (`/__site-draft/{site}/delivery/v1/...`), cached in memory per site slug.
+    pub async fn ensure_draft_preview_api_key(&self, http: &reqwest::Client, site_slug: &str) -> Option<String> {
+        let slug = site_slug.trim();
+        let slug = if slug.is_empty() { "default" } else { slug };
+        if let Ok(g) = self.draft_preview_keys.read() {
+            if let Some(existing) = g.get(slug) {
+                return Some(existing.clone());
+            }
+        }
+        let _guard = self.draft_key_lock.lock().await;
+        if let Ok(g) = self.draft_preview_keys.read() {
+            if let Some(existing) = g.get(slug) {
+                return Some(existing.clone());
+            }
+        }
+        let plaintext = self
+            .mint_site_api_key(
+                http,
+                slug,
+                "OvertCMS Studio Draft Preview",
+                "agent_drafter",
+                &["delivery:read", "entries:read"],
+                1200,
+                0,
+            )
+            .await?;
+        if let Ok(mut g) = self.draft_preview_keys.write() {
+            g.insert(slug.to_string(), plaintext.clone());
+        }
+        Some(plaintext)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_site_api_key(
+        &self,
+        http: &reqwest::Client,
+        slug: &str,
+        key_name: &str,
+        preset: &str,
+        scopes: &[&str],
+        rate_limit_rpm: u32,
+        daily_write_cap: u32,
+    ) -> Option<String> {
+        let base = self.base_url()?;
+        let cookie = self.ensure_fresh_auth(http).await?;
+
+        // Remove any prior key with this exact Studio-managed name on this site so repeated launches never pile up keys.
+        if let Ok(list_res) = http
+            .get(format!("{base}/admin-api/v1/sites/{slug}/api-keys"))
+            .header("Cookie", &cookie)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if let Ok(val) = list_res.json::<Value>().await {
+                if let Some(items) = val.get("apiKeys").and_then(Value::as_array) {
+                    for item in items {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                        if name == key_name && !id.is_empty() {
+                            let _ = http
+                                .delete(format!("{base}/admin-api/v1/sites/{slug}/api-keys/{id}"))
+                                .header("Cookie", &cookie)
+                                .header("Origin", &base)
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut payload = json!({
+            "name": key_name,
+            "preset": preset,
+            "scopes": scopes,
+            "allowedIps": ["127.0.0.1", "::1"],
+            "rateLimitRpm": rate_limit_rpm,
+        });
+        if daily_write_cap > 0 {
+            payload["dailyWriteCap"] = json!(daily_write_cap);
+        }
+
+        let create_res = http
+            .post(format!("{base}/admin-api/v1/sites/{slug}/api-keys"))
+            .header("Cookie", &cookie)
+            .header("Origin", &base)
+            .json(&payload)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !create_res.status().is_success() {
+            return None;
+        }
+        let body: Value = create_res.json().await.ok()?;
+        let plaintext = body.get("plaintextKey").and_then(Value::as_str)?.trim().to_string();
+        (!plaintext.is_empty()).then_some(plaintext)
+    }
+
+    /// Re-authenticates local Core after a `401 Unauthorized`, deduplicating concurrent refreshes
+    /// that observed the same stale cookie header.
+    pub async fn refresh_auth_if_stale(&self, http: &reqwest::Client, failed_cookie: Option<&str>) -> Option<String> {
+        let _guard = self.auth_lock.lock().await;
+        if let (Some(failed), Some(current)) = (failed_cookie, self.cookie_header()) {
+            if current != failed && self.is_session_fresh() {
+                return Some(current);
+            }
+        }
+        self.authenticate_locked(http).await.ok()
     }
 
     /// Stops and restarts the bundled local OvertCMS Core engine and refreshes its session cookie.
-    pub async fn restart(&self, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
+    pub async fn restart(self: &Arc<Self>, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
+        let _guard = self.lifecycle_lock.lock().await;
         self.stop_now();
         if let Ok(mut g) = self.base_url.write() {
             *g = None;
         }
-        if let Ok(mut g) = self.cookie.write() {
+        if let Ok(mut g) = self.cookies.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.authenticated_at.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.agent_api_keys.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.draft_preview_keys.write() {
             g.clear();
         }
         tokio::time::sleep(Duration::from_millis(180)).await;
-        self.start(config_dir, http).await
+        self.start_locked(config_dir, http).await
     }
 
     pub fn stop_now(&self) {
@@ -303,5 +608,34 @@ impl LocalCore {
                 let _ = pid;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+
+    #[test]
+    fn merges_rotated_cookies_and_drops_expired_ones() {
+        let lc = LocalCore::default();
+        let mut h1 = HeaderMap::new();
+        h1.append(SET_COOKIE, HeaderValue::from_static("overtcms_access=old_a; Path=/; HttpOnly"));
+        h1.append(SET_COOKIE, HeaderValue::from_static("overtcms_refresh=old_r; Path=/; HttpOnly"));
+        assert!(lc.merge_set_cookies(&h1));
+        assert_eq!(lc.cookie_header().as_deref(), Some("overtcms_access=old_a; overtcms_refresh=old_r"));
+        assert!(lc.is_session_fresh());
+
+        // Rotating access token preserves refresh token.
+        let mut h2 = HeaderMap::new();
+        h2.append(SET_COOKIE, HeaderValue::from_static("overtcms_access=new_a; Path=/; HttpOnly"));
+        assert!(lc.merge_set_cookies(&h2));
+        assert_eq!(lc.cookie_header().as_deref(), Some("overtcms_access=new_a; overtcms_refresh=old_r"));
+
+        // Max-Age=0 clears the cookie.
+        let mut h3 = HeaderMap::new();
+        h3.append(SET_COOKIE, HeaderValue::from_static("overtcms_access=; Path=/; Max-Age=0"));
+        lc.merge_set_cookies(&h3);
+        assert_eq!(lc.cookie_header().as_deref(), Some("overtcms_refresh=old_r"));
     }
 }

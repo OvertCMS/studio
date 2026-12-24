@@ -14,7 +14,7 @@
  * Tools the person's role cannot use are never offered to the model (`toolsFor`).
  *
  * The tools for Core features added after §5.3 (versions, the trash and archive, schedules,
- * batches, reference options, media import and deletion, webhook deliveries, the audit log) live
+ * batches, reference options, media import and deletion, webhook deliveries, the audit log, forms) live
  * in ./tools/*.ts, built from the shared pieces in ./tools/kit.ts; this file lists them all.
  */
 import { ApiError, delivery, mediaSrc, sites as sitesApi } from "../lib/api";
@@ -31,9 +31,11 @@ import { skillTools } from "./skills/tool";
 import { batchEntries, searchReferenceOptions } from "./tools/content";
 import { listSchemaVersions, recentActivity, restoreVersion } from "./tools/history";
 import { archiveEntry, cancelSchedule, listScheduled, listTrash, purgeEntry, restoreEntry } from "./tools/lifecycle";
-import { deleteMedia, importMediaFromUrl } from "./tools/media";
+import { deleteMedia, importMediaFromUrl, viewMedia } from "./tools/media";
 import { listTranslations, translateEntry } from "./tools/languages";
 import { listWebhookDeliveries, replayWebhookDelivery, updateWebhook } from "./tools/webhooks";
+import { FORM_TOOLS } from "./tools/forms";
+import { ENV_TOOLS } from "./tools/env";
 import { BROWSER_TOOLS } from "./tools/browser";
 import { WORKSPACE_TOOLS } from "./tools/workspace";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
@@ -92,22 +94,27 @@ export type { Prepared, Scope, ToolDef, ToolEnv, ToolOutcome } from "./tools/kit
 /** Every tool by tier: §5.3 of the architecture, then the tools for Core features added since (./tools/*). */
 export const TOOL_TABLE: Record<ToolTier, readonly string[]> = {
   read: [
-    "list_sites", "get_site", "get_schema", "list_entries", "get_entry", "get_singleton", "list_media", "get_visibility", "preview_visibility_artifact", "list_redirects", "list_webhooks", "list_versions", "diff_versions",
+    "list_sites", "get_site", "get_schema", "list_entries", "get_entry", "get_singleton", "list_media", "view_media", "get_visibility", "preview_visibility_artifact", "list_redirects", "list_webhooks", "list_versions", "diff_versions",
     "load_skill", "list_schema_versions", "list_trash", "list_scheduled", "search_reference_options", "list_webhook_deliveries", "recent_activity",
     "list_translations",
+    "list_forms", "get_form", "list_form_submissions",
+    "list_env_vars",
     "list_files", "read_file", "search_files", "get_build_status", "web_fetch",
-    "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs",
+    "review_page", "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs",
   ],
   draft: [
     "create_page", "create_entry", "update_entry_draft", "update_singleton_draft", "add_block", "update_block", "move_block", "remove_block", "upload_media", "update_media_meta", "create_redirect", "update_visibility", "update_site_details",
     "restore_version", "restore_entry", "import_media_from_url",
     "translate_entry",
     "schedule_entry", "cancel_schedule", "archive_entry", "trash_entry", "delete_redirect", "create_webhook", "update_webhook", "test_webhook", "replay_webhook_delivery",
+    "create_form", "update_form",
+    "request_env_var",
     "write_file", "edit_file", "delete_file", "build_preview",
   ],
   schema: ["create_component", "update_component", "create_post_type", "update_post_type"],
   high: [
     "publish_entries", "unpublish_entry", "purge_entry", "delete_post_type", "delete_component", "delete_media", "delete_webhook", "pause_agent_writes", "resume_agent_writes", "batch_entries", "import_site_ndjson",
+    "delete_form",
   ],
 };
 
@@ -259,6 +266,7 @@ export function subjectOf(env: Pick<ToolEnv, "store">, name: string, input: Data
   if (e) return entrySubject(env, e);
   if (o.tab?.kind === "schema") return { name: object, noun: o.tab.target, nouns: `${o.tab.target}s` };
   if (o.tab?.kind === "visibility") return { name: o.tab.artifact, noun: "file", nouns: "files" };
+  if (o.tab?.kind === "document") return { name: o.tab.title, noun: "document", nouns: "documents" };
   if (typeof out.filename === "string") return { name: out.filename, noun: "file", nouns: "files" };
   return undefined;
 }
@@ -1354,7 +1362,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "import_site_ndjson",
     tier: "high",
-    description: "Imports an OvertCMS NDJSON export into this site (schema, entries, media records, redirects). It is checked first (dry run), then the person approves the result.",
+    description: "Imports an OvertCMS NDJSON export into this site (schema, entries, media records, redirects, form definitions). It is checked first (dry run), then the person approves the result.",
     input_schema: obj({ ndjson: str("The NDJSON text, one JSON record per line.") }, ["ndjson"]),
     allowed: by("site.import"),
     describe: () => "Imported a site export",
@@ -1387,9 +1395,12 @@ const TOOLS: ToolDef[] = [
   archiveEntry,
   purgeEntry,
   batchEntries,
+  viewMedia,
   deleteMedia,
   replayWebhookDelivery,
   updateWebhook,
+  ...FORM_TOOLS,
+  ...ENV_TOOLS,
   ...WORKSPACE_TOOLS,
   ...BROWSER_TOOLS,
 ];

@@ -2,17 +2,18 @@
  * Studio: setup or sign-in first, then the app at the address the browser asked for (src/router.ts):
  * the sidebar (shell/Sidebar.tsx) beside one place: All sites (`/sites`, where Studio lands when
  * there is more than one site to choose from), the workspace (a new chat at `/`, a chat beside
- * the site's live canvas at `/chat/:id`) or Media. Places other than the new chat load when first opened.
+ * the site's live canvas at `/chat/:id`) Media or Forms (`/forms/:slug`). Places other than the new chat load when first opened.
  * Settings (`/settings/:tab`) is a large dialog over the page it was opened on, which stays as it
  * was under it (src/router.ts). Step-up confirmations (StepUpModal), ⌘K, the shortcuts sheet, the
  * Publish dialog and toasts sit above everything.
  */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { offerDemo } from "./ai/keys";
+import { offerDemo, retireDemo } from "./ai/keys";
 import { notifyThreadsChanged } from "./ai/threads";
 import { Connect } from "./desktop/Connect";
-import { canvasApi } from "./desktop/browser";
+import { canvasApi, onDesktopEvent, reloadCanvases } from "./desktop/browser";
 import { isDesktop, onShowConnect, startDesktop } from "./desktop/desktop";
+import { useAppUpdate } from "./desktop/updates";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
 import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, loadCloudStudioSites, onCloudSignedOut, pickInitialCloudStudioSite, refreshCloudSession, useCloud, type CloudStudioSite } from "./lib/cloud";
 import { onKeyDown } from "./lib/shortcuts";
@@ -23,6 +24,7 @@ import { follow, navigate, parse, settingsBackground, useRoute, type Route } fro
 import { AcceptInvite, CloudNoProjects, CloudPrivatePreview, CloudSignIn, EnrollTotp, ForgotPassword, ResetPassword, Setup, SignIn, Unreachable } from "./shell/Auth";
 import { bindCloudProjectTransport, clearCloudRuntime, hydrateCloudAccount } from "./shell/cloudSession";
 import { CommandPalette, HelpSheet } from "./shell/Command";
+import { NewSiteDialog } from "./shell/NewSite";
 import { PublishDialog } from "./shell/Publish";
 import { Sidebar } from "./shell/Sidebar";
 import { useSplitOpen } from "./shell/split";
@@ -37,6 +39,7 @@ import { Tooltips } from "./ui/Tooltip";
 const WorkspaceView = lazy(() => import("./ai/ui/WorkspaceView"));
 const SitesPage = lazy(() => import("./pages/SitesPage"));
 const MediaPage = lazy(() => import("./pages/MediaPage"));
+const FormsPage = lazy(() => import("./pages/FormsPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
 type Phase =
@@ -57,6 +60,14 @@ type Phase =
 /** The active site's accent (STUDIO_THEME, else its canvas manifest's) on Studio's own surfaces. */
 function useSiteAccent() {
   const s = useStore();
+  // Surface once if a previous auto-update did not take effect after restart (N24).
+  const appUpdate = useAppUpdate();
+  const warnedUpdate = useRef(false);
+  useEffect(() => {
+    if (warnedUpdate.current || appUpdate.status !== "error" || !appUpdate.message?.includes("was not applied")) return;
+    warnedUpdate.current = true;
+    store.toast(appUpdate.message, "error", { href: { label: "Releases", url: appUpdate.releasesUrl } });
+  }, [appUpdate.status, appUpdate.message, appUpdate.releasesUrl]);
   useEffect(() => {
     applyTheme(asThemePair(s.config.theme) ?? asThemePair(s.manifest.theme) ?? null);
   }, [s.config.theme, s.manifest.theme]);
@@ -268,11 +279,67 @@ function Shell() {
     if (was.current === "home" && view.name !== "home" && store.ui.preview) store.setUi({ preview: false });
     was.current = view.name;
   }, [view.name]);
+  const s = useStore();
+  // Surface once if a previous auto-update did not take effect after restart (N24).
+  const appUpdate = useAppUpdate();
+  const warnedUpdate = useRef(false);
+  useEffect(() => {
+    if (warnedUpdate.current || appUpdate.status !== "error" || !appUpdate.message?.includes("was not applied")) return;
+    warnedUpdate.current = true;
+    store.toast(appUpdate.message, "error", { href: { label: "Releases", url: appUpdate.releasesUrl } });
+  }, [appUpdate.status, appUpdate.message, appUpdate.releasesUrl]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => onKeyDown(e, { toggleSidebar: toggle, closeSidebar: () => setDrawer(false), sidebarOpen: narrow && drawer });
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   }, [toggle, narrow, drawer]);
+
+  // Native desktop application menu bar actions (src-tauri/src/menu.rs).
+  useEffect(() => {
+    if (!isDesktop()) return;
+    return onDesktopEvent((ev) => {
+      if (ev.type !== "menu-action") return;
+      switch (ev.action) {
+        case "new-chat":
+          navigate("/");
+          requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-prompt]")?.focus());
+          break;
+        case "new-site":
+          store.setUi({ newSiteOpen: true });
+          break;
+        case "open-media":
+          navigate("/media");
+          break;
+        case "open-forms":
+          navigate("/forms");
+          break;
+        case "open-sites":
+          navigate("/sites");
+          break;
+        case "open-settings":
+          if (!/^\/settings(\/|$)/.test(location.pathname)) navigate("/settings");
+          break;
+        case "open-publish":
+          store.setUi({ publishOpen: true });
+          break;
+        case "command-palette":
+          store.setUi({ commandOpen: !store.ui.commandOpen });
+          break;
+        case "toggle-sidebar":
+          toggle();
+          break;
+        case "toggle-preview":
+          store.setUi({ preview: !store.ui.preview });
+          break;
+        case "reload-preview":
+          reloadCanvases();
+          break;
+        case "keyboard-shortcuts":
+          store.setUi({ helpOpen: !store.ui.helpOpen });
+          break;
+      }
+    });
+  }, [toggle]);
 
   useEffect(() => {
     if (noCloudProject && route.name !== "sites") navigate("/sites", { replace: true });
@@ -295,6 +362,9 @@ function Shell() {
         break;
       case "media":
         page = <MediaPage />;
+        break;
+      case "forms":
+        page = <FormsPage slug={view.slug} />;
         break;
       case "redirect":
         page = <Redirect to={view.to} site={view.site} />;
@@ -344,6 +414,7 @@ function Shell() {
       <CommandPalette />
       <HelpSheet />
       <PublishDialog />
+      {s.ui.newSiteOpen && <NewSiteDialog onClose={() => store.setUi({ newSiteOpen: false })} />}
       {isDesktop() && <CloudSyncDialog />}
       {isDesktop() && <AccountSignInDialog />}
       <Toasts />
@@ -412,7 +483,10 @@ export function App() {
       return;
     }
     configureCloud(store.config.cloudApiUrl, store.config.cloudAppUrl);
+    // The keyless demo exists only where Studio runs with STUDIO_DEMO=on; elsewhere a demo left on
+    // by an earlier run in this browser is turned off, so it never shows in the model picker.
     if (store.config.demo) offerDemo();
+    else retireDemo();
     store.emit();
 
     if (isCloudMode()) {

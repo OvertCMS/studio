@@ -189,9 +189,9 @@
   document.addEventListener("DOMContentLoaded", hideToolbar, { once: true });
 
   // ------------------------------------------------------------------ keys Studio answers to
-  const STUDIO_KEYS = new Set(["k", "n", "o", "\\", ",", "p", "r", "t", "[", "]", "l", "-", "_", "=", "+", "0"]);
+  const STUDIO_KEYS = new Set(["k", "n", "o", "\\", ",", "p", "r", "t", "w", ".", "[", "]", "l", "-", "_", "=", "+", "0"]);
   window.addEventListener("keydown", (e) => {
-    if (e.defaultPrevented) return;
+    if (!e.isTrusted || e.defaultPrevented) return;
     if (picking && e.key === "Escape") return;
     const mod = e.metaKey || e.ctrlKey;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -239,6 +239,12 @@
       refs.set(el, r);
     }
     byRef.set(r, new WeakRef(el));
+    if (byRef.size > 1000) {
+      for (const [k, wr] of byRef) {
+        const target = wr.deref();
+        if (!target || !target.isConnected) byRef.delete(k);
+      }
+    }
     return r;
   };
   const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "META", "LINK", "HEAD", "ASTRO-DEV-TOOLBAR"]);
@@ -790,12 +796,20 @@
 
   // ------------------------------------------------------------------ results of scripts Studio runs
   const results = new Map();
+  const storeResult = (id, payload) => {
+    results.set(id, payload);
+    while (results.size > 50) {
+      const oldest = results.keys().next().value;
+      if (oldest === undefined) break;
+      results.delete(oldest);
+    }
+  };
   function start(id, fn) {
     Promise.resolve()
       .then(fn)
       .then(
-        (v) => results.set(id, { ok: true, value: v === undefined ? null : v }),
-        (e) => results.set(id, { ok: false, error: e && e.message ? e.message : String(e) }),
+        (v) => storeResult(id, { ok: true, value: v === undefined ? null : v }),
+        (e) => storeResult(id, { ok: false, error: e && e.message ? e.message : String(e) }),
       );
     return id;
   }
@@ -810,12 +824,212 @@
     }
   }
 
+  // ------------------------------------------------------------------ local lab CLS / LCP observers
+  let labCls = 0;
+  let labLcpMs = null;
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        if (!e.hadRecentInput && typeof e.value === "number") labCls += e.value;
+      }
+    }).observe({ type: "layout-shift", buffered: true });
+  } catch {
+    // Not supported in this engine.
+  }
+  try {
+    new PerformanceObserver((list) => {
+      const entries = list.getEntries();
+      const last = entries[entries.length - 1];
+      if (last && typeof last.startTime === "number") labLcpMs = Math.round(last.startTime);
+    }).observe({ type: "largest-contentful-paint", buffered: true });
+  } catch {
+    // Not supported in this engine.
+  }
+
+  function parseRgb(str) {
+    const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/.exec(str || "");
+    if (!m) return null;
+    const a = m[4] === undefined ? 1 : Number(m[4]);
+    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a };
+  }
+  function luminance(c) {
+    const ch = [c.r, c.g, c.b].map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  }
+  function effectiveBg(el) {
+    for (let n = el; n; n = n.parentElement) {
+      const c = parseRgb(getComputedStyle(n).backgroundColor);
+      if (c && c.a >= 0.9) return c;
+    }
+    return null;
+  }
+
+  /** Comprehensive visual, SEO, accessibility, overflow, image, and local-lab perf review of the current page. */
+  function review() {
+    const doc = document.documentElement;
+    const vw = innerWidth;
+    const scrollW = doc.scrollWidth;
+    let overflowOffender = null;
+    if (scrollW > vw + 1) {
+      let worstRight = vw;
+      for (const el of document.querySelectorAll("body *")) {
+        if (SKIP.has(el.tagName) || el.id === "overt-canvas-pick" || hidden(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.right > worstRight + 1) {
+          worstRight = r.right;
+          overflowOffender = {
+            selector: cssPath(el),
+            rightPx: Math.round(r.right),
+            overflowPx: Math.round(r.right - vw),
+            source: sourceOf(el),
+          };
+        }
+      }
+    }
+
+    const h1s = [...document.querySelectorAll("h1")].filter((el) => !hidden(el));
+    const jsonLdScripts = [...document.querySelectorAll('script[type="application/ld+json"]')];
+    const jsonLdErrors = [];
+    for (let i = 0; i < jsonLdScripts.length; i++) {
+      try {
+        JSON.parse(jsonLdScripts[i].textContent || "");
+      } catch (err) {
+        jsonLdErrors.push(`block ${i + 1}: ${err && err.message ? err.message : "invalid JSON"}`);
+      }
+    }
+    const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute("content") || "";
+    const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute("href") || "";
+    const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute("content") || "";
+    const robots = document.querySelector('meta[name="robots"]')?.getAttribute("content") || "";
+
+    const resSizes = new Map();
+    try {
+      for (const e of performance.getEntriesByType("resource")) {
+        if (e.name && typeof e.transferSize === "number" && e.transferSize > 0) {
+          resSizes.set(e.name, e.transferSize);
+        }
+      }
+    } catch {
+      // Ignore
+    }
+
+    const missingAlt = [];
+    const missingDimensions = [];
+    const brokenImages = [];
+    const oversizedImages = [];
+    for (const img of document.querySelectorAll("img")) {
+      if (hidden(img)) continue;
+      const src = img.currentSrc || img.getAttribute("src") || "";
+      if (!img.hasAttribute("alt")) missingAlt.push(clip(src, 120));
+      const hasAttrDims = img.hasAttribute("width") && img.hasAttribute("height");
+      const cs = getComputedStyle(img);
+      const hasAspect = cs.aspectRatio && cs.aspectRatio !== "auto";
+      if (!hasAttrDims && !hasAspect) missingDimensions.push(clip(src, 120));
+      if (img.complete && img.naturalWidth === 0) brokenImages.push(clip(src, 120));
+      const bytes = resSizes.get(src);
+      if (bytes && bytes > 300 * 1024) oversizedImages.push({ src: clip(src, 120), kb: Math.round(bytes / 1024) });
+    }
+
+    const unlabeledInputs = [];
+    for (const el of document.querySelectorAll("input, select, textarea")) {
+      if (hidden(el)) continue;
+      const t = (el.type || "").toLowerCase();
+      if (["hidden", "submit", "button", "reset"].includes(t)) continue;
+      if (!nameOf(el)) unlabeledInputs.push(cssPath(el));
+    }
+
+    const smallTargets = [];
+    for (const el of document.querySelectorAll("a[href], button")) {
+      if (hidden(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && (r.width < 24 || r.height < 24)) {
+        smallTargets.push({ selector: cssPath(el), text: clip(nameOf(el), 40), w: Math.round(r.width), h: Math.round(r.height) });
+      }
+    }
+
+    const lowContrast = [];
+    const sampleEls = [...document.querySelectorAll("h1, h2, h3, p, a, button")].slice(0, 60);
+    for (const el of sampleEls) {
+      if (hidden(el) || !one(el.textContent || "")) continue;
+      const cs = getComputedStyle(el);
+      const fg = parseRgb(cs.color);
+      const bg = effectiveBg(el);
+      if (!fg || !bg || fg.a < 0.85) continue;
+      const l1 = luminance(fg);
+      const l2 = luminance(bg);
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      const fontSize = parseFloat(cs.fontSize) || 16;
+      const bold = Number(cs.fontWeight) >= 700;
+      const minRatio = fontSize >= 24 || (bold && fontSize >= 18.66) ? 3.0 : 4.5;
+      if (ratio < minRatio) {
+        lowContrast.push({ selector: cssPath(el), ratio: Number(ratio.toFixed(2)), required: minRatio, text: clip(one(el.textContent || ""), 40) });
+      }
+    }
+
+    const invisibleAtPaint = [];
+    for (const el of document.querySelectorAll("main h1, main h2, header, [data-reveal]")) {
+      const r = el.getBoundingClientRect();
+      if (r.top < innerHeight && r.bottom > 0 && parseFloat(getComputedStyle(el).opacity) === 0) {
+        invisibleAtPaint.push({ selector: cssPath(el), text: clip(one(el.textContent || ""), 50) });
+      }
+    }
+
+    const consoleErrors = logs.filter((l) => l.level === "error").slice(-10).map((l) => clip(l.text, 300));
+    const failedRequests = net
+      .filter((r) => r.status === 0 || (typeof r.status === "number" && r.status >= 400) || r.error)
+      .slice(-10)
+      .map((r) => ({ method: r.method, url: clip(r.url, 180), status: r.status ?? 0, error: r.error }));
+
+    return {
+      url: location.href,
+      viewport: { width: vw, height: innerHeight, scrollWidth: scrollW, scrollHeight: doc.scrollHeight },
+      errorOverlay: errorOverlay(),
+      consoleErrors,
+      failedRequests,
+      horizontalOverflow: scrollW > vw + 1 ? { px: scrollW - vw, offender: overflowOffender } : null,
+      head: {
+        title: document.title,
+        titleLength: document.title.length,
+        descriptionLength: metaDesc.length,
+        hasDescription: Boolean(metaDesc.trim()),
+        canonical: canonical || null,
+        ogImage: ogImage || null,
+        robots: robots || null,
+        h1Count: h1s.length,
+        h1Text: h1s[0] ? clip(one(h1s[0].textContent || ""), 100) : null,
+        jsonLdCount: jsonLdScripts.length,
+        jsonLdErrors,
+      },
+      images: {
+        missingAlt: missingAlt.slice(0, 8),
+        missingDimensions: missingDimensions.slice(0, 8),
+        broken: brokenImages.slice(0, 8),
+        oversizedOver300KB: oversizedImages.slice(0, 8),
+      },
+      accessibility: {
+        unlabeledInputs: unlabeledInputs.slice(0, 8),
+        smallTargets: smallTargets.slice(0, 8),
+        lowContrast: lowContrast.slice(0, 8),
+      },
+      invisibleAboveFold: invisibleAtPaint.slice(0, 6),
+      localLabVitals: {
+        note: "Local lab measurements from this Canvas WebView (not field CrUX data).",
+        cls: Number(labCls.toFixed(4)),
+        lcpMs: labLcpMs,
+      },
+    };
+  }
+
   Object.defineProperty(window, "__overtCanvas", {
     value: Object.freeze({
       page,
       drain,
       outline,
       where,
+      review,
       click,
       hover,
       fill,

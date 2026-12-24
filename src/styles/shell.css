@@ -182,6 +182,8 @@
   height: var(--header);
   padding: 0 8px;
   border-bottom: 1px solid var(--border);
+  /* Its room (after the macOS traffic lights, too) sizes the site switcher: below. */
+  container: sidebar-head / inline-size;
 }
 
 /* Square icon buttons: the sidebar toggle, the floating actions. */
@@ -213,7 +215,6 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  container: site-switcher / inline-size;
   height: var(--row);
   padding: 0 6px;
   border-radius: var(--r-row);
@@ -248,7 +249,11 @@
   flex-shrink: 0;
   color: var(--ink-secondary);
 }
+/* The name takes what the row leaves and ends in "…"; its state dot stays beside it, and the
+   chevron at the right edge. */
 .site-switcher-name {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   font-weight: 500;
   text-overflow: ellipsis;
@@ -259,15 +264,20 @@
   margin-left: auto;
   color: var(--ink-muted);
 }
-/* A sidebar too narrow for a readable name (a few letters at most): only the globe and the chevron,
-   side by side; the tip then names the site and its state (Sidebar.tsx). */
-@container site-switcher (max-width: 108px) {
+/* Too little room for three or four letters of the name (the sidebar head minus its toggle, under
+   about 100px for the switcher): only the globe and the chevron, in a button just their size beside
+   the toggle; the tip then names the site and its state (Sidebar.tsx). */
+@container sidebar-head (max-width: 139px) {
+  .site-switcher {
+    flex: none;
+    gap: 4px;
+  }
   .site-switcher-name,
   .site-switcher-state {
     display: none;
   }
   .site-switcher-chev {
-    margin-left: -3px;
+    margin-left: 0;
   }
 }
 
@@ -491,11 +501,40 @@
 
 /* The account: a 20px coloured initial, the name · the role, and a far-right chevron across the full width. */
 .sidebar-foot {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   flex-shrink: 0;
   margin-top: auto;
   padding: 6px 8px;
   border-top: 1px solid var(--border-subtle);
+}
+.update-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-row);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.update-pill:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.update-pill:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+.update-pill.ready {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .account-bar {
   display: flex;
@@ -2442,6 +2481,25 @@ button.sync-group-head:hover {
 }
 .sync-facts svg {
   color: var(--ink-secondary);
+}
+.sync-notes {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: var(--r-field);
+  background: var(--bg-hover);
+  font-size: var(--fs-small);
+}
+.sync-notes p {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+}
+.sync-notes svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--amber);
 }
 
 /* The connections: one row each (what, where), the one in use ticked; forget on hover. */

@@ -29,18 +29,25 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("pattern"))
 }
 
-pub async fn fetch(client: &reqwest::Client, raw: &str) -> Result<Value, (u16, String)> {
+pub async fn fetch(_client: &reqwest::Client, raw: &str) -> Result<Value, (u16, String)> {
     let u = url::Url::parse(raw.trim()).map_err(|_| (400, "Invalid URL.".to_string()))?;
     if !matches!(u.scheme(), "http" | "https") {
         return Err((400, "Only http(s) URLs are allowed.".into()));
     }
     let host = u.host_str().ok_or((400, "Invalid URL.".to_string()))?.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = u.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port)).await.map(|it| it.map(|a| a.ip()).collect()).unwrap_or_default();
-    if addrs.is_empty() || addrs.iter().any(|ip| private(*ip)) {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await.map(|it| it.collect()).unwrap_or_default();
+    if addrs.is_empty() || addrs.iter().any(|a| private(a.ip())) {
         return Err((403, "Blocked non-public target address.".into()));
     }
-    let res = client
+    // Pin the validated resolved address to prevent DNS rebinding between check and connect.
+    let pinned = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .resolve(&host, addrs[0])
+        .build()
+        .map_err(|e| (500, format!("Could not initialize HTTP client: {e}")))?;
+    let res = pinned
         .get(u.as_str())
         .header("Accept", "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9")
         .header("User-Agent", "OvertCMS-Studio/1.0 (+https://overtcms.com)")
@@ -53,8 +60,17 @@ pub async fn fetch(client: &reqwest::Client, raw: &str) -> Result<Value, (u16, S
         return Err((403, "Redirects are blocked for safety; fetch the final URL directly.".into()));
     }
     let content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let bytes = res.bytes().await.map_err(|e| (502, e.to_string()))?;
-    let raw = String::from_utf8_lossy(&bytes[..bytes.len().min(1024 * 1024)]).to_string();
+    const MAX_READ_BYTES: usize = 1024 * 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut res = res;
+    while let Some(chunk) = res.chunk().await.map_err(|e| (502, e.to_string()))? {
+        let take = (MAX_READ_BYTES - buf.len()).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_READ_BYTES {
+            break;
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf).to_string();
 
     let (mut title, mut description, mut text) = (String::new(), String::new(), raw.clone());
     let head: String = raw.chars().take(512).collect();
@@ -63,7 +79,7 @@ pub async fn fetch(client: &reqwest::Client, raw: &str) -> Result<Value, (u16, S
         static TITLE: OnceLock<Regex> = OnceLock::new();
         static DESC: OnceLock<Regex> = OnceLock::new();
         static TAGS: OnceLock<Regex> = OnceLock::new();
-        static DROP: OnceLock<Regex> = OnceLock::new();
+        static STRIP_TAGS: OnceLock<Vec<Regex>> = OnceLock::new();
         static BLOCK: OnceLock<Regex> = OnceLock::new();
         static SPACES: OnceLock<Regex> = OnceLock::new();
         static LINES: OnceLock<Regex> = OnceLock::new();
@@ -74,11 +90,15 @@ pub async fn fetch(client: &reqwest::Client, raw: &str) -> Result<Value, (u16, S
             description = c[1].trim().to_string();
         }
         let mut t = raw.clone();
-        for tag in ["script", "style", "noscript", "svg", "template"] {
-            let r = Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")).expect("strip");
+        let strip_res = STRIP_TAGS.get_or_init(|| {
+            ["script", "style", "noscript", "svg", "template"]
+                .into_iter()
+                .map(|tag| Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")).expect("strip"))
+                .collect()
+        });
+        for r in strip_res {
             t = r.replace_all(&t, " ").to_string();
         }
-        let _ = re(&DROP, "");
         t = re(&BLOCK, r"(?i)</?(p|div|section|article|main|header|footer|h[1-6]|li|tr|br|hr|blockquote|pre)[^>]*>").replace_all(&t, "\n").to_string();
         t = re(&TAGS, r"<[^>]+>").replace_all(&t, " ").to_string();
         t = t.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");

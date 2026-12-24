@@ -14,14 +14,16 @@ import type { Schema, User } from "../src/lib/types";
 /** The library the spec asks for, in index order. */
 const SPEC = [
   "page-composition",
-  "visual-hierarchy",
+  "design-direction",
   "motion-and-interaction",
   "typography-and-copy",
   "imagery-and-media",
   "site-architecture-and-navigation",
   "seo-and-aeo",
+  "web-performance",
   "accessibility",
   "conversion-and-trust",
+  "headless-forms",
   "publishing-and-safety",
   "localization",
   "landing-patterns",
@@ -52,8 +54,8 @@ describe("the index (always in the prompt)", () => {
     expect(lines[4]).toBe("");
     expect(lines.filter((l) => l.startsWith("- "))).toHaveLength(SKILLS.length);
     const load = lines.at(-1)!;
-    expect(load).toMatch(/^Call load_skill\(\{ id \}\) before any design, layout, copy, media, SEO or publishing work/);
-    expect(load).toMatch(/load several when a task spans them/);
+    expect(load).toMatch(/^Call load_skill\(\{ id \}\) or load_skill\(\{ ids: \[\.\.\.\] \}\) before any design, layout, copy, media, SEO/);
+    expect(load).toMatch(/load several in one call when a task spans them/);
   });
 
   it("stays within its budget, with or without a template skill, whatever the template is called", () => {
@@ -90,7 +92,15 @@ describe("the library (loaded on demand)", () => {
   });
 
   it("refers to other skills only by ids that exist", () => {
-    for (const s of SKILLS) for (const [, ref] of s.body.matchAll(/\(([a-z]+(?:-[a-z]+)+)\)/g)) expect(SPEC, `${s.id} → ${ref}`).toContain(ref);
+    for (const s of SKILLS) {
+      // Strip fenced code blocks before checking parenthesized cross-skill references like (seo-and-aeo).
+      const prose = s.body.replace(/```[\s\S]*?```/g, "");
+      for (const [, ref] of prose.matchAll(/\(([a-z]+(?:-[a-z]+)+)\)/g)) {
+        // Skip CSS keywords like (prefers-reduced-motion) or HTML attributes
+        if (ref === "prefers-reduced-motion" || ref === "animation-timeline") continue;
+        expect(SPEC, `${s.id} → ${ref}`).toContain(ref);
+      }
+    }
   });
 
   it("teaches motion honestly: principles with numbers, reduced-motion safety, and no unverified animation claims", () => {
@@ -106,9 +116,10 @@ describe("load_skill", () => {
     expect(loadSkill.name).toBe("load_skill");
     expect(loadSkill.tier).toBe("read");
     expect(loadSkill.prepare).toBeUndefined();
-    expect(loadSkill.input_schema).toMatchObject({ type: "object", required: ["id"], additionalProperties: false });
+    expect(loadSkill.input_schema).toMatchObject({ type: "object", additionalProperties: false });
     expect(loadSkill.description.length).toBeGreaterThan(20);
     expect(validateInput(loadSkill.input_schema, { id: "page-composition" })).toBeNull();
+    expect(validateInput(loadSkill.input_schema, { ids: ["design-direction", "seo-and-aeo"] })).toBeNull();
     expect(validateInput(loadSkill.input_schema, { id: "page-composition", extra: 1 })).toMatch(/not a known argument/);
     for (const role of ["owner", "admin", "editor", "writer", "viewer"]) expect(loadSkill.allowed(user(role)), role).toBe(true);
     expect(loadSkill.allowed(null)).toBe(false);

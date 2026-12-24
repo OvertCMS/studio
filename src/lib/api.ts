@@ -25,12 +25,15 @@ import type {
   CreateApiKeyInput,
   CreateApiKeyResult,
   CreateComponentInput,
+  CreateFormInput,
   CreateInvitationResult,
   CreatePostTypeInput,
   CreateWebhookInput,
   Data,
   EntryVersion,
   FieldDiff,
+  Form,
+  FormSubmission,
   ImportResult,
   Invitation,
   Issue,
@@ -54,8 +57,14 @@ import type {
   SmtpVerifyResult,
   StepUpInput,
   StepUpResult,
+  SubmissionBulkAction,
+  SubmissionExportFormat,
+  SubmissionPage,
+  SubmissionQuery,
+  SubmissionStatus,
   UpdateComponentInput,
   UpdateEntryResult,
+  UpdateFormInput,
   UpdateOrganizationInput,
   UpdatePostTypeInput,
   UpdateUserProfileInput,
@@ -258,11 +267,11 @@ export function call<T, N extends EndpointName = EndpointName>(name: N, params: 
   return api<T>(endpoint(name, params, query), { method: methodOf(name), ...rest });
 }
 
-/** A file Core sends back (an NDJSON export): its bytes and the name Core suggests. */
-export async function download<N extends EndpointName>(name: N, params: EndpointParams<N>, query?: CallOptions["query"]): Promise<{ blob: Blob; filename: string }> {
-  const res = await send(endpoint(name, params, query), { method: methodOf(name), headers: { Accept: "application/x-ndjson, application/json" } });
+/** A file Core sends back (an export, NDJSON unless `ext` says otherwise): its bytes and the name Core suggests. */
+export async function download<N extends EndpointName>(name: N, params: EndpointParams<N>, query?: CallOptions["query"], ext: "ndjson" | "json" | "csv" = "ndjson"): Promise<{ blob: Blob; filename: string }> {
+  const res = await send(endpoint(name, params, query), { method: methodOf(name), headers: { Accept: ext === "csv" ? "text/csv, application/json" : "application/x-ndjson, application/json" } });
   const disposition = res.headers.get("Content-Disposition") ?? "";
-  const filename = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1] ?? `${name.replace(/\W+/g, "-")}.ndjson`;
+  const filename = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1] ?? `${name.replace(/\W+/g, "-")}.${ext}`;
   return { blob: await res.blob(), filename: decodeURIComponent(filename) };
 }
 
@@ -616,7 +625,28 @@ function siteScoped(slug: () => string) {
     replay: (id: string, deliveryId: string) => call<{ delivery: WebhookDelivery }>("webhooks.replay", { ...S(), id, deliveryId }, { body: {} }).then((r) => r.delivery),
   };
 
-  return { site, portable, apiKeys, schema, content, media, webhooks };
+  const F = (id: string) => ({ ...S(), id });
+  const forms = {
+    /** Newest first, each with its counts. */
+    list: () => call<{ forms: Form[] }>("forms.list", S()).then((r) => r.forms ?? []),
+    /** `id`: a form's id or slug, here and below. */
+    get: (id: string) => call<{ form: Form }>("forms.get", F(id)).then((r) => r.form),
+    create: (input: CreateFormInput) => call<{ form: Form }>("forms.create", S(), { body: input }).then((r) => r.form),
+    update: (id: string, input: UpdateFormInput) => call<{ form: Form }>("forms.update", F(id), { body: input }).then((r) => r.form),
+    /** Deletes the form and everything visitors sent through it. */
+    remove: (id: string) => call<{ deleted: boolean; id: string }>("forms.delete", F(id)),
+    submissions: (id: string, query: SubmissionQuery & { limit?: number; cursor?: string } = {}) => call<SubmissionPage>("forms.submissions", F(id), { query: { ...query } }),
+    submission: (id: string, submissionId: string) => call<{ submission: FormSubmission }>("forms.submission", { ...F(id), submissionId }).then((r) => r.submission),
+    updateSubmission: (id: string, submissionId: string, input: { status?: SubmissionStatus; starred?: boolean; notes?: string }) =>
+      call<{ submission: FormSubmission }>("forms.updateSubmission", { ...F(id), submissionId }, { body: input }).then((r) => r.submission),
+    removeSubmission: (id: string, submissionId: string) => call<{ deleted: boolean; id: string }>("forms.deleteSubmission", { ...F(id), submissionId }),
+    /** One action on up to 200 submissions. */
+    bulk: (id: string, action: SubmissionBulkAction, ids: string[]) => call<{ affected: number; action: string }>("forms.bulkSubmissions", F(id), { body: { action, ids } }),
+    /** Every submission that matches, as a file. */
+    export: (id: string, format: SubmissionExportFormat, query: SubmissionQuery = {}) => download("forms.exportSubmissions", F(id), { format, ...query }, format),
+  };
+
+  return { site, portable, apiKeys, schema, content, media, webhooks, forms };
 }
 
 /** The site-scoped API for any site (the Sites directory, imports into another site). */
@@ -626,10 +656,15 @@ const workspace = siteScoped(currentSite);
 /** The workspace site's settings, visibility, redirects and agent switch, plus the sites list. */
 export const sites = {
   list: () => call<{ defaultSiteSlug: string; sites: SiteInfo[] }>("sites.list", {}),
-  trash: () => api<{ sites: Array<SiteInfo & { deletedAt?: string }> }>("/admin-api/v1/sites/trash").then((r) => r.sites ?? []),
+  // The desktop app makes, deletes and restores a local site together with its folder (`desktop.*LocalSite`),
+  // and Cloud through its own API; these are Core's half alone.
+  create: (input: { slug: string; name: string }) => call<{ site: SiteInfo }>("sites.create", {}, { body: input }).then((r) => r.site),
+  remove: (slug: string, { permanent = false }: { permanent?: boolean } = {}) => call<{ site?: SiteInfo; purged?: boolean }>("sites.delete", { siteSlug: slug }, { query: { permanent: permanent || undefined } }),
+  restore: (slug: string) => call<{ site: SiteInfo }>("sites.restore", { siteSlug: slug }, { body: {} }).then((r) => r.site),
+  trash: () => call<{ sites: Array<SiteInfo & { deletedAt?: string }> }>("sites.trash", {}).then((r) => r.sites ?? []),
   ...workspace.site,
 };
-export const { portable, apiKeys, schema, content, media, webhooks } = workspace;
+export const { portable, apiKeys, schema, content, media, webhooks, forms } = workspace;
 
 /** Where each asset's file is served, as Core reports it (its own media route or a CDN). */
 const assetUrls = new Map<string, string>();

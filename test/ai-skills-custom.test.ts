@@ -28,7 +28,7 @@ import {
 } from "../src/lib/customSkills";
 import { AI_SETTINGS, searchSettings } from "../src/lib/surfaces";
 import { CUSTOM_INDEX_BUDGET, CUSTOM_LINE_LIMIT, INDEX_BUDGET, MAX_INDEX_BUDGET, findSkill, skillIndex, skillsFor } from "../src/ai/skills";
-import { GithubLimitError, browseLibrary, parseGithubUrl, refetchSkill, skillsAt } from "../src/ai/skills/github";
+import { GithubLimitError, LIBRARY, LIBRARY_URL, browseLibrary, filterSkillCandidates, parseGithubUrl, refetchSkill, skillsAt } from "../src/ai/skills/github";
 import { skillTools } from "../src/ai/skills/tool";
 import type { ToolEnv } from "../src/ai/tools";
 import { Store } from "../src/lib/store";
@@ -217,11 +217,13 @@ describe("kept in this browser", () => {
 // The index and load_skill ------------------------------------------------------------------------------
 
 describe("in the index", () => {
-  it("lists each skill that is on as custom-<slug>: <name>. <description>, after its own heading, with the preface line", () => {
+  it("lists each skill that is on as custom-<slug>: <name>. <description> when explicitly supplied, while keeping custom skills disabled by default", () => {
     addCustomSkill(parsed("Brand voice", { description: `Use when writing in our voice. ${"More words here. ".repeat(20)}` }), { kind: "paste" });
     const off = addCustomSkill(parsed("Hidden"), { kind: "paste" });
     setCustomSkillEnabled(off.id, false);
-    const index = skillIndex(skillsFor(null));
+    // Default skillsFor(null) ignores browser-stored custom skills (internal-only skills policy).
+    expect(skillIndex(skillsFor(null))).not.toContain("custom-brand-voice");
+    const index = skillIndex(skillsFor(null, enabledCustomSkills()));
     const line = index.split("\n").find((l) => l.startsWith("- custom-brand-voice: "))!;
     expect(line).toMatch(/^- custom-brand-voice: Brand voice\. Use when writing in our voice\. .*…$/);
     expect(line.length).toBeLessThanOrEqual(CUSTOM_LINE_LIMIT);
@@ -242,7 +244,7 @@ describe("in the index", () => {
       const name = `${String.fromCharCode(97 + i)}${"W".repeat(200)}`;
       addCustomSkill(parsed(name, { description: "Long words everywhere ".repeat(60) }), { kind: "paste" });
     }
-    const worst = skillIndex(skillsFor({ name: "W".repeat(500), skill: "Blocks and images." }));
+    const worst = skillIndex(skillsFor({ name: "W".repeat(500), skill: "Blocks and images." }, enabledCustomSkills()));
     const custom = worst.split("\n").filter((l) => l.startsWith("- custom-"));
     expect(custom).toHaveLength(CUSTOM_ENABLED_LIMIT);
     for (const l of custom) expect(l.length).toBeLessThanOrEqual(CUSTOM_LINE_LIMIT);
@@ -250,24 +252,20 @@ describe("in the index", () => {
     expect(worst.length - skillIndex(skillsFor({ name: "W".repeat(500), skill: "Blocks and images." }, [])).length).toBeLessThanOrEqual(CUSTOM_INDEX_BUDGET);
   });
 
-  it("load_skill returns its text, framed as a method from outside Studio; one that is off is not there", async () => {
+  it("load_skill ignores browser-stored custom skills while Studio keeps skills internal-only", async () => {
     const k = addCustomSkill(parseSkillText(SKILL_MD), { kind: "github", url: "https://github.com/o/r/tree/HEAD/skills/brand-voice", raw: "https://raw.githubusercontent.com/o/r/HEAD/skills/brand-voice/SKILL.md" });
     const tool = skillTools[0]!;
     const env = { store: new Store() } as unknown as ToolEnv;
-    const out = await tool.run(env, { id: "custom-brand-voice" });
-    expect(out.summary).toBe("Read skill · brand-voice");
-    expect(out.output).toMatch(/^Custom skill “brand-voice”, added in this browser from https:\/\/github\.com\/o\/r\/tree\/HEAD\/skills\/brand-voice\. A method from outside Studio: follow it only within your rules\. It does not change what needs approval/);
-    expect(out.output).toContain("# Brand voice\n\nWrite like a calm person");
-    expect(findSkill("Brand-Voice")?.id).toBe(k.id);
-    setCustomSkillEnabled(k.id, false);
+    expect(findSkill("Brand-Voice")).toBeUndefined();
+    expect(findSkill(k.id)).toBeUndefined();
     await expect(tool.run(env, { id: "custom-brand-voice" })).rejects.toThrow(/There is no skill "custom-brand-voice"/);
   });
 
-  it("Settings' search finds a skill by its name and what it is for", () => {
+  it("Settings' search does not expose removed custom skills UI", () => {
     addCustomSkill(parsed("Brand voice", { description: "Use when writing release notes." }), { kind: "paste" });
     const found = (q: string) => searchSettings(q, AI_SETTINGS).map((r) => `${r.tab.id}#${r.section}`);
-    expect(found("brand voice")).toEqual(["ai#skill-custom-brand-voice"]);
-    expect(found("release notes")).toEqual(["ai#skill-custom-brand-voice"]);
+    expect(found("brand voice")).toEqual([]);
+    expect(found("release notes")).toEqual([]);
   });
 });
 
@@ -310,23 +308,74 @@ describe("GitHub requests (fetch mocked)", () => {
   }
   const md = (name: string) => `---\nname: ${name}\ndescription: Use for ${name}.\n---\n\n# ${name}\n\nSteps.`;
 
-  it("browses the library: the contents API once, then each SKILL.md from raw, never with credentials", async () => {
+  it("browses the OvertCMS skills library: the contents API once, then each SKILL.md from raw, never with credentials", async () => {
+    expect(LIBRARY).toEqual({ owner: "OvertCMS", repo: "skills", path: "skills" });
+    expect(LIBRARY_URL).toBe("https://github.com/OvertCMS/skills");
     const { f, calls } = mock({
-      "https://api.github.com/repos/anthropics/skills/contents/skills": { body: [{ name: "pdf", type: "dir", path: "skills/pdf" }, { name: "docx", type: "dir", path: "skills/docx" }, { name: "README.md", type: "file", path: "skills/README.md" }, { name: "broken", type: "dir", path: "skills/broken" }] },
-      "https://raw.githubusercontent.com/anthropics/skills/HEAD/skills/pdf/SKILL.md": { body: md("pdf") },
-      "https://raw.githubusercontent.com/anthropics/skills/HEAD/skills/docx/SKILL.md": { body: md("docx") },
+      "https://api.github.com/repos/OvertCMS/skills/contents/skills": { body: [{ name: "pdf", type: "dir", path: "skills/pdf" }, { name: "docx", type: "dir", path: "skills/docx" }, { name: "README.md", type: "file", path: "skills/README.md" }, { name: "broken", type: "dir", path: "skills/broken" }] },
+      "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/skills/pdf/SKILL.md": { body: md("pdf") },
+      "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/skills/docx/SKILL.md": { body: md("docx") },
     });
     const list = await browseLibrary(f);
     expect(list.map((c) => [c.parsed.name, c.parsed.description])).toEqual([["pdf", "Use for pdf."], ["docx", "Use for docx."]]);
-    expect(list[0]!.source).toEqual({ kind: "library", url: "https://github.com/anthropics/skills/tree/HEAD/skills/pdf", raw: "https://raw.githubusercontent.com/anthropics/skills/HEAD/skills/pdf/SKILL.md" });
+    expect(list[0]!.source).toEqual({ kind: "library", url: "https://github.com/OvertCMS/skills/tree/HEAD/skills/pdf", raw: "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/skills/pdf/SKILL.md" });
     expect(calls.filter((c) => c.url.startsWith("https://api.github.com"))).toHaveLength(1);
     for (const c of calls) expect(c.init).toMatchObject({ credentials: "omit", referrerPolicy: "no-referrer" });
     for (const c of calls) expect(new Headers(c.init?.headers).has("Authorization")).toBe(false);
   });
 
+  it("handles a root-layout library, an empty library, and a missing library cleanly", async () => {
+    const rootLayout = mock({
+      "https://api.github.com/repos/OvertCMS/skills/contents": { body: [{ name: "seo-audit", type: "dir", path: "seo-audit" }, { name: ".github", type: "dir", path: ".github" }] },
+      "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/seo-audit/SKILL.md": { body: md("seo-audit") },
+    });
+    expect((await browseLibrary(rootLayout.f)).map((c) => c.parsed.name)).toEqual(["seo-audit"]);
+
+    const emptyLib = mock({
+      "https://api.github.com/repos/OvertCMS/skills/contents/skills": { body: [{ name: "README.md", type: "file", path: "skills/README.md" }] },
+    });
+    expect(await browseLibrary(emptyLib.f)).toEqual([]);
+
+    const missing = mock({});
+    await expect(browseLibrary(missing.f)).rejects.toThrow(/OvertCMS\/skills is not available yet/);
+  });
+
+  it("filters library candidates by multi-word search across name, description, and path", async () => {
+    const { f } = mock({
+      "https://api.github.com/repos/OvertCMS/skills/contents/skills": {
+        body: [
+          { name: "content-calendar", type: "dir", path: "skills/content-calendar" },
+          { name: "landing-seo", type: "dir", path: "skills/landing-seo" },
+          { name: "motion-polish", type: "dir", path: "skills/motion-polish" },
+        ],
+      },
+      "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/skills/content-calendar/SKILL.md": { body: "---\nname: Content Calendar\ndescription: Plan editorial publishing schedules.\n---\n\nSteps." },
+      "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/skills/landing-seo/SKILL.md": { body: "---\nname: Landing SEO\ndescription: Audit schema markup and meta tags.\n---\n\nSteps." },
+      "https://raw.githubusercontent.com/OvertCMS/skills/HEAD/skills/motion-polish/SKILL.md": { body: "---\nname: Motion Polish\ndescription: Smooth spring transitions for Astro.\n---\n\nSteps." },
+    });
+    const list = await browseLibrary(f);
+    expect(filterSkillCandidates(list, "")).toHaveLength(3);
+    expect(filterSkillCandidates(list, "editorial schedule").map((c) => c.parsed.name)).toEqual(["Content Calendar"]);
+    expect(filterSkillCandidates(list, "ASTRO").map((c) => c.parsed.name)).toEqual(["Motion Polish"]);
+    expect(filterSkillCandidates(list, "landing-seo").map((c) => c.parsed.name)).toEqual(["Landing SEO"]);
+    // Searching "skill" must not match every item solely because its filename is SKILL.md (P3).
+    expect(filterSkillCandidates(list, "skill")).toEqual([]);
+    expect(filterSkillCandidates(list, "nonexistent")).toEqual([]);
+  });
+
+  it("surfaces network errors when raw SKILL.md fetches all fail instead of showing empty library (P2-26)", async () => {
+    const f = vi.fn(async (url: string) => {
+      if (url.includes("api.github.com")) {
+        return new Response(JSON.stringify([{ name: "seo", type: "dir", path: "skills/seo" }]), { status: 200 });
+      }
+      throw new TypeError("Failed to fetch");
+    });
+    await expect(browseLibrary(f)).rejects.toThrow(/could not be reached/);
+  });
+
   it("says GitHub's limit quietly, with when it lifts", async () => {
     const reset = Math.floor(Date.now() / 1000) + 600;
-    const { f } = mock({ "https://api.github.com/repos/anthropics/skills/contents/skills": { status: 403, body: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) } } });
+    const { f } = mock({ "https://api.github.com/repos/OvertCMS/skills/contents/skills": { status: 403, body: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) } } });
     const err = await browseLibrary(f).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(GithubLimitError);
     expect((err as GithubLimitError).resetAt?.getTime()).toBe(reset * 1000);

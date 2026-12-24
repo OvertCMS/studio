@@ -34,6 +34,8 @@ export interface CloudCapabilities {
   mediaSync: boolean;
   /** `POST /v1/studio/projects/{id}/workspace/publish-static?site=` takes a locally built static site `.zip`. */
   staticPublish: boolean;
+  /** `PUT /v1/studio/projects/{id}/workspace/env?site=` stores encrypted per-site build env vars. */
+  siteEnvVars?: boolean;
 }
 
 export interface CloudBuildResult {
@@ -52,6 +54,8 @@ export interface ContentImportResult {
   media: number;
   entries: number;
   redirects: number;
+  /** 0 from a Core older than 0.4, which has no forms. */
+  forms: number;
   warnings?: string[];
   errors?: string[];
 }
@@ -109,12 +113,37 @@ async function refresh(): Promise<boolean> {
   return refreshing;
 }
 
-async function request(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
-  const go = () => {
+function timeoutSignal(ms: number, external?: AbortSignal | null): { signal: AbortSignal; cleanup: () => void } {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException("Request timed out.", "TimeoutError")), ms);
+  const onAbort = () => ctrl.abort(external?.reason);
+  if (external) {
+    if (external.aborted) onAbort();
+    else external.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function request(path: string, init: RequestInit = {}, retry = true, timeoutMs = 45_000): Promise<Response> {
+  const isBuild = /\/workspace\/build(?:\?|$)/.test(path);
+  const isTransfer = path.includes("/export") || path.includes("/publish") || path.includes("/media") || path.includes("/import");
+  const limit = isBuild ? Math.max(timeoutMs, 600_000) : isTransfer ? Math.max(timeoutMs, 300_000) : timeoutMs;
+  const go = async () => {
     const headers = new Headers(init.headers);
     if (!headers.has("Accept")) headers.set("Accept", "application/json");
     if (token) headers.set("Authorization", `Bearer ${token}`);
-    return fetch(`${base()}${path}`, { ...init, credentials: "include", headers });
+    const { signal, cleanup } = timeoutSignal(limit, init.signal);
+    try {
+      return await fetch(`${base()}${path}`, { ...init, credentials: "include", headers, signal });
+    } finally {
+      cleanup();
+    }
   };
   let res = await go();
   if (res.status === 401 && retry && (await refresh())) res = await go();
@@ -122,7 +151,7 @@ async function request(path: string, init: RequestInit = {}, retry = true): Prom
   if (res.status === 429 && retry) {
     const wait = Math.min(10, Number(res.headers.get("Retry-After")) || 2);
     await new Promise((r) => setTimeout(r, wait * 1000));
-    res = await request(path, init, false);
+    res = await request(path, init, false, timeoutMs);
   }
   return res;
 }
@@ -186,15 +215,28 @@ export const cloudLink = {
   },
   providers: () => fetchCloudOAuthProviders(base()),
   async capabilities(): Promise<CloudCapabilities> {
-    const res = await request("/v1/studio/capabilities").catch(() => null);
-    if (!res?.ok) return { workspaceRawUpload: false, mediaSync: false, staticPublish: false };
+    const res = await request("/v1/studio/capabilities");
+    // Only a Cloud that answers can say what it takes: a failed request is not "nothing".
+    if (!res.ok && res.status !== 404) throw await parseError(res);
+    if (!res.ok) return { workspaceRawUpload: false, mediaSync: false, staticPublish: false, siteEnvVars: false };
     const data = (await res.json().catch(() => ({}))) as Partial<CloudCapabilities>;
     return {
       workspaceRawUpload: data.workspaceRawUpload === true,
       mediaSync: data.mediaSync === true,
       staticPublish: data.staticPublish === true,
+      siteEnvVars: data.siteEnvVars === true,
     };
   },
+  listSiteEnvVars: (projectId: string, site: string) =>
+    json<{ vars?: { key: string; isPublic: boolean; masked: string }[] }>(ws(projectId, site, "/env")).then((r) => r.vars ?? []),
+  syncSiteEnvVars: (projectId: string, site: string, vars: { key: string; value: string }[]) =>
+    json<{ vars: { key: string; isPublic: boolean; masked: string }[] }>(ws(projectId, site, "/env"), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ site, vars }),
+    }),
+  deleteSiteEnvVar: (projectId: string, site: string, key: string) =>
+    json<{ ok: boolean }>(ws(projectId, site, `/env/${encodeURIComponent(key)}`), { method: "DELETE" }),
 
   projects: () => json<{ projects: CloudProject[] }>("/v1/studio/projects").then((r) => r.projects ?? []),
   createProject: (input: { name: string; slug?: string }) =>
@@ -303,6 +345,7 @@ export const cloudLink = {
       media: s.media ?? 0,
       entries: s.entries ?? 0,
       redirects: s.redirects ?? 0,
+      forms: s.forms ?? 0,
       warnings: s.warnings ?? [],
       errors: s.errors ?? [],
     };

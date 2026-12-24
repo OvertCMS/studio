@@ -9,6 +9,7 @@
 import { useEffect, useState } from "react";
 import { apiKeys as api } from "../../lib/api";
 import { agentPrompt } from "../../lib/mcp";
+import { PRESET_SCOPES } from "../../lib/permissions";
 import { store, useStore } from "../../lib/store";
 import type { ApiKey, ApiKeyPreset, ApiKeyScope } from "../../lib/types";
 import { CodeViewer } from "../../ui/CodeViewer";
@@ -20,13 +21,8 @@ import { Select } from "../../ui/Select";
 import { TagInput } from "../../ui/TagInput";
 import { Confirm, Loading, OneTimeSecret, Section, Time, cancelled, errorText, useLoad } from "./kit";
 
-/** Core's presets and the scopes each may carry (internal/auth/rbac.go). */
-export const PRESET_SCOPES: Record<ApiKeyPreset, ApiKeyScope[]> = {
-  public_read: ["delivery:read", "schema:read", "site:read", "entries:read", "media:read"],
-  agent_drafter: ["delivery:read", "schema:read", "site:read", "entries:read", "entries:write", "media:read", "media:write"],
-  agent_publisher: ["delivery:read", "schema:read", "site:read", "entries:read", "entries:write", "entries:publish", "entries:delete", "media:read", "media:write", "media:delete"],
-  schema_admin: ["delivery:read", "schema:read", "schema:write", "site:read", "site:write", "entries:read", "entries:write", "entries:publish", "entries:delete", "media:read", "media:write", "media:delete"],
-};
+/** The scopes each of Core's presets may carry (lib/permissions.ts). */
+export { PRESET_SCOPES };
 
 const AGENT_PRESETS: { value: ApiKeyPreset; label: string }[] = [
   { value: "agent_drafter", label: "Writes drafts" },
@@ -179,13 +175,13 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
   const preset: ApiKeyPreset = kind === "delivery" ? "public_read" : agentPreset;
   const [name, setName] = useState("");
   const [env, setEnv] = useState<"live" | "test">("live");
-  const [scopes, setScopes] = useState<ApiKeyScope[]>(PRESET_SCOPES[initialKind === "agent" ? "agent_drafter" : "public_read"]);
+  const [scopes, setScopes] = useState<ApiKeyScope[]>([...PRESET_SCOPES[initialKind === "agent" ? "agent_drafter" : "public_read"]]);
   const [expires, setExpires] = useState("");
   const [limits, setLimits] = useState<Limits>(NO_LIMITS);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<{ key: string; name: string; prompt: boolean } | null>(null);
-  const choose = (p: ApiKeyPreset) => setScopes(PRESET_SCOPES[p]);
+  const choose = (p: ApiKeyPreset) => setScopes([...PRESET_SCOPES[p]]);
   const submit = async () => {
     setBusy(true);
     setError(null);

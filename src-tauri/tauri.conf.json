@@ -16,6 +16,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": [
       "app",
       "dmg"
@@ -32,10 +33,19 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/bin/*": "bin/"
+      "resources/bin/*": "bin/",
+      "resources/npm": "npm"
     },
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "13.5"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI2NzYxMjc5NkIxRDE4MDMKUldRREdCMXJlUkoySnBwUE1pSUJnOVRDd09Nd0VPNmRzeHBVUk52Y2ZhVlNuSFQ2Z0NuVlBnN3MK",
+      "endpoints": [
+        "https://github.com/OvertCMS/studio/releases/latest/download/latest.json"
+      ]
     }
   }
 }

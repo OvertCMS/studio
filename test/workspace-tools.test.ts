@@ -72,11 +72,11 @@ describe("workspace code, build & web_fetch tools", () => {
     });
     expect(webRes.ok).toBe(true);
 
-    // Running compensation reverts git commit cleanly
+    // Running compensation sends both prevCommit and afterCommit so later user edits are preserved (B2)
     await undoFns[0]!();
     expect(fetchMock).toHaveBeenCalledWith(
       "/workspace-api/v1/revert",
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ commit: "abcdef1" }) }),
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ commit: "abcdef1", afterCommit: "abcdef2" }) }),
     );
   });
 });

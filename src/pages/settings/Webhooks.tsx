@@ -5,7 +5,7 @@
  * test, list its deliveries (status, timing, answer) and replay a failed one. The signing secret
  * is shown once, when the hook is made (or its secret replaced).
  */
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { actionLabel } from "../../lib/actions";
 import { ApiError, webhooks as api } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
@@ -30,6 +30,9 @@ export interface WebhookPreset {
   payloadTemplate?: string;
   help: string;
 }
+
+/** Whether an address starts a site build, so an event that changes no page should not call it. */
+export const isBuildHook = (url: string) => /deploy_hooks?\b|\/integrations\/deploy\/|build_hooks?\b|deploy-hooks?\b|\/dispatches(\b|$)/i.test(url);
 
 export const WEBHOOK_PRESETS: WebhookPreset[] = [
   { id: "cloudflare", label: "Cloudflare Pages", name: "Cloudflare Pages build", url: "https://example.com/pages/webhooks/deploy_hooks/…", events: BUILD_EVENTS, help: "Paste the deploy hook from the Pages project's Settings → Builds → Deploy hooks." },
@@ -80,6 +83,8 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
     setIssues({});
   };
   const all = events.includes("*");
+  const builds = !hook && preset.id !== "custom";
+  const everySubmission = (all || events.includes("form.submitted")) && (builds || isBuildHook(url));
   const toggle = (ev: string, on: boolean) => setEvents((cur) => (ev === "*" ? (on ? ["*"] : []) : on ? [...cur.filter((x) => x !== "*"), ev] : cur.filter((x) => x !== ev)));
   const save = async () => {
     setBusy(true);
@@ -152,6 +157,12 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
               </label>
             ))}
           </div>
+          {everySubmission && (
+            <p className="event-warning" role="status" data-webhook-submission-warning="">
+              <Icon name="warning" size={14} />
+              <span>Every form submission would start a build. {all ? "Choose the events that change the site instead." : "Leave “Form submission received” out for a build hook."}</span>
+            </p>
+          )}
         </fieldset>
         <div className="field field-switch">
           <div className="field-head">
@@ -210,8 +221,11 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
   );
 }
 
-function Deliveries({ hook, version, onReplayed }: { hook: Webhook; version: number; onReplayed: () => void }) {
+function Deliveries({ hook, version, onReplayed, onLoaded }: { hook: Webhook; version: number; onReplayed: () => void; onLoaded: (items: WebhookDelivery[]) => void }) {
   const { value, error, reload } = useLoad(() => api.deliveries(hook.id, { limit: 20 }), [hook.id, version]);
+  useEffect(() => {
+    if (value) onLoaded(value.items);
+  }, [value, onLoaded]);
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // Core retries a failed delivery by itself: while one is under way or due within a minute,
@@ -335,6 +349,8 @@ function WebhookDetail({ hook, onEdit, onDelete }: { hook: Webhook; onEdit: () =
   const [version, setVersion] = useState(0);
   const [testing, setTesting] = useState(false);
   const [last, setLast] = useState<WebhookDelivery | null>(null);
+  // The test's result follows its delivery: sent again (by hand or by Core), it says how that went.
+  const follow = useCallback((items: WebhookDelivery[]) => setLast((l) => (l && items.find((d) => d.id === l.id && (d.status === "delivered" || d.status === "failed" || d.status === "dead_letter"))) || l), []);
   const can = s.allows("webhooks.change");
   const test = async () => {
     setTesting(true);
@@ -383,7 +399,12 @@ function WebhookDetail({ hook, onEdit, onDelete }: { hook: Webhook; onEdit: () =
           </div>
         )}
       </div>
-      <Deliveries hook={hook} version={version} onReplayed={() => setVersion((v) => v + 1)} />
+      <Deliveries
+        hook={hook}
+        version={version}
+        onReplayed={() => setVersion((v) => v + 1)}
+        onLoaded={follow}
+      />
     </div>
   );
 }

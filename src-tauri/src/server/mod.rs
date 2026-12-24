@@ -17,6 +17,7 @@
 //!
 //! A second server, on the preview port, serves the site's latest build to the Canvas.
 
+pub mod agent_mcp;
 pub mod agents;
 mod assets;
 mod canvas_api;
@@ -26,6 +27,8 @@ pub mod localadmin;
 pub mod localcore;
 mod preview;
 mod proxy;
+pub mod site_env;
+mod sitecheck;
 mod sync;
 pub mod templates;
 mod webfetch;
@@ -106,12 +109,40 @@ async fn dispatch(State(st): State<Shared>, req: Request<Body>) -> Response {
     if path == "/__canvas/msg" {
         return canvas_api::message(&st, req).await;
     }
+    // Studio's loopback MCP server for local CLI coding agents (authenticated by per-run bearer token).
+    if path == "/__agent-mcp" {
+        return agent_mcp::handle(&st, req).await;
+    }
+    if path == "/__agent-mcp/core" {
+        return agent_mcp::handle_core(&st, req).await;
+    }
+    // Site-scoped loopback Draft Preview Delivery proxy for local Canvas dev & preview builds:
+    // `/__site-draft/{secret}/{siteSlug}/delivery/v1/...` -> bundled local Core with read-only draft preview key.
+    if let Some(rest) = path.strip_prefix("/__site-draft/") {
+        if let Some((secret, after_secret)) = rest.split_once('/') {
+            if !constant_eq(secret.as_bytes(), st.draft_secret.as_bytes()) {
+                return error(StatusCode::FORBIDDEN, "invalid_draft_secret", "Draft preview token is invalid.");
+            }
+            if let Some((site_slug, tail)) = after_secret.split_once('/') {
+                let target_path = format!("/{tail}");
+                if !has_traversal(&target_path) && target_path.starts_with("/delivery/") {
+                    let conn = st.active();
+                    if let Some(c) = conn.as_ref().filter(|c| c.builtin) {
+                        if let Some(up) = proxy::Upstream::core(c) {
+                            return proxy::delivery_draft_for_site(&st, req, up, site_slug, &target_path).await;
+                        }
+                    }
+                }
+            }
+        }
+        return error(StatusCode::NOT_FOUND, "not_found", "Unknown site draft delivery route.");
+    }
     // Site-scoped loopback Delivery API proxy for multi-site local Astro dev & builds:
     // `/__site-delivery/{siteSlug}/delivery/v1/...` -> active Core `/delivery/v1/...` with `X-OvertCMS-Site`.
     if let Some(rest) = path.strip_prefix("/__site-delivery/") {
         if let Some((site_slug, tail)) = rest.split_once('/') {
             let target_path = format!("/{tail}");
-            if target_path.starts_with("/delivery/") {
+            if !has_traversal(&target_path) && target_path.starts_with("/delivery/") {
                 let conn = st.active();
                 if let Some(up) = conn.as_ref().and_then(proxy::Upstream::core) {
                     return proxy::delivery_for_site(&st, req, up, site_slug, &target_path).await;
@@ -234,4 +265,55 @@ pub fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
 
 pub fn error(status: StatusCode, code: &str, message: &str) -> Response {
     json_response(status, json!({ "error": { "code": code, "message": message } }))
+}
+
+/// Rejects path-traversal segments (`..`, `%2e%2e`, `.%2e`, `%2e.`, backslashes, NUL) across delivery proxies (P3).
+fn has_traversal(path: &str) -> bool {
+    if path.contains('\\') || path.contains('\0') {
+        return true;
+    }
+    let decoded = percent_decode_path(path);
+    for candidate in [path, decoded.as_str()] {
+        if candidate.split('/').any(|s| s == "..") {
+            return true;
+        }
+    }
+    false
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_proxy_blocks_all_dotdot_variants() {
+        assert!(has_traversal("/delivery/v1/../admin-api/v1/sites"));
+        assert!(has_traversal("/delivery/v1/%2e%2e/admin-api/v1/sites"));
+        assert!(has_traversal("/delivery/v1/.%2e/admin-api/v1/sites"));
+        assert!(has_traversal("/delivery/v1/%2e./admin-api/v1/sites"));
+        assert!(has_traversal("/delivery/v1/%2E./admin-api/v1/sites"));
+        assert!(has_traversal("/delivery/v1\\..\\admin-api"));
+        assert!(!has_traversal("/delivery/v1/pages/home"));
+        assert!(!has_traversal("/delivery/v1/entries/my..slug"));
+    }
 }

@@ -1,44 +1,58 @@
-/** Being found by search engines and quoted correctly by AI assistants. */
+/** Technical SEO, AEO/GEO visibility, escaped JSON-LD @graph, merged sitemaps, and hreflang in Astro + Core. */
 import type { Skill } from "./index";
 
 export const seoAndAeo: Skill = {
   id: "seo-and-aeo",
-  title: "Search and AI visibility",
-  summary: "Use when writing titles and descriptions for search, or changing llms.txt.",
-  body: `Make each page findable for one clear intent and easy for AI assistants to quote, with the site's search fields and Studio's search and AI settings.
+  title: "Search, SEO and AI visibility",
+  summary: "Use when writing titles, descriptions, JSON-LD structured data, sitemaps or llms.txt.",
+  body: `Engineer every static page for search engines and AI answer engines out of the box. Combine OvertCMS Core Visibility with complete semantic HTML, canonical URLs, Open Graph cards, and one escaped JSON-LD @graph per page.
 
 ## Read first
-- get_visibility: indexing, title template, default description, robots, sitemap, RSS, llms.txt (aeo) and each collection's switches.
-- The page's search object (seo: title, description, share image, noindex) with get_entry, and the defaults in the settings singleton with get_singleton.
+1. Check the digest's Core status block or call get_visibility to inspect allowIndexing, titleTemplate, defaultDescription, defaultOgImageUrl, robots, sitemap, RSS, llms.txt, llms-full.txt, crawlerPolicy, and per-model rules.
+2. Call get_site to verify baseUrl, locales, and defaultLocale before emitting canonicals, hreflang, or absolute JSON-LD URLs.
+3. Inspect src/components/SeoHead.astro and src/pages/sitemap.xml.ts with read_file so every page reuses the site's single SEO head and sitemap merge.
 
-## Each page
-- One intent per page: the question it answers or the task it serves. Two pages with the same intent: merge or differentiate them.
-- Search title under 60 characters, intent first, specific ("An offline field journal for researchers"). Leave it empty when the page title already says it; don't repeat the site name the title template adds.
-- Meta description 120 to 155 characters: the answer, one concrete detail, who it's for. Unique per page. No keyword lists, no quotes.
-- One top heading, which the template renders from the page or post title; sections as block headings or ## in Markdown, in order, matching the visible copy.
-- The first sentence says who it's for and what it gives them, plainly enough to be quoted alone.
-- On question-shaped content, use visitors' real questions as headings and answer in the first sentence under each.
-- Share image: 1200x630, subject centred (imagery-and-media).
-- noindex only for thin, duplicate, private or utility pages; it also drops the page from the sitemap.
+## HTML head, canonicals, and escaped JSON-LD @graph
+- Use src/components/SeoHead.astro on every page. Pass titleMode="absolute" on the homepage so titleTemplate never doubles the site name ("Acme | Acme").
+- Match canonical trailing slashes strictly to Astro's trailingSlash: "never" and Core's sitemap URLs (root ends with /, inner pages like /pricing have no trailing slash).
+- Emit one JSON-LD @graph linking Organization, WebSite, WebPage, and page-specific entities (Article, Product, FAQPage) via stable @id anchors, always escaped with safeJsonLd() so </script> in user data stays inert:
 
-## Facts in fields
-- Dates, prices, places, names, roles and summaries go in their fields, not only in prose: templates feed fields to structured data, RSS and llms.txt.
-- Profile and social-link entries feed the site's identity: one spelling of every name, title and organisation, everywhere.
+\`\`\`astro
+---
+import Base from "../layouts/Base.astro";
+import { getVisibility, resolveCanonical } from "../lib/cms";
+const canonical = resolveCanonical((await getVisibility()).site.baseUrl, Astro.url.pathname) ?? "";
+const articleLd = {
+  "@type": "Article",
+  "@id": \`\${canonical}#article\`,
+  headline: post.data.title,
+  description: post.data.summary,
+  datePublished: post.publishedAt,
+  dateModified: post.updatedAt,
+  mainEntityOfPage: { "@id": \`\${canonical}#webpage\` },
+};
+---
+<Base title={post.data.title} description={post.data.summary} ogType="article" jsonLd={articleLd}>
+\`\`\`
 
-## Links
-- Link related pages on words that name the destination. Use references where the schema offers them; they survive address changes.
-- Every published page within 3 clicks of home.
-- A published address changes: redirect it (site-architecture-and-navigation).
+- Core's Visibility already supplies Organization (or Person) and WebSite, and SeoHead adds WebPage: add only the page's own entity. Article or BlogPosting for posts; Product with offers { price, priceCurrency, availability } for goods; SoftwareApplication with applicationCategory, operatingSystem and offers for apps; FAQPage with mainEntity Question/acceptedAnswer for visible questions; BreadcrumbList via Breadcrumbs.astro.
+- Mark up only facts visibly shown on the page. Never invent ratings, review counts, prices, or FAQ items.
 
-## Search and AI settings (update_visibility, undoable)
-- seo: allowIndexing, titleTemplate, defaultDescription, defaultOgImageAssetId, twitterHandle, robots (disallowPaths, customRules), sitemap, rss. aeo: enabled, summary, customMarkdown, llmsTxtEnabled, llmsFullEnabled, maxFullEntries, crawlerPolicy, entity (type, name, sameAs). models: per collection includeInSitemap, includeInRss, includeInLlmsTxt, includeInLlmsFull, summaryField, bodyField.
-- Change only keys get_visibility shows, and read their current values first.
-- aeo summary: 2 to 4 plain sentences on who, what, for whom and where. It opens llms.txt.
-- llms.txt carries content worth quoting (posts, projects, docs, about). Leave utility collections (categories, link lists) out with includeInLlmsTxt false.
-- Turning indexing off, blocking crawlers or disallowing paths removes the site from search or AI answers: say so in plain words and wait for the person's yes.
-- After a change, read the result with preview_visibility_artifact (llms.txt, robots.txt, sitemap.xml or rss.xml) and say what changed. The static site carries it after its next build.
+## Sitemap, robots, RSS, and AI discovery
+- Core's /delivery/v1/sitemap.xml lists published CMS entries only — static code-only routes (/, /pricing, /contact) are NOT in Core's sitemap automatically. Always add every indexable static Astro page to STATIC_ROUTES in src/pages/sitemap.xml.ts.
+- Never replace a disabled Core artifact (404) with an empty placeholder file: keep the starter's 404 pass-through in sitemap.xml.ts, rss.xml.ts, llms.txt.ts, and llms-full.txt.ts.
+- Treat llms.txt and llms-full.txt as helpful machine-readable summaries, never as guaranteed ranking factors; do not promise rich results or AI citations.
+
+## On-page SEO, AEO, and hreflang
+- Exactly one H1 per page matching the visible topic, followed by strict H2 and H3 hierarchy inside header, nav, main, article, and footer landmarks.
+- Answer-first prose: put the direct, factual answer in the first sentence under each question-shaped heading, followed by evidence, dates, and sources.
+- Output rel="alternate" hreflang links only for translations that are actually published, always bidirectional, plus x-default pointing to the default locale (localization).
+- Call update_visibility to configure titleTemplate, defaultDescription, aeo.summary (2 to 4 plain factual sentences), and per-collection sitemap/llms inclusion (exclude utility collections). Confirm with preview_visibility_artifact.
+- Whenever a published URL changes, add a 301 redirect via create_redirect (site-architecture-and-navigation).
+
+## Verify
+- Call review_page to confirm exactly one H1, title, meta description, canonical, og:image, and zero JSON-LD parse errors. Run build_preview after head or route changes: its problems list names missing or repeated titles and pages the sitemap leaves out.
 
 ## Never
-- Stuff keywords, hide text, invent reviews or ratings, or promise in a description what the page doesn't have.
-- Retitle pages that already rank without a reason the person agreed to.`,
+- Emit unescaped JSON.stringify() inside script tags, hardcode localhost/127.0.0.1 in canonicals or OG images, or turn off allowIndexing without explicit user confirmation.`,
 };

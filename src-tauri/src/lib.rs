@@ -5,20 +5,88 @@
 //! OvertCMS Cloud. See DESKTOP.md in the repository for the whole picture.
 
 mod canvas;
+mod menu;
 mod secrets;
 mod server;
 mod settings;
 mod state;
+mod updates;
 #[cfg(target_os = "macos")]
 mod webkit;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
+
+static ALLOW_FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+static QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn allow_force_quit() {
+    ALLOW_FORCE_QUIT.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn confirm_quit_if_busy(app: &tauri::AppHandle) -> bool {
+    if ALLOW_FORCE_QUIT.load(Ordering::SeqCst) {
+        return false;
+    }
+    let busy = app
+        .try_state::<state::Shared>()
+        .is_some_and(|st| st.has_active_work());
+    if !busy {
+        return false;
+    }
+    if QUIT_PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message("An agent is still working. Quitting now will stop it immediately.")
+        .title("Quit OvertCMS Studio?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Quit Anyway".to_string(),
+            "Keep Working".to_string(),
+        ))
+        .show(move |confirmed| {
+            QUIT_PROMPT_OPEN.store(false, Ordering::SeqCst);
+            if confirmed {
+                ALLOW_FORCE_QUIT.store(true, Ordering::SeqCst);
+                if let Some(st) = handle.try_state::<state::Shared>() {
+                    st.agents.stop_all();
+                    st.dev.stop_now();
+                    st.local_core.stop_now();
+                }
+                handle.exit(0);
+            }
+        });
+    true
+}
 
 /// The window's size the first time, and the smallest it may be.
 const SIZE: (f64, f64) = (1440.0, 900.0);
 const MIN: (f64, f64) = (960.0, 620.0);
+
+/// Keeps an exclusive OS file lock for the process lifetime so two Studio instances never fight
+/// over the same local Core SQLite database or ports.
+#[allow(dead_code)]
+struct SingleInstanceGuard(std::fs::File);
+
+fn acquire_single_instance(config_dir: &std::path::Path) -> Option<SingleInstanceGuard> {
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = config_dir.join("studio.lock");
+    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return None;
+        }
+    }
+    Some(SingleInstanceGuard(file))
+}
 
 pub fn run() {
     // One TLS backend for the proxy and the WebSocket relay (ring: no system crypto library needed).
@@ -27,13 +95,21 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
+            let Some(instance_guard) = acquire_single_instance(&config_dir) else {
+                eprintln!("OvertCMS Studio is already running.");
+                app.handle().exit(0);
+                return Ok(());
+            };
+            app.manage(instance_guard);
             let settings = settings::Settings::load(&config_dir);
             let version = app.package_info().version.to_string();
             let st = state::AppState::new(app.handle().clone(), config_dir, settings, version);
             let (port, _preview_port) = tauri::async_runtime::block_on(server::start(st.clone()))?;
             tauri::async_runtime::spawn(canvas::Canvas::watch(st.clone()));
+            updates::spawn_background_checks(st.clone());
             app.manage(st.clone());
             let origin = format!("http://127.0.0.1:{port}");
             let url = format!("{origin}/__desktop/enter?t={}", st.token);
@@ -108,6 +184,16 @@ pub fn run() {
             }
 
             let window = builder.build()?;
+            let close_app = app.handle().clone();
+            window.on_window_event(move |ev| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                    if confirm_quit_if_busy(&close_app) {
+                        api.prevent_close();
+                    }
+                }
+            });
+            menu::install(app)?;
+            app.on_menu_event(menu::handle_event);
             // A page that never finishes loading still gets a window.
             let w = window.clone();
             tauri::async_runtime::spawn(async move {
@@ -119,12 +205,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building OvertCMS Studio")
         .run(|app, event| {
-            // Quitting stops the site's dev server and bundled local Core with the app.
-            if let tauri::RunEvent::Exit = event {
-                if let Some(st) = app.try_state::<state::Shared>() {
-                    st.dev.stop_now();
-                    st.local_core.stop_now();
+            match event {
+                tauri::RunEvent::ExitRequested { api, .. } => {
+                    if confirm_quit_if_busy(app) {
+                        api.prevent_exit();
+                    }
                 }
+                tauri::RunEvent::Exit => {
+                    // Quitting stops active AI agent subprocesses (with 2s SIGTERM -> SIGKILL wait),
+                    // the site's dev server, and bundled local Core (P1-15).
+                    if let Some(st) = app.try_state::<state::Shared>() {
+                        st.agents.stop_all();
+                        st.dev.stop_now();
+                        st.local_core.stop_now();
+                    }
+                }
+                _ => {}
             }
         });
 }

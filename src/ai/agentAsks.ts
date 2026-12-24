@@ -1,0 +1,104 @@
+/**
+ * What a local AI account (Claude Code, Codex, OpenCode) asks before it acts. Studio's server holds
+ * the call (src-tauri/src/server/agent_mcp.rs) and sends its real arguments here; the card is built
+ * from those and from what the store knows, never from the agent's words, as for API-key models.
+ */
+import type { Store } from "../lib/store";
+import type { Approval } from "./types";
+
+type Row = Approval["rows"][number];
+type Input = Record<string, unknown>;
+
+const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const list = (v: unknown): Input[] => (Array.isArray(v) ? v.filter((x): x is Input => Boolean(x) && typeof x === "object") : []);
+
+/** Verb, button and tone of each lifecycle step Core's tools take. */
+const STEPS: Record<string, { does: string; action: string; danger?: boolean }> = {
+  publish: { does: "Publish", action: "Publish" },
+  published: { does: "Publish", action: "Publish" },
+  schedule: { does: "Schedule", action: "Schedule" },
+  scheduled: { does: "Schedule", action: "Schedule" },
+  unpublish: { does: "Unpublish", action: "Unpublish", danger: true },
+  archive: { does: "Archive", action: "Archive", danger: true },
+  trash: { does: "Move to trash", action: "Move to trash", danger: true },
+  restore: { does: "Restore", action: "Restore" },
+};
+
+function entryRow(store: Store, postType: string, i: Input): Row {
+  const ref = text(i.idOrSlug) || text(i.id) || text(i.slug);
+  const e = store.get(ref) ?? store.list(postType).find((x) => x.slug === ref);
+  const title = i.data && typeof i.data === "object" ? text((i.data as Input).title) || text((i.data as Input).name) : "";
+  return { label: e ? store.label(e) : title || ref || "A new entry", detail: store.postType(postType)?.singularName ?? postType, ...(e ? { mono: store.pathOf(e) ?? e.slug } : ref ? { mono: ref } : {}) };
+}
+
+const when = (i: Input): [string, string][] => [...(text(i.scheduledAt) ? ([["Goes live", text(i.scheduledAt)]] as [string, string][]) : []), ...(text(i.unpublishAt) ? ([["Comes down", text(i.unpublishAt)]] as [string, string][]) : [])];
+
+/** The step an entry call takes, from its action, or from the status a new entry asks for. */
+const stepOf = (i: Input) => (text(i.op) || text(i.action)).toLowerCase();
+
+export function approvalForAsk(store: Store, who: string, tool: string, input: Input): Approval {
+  const site: [string, string] = ["Site", store.site?.name ?? store.slug ?? ""];
+  const action = stepOf(input);
+  const slug = text(input.slug) || text(input.id);
+
+  if (tool === "opencode_permission") {
+    const patterns = Array.isArray(input.patterns) ? input.patterns.filter((p): p is string => typeof p === "string") : [];
+    const outside = input.permission === "external_directory";
+    return {
+      title: outside ? `Let ${who} work outside the site folder` : `Let ${who} use ${text(input.permission).replace(/_/g, " ") || "this"}`,
+      rows: patterns.map((p) => ({ label: outside ? "Folder" : "For", mono: p })),
+      action: "Allow once",
+      danger: outside,
+    };
+  }
+
+  if (tool === "cms_transition_entry" || tool === "cms_create_entry" || tool === "cms_update_entry") {
+    const status = text(input.status).toLowerCase();
+    const step = STEPS[tool === "cms_transition_entry" ? action : status] ?? (text(input.scheduledAt) || text(input.unpublishAt) ? STEPS.schedule! : { does: "Change", action: "Allow" });
+    return { title: `${step.does} 1 entry`, rows: [entryRow(store, text(input.postType), input)], facts: [site, ...when(input)], action: step.action, danger: step.danger };
+  }
+
+  if (tool === "cms_batch_entries") {
+    const items = list(input.items);
+    const tones: Record<string, Row["tone"]> = { create: "new", update: "changed", trash: "deleted" };
+    const rows = items.map((i): Row => {
+      const does = stepOf(i);
+      const live = STEPS[text(i.status).toLowerCase()];
+      const row = entryRow(store, text(input.postType), i);
+      return { ...row, detail: [live?.does ?? STEPS[does]?.does ?? (does || "Change"), row.detail].filter(Boolean).join(" · "), tone: tones[does] };
+    });
+    return { title: `Run ${rows.length} ${rows.length === 1 ? "change" : "changes"} at once`, rows, facts: [site], action: "Run all", danger: items.some((i) => STEPS[stepOf(i)]?.danger) };
+  }
+
+  if (tool === "cms_manage_schema") {
+    const component = action.endsWith("component");
+    const deletes = action.startsWith("delete");
+    const n = !component && deletes ? store.list(slug).length : 0;
+    const name = (component ? store.component(slug)?.label : store.postType(slug)?.pluralName) ?? (text(input.label) || text(input.pluralName) || text(input.singularName) || slug);
+    const noun = component ? "component" : "model";
+    const fields = list(input.fields).map((f) => text(f.label) || text(f.key)).filter(Boolean);
+    const breaking = input.confirmBreakingChange === true;
+    return {
+      title: `${deletes ? "Delete" : action.startsWith("create") ? "Create" : "Change"} the ${name} ${noun}`,
+      rows: [
+        { label: name, mono: slug, tone: deletes ? "danger" : action.startsWith("create") ? "new" : "changed", ...(fields.length ? { detail: fields.join(", ") } : {}) },
+        ...(n ? [{ label: n === 1 ? "1 entry uses it" : `${n} entries use it`, tone: "danger" as const }] : []),
+        ...(breaking && !deletes ? [{ label: "Fields may be removed or change type, with what they hold", tone: "danger" as const }] : []),
+      ],
+      facts: [site],
+      action: deletes ? `Delete ${noun}` : "Apply",
+      danger: deletes || breaking,
+    };
+  }
+
+  if (tool === "cms_manage_forms" && action === "delete") {
+    return { title: "Delete a form", rows: [{ label: slug, tone: "danger" }, { label: "Its submissions go with it", tone: "danger" }], facts: [site], action: "Delete form", danger: true };
+  }
+  if (tool === "cms_manage_redirects" && action === "delete") {
+    return { title: "Delete a redirect", rows: [{ label: text(input.fromPath) || text(input.from) || text(input.id) || "Redirect", tone: "danger" }], facts: [site], action: "Delete", danger: true };
+  }
+
+  // A tool Core gained since: its name and its arguments, as they are.
+  const args = JSON.stringify(input);
+  return { title: `Let ${who} run ${tool.replace(/^cms_/, "").replace(/_/g, " ")}`, rows: [{ label: action || tool, mono: args.length > 300 ? `${args.slice(0, 299)}…` : args }], facts: [site], action: "Allow", danger: true };
+}

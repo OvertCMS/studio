@@ -1,0 +1,279 @@
+---
+/**
+ * CoreForm.astro — Production headless form wrapper for OvertCMS Core Forms.
+ *
+ * Handles:
+ * - Build-time `formSubmitUrl(slug)` + `formMetaUrl(slug)` (zero API keys in client HTML).
+ * - Honeypot field (`_gotcha` by default), optional `_submitToken` fetch when `minSubmitMs > 0`.
+ * - `Idempotency-Key` lifecycle: one UUID per filled submission (stable across retries, rotated on edit).
+ * - Native HTML5 + Core 422 `error.issues` inline mapping with `aria-invalid` / `aria-describedby`.
+ * - Double-submit guard (`aria-busy`), 429 `Retry-After` guidance, focused `role="status"` confirmation,
+ *   redirect support, and multi-step / conditional fieldset disabling so hidden branches never submit.
+ */
+import { formMetaUrl, formSubmitUrl } from "../lib/cms";
+
+interface Props {
+  slug: string;
+  submitLabel?: string;
+  successMessage?: string;
+  redirectUrl?: string;
+  honeypotField?: string;
+  /** Set true when the form has `minSubmitMs > 0` in Core so a signed `_submitToken` is fetched on load. */
+  fetchToken?: boolean;
+  class?: string;
+}
+
+const {
+  slug,
+  submitLabel = "Send message",
+  successMessage = "Thank you — your submission has been received.",
+  redirectUrl = "",
+  honeypotField = "_gotcha",
+  fetchToken = false,
+  class: className,
+} = Astro.props;
+
+const action = formSubmitUrl(slug);
+const metaUrl = formMetaUrl(slug);
+const statusId = `core-form-status-${slug.replace(/[^a-z0-9_-]/gi, "")}`;
+---
+<form
+  method="post"
+  action={action}
+  class:list={["core-form", className]}
+  data-core-form=""
+  data-meta-url={metaUrl}
+  data-fetch-token={fetchToken ? "true" : "false"}
+  data-honeypot={honeypotField}
+  data-success-message={successMessage}
+  data-redirect-url={redirectUrl}
+  data-status-id={statusId}
+>
+  <slot />
+  <div class="core-form-trap" aria-hidden="true">
+    <label>
+      Leave this field empty
+      <input type="text" name={honeypotField} tabindex="-1" autocomplete="off" />
+    </label>
+  </div>
+  <input type="hidden" name="_submitToken" value="" data-submit-token="" />
+  <div class="core-form-actions">
+    <slot name="actions">
+      <button type="submit" class="core-form-submit">{submitLabel}</button>
+    </slot>
+  </div>
+  <div id={statusId} class="core-form-status" role="status" aria-live="polite" tabindex="-1"></div>
+</form>
+
+<script>
+  const forms = document.querySelectorAll<HTMLFormElement>("form[data-core-form]");
+  for (const form of forms) {
+    if (form.dataset.bound === "true") continue;
+    form.dataset.bound = "true";
+
+    const statusEl = document.getElementById(form.dataset.statusId || "");
+    const tokenInput = form.querySelector<HTMLInputElement>("input[data-submit-token]");
+    const submitBtns = [...form.querySelectorAll<HTMLButtonElement>('button[type="submit"], input[type="submit"]')];
+    const metaUrl = form.dataset.metaUrl || "";
+
+    const newKey = () =>
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+
+    let idempotencyKey = newKey();
+    let submittedOnce = false;
+
+    const refreshToken = async () => {
+      if (form.dataset.fetchToken !== "true" || !metaUrl || !tokenInput) return;
+      try {
+        const res = await fetch(metaUrl, { headers: { Accept: "application/json" } });
+        if (!res.ok) return;
+        const body = (await res.json()) as { form?: { submitToken?: string } };
+        if (body?.form?.submitToken) tokenInput.value = body.form.submitToken;
+      } catch {
+        // Non-fatal in offline preview
+      }
+    };
+    void refreshToken();
+
+    // Rotate Idempotency-Key only when the visitor edits the form after a previous submission.
+    form.addEventListener("input", () => {
+      if (submittedOnce) {
+        idempotencyKey = newKey();
+        submittedOnce = false;
+      }
+    });
+
+    const clearErrors = () => {
+      form.querySelectorAll("[aria-invalid='true']").forEach((el) => el.removeAttribute("aria-invalid"));
+      form.querySelectorAll("[data-core-field-error]").forEach((el) => el.remove());
+      if (statusEl) {
+        statusEl.textContent = "";
+        statusEl.removeAttribute("data-state");
+      }
+    };
+
+    const showFieldError = (fieldName: string, message: string) => {
+      const input = form.elements.namedItem(fieldName) as HTMLElement | RadioNodeList | null;
+      const target = input instanceof HTMLElement ? input : input instanceof RadioNodeList && input[0] instanceof HTMLElement ? input[0] : null;
+      if (!target) return false;
+      const errId = `${form.dataset.statusId}-err-${fieldName.replace(/[^a-z0-9_-]/gi, "")}`;
+      target.setAttribute("aria-invalid", "true");
+      target.setAttribute("aria-describedby", errId);
+      const p = document.createElement("p");
+      p.id = errId;
+      p.className = "core-form-field-error";
+      p.dataset.coreFieldError = "true";
+      p.textContent = message;
+      target.insertAdjacentElement("afterend", p);
+      return true;
+    };
+
+    const setStatus = (text: string, state: "success" | "error") => {
+      if (!statusEl) return;
+      statusEl.setAttribute("role", state === "error" ? "alert" : "status");
+      statusEl.dataset.state = state;
+      statusEl.textContent = text;
+      statusEl.focus();
+    };
+
+    // Disable controls inside hidden conditional/step fieldsets so hidden branches never submit.
+    const syncConditionalDisabled = () => {
+      form.querySelectorAll<HTMLFieldSetElement>("fieldset[data-conditional]").forEach((fs) => {
+        fs.disabled = fs.hidden;
+      });
+    };
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (form.getAttribute("aria-busy") === "true") return;
+      syncConditionalDisabled();
+      clearErrors();
+      if (!form.reportValidity()) return;
+
+      form.setAttribute("aria-busy", "true");
+      submitBtns.forEach((b) => (b.disabled = true));
+
+      try {
+        const fd = new FormData(form);
+        const payload: Record<string, unknown> = {};
+        for (const [k, v] of fd.entries()) {
+          if (k === "_submitToken" && !v) continue;
+          if (k in payload) {
+            const cur = payload[k];
+            payload[k] = Array.isArray(cur) ? [...cur, v] : [cur, v];
+          } else {
+            payload[k] = v;
+          }
+        }
+        const res = await fetch(form.action, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          message?: string;
+          redirectUrl?: string;
+          error?: { message?: string; issues?: { field?: string; message?: string }[] };
+        };
+
+        if (res.ok) {
+          submittedOnce = true;
+          const nextUrl = data.redirectUrl || form.dataset.redirectUrl || "";
+          if (nextUrl) {
+            window.location.assign(nextUrl);
+            return;
+          }
+          form.reset();
+          setStatus(data.message || form.dataset.successMessage || "Sent.", "success");
+          idempotencyKey = newKey();
+          void refreshToken();
+          return;
+        }
+
+        if (res.status === 429) {
+          const retry = res.headers.get("Retry-After");
+          setStatus(
+            retry ? `Too many submissions. Please try again in ${retry} seconds.` : "Too many submissions. Please try again in a minute.",
+            "error",
+          );
+          return;
+        }
+
+        const issues = Array.isArray(data?.error?.issues) ? data.error.issues : [];
+        let mapped = false;
+        for (const issue of issues) {
+          if (issue.field && issue.message && showFieldError(issue.field, issue.message)) mapped = true;
+        }
+        setStatus(data?.error?.message || (mapped ? "Please check the highlighted fields." : "Could not send your submission. Please try again."), "error");
+      } catch {
+        setStatus("Network error while sending. Your entries were kept — please try again.", "error");
+      } finally {
+        form.removeAttribute("aria-busy");
+        submitBtns.forEach((b) => (b.disabled = false));
+      }
+    });
+  }
+</script>
+
+<style>
+  .core-form {
+    display: grid;
+    gap: var(--space-4);
+  }
+  .core-form-trap {
+    position: absolute;
+    left: -10000px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .core-form-submit {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.75rem;
+    padding: 0.65rem 1.35rem;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .core-form-submit:hover {
+    opacity: 0.92;
+  }
+  .core-form-submit:disabled {
+    opacity: 0.55;
+    cursor: progress;
+  }
+  .core-form-status:empty {
+    display: none;
+  }
+  .core-form-status {
+    padding: 0.75rem 1rem;
+    border-radius: var(--radius-md);
+    font-size: var(--text-sm);
+    border: 1px solid var(--border);
+  }
+  .core-form-status[data-state="success"] {
+    border-color: var(--success);
+    color: var(--success);
+  }
+  .core-form-status[data-state="error"] {
+    border-color: var(--error);
+    color: var(--error);
+  }
+  :global(.core-form-field-error) {
+    margin: 0.25rem 0 0;
+    font-size: var(--text-xs);
+    color: var(--error);
+  }
+</style>

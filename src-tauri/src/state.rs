@@ -15,6 +15,9 @@ pub struct AppState {
     pub token: String,
     /// The bundled local Admin UI session token: isolated from Studio's main session cookie.
     pub admin_token: String,
+    /// Per-launch secret embedded in `/__site-draft/{secret}/{siteSlug}/delivery/...` so other local
+    /// processes cannot read unpublished drafts from Studio's loopback proxy (P2-7).
+    pub draft_secret: String,
     pub http: reqwest::Client,
     /// One build at a time.
     pub build_lock: tokio::sync::Mutex<()>,
@@ -29,6 +32,10 @@ pub struct AppState {
     pub canvas: Arc<crate::canvas::Canvas>,
     /// The AI agents a person is signed in to on this computer, and their sign-ins in progress.
     pub agents: crate::server::agents::Agents,
+    /// Studio's loopback MCP server for local CLI coding agents (`/__agent-mcp`).
+    pub agent_mcp: crate::server::agent_mcp::AgentMcp,
+    /// Built-in app auto-updater state and background check scheduler (`updates.rs`).
+    pub updates: Arc<crate::updates::Updates>,
     /// A Google or GitHub sign-in to Cloud waiting for the person's browser to come back.
     pub cloud_auth: std::sync::Mutex<Option<crate::server::desktop::PendingAuth>>,
     port: AtomicU16,
@@ -46,6 +53,7 @@ impl AppState {
         };
         let token = rand_token();
         let admin_token = rand_token();
+        let draft_secret = rand_token();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -54,18 +62,22 @@ impl AppState {
             .expect("http client");
         let (port, preview_port) = (settings.port, settings.preview_port);
         let (events, _) = tokio::sync::broadcast::channel(512);
+        let updates = Arc::new(crate::updates::Updates::new(version.clone(), &config_dir, events.clone()));
         Arc::new(Self {
             dev: Arc::new(crate::server::devserver::DevServer::new(events.clone())),
             local_core: Arc::new(crate::server::localcore::LocalCore::default()),
             canvas: Arc::new(crate::canvas::Canvas::new(events.clone())),
             cloud_auth: std::sync::Mutex::new(None),
             agents: Default::default(),
+            agent_mcp: Default::default(),
+            updates,
             events,
             app,
             config_dir,
             settings: RwLock::new(settings),
             token,
             admin_token,
+            draft_secret,
             http,
             build_lock: tokio::sync::Mutex::new(()),
             version,
@@ -82,14 +94,11 @@ impl AppState {
         self.settings.read().map(|s| s.preview_port).unwrap_or(crate::settings::DEFAULT_PREVIEW_PORT)
     }
 
-    /// Records the ports in use and remembers them for the next launch.
+    /// Records the active runtime ports without overwriting saved defaults on a one-time port conflict (P2-16).
+    /// Persisting a fallback port permanently shifts Studio's origin and strands localStorage chats/skills.
     pub fn set_ports(&self, port: u16, preview_port: u16) {
         self.port.store(port, Ordering::SeqCst);
         self.preview_port.store(preview_port, Ordering::SeqCst);
-        self.update(|s| {
-            s.port = port;
-            s.preview_port = preview_port;
-        });
     }
 
     pub fn port(&self) -> u16 {
@@ -113,6 +122,11 @@ impl AppState {
 
     pub fn active(&self) -> Option<Connection> {
         self.settings.read().ok().and_then(|s| s.active_connection().cloned())
+    }
+
+    /// True when any CLI chat, CLI install, or site build is currently running (N6/N23).
+    pub fn has_active_work(&self) -> bool {
+        self.agents.has_active_work() || self.build_lock.try_lock().is_err()
     }
 
     /// Default directory where local Studio sites live (`~/OvertCMS Studio`).

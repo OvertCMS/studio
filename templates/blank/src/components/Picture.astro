@@ -1,0 +1,44 @@
+---
+import { mediaUrl } from "../lib/cms";
+
+interface FocalPoint {
+  x: number;
+  y: number;
+}
+
+interface Props {
+  /** Media asset ID, `/delivery/v1/media/...` path, or absolute URL. */
+  src?: string | null;
+  alt: string;
+  width?: number;
+  height?: number;
+  /** Set true ONLY on the hero / above-the-fold LCP image (`loading="eager"` + `fetchpriority="high"`). */
+  priority?: boolean;
+  sizes?: string;
+  focalPoint?: FocalPoint | null;
+  class?: string;
+  style?: string;
+}
+
+const { src, alt, width, height, priority = false, sizes, focalPoint, class: className, style } = Astro.props;
+const resolved = mediaUrl(src);
+const objPos =
+  focalPoint && typeof focalPoint.x === "number" && typeof focalPoint.y === "number"
+    ? `object-position:${Math.round(focalPoint.x * 100)}% ${Math.round(focalPoint.y * 100)}%;`
+    : "";
+const combinedStyle = [objPos, style || ""].filter(Boolean).join(" ") || undefined;
+---
+{resolved && (
+  <img
+    src={resolved}
+    alt={alt}
+    width={width}
+    height={height}
+    sizes={sizes}
+    loading={priority ? "eager" : "lazy"}
+    decoding={priority ? "sync" : "async"}
+    fetchpriority={priority ? "high" : undefined}
+    class={className}
+    style={combinedStyle}
+  />
+)}

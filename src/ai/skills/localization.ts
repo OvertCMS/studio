@@ -1,42 +1,49 @@
-/** Several languages, kept accurate, consistent and reachable, through Studio's language tools. */
+/** Multilingual sites in Core + Astro: translations, natural slugs, route generation, lang/dir, and bidirectional hreflang. */
 import type { Skill } from "./index";
 
 export const localization: Skill = {
   id: "localization",
   title: "Localization",
   summary: "Use when the site has more than one language.",
-  body: `Use this only when the site lists more than one language. Keep every language accurate, consistent and reachable.
+  body: `Use this when the site lists more than one language. Keep every locale accurate, idiomatic, properly routed in Astro, and linked with valid bidirectional hreflang.
 
-## How this site's languages work
-- The digest's first lines name the languages (the default first) and the one the canvas shows. Models marked "translated" take translations; others exist in the default language only.
-- The default language lives at the site root. Every other language lives under /{locale}/ with the same shape (/fr/, /fr/blog/{slug}, /fr/{page}), at the translated entry's own slug.
-- A page or post with no translation has no address in that language. Settings, navigation and other singletons fall back to the default language's until they are translated.
-- A translation is its own entry, linked to the original by a translation group. It has its own id, draft, versions and publish state.
+## How OvertCMS Core locales work
+- The digest lists the site's locales (default first). Models marked "translated" accept per-locale entries linked by a shared translationGroupId; each translation has its own id, slug, draft, versions, and publish state.
+- Default locale lives at the root (/, /blog/{slug}); additional locales live under /{locale}/ (/fr/, /fr/blog/{slug}) using each translation's own natural slug.
+- Singletons (navigation, settings) fall back to the default locale until translated.
 
-## The workflow
-1. Check first: list_translations (for one entry with id, or a whole model) shows which languages each entry has, which are missing and which are out of date (the original was saved after the translation).
-2. Read the original in the default language with get_entry, every field and block.
-3. Make the translation with translate_entry: the entry id, the target locale, and data with every translated field. Blocks go as the whole list, same order, same types. Fields you leave out are copied as they are, so leave out only what reads the same in every language (numbers, dates, choices).
-4. To change a translation that exists, use update_entry_draft or the block tools with locale (or with the translation's own id). translate_entry refuses a language the entry already has.
-5. Check again: list_translations, then tell the person what was translated and what is still missing or out of date.
+## Core translation workflow
+1. Call list_translations (for an entry id or whole model) to see existing, missing, and outdated translations.
+2. Call get_entry on the default-locale source to read every field and block.
+3. Call translate_entry with the source entry id, target locale, and translated fields (send full block lists in matching order; omit fields that do not change across languages like dates or numeric codes).
+4. Update an existing translation via update_entry_draft (or update_singleton_draft) with locale or the translation's own id.
+5. Re-check list_translations and report what was translated and what remains missing.
 
-Other tools take locale too: get_entry, list_entries, get_singleton, update_singleton_draft, publish_entries, schedule_entry and batch_entries. Without it they work in the default language.
+## Astro routing, lang/dir, and hreflang
+When the Astro codebase is attached on a multilingual site, wire clean static locale routes, HTML lang and dir attributes (rtl for ar, he, fa, ur; ltr otherwise), and bidirectional hreflang tags ONLY for published translations:
+
+\`\`\`astro
+---
+import { getCollection, getVisibility, resolveCanonical } from "../lib/cms";
+const vis = await getVisibility();
+const locales = vis.site.locales ?? [vis.site.defaultLocale ?? "en"];
+const defaultLocale = vis.site.defaultLocale ?? "en";
+const rtl = /^(ar|he|fa|ur)(-|$)/i.test(currentLocale);
+// Build alternates only from real translations of this entry:
+// <link rel="alternate" hreflang={loc} href={resolveCanonical(vis.site.baseUrl, urlFor(loc))} />
+// <link rel="alternate" hreflang="x-default" href={resolveCanonical(vis.site.baseUrl, urlFor(defaultLocale))} />
+---
+\`\`\`
+
+- Always pass the active locale to Base.astro / <html lang={locale} dir={rtl ? "rtl" : "ltr"}> and query Core Delivery with ?locale={locale}.
+- Translate interface chrome (skip link, nav labels, form labels, 404 copy, button labels) alongside CMS entries so no mixed-language chrome leaks onto translated pages.
 
 ## Translating well
-- Translate meaning, not words. Write as a native writer of that language would for this site: idioms, tone, sentence rhythm, units, date and number formats. Keep facts, numbers, names and links.
-- Translate from the default language's current text, never from another translation.
-- Brand, product and personal names stay as they are unless the site already translates them.
-- Stay within each field's limits: French and German often run 15 to 35% longer than English. Rewrite shorter; never cut mid-sentence.
-- Translate everything a visitor reads: headings, body, buttons, image alt text and captions, search titles and descriptions, menu labels, and interface words in settings.
-- Images and files stay the same: translate_entry keeps them. References keep pointing where they did; navigation finds each target's translation itself.
-
-## Addresses
-- Give the translation a slug that reads naturally in its language: lowercase words and dashes, accents dropped ("pourquoi-j-ai-quitte", "uber-uns"). Never keep the English slug, and never add a language code to it: the /{locale}/ prefix already says it.
-- Changing a published translation's slug changes its address: create a redirect from the old one.
+- Translate meaning, idiom, tone, units, and date/number formats like a native writer — never literal word-for-word translation.
+- Always translate from the current default-locale text, never chaining translations.
+- Expect French, German, and Spanish copy to run 15 to 35% longer than English; tighten gracefully to fit slots without cutting mid-sentence.
+- Give each translation a natural lowercase hyphenated slug in its language (dropping accents, never prefixing the locale code twice). If a published translation's slug changes, add a 301 via create_redirect.
 
 ## Never
-- Mark the copy as machine-made: no "(translated)", "[FR]" or notes about how it was written inside the content. If it helps, suggest in your reply that a native speaker reads it before it goes live.
-- Publish a half-translated page, or a translation the person has not seen.
-- Translate a model that is not marked "translated", or guess a visitor's language or country.
-- Add or remove a site language or change the default (update_site_details: locales, defaultLocale) without asking first: it changes addresses, feeds and search for the whole site. Act only on the person's clear yes.`,
+- Add "(translated)" or "[FR]" tags into visitor-facing copy, emit hreflang links to unpublished/404 locales, or change site locales/defaultLocale via update_site_details without explicit user confirmation.`,
 };

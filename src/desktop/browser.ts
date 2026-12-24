@@ -11,7 +11,7 @@
  *   "Point to ask" picks, pages opened in a new window.
  */
 import { useEffect, useSyncExternalStore } from "react";
-import { call, desktopInfo } from "./desktop";
+import { call, desktopInfo, isDesktop } from "./desktop";
 
 export interface DevStatus {
   state: "idle" | "starting" | "ready" | "error";
@@ -82,7 +82,20 @@ export type DesktopEvent =
   | { type: "page-point-cancel"; canvas: string }
   | { type: "page-nav"; canvas: string; url: string; title: string }
   | { type: "page-focus"; canvas: string }
-  | { type: "page-error"; canvas: string; text: string };
+  | { type: "page-error"; canvas: string; text: string }
+  /** A native desktop application menu item was clicked (src-tauri/src/menu.rs). */
+  | { type: "menu-action"; action: string }
+  /** Built-in auto-updater state transition (src-tauri/src/updates.rs). */
+  | {
+      type: "update";
+      status: "idle" | "checking" | "upToDate" | "available" | "downloading" | "ready" | "installing" | "error";
+      currentVersion: string;
+      version?: string | null;
+      notes?: string | null;
+      percent?: number | null;
+      message?: string | null;
+      releasesUrl?: string;
+    };
 
 /** The Canvas is a real browser here: the desktop app, on a computer it can show it on. */
 export const hasNativeCanvas = () => {
@@ -97,10 +110,14 @@ export const hasDevServer = () => Boolean(desktopInfo()?.devServer);
 const listeners = new Set<(e: DesktopEvent) => void>();
 let source: EventSource | null = null;
 let retry: ReturnType<typeof setTimeout> | null = null;
+let retryDelayMs = 1000;
 
 function connect() {
-  if (source || typeof EventSource === "undefined") return;
+  if (source || !isDesktop() || typeof EventSource === "undefined") return;
   source = new EventSource("/desktop-api/v1/events", { withCredentials: true });
+  source.onopen = () => {
+    retryDelayMs = 1000;
+  };
   source.onmessage = (m) => {
     let e: DesktopEvent;
     try {
@@ -119,14 +136,17 @@ function connect() {
     for (const fn of listeners) fn(e);
   };
   source.onerror = () => {
-    // The app restarted its server, or the window slept: connect again shortly.
+    // Exponential backoff (1s → 30s) while the server restarts or the computer sleeps.
     source?.close();
     source = null;
-    if (!retry)
+    if (!retry) {
+      const wait = retryDelayMs;
+      retryDelayMs = Math.min(30_000, retryDelayMs * 2);
       retry = setTimeout(() => {
         retry = null;
         if (listeners.size || devSubs.size || canvasSubs.size) connect();
-      }, 1000);
+      }, wait);
+    }
   };
 }
 

@@ -146,6 +146,8 @@ export interface Ui {
   cloudSyncOpen: boolean;
   /** Signing in to an OvertCMS account from local Studio (src/desktop/CloudSync.tsx). */
   signInOpen: boolean;
+  /** New Site modal opened from the native desktop File menu or elsewhere. */
+  newSiteOpen: boolean;
   historyFor: string | null;
   commandOpen: boolean;
   helpOpen: boolean;
@@ -203,6 +205,7 @@ const INITIAL_UI: Ui = {
   publishOpen: false,
   cloudSyncOpen: false,
   signInOpen: false,
+  newSiteOpen: false,
   historyFor: null,
   commandOpen: false,
   helpOpen: false,
@@ -258,6 +261,7 @@ export class Store {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private inflight = new Map<string, Promise<void>>();
   private again = new Set<string>();
+  private retryCount = new Map<string, number>();
   private listeners = new Set<() => void>();
   private tick = 0;
   private toastId = 0;
@@ -1078,6 +1082,7 @@ export class Store {
           updatedAt: a.updatedAt,
         });
         this.errors.delete(id);
+        this.retryCount.delete(id);
         this.offline = false;
       } catch (err) {
         if (err instanceof ApiError && err.conflict) {
@@ -1086,10 +1091,13 @@ export class Store {
         }
         if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
           this.offline = err.status === 0;
-          if (err.status >= 500) this.errors.set(id, { message: err.message });
+          const tries = (this.retryCount.get(id) ?? 0) + 1;
+          this.retryCount.set(id, tries);
+          const delay = Math.min(60_000, 3000 * 2 ** (tries - 1));
+          if (err.status >= 500 || tries >= 3) this.errors.set(id, { message: err.status === 0 ? "Offline — changes will save when reconnected." : err.message });
           this.saving.delete(id);
           this.emit();
-          this.scheduleSave(id, 3000);
+          this.scheduleSave(id, delay);
           return;
         }
         this.errors.set(id, { message: err instanceof Error ? err.message : String(err), issues: err instanceof ApiError ? err.issues : undefined });

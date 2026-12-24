@@ -111,8 +111,34 @@ describe("Anthropic", () => {
     expect(events.filter((e) => e.type === "tool").map((e) => (e as { name: string }).name)).toEqual(["update_block", "get_site"]);
   });
 
-  it("maps stop reasons; a stream that ends without message_stop was cut off", () => {
-    for (const [reason, stop] of [["end_turn", "end_turn"], ["max_tokens", "max_tokens"], ["refusal", "refusal"], ["model_context_window_exceeded", "max_tokens"]] as const) {
+  it("uses adaptive thinking and output_config.effort on Claude 4.6+/5.x, legacy budget_tokens on older models, and web_search_20260318", () => {
+    const modern = buildAnthropicRequest(
+      { provider: "anthropic", key: "sk-ant-test-0000", model: "claude-sonnet-5-5", thinkingLevel: "high", webSearch: true },
+      req,
+    );
+    const modernBody = JSON.parse(modern.init.body as string);
+    expect(modernBody.thinking).toEqual({ type: "adaptive" });
+    expect(modernBody.output_config).toEqual({ effort: "high" });
+    expect(modernBody.tools.at(-1)).toMatchObject({ type: "web_search_20260318", name: "web_search" });
+
+    const legacy = buildAnthropicRequest(
+      { provider: "anthropic", key: "sk-ant-test-0000", model: "claude-sonnet-4-5", thinkingLevel: "medium", webSearch: true },
+      req,
+    );
+    const legacyBody = JSON.parse(legacy.init.body as string);
+    expect(legacyBody.thinking).toEqual({ type: "enabled", budget_tokens: 10000 });
+    expect(legacyBody.output_config).toBeUndefined();
+    expect(legacyBody.tools.at(-1)).toMatchObject({ type: "web_search_20250305", name: "web_search" });
+  });
+
+  it("maps stop reasons including pause_turn; a stream that ends without message_stop was cut off", () => {
+    for (const [reason, stop] of [
+      ["end_turn", "end_turn"],
+      ["pause_turn", "pause"],
+      ["max_tokens", "max_tokens"],
+      ["refusal", "refusal"],
+      ["model_context_window_exceeded", "max_tokens"],
+    ] as const) {
       const p = new AnthropicParser();
       p.push({ event: "message_delta", data: JSON.stringify({ type: "message_delta", delta: { stop_reason: reason } }) });
       p.push({ event: "message_stop", data: '{"type":"message_stop"}' });

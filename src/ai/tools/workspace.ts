@@ -24,6 +24,7 @@ const requirePath = (input: Data) => {
 /** Maps a workspace path to a plain human site area for chat step pills (full path stays in expandable tool details). */
 function humanArea(path: string): string {
   const p = path.toLowerCase();
+  if (/\.(md|markdown)$/i.test(p)) return path.split("/").pop() || "markdown document";
   if (p.includes("style") || p.endsWith(".css") || p.endsWith(".scss")) return "site styles";
   if (p.includes("layout") || p.includes("base.astro") || p.includes("render.")) return "site layout";
   if (p.includes("footer")) return "footer";
@@ -143,7 +144,7 @@ export const getBuildStatusTool: ToolDef = {
 export const writeFileTool: ToolDef = {
   name: "write_file",
   tier: "draft",
-  description: "Create or overwrite a file in the site's Astro codebase. Creates parent directories automatically and records a Git commit for undo. Always run `build_preview` after code edits.",
+  description: "Create or overwrite a file in the site's Astro codebase (`src/` or `public/`), or a local Markdown document in `docs/`. Creates parent directories automatically and records a Git commit for undo. For standalone planning documents like a content calendar, site ideas, brief, or plan, write `.md` files under `docs/` (e.g. `docs/site-ideas.md`) — Studio renders them directly in the Canvas and keeps them strictly local without flagging unpublished site changes or pushing to the CMS. Run `build_preview` once when the code work is done, not after each edit.",
   input_schema: obj(
     {
       path: str("Relative file path inside the workspace, e.g. `src/components/Hero.astro`."),
@@ -156,18 +157,25 @@ export const writeFileTool: ToolDef = {
   describe: (_env, input) => `Updating ${humanArea(text(input.path))}`,
   async run(env: ToolEnv, input) {
     const path = requirePath(input);
-    const content = typeof input.content === "string" ? input.content : "";
+    // A cut-off or malformed call must not empty the file.
+    if (typeof input.content !== "string") throw new ToolError("`content` is missing: send the file's full text (an empty string empties it on purpose). Nothing was written.");
+    const content = input.content;
     const res = await runWorkspace(() => workspaceApi.writeFile(path, content));
     if (res.prevCommit) {
       const sha = res.prevCommit;
+      const after = res.commit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
-        await workspaceApi.revert(sha);
+        await workspaceApi.revert(sha, after);
         await refreshPreview();
       });
     }
+    const mdTab = /\.(md|markdown)$/i.test(res.path)
+      ? ({ id: `doc:${res.path}`, kind: "document", title: res.path.split("/").pop() || res.path, path: res.path } as const)
+      : undefined;
     return {
       output: res,
       summary: `Updated ${humanArea(res.path)}`,
+      ...(mdTab ? { tab: mdTab } : {}),
     };
   },
 };
@@ -175,10 +183,10 @@ export const writeFileTool: ToolDef = {
 export const editFileTool: ToolDef = {
   name: "edit_file",
   tier: "draft",
-  description: "Replace exact text inside an existing file in `src/` or `public/`. Pass either `target` + `replacement` for one edit, or `edits: [{ target, replacement, replaceAll? }]` to apply multiple atomic edits to the same file in a single call. Always read the file first so `target` matches verbatim including whitespace.",
+  description: "Replace exact text inside an existing file in `src/`, `public/`, or `docs/`. Pass either `target` + `replacement` for one edit, or `edits: [{ target, replacement, replaceAll? }]` to apply multiple atomic edits to the same file in a single call. Always read the file first so `target` matches verbatim including whitespace.",
   input_schema: obj(
     {
-      path: str("Relative file path inside `src/` or `public/`."),
+      path: str("Relative file path inside `src/`, `public/`, or `docs/`."),
       target: str("Exact existing text to replace (for a single edit)."),
       replacement: str("Replacement text (use empty string to delete `target`)."),
       replaceAll: { type: "boolean", description: "Set true to replace every occurrence of `target` in the file." },
@@ -225,14 +233,19 @@ export const editFileTool: ToolDef = {
     }
     if (res.prevCommit) {
       const sha = res.prevCommit;
+      const after = res.commit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
-        await workspaceApi.revert(sha);
+        await workspaceApi.revert(sha, after);
         await refreshPreview();
       });
     }
+    const mdTab = /\.(md|markdown)$/i.test(res.path)
+      ? ({ id: `doc:${res.path}`, kind: "document", title: res.path.split("/").pop() || res.path, path: res.path } as const)
+      : undefined;
     return {
       output: res,
       summary: `Updated ${humanArea(res.path)}`,
+      ...(mdTab ? { tab: mdTab } : {}),
     };
   },
 };
@@ -250,8 +263,9 @@ export const deleteFileTool: ToolDef = {
     const res = await runWorkspace(() => workspaceApi.deleteFile(path));
     if (res.prevCommit) {
       const sha = res.prevCommit;
+      const after = res.commit;
       env.compensate(`Restore ${humanArea(res.path)}`, async () => {
-        await workspaceApi.revert(sha);
+        await workspaceApi.revert(sha, after);
         await refreshPreview();
       });
     }
@@ -265,7 +279,7 @@ export const deleteFileTool: ToolDef = {
 export const buildPreviewTool: ToolDef = {
   name: "build_preview",
   tier: "draft",
-  description: "Build the Astro static site and refresh the live interactive preview browser beside the chat. Always call this after editing code files (or when you want to verify your changes compile cleanly). If `ok` is false, read `output` and fix the error before replying.",
+  description: "Build the Astro static site and refresh the live interactive preview browser beside the chat. Always call this after editing code files (or when you want to verify your changes compile cleanly). If `ok` is false, read `output` and fix the error before replying. `problems` lists what is wrong across the whole built site (broken links, missing or repeated titles, pages the sitemap leaves out, forms that post nowhere, sample addresses): fix those your work caused.",
   input_schema: obj({}),
   allowed: canEditCode,
   unfit: noWorkspace,
@@ -279,8 +293,15 @@ export const buildPreviewTool: ToolDef = {
       };
     }
     return {
-      output: { ok: true, previewUrl: res.previewUrl, durationMs: res.durationMs },
-      summary: `Built preview in ${(res.durationMs / 1000).toFixed(1)}s`,
+      output: {
+        ok: true,
+        previewUrl: res.previewUrl,
+        durationMs: res.durationMs,
+        ...(typeof res.pageCount === "number" ? { pageCount: res.pageCount } : {}),
+        ...(typeof res.jsBytes === "number" ? { jsBytes: res.jsBytes } : {}),
+        ...(res.problems?.length ? { problems: res.problems } : {}),
+      },
+      summary: `Built preview in ${(res.durationMs / 1000).toFixed(1)}s${typeof res.pageCount === "number" ? ` (${res.pageCount} page${res.pageCount === 1 ? "" : "s"})` : ""}${res.problems?.length ? ` · ${res.problems.length} to look at` : ""}`,
     };
   },
 };

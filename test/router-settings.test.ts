@@ -59,6 +59,16 @@ describe("Settings over a page", () => {
     expect(b.at()).toBe("/chat/t1");
   });
 
+  it.each(["/forms", "/forms/contact"])("opens over %s and closes back to it", async (page) => {
+    const b = fakeBrowser(page);
+    const r = await router();
+    r.navigate("/settings");
+    r.navigate("/settings/webhooks");
+    expect(r.settingsBackground()).toBe(page);
+    r.closeSettings();
+    expect(b.at()).toBe(page);
+  });
+
   it("opened from its address, shows over a new chat and closes to it", async () => {
     const b = fakeBrowser("/settings/team");
     const r = await router();

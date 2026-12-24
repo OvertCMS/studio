@@ -16,7 +16,7 @@
 //!
 //! Nothing here talks to Cloud: Studio does, through `/cloud-api` and the person's Cloud session.
 
-use super::workspace::{check_quota, fail, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, Snapshots, MAX_FILE_BYTES};
+use super::workspace::{check_quota, fail, is_local_doc_path, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, Snapshots, MAX_FILE_BYTES, PUBLISH_DIST};
 use super::{error, json_response};
 use crate::state::Shared;
 use axum::body::Body;
@@ -128,11 +128,24 @@ struct PullBody {
     remove: Vec<String>,
     #[serde(default)]
     message: Option<String>,
+    /// What each file here was (its SHA-256) when the two sides were compared; null for none.
+    /// A file that is something else by now was edited since, and is left as it is.
+    #[serde(default)]
+    expected: std::collections::HashMap<String, Option<String>>,
+}
+
+const EDITED_SINCE: &str = "It was edited here after the comparison, so your version was kept. Publish again to compare.";
+
+fn edited_since(full: &Path, path: &str, expected: &std::collections::HashMap<String, Option<String>>) -> bool {
+    expected.get(path).is_some_and(|want| fs::read(full).ok().map(|b| sha256_hex(&b)) != *want)
 }
 
 pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Method, rest: &str, req: Request<Body>) -> Result<Response, Fail> {
     match (method.clone(), rest) {
-        (Method::GET, "manifest") => Ok(json_response(StatusCode::OK, json!({ "files": describe(root, walk_files(root, root)) }))),
+        (Method::GET, "manifest") => {
+            let syncable: Vec<_> = walk_files(root, root).into_iter().filter(|f| !is_local_doc_path(&f.path)).collect();
+            Ok(json_response(StatusCode::OK, json!({ "files": describe(root, syncable) })))
+        }
 
         (Method::GET, "raw") => {
             let q: std::collections::HashMap<String, String> = req.uri().query().map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
@@ -150,7 +163,24 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
         (Method::POST, "remote") => {
             let bytes = axum::body::to_bytes(req.into_body(), MAX_REMOTE_ZIP).await.map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Cloud's copy of the site is too large."))?;
             let base = remote_dir(st);
-            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
+            // Prune older snapshots while keeping the most recent ones intact so concurrent sync checks
+            // (e.g. Cloud pill + sync modal) never delete each other's unpacked snapshot.
+            if let Ok(rd) = fs::read_dir(&base) {
+                let mut snaps: Vec<(std::time::SystemTime, PathBuf)> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .map(|p| (p.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
+                    .collect();
+                snaps.sort_by(|a, b| b.0.cmp(&a.0));
+                let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(600)).unwrap_or(std::time::UNIX_EPOCH);
+                for (idx, (mtime, p)) in snaps.into_iter().enumerate() {
+                    if idx >= 4 || mtime < cutoff {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
             let id = {
                 use rand::RngCore;
                 let mut b = [0u8; 8];
@@ -175,11 +205,16 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             let mut written = vec![];
             let mut removed = vec![];
             let mut skipped = vec![];
+            // What is here now is one Undo step of its own, so nothing unsaved is lost to Cloud's copy.
+            repo.commit("studio: before sync from OvertCMS Cloud");
             for p in &body.paths {
                 let step = (|| -> Result<String, String> {
                     let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
                     if let Some(e) = validate_writable(&clean) {
                         return Err(e);
+                    }
+                    if edited_since(&full, p, &body.expected) {
+                        return Err(EDITED_SINCE.into());
                     }
                     let data = fs::read(snap.join(&clean)).map_err(|_| "Cloud's copy has no such file.".to_string())?;
                     if data.len() > MAX_FILE_BYTES * 4 {
@@ -210,6 +245,9 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
                     if let Some(e) = validate_writable(&clean) {
                         return Err(e);
                     }
+                    if edited_since(&full, p, &body.expected) {
+                        return Err(EDITED_SINCE.into());
+                    }
                     if full.is_file() {
                         fs::remove_file(&full).map_err(|e| e.to_string())?;
                     }
@@ -226,7 +264,9 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
         }
 
         (Method::POST, "pack-dist") => {
-            let dist = root.join(".preview-dist");
+            // Not while a build is swapping the folder.
+            let _one_at_a_time = st.build_lock.lock().await;
+            let dist = root.join(PUBLISH_DIST);
             if !dist.join("index.html").is_file() {
                 return Err(fail(StatusCode::CONFLICT, "no_build", "Build the site first before publishing to Cloud."));
             }
@@ -251,22 +291,28 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             let bytes = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
                 .await
                 .map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Backup archive is too large."))?;
+            let conn_id = st
+                .active()
+                .map(|c| c.id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_').collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "local".into());
             let slug = st.active().map(|c| c.active_site_slug()).unwrap_or_else(|| "default".into());
             let safe_slug: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
             let prefix = if safe_slug.is_empty() { "default".to_string() } else { safe_slug };
-            let dir = st.config_dir.join("backups");
+            // Isolate backups per connection + site folder so `default` never prunes `default-shop` (P2-6).
+            let dir = st.config_dir.join("backups").join(&conn_id).join(&prefix);
             fs::create_dir_all(&dir).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", e.to_string()))?;
             let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let file = dir.join(format!("{prefix}-{ts}.ndjson"));
+            let file = dir.join(format!("{ts}.ndjson"));
             fs::write(&file, &bytes).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", e.to_string()))?;
-            // Keep only the latest 10 backups for this site.
+            // Keep only the latest 10 backups for this exact site.
             let mut existing: Vec<PathBuf> = fs::read_dir(&dir)
                 .ok()
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{prefix}-")) && n.ends_with(".ndjson")))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ndjson"))
                 .collect();
             existing.sort();
             while existing.len() > 10 {
@@ -282,7 +328,7 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
     }
 }
 
-/// Packs `.preview-dist` into a flat static site `.zip` for Cloud's `/workspace/publish-static`.
+/// Packs the publish build into a flat static site `.zip` for Cloud's `/workspace/publish-static`.
 fn pack_dist_zip(dist: &Path) -> Result<Vec<u8>, String> {
     let mut files: Vec<(String, PathBuf)> = vec![];
     let mut stack = vec![dist.to_path_buf()];
@@ -363,6 +409,12 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
         return error(StatusCode::NOT_FOUND, "no_folder", "Only a site whose code is on this computer can be published.");
     }
     let site_slug = conn.active_site_slug();
+    // A sync still running for the site that was open must not write its link onto this one.
+    if let Some(expected) = req.headers().get("x-overtcms-site").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+        if expected != site_slug {
+            return error(StatusCode::CONFLICT, "site_mismatch", &format!("Active site is \"{site_slug}\", not \"{expected}\"."));
+        }
+    }
     let file = link_file(st, &conn.id, &site_slug);
     let legacy = legacy_link_file(st, &conn.id);
     match *method {

@@ -482,7 +482,11 @@ export type ApiKeyScope =
   | "entries:delete"
   | "media:read"
   | "media:write"
-  | "media:delete";
+  | "media:delete"
+  | "forms:read"
+  | "forms:write"
+  | "forms:submit"
+  | "form_submissions:read";
 
 export interface ApiKey {
   id: string;
@@ -540,6 +544,10 @@ export const WEBHOOK_EVENTS = [
   "redirect.deleted",
   "media.created",
   "media.deleted",
+  "form.created",
+  "form.updated",
+  "form.deleted",
+  "form.submitted",
 ] as const;
 
 export interface Webhook {
@@ -557,6 +565,134 @@ export interface Webhook {
   updatedAt: string;
   payloadTemplate?: string;
 }
+
+// Headless forms (Core 0.4) ---------------------------------------------------------------------
+
+/** active: takes submissions; paused: refuses them for now; closed: refuses them for good. */
+export type FormStatus = "active" | "paused" | "closed";
+export type FormFieldType = "text" | "textarea" | "email" | "url" | "tel" | "number" | "boolean" | "date" | "select" | "multi_select" | "json";
+
+/** A field a form expects. Optional: a form takes any fields unless its settings are strict. */
+export interface FormField {
+  key: string;
+  label?: string;
+  type?: FormFieldType;
+  required?: boolean;
+  hidden?: boolean;
+  options?: string[];
+}
+
+/** Core leaves out empty and zero values. */
+export interface FormSettings {
+  honeypotField?: string;
+  minSubmitMs?: number;
+  strictFields?: boolean;
+  allowedOrigins?: string[];
+  redirectUrl?: string;
+  successMessage?: string;
+  rateLimitPerMinute?: number;
+  maxSubmissions?: number;
+  storeRawIp?: boolean;
+  requireApiKey?: boolean;
+  notifyEmails?: string[];
+  captchaProvider?: "" | "turnstile" | "hcaptcha";
+  captchaSiteKey?: string;
+}
+
+export interface FormCounts {
+  total: number;
+  new: number;
+  read: number;
+  spam: number;
+  archived: number;
+  starred: number;
+}
+
+export interface Form {
+  id: string;
+  siteId: string;
+  slug: string;
+  name: string;
+  description?: string;
+  status: FormStatus;
+  fields?: FormField[];
+  settings?: FormSettings;
+  /** Core has a CAPTCHA secret for it. The secret itself is never sent back. */
+  hasCaptchaSecret?: boolean;
+  version: number;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  submissionCounts?: FormCounts;
+  lastSubmissionAt?: string;
+}
+
+export interface CreateFormInput {
+  slug: string;
+  name: string;
+  description?: string;
+  status?: FormStatus;
+  fields?: FormField[];
+  settings?: FormSettings;
+  captchaSecret?: string;
+}
+
+/** Only what is given changes; `fields` is replaced whole. */
+export interface UpdateFormInput extends Partial<CreateFormInput> {
+  clearCaptchaSecret?: boolean;
+  /** Core refuses the change (409 version_conflict) when someone else saved in between. */
+  expectedVersion?: number;
+}
+
+export type SubmissionStatus = "new" | "read" | "spam" | "archived";
+
+export interface FormSubmission {
+  id: string;
+  siteId: string;
+  formId: string;
+  formSlug: string;
+  status: SubmissionStatus;
+  starred: boolean;
+  data: Record<string, unknown>;
+  meta?: {
+    origin?: string;
+    referer?: string;
+    userAgent?: string;
+    pageUrl?: string;
+    locale?: string;
+    contentType?: string;
+    source?: string;
+    spamReason?: string;
+    idempotencyKey?: string;
+  };
+  ipHash?: string;
+  rawIp?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubmissionQuery {
+  status?: SubmissionStatus;
+  starred?: boolean;
+  q?: string;
+  /** Days, "YYYY-MM-DD" (UTC, both included). */
+  from?: string;
+  to?: string;
+}
+
+export interface SubmissionPage {
+  form: Form;
+  submissions: FormSubmission[];
+  counts: FormCounts;
+  /** The form's own fields and every other key recent submissions carry, sorted. */
+  discoveredKeys: string[];
+  nextCursor?: string;
+  hasMore: boolean;
+}
+
+export type SubmissionBulkAction = "mark_new" | "mark_read" | "mark_spam" | "archive" | "star" | "unstar" | "delete";
+export type SubmissionExportFormat = "csv" | "json" | "ndjson";
 
 export interface CreateWebhookInput {
   name: string;
@@ -696,6 +832,8 @@ export interface ImportSummary {
   media: number;
   entries: number;
   redirects: number;
+  /** Absent before Core 0.4, and when the file has none. */
+  forms?: number;
   warnings?: string[];
   errors?: string[];
 }

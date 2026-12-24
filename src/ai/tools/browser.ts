@@ -399,7 +399,140 @@ export const devServerLogsTool: ToolDef = {
   },
 };
 
+/** What one viewport of review_page found wrong, a line each. */
+export function reviewIssues(label: string, r: Record<string, unknown> | null): string[] {
+  if (!r) return [];
+  const list: string[] = [];
+  // Checks that never ran are not checks that passed.
+  if (typeof r.error === "string") return [`${label}: the checks could not run (${clip(r.error, 200)}); look at the screenshot and dev_server_logs`];
+  if (r.errorOverlay) list.push(`${label}: dev error overlay present`);
+  const ce = Array.isArray(r.consoleErrors) ? r.consoleErrors.length : 0;
+  if (ce) list.push(`${label}: ${ce} console error(s)`);
+  const fr = Array.isArray(r.failedRequests) ? r.failedRequests.length : 0;
+  if (fr) list.push(`${label}: ${fr} failed network request(s)`);
+  if (r.horizontalOverflow) list.push(`${label}: horizontal overflow detected`);
+  const head = r.head as Record<string, unknown> | undefined;
+  if (head) {
+    if (typeof head.title === "string" && !head.title.trim()) list.push(`${label}: missing page title`);
+    if (head.h1Count !== 1) list.push(`${label}: expected 1 H1, found ${String(head.h1Count)}`);
+    if (!head.hasDescription) list.push(`${label}: missing meta description`);
+    if (Array.isArray(head.jsonLdErrors) && head.jsonLdErrors.length) list.push(`${label}: invalid JSON-LD`);
+  }
+  const imgs = r.images as Record<string, unknown[]> | undefined;
+  if (imgs) {
+    if (imgs.broken?.length) list.push(`${label}: ${imgs.broken.length} broken image(s)`);
+    if (imgs.missingAlt?.length) list.push(`${label}: ${imgs.missingAlt.length} image(s) missing alt`);
+    if (imgs.oversizedOver300KB?.length) list.push(`${label}: ${imgs.oversizedOver300KB.length} image(s) over 300 KB`);
+    if (imgs.missingDimensions?.length) list.push(`${label}: ${imgs.missingDimensions.length} image(s) missing dimensions`);
+  }
+  const a11y = r.accessibility as Record<string, unknown[]> | undefined;
+  if (a11y) {
+    if (a11y.unlabeledInputs?.length) list.push(`${label}: ${a11y.unlabeledInputs.length} unlabeled form input(s)`);
+    if (a11y.lowContrast?.length) list.push(`${label}: ${a11y.lowContrast.length} low-contrast text sample(s)`);
+  }
+  if (Array.isArray(r.invisibleAboveFold) && r.invisibleAboveFold.length) {
+    list.push(`${label}: ${r.invisibleAboveFold.length} above-the-fold element(s) stuck at opacity 0`);
+  }
+  return list;
+}
+
+/** Worth a look but not wrong by itself: a site with no address yet has no canonical, and links inside a sentence may be small. */
+export function reviewNotes(desktop: Record<string, unknown>, mobile: Record<string, unknown> | null): string[] {
+  const head = desktop.head as Record<string, unknown> | undefined;
+  const small = (mobile?.accessibility as Record<string, unknown[]> | undefined)?.smallTargets?.length ?? 0;
+  return [
+    ...(head && !head.canonical ? ["No canonical link: expected until the site has its address, otherwise add it to the head."] : []),
+    ...(head && !head.ogImage ? ["No share image (og:image): set one in Visibility or on the entry."] : []),
+    ...(small ? [`${small} tap target(s) under 24px on mobile: enlarge them unless they are links inside a sentence.`] : []),
+  ];
+}
+
+export const reviewPageTool: ToolDef = {
+  name: "review_page",
+  tier: "read",
+  description:
+    "Run a full visual and technical review of a page in the Canvas at both Desktop and Mobile (390px) viewports in one call. Checks error overlay, console errors, failed network requests, horizontal overflow (naming the offending element), H1/title/description/canonical/OG/JSON-LD, missing image dimensions or alt text, oversized images (>300 KB), unlabeled inputs, contrast, touch target size, above-the-fold visibility, and local lab CLS/LCP — and attaches both screenshots.",
+  input_schema: obj({
+    path: str("Optional site path to open before reviewing, e.g. `/` or `/pricing`. Defaults to the current Canvas page."),
+  }),
+  allowed: (u) => Boolean(u),
+  unfit,
+  describe: (_e, input) => (text(input.path).trim() ? `Reviewing ${clip(text(input.path).trim(), 40)}` : "Reviewing the page"),
+  async run(_env, input) {
+    let id = await view();
+    const rawPath = text(input.path).trim();
+    if (rawPath) {
+      const here = canvasStateOf(id)?.url;
+      let targetUrl: string;
+      try {
+        targetUrl = /^https?:\/\//i.test(rawPath)
+          ? rawPath
+          : new URL(rawPath.startsWith("/") ? rawPath : `/${rawPath}`, here && /^https?:/.test(here) ? here : devServer.current().url ?? undefined).href;
+      } catch {
+        throw new ToolError(`Not an address: ${rawPath}`);
+      }
+      await canvasApi.navigate(id, targetUrl);
+      await sleep(300);
+    }
+    const c = canvasController();
+    const wasMobile = Boolean(c?.mobile());
+    const images: { mediaType: string; data: string }[] = [];
+
+    // 1. Desktop pass
+    if (c && wasMobile) {
+      c.setMobile(false);
+      await sleep(500);
+      id = await view();
+    }
+    await settle(id);
+    await helper(id, "scroll", { to: "top" }).catch(() => undefined);
+    await sleep(120);
+    const desktop = await helper<Record<string, unknown>>(id, "review").catch((e) => ({ error: String(e) }));
+    const desktopShot = await canvasApi.screenshot(id, 1280, 0.72).catch(() => null);
+    if (desktopShot) images.push(desktopShot);
+
+    // 2. Mobile (390px) pass
+    let mobile: Record<string, unknown> | null = null;
+    if (c) {
+      try {
+        c.setMobile(true);
+        await sleep(550);
+        id = await view();
+        await settle(id, 5000);
+        await helper(id, "scroll", { to: "top" }).catch(() => undefined);
+        await sleep(120);
+        mobile = await helper<Record<string, unknown>>(id, "review").catch((e) => ({ error: String(e) }));
+        const mobileShot = await canvasApi.screenshot(id, 780, 0.72).catch(() => null);
+        if (mobileShot) images.push(mobileShot);
+      } finally {
+        // Back to how the person had it, even when the page stopped answering.
+        if (!wasMobile) {
+          c.setMobile(false);
+          await sleep(250);
+        }
+      }
+    }
+
+    const issues = [...reviewIssues("desktop", desktop), ...reviewIssues("mobile", mobile)];
+    const notes = reviewNotes(desktop, mobile);
+    return {
+      output: {
+        pass: issues.length === 0,
+        issueCount: issues.length,
+        issues,
+        ...(notes.length ? { notes } : {}),
+        desktop,
+        ...(mobile ? { mobile } : {}),
+        note: images.length === 2 ? "Desktop and Mobile (390px) screenshots are attached." : images.length === 1 ? "Screenshot is attached." : "No screenshot captured.",
+      },
+      summary: issues.length ? `Reviewed page (${issues.length} issue${issues.length === 1 ? "" : "s"} found)` : "Reviewed page (all checks passed)",
+      ...(images.length ? { images } : {}),
+    };
+  },
+};
+
 export const BROWSER_TOOLS: ToolDef[] = [
+  reviewPageTool,
   browserScreenshotTool,
   browserSnapshotTool,
   browserClickTool,

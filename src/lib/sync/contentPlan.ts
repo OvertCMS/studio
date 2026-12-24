@@ -3,7 +3,7 @@
  *
  * Mirrors `plan.ts` (code sync) for Core's portable NDJSON format:
  * - Parses local and Cloud NDJSON exports into canonical keyed records (`site:settings`,
- *   `component:<slug>`, `post_type:<slug>`, `entry:<id>`, `redirect:<fromPath>`).
+ *   `component:<slug>`, `post_type:<slug>`, `entry:<id>`, `redirect:<fromPath>`, `form:<slug>`).
  * - Computes deterministic content hashes that ignore volatile per-instance fields (`siteId`,
  *   timestamps, version numbers, ETags, `baseUrl`, instance-specific media URLs/IDs when a
  *   matching media SHA-256 exists) so identical content across local and Cloud never false-diffs.
@@ -11,11 +11,18 @@
  * - Builds minimal surgical NDJSON patches containing ONLY the records that need to move,
  *   always stripping `baseUrl` so neither environment overwrites the other's domain.
  *
+ * Forms move as definitions only. What visitors sent (`form_submission`) belongs to the Core that
+ * received it: it is never read from an export, planned or written to a patch, so test submissions
+ * on this computer cannot reach Cloud's inbox and Cloud's cannot be replaced. Core's import upserts a
+ * form by its slug and leaves its submissions and CAPTCHA secret alone, and a form deleted on one
+ * side is never deleted on the other, because its submissions would go with it.
+ *
  * Pure: zero I/O. `engine.ts` fetches exports, syncs media first, and executes the plan.
  */
+import { DEFAULT_HONEYPOT, DEFAULT_RATE, DEFAULT_SUCCESS } from "../forms";
 import type { Change, Side } from "./plan";
 
-export type ContentKind = "site" | "component" | "post_type" | "entry" | "redirect";
+export type ContentKind = "site" | "component" | "post_type" | "entry" | "redirect" | "form";
 
 export interface PortableRecord {
   type: string;
@@ -246,6 +253,36 @@ function canonicalRedirect(d: Record<string, unknown>) {
   };
 }
 
+/** What a form is on one Core only: its identity, history, secret and what was sent to it. */
+const FORM_LOCAL_KEYS = ["id", "siteId", "version", "createdBy", "createdAt", "updatedAt", "submissionCounts", "lastSubmissionAt", "hasCaptchaSecret", "captchaSecret", "captchaSecretEncrypted"];
+
+/** A form record as it may leave a Core: its definition, never a secret, a count or a submission. */
+function portableForm(d: Record<string, unknown>): Record<string, unknown> {
+  const out = Object.fromEntries(Object.entries(d).filter(([k]) => k !== "submissions" && !FORM_LOCAL_KEYS.includes(k)));
+  if (out.settings && typeof out.settings === "object") {
+    out.settings = Object.fromEntries(Object.entries(out.settings as Record<string, unknown>).filter(([k]) => !/secret/i.test(k)));
+  }
+  return out;
+}
+
+/** Core leaves out empty, zero and off values, and writes its defaults in: all of them read alike. */
+const FORM_DEFAULTS: Record<string, unknown> = { honeypotField: DEFAULT_HONEYPOT, successMessage: DEFAULT_SUCCESS, rateLimitPerMinute: DEFAULT_RATE };
+const isEmpty = (v: unknown) => v === undefined || v === null || v === "" || v === 0 || v === false || (Array.isArray(v) && v.length === 0);
+
+function canonicalForm(raw: Record<string, unknown>) {
+  const d = portableForm(raw);
+  const settings = d.settings && typeof d.settings === "object" ? (d.settings as Record<string, unknown>) : {};
+  const fields = Array.isArray(d.fields) ? d.fields : [];
+  return {
+    slug: str(d.slug).toLowerCase(),
+    name: str(d.name) || str(d.slug).toLowerCase(),
+    description: str(d.description),
+    status: str(d.status) || "active",
+    fields: fields.map((f) => (f && typeof f === "object" ? Object.fromEntries(Object.entries(f as Record<string, unknown>).filter(([k, v]) => k !== "id" && !isEmpty(v))) : f)),
+    settings: Object.fromEntries(Object.entries(settings).filter(([k, v]) => !isEmpty(v) && v !== FORM_DEFAULTS[k])),
+  };
+}
+
 function canonicalSite(d: Record<string, unknown>, mediaById: Record<string, PortableMediaRecord>, found: Set<string>) {
   const vis = d.visibility && typeof d.visibility === "object" ? JSON.parse(JSON.stringify(d.visibility)) as Record<string, unknown> : null;
   if (vis) {
@@ -384,7 +421,15 @@ export function parsePortableNDJSON(text: string): ContentSnapshot {
       const key = `redirect:${fromPath}`;
       records[key] = { key, kind: "redirect", label: `${fromPath} → ${str(d.toPath)}`, detail: "Redirect", hash, raw: rec, mediaIds: [] };
       hashes[key] = hash;
+    } else if (rec.type === "form") {
+      const slug = str(d.slug).toLowerCase();
+      if (!slug) continue;
+      const hash = sha256Hex(stableStringify(canonicalForm(d)));
+      const key = `form:${slug}`;
+      records[key] = { key, kind: "form", label: str(d.name) || slug, detail: `Form · ${slug}`, hash, raw: { type: "form", data: portableForm(d) }, mediaIds: [] };
+      hashes[key] = hash;
     }
+    // Any other type is not Studio's to move; `form_submission` above all (see the top of the file).
   }
 
   return { header, records, hashes, mediaById, mediaBySha256 };
@@ -392,7 +437,7 @@ export function parsePortableNDJSON(text: string): ContentSnapshot {
 
 // 3-way planning -----------------------------------------------------------------------------------------
 
-const KIND_ORDER: Record<ContentKind, number> = { site: 0, component: 1, post_type: 2, entry: 3, redirect: 4 };
+const KIND_ORDER: Record<ContentKind, number> = { site: 0, component: 1, post_type: 2, entry: 3, redirect: 4, form: 5 };
 const changeOf = (now: string | undefined, base: string | undefined): Change => (now === undefined ? "removed" : base === undefined ? "added" : "changed");
 
 function sortItems<T extends { kind: ContentKind; label: string; key: string }>(items: T[]): T[] {
@@ -494,7 +539,7 @@ export function resolveContent(plan: ContentSyncPlan, choices: Record<string, Si
  * plus the header, any referenced media records, and stripping `baseUrl` from `site` so neither
  * local nor Cloud overwrites the other's domain.
  */
-export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[]): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; site: boolean } } {
+export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[]): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; forms: number; site: boolean } } {
   const keySet = new Set(keys);
   const lines: string[] = [];
   const header = source.header ?? { type: "header", data: { format: "overtcms-portable", formatVersion: 1 } };
@@ -506,6 +551,7 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
   const postTypes: ContentRecordMeta[] = [];
   const entries: ContentRecordMeta[] = [];
   const redirects: ContentRecordMeta[] = [];
+  const forms: ContentRecordMeta[] = [];
 
   for (const key of keySet) {
     const meta = source.records[key];
@@ -515,6 +561,7 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
     else if (meta.kind === "post_type") postTypes.push(meta);
     else if (meta.kind === "entry") entries.push(meta);
     else if (meta.kind === "redirect") redirects.push(meta);
+    else if (meta.kind === "form") forms.push(meta);
   }
 
   if (siteRec) {
@@ -536,6 +583,7 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
 
   for (const e of entries) lines.push(JSON.stringify(e.raw));
   for (const r of redirects) lines.push(JSON.stringify(r.raw));
+  for (const f of forms) lines.push(JSON.stringify(f.raw));
 
   return {
     ndjson: `${lines.join("\n")}\n`,
@@ -546,8 +594,17 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
       postTypes: postTypes.length,
       entries: entries.length,
       redirects: redirects.length,
+      forms: forms.length,
     },
   };
+}
+
+/**
+ * The keys an import really took. A Core older than 0.4 skips form records with a warning; those
+ * forms must stay "to move", or they would never reach that Core once it is updated.
+ */
+export function importedKeys(keys: readonly string[], forms: number | undefined): string[] {
+  return forms ? [...keys] : keys.filter((k) => !k.startsWith("form:"));
 }
 
 export function nextContentBase(prev: ContentBase | null | undefined, here: ContentSnapshot, cloud: ContentSnapshot, pushedKeys: readonly string[], pulledKeys: readonly string[]): ContentBase {

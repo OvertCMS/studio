@@ -11,10 +11,10 @@ const portable = (u: User | null) => ({ export: allows(u, "site.portable"), impo
 
 describe("settings an account sees", () => {
   it("shows the owner every tab, in three groups", () => {
-    expect(ids(siteSettingsFor(user("owner")))).toEqual(["site", "domains", "visibility", "redirects"]);
+    expect(ids(siteSettingsFor(user("owner")))).toEqual(["site", "domains", "env", "visibility", "redirects"]);
     expect(ids(aiSettingsFor(user("owner")))).toEqual(["ai", "connect"]);
     expect(ids(globalSettingsFor(user("owner")))).toEqual(["team", "audit", "trash", "account"]);
-    expect(ids([...SITE_SETTINGS, ...AI_SETTINGS, ...WORKSPACE_SETTINGS])).toHaveLength(10);
+    expect(ids([...SITE_SETTINGS, ...AI_SETTINGS, ...WORKSPACE_SETTINGS])).toHaveLength(11);
   });
 
   it("lands tabs of earlier versions on a tab of these", () => {
@@ -92,11 +92,12 @@ describe("Settings' search", () => {
   const tabs = [...SITE_SETTINGS, ...AI_SETTINGS, ...WORKSPACE_SETTINGS];
   const found = (q: string) => searchSettings(q, tabs).map((r) => `${r.tab.id}${r.section ? `#${r.section}` : ""}`);
 
-  it("finds the skills on AI models, by name and by what they cover", () => {
-    expect(found("skills")).toEqual(["ai#skills", "ai#custom-skills"]);
-    expect(found("playbooks")).toEqual(["ai#skills"]);
-    expect(found("add skill")).toEqual(["ai#custom-skills"]);
-    expect(found("accessibility")).toContain("ai#skills");
+  it("finds AI accounts and providers on AI models, and keeps internal skills out of Settings search", () => {
+    expect(found("claude code")).toEqual(["ai#ai-accounts"]);
+    expect(found("anthropic")).toEqual(["ai#providers"]);
+    expect(found("web search")).toEqual(["ai#ai-tools"]);
+    expect(found("skills")).toEqual([]);
+    expect(found("add skill")).toEqual([]);
   });
 
   it("finds a setting in its tab's section, every word of the query", () => {

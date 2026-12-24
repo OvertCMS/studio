@@ -8,14 +8,13 @@ Studio is built strictly for **websites managed end-to-end on our platform** (bo
 
 ## 1. Repository Split & Ownership
 
-| Layer | Repository | Open / Private | What It Owns |
+| Layer | Repository | License | What It Owns |
 | :--- | :--- | :--- | :--- |
-| **Headless CMS Engine** | `OvertCMS/overt-cms-core` | Public (Open Source) | 100% of structured site data: content models, components, drafts, published entries, versions, media, redirects, webhooks, SEO/`llms.txt`, `/collab` presence, MCP, Admin & Delivery APIs. |
-| **Default Admin UI** | `OvertCMS/templates` (`admins/default/`) | Public (Open Source) | Classic form/table CMS UI for manual editing and operations. Available one click away on every project. |
-| **Starter Templates** | `OvertCMS/templates` (`clients/*`) | Public (Open Source) | Ready-to-clone Astro static site templates (Ledger, Dock, Nocturne, Reel, Cadence, Evergreen, Byline, Devlog, Almanac, Logbook) + their CMS seed content. |
-| **OvertCMS Studio** | `Weelkit/overt-cms-studio` | Private (Managed) | Chat-first static site builder & live preview browser hosted on Cloudflare Pages (`https://studio.overtcms.com`). |
-| **Studio Control Plane** | `Weelkit/overt-cms-managed-api` | Private | Cloud auth, Core reverse proxy, Git-backed Astro client workspaces, build runner, SSRF-safe `web_fetch`, Postgres chat history, encrypted BYOK vault + AI streaming proxy. |
-| **Cloud Dashboard** | `Weelkit/overt-cms-managed-ui` | Private | Billing, domains, team seats, project lifecycle (`https://app.overtcms.com`). One-click **Open Studio** & **Open Admin**. |
+| **Headless CMS Engine** | `OvertCMS/overt-cms-core` | Apache 2.0 (Open Source) | 100% of structured site data: content models, components, drafts, published entries, versions, media, redirects, forms and submissions, webhooks, SEO/`llms.txt`, `/collab` presence, MCP, Admin & Delivery APIs. |
+| **Default Admin UI** | `OvertCMS/templates` (`admins/default/`) | Apache 2.0 (Open Source) | Classic form/table CMS UI for manual editing and operations. Embedded locally in Studio Desktop and available one click away on every site. |
+| **Starter Templates** | `OvertCMS/templates` (`clients/*`) | Apache 2.0 (Open Source) | Ready-to-clone Astro static site templates + their CMS seed content. |
+| **OvertCMS Studio** | `OvertCMS/studio` | Apache 2.0 (Open Source) | Local-first desktop app (Tauri + React + bundled Core & Node) for chat-driven Astro site building, native live preview browser, and optional publishing to OvertCMS Cloud or self-hosted Core. |
+| **OvertCMS Cloud (Optional)** | Managed hosting (`https://app.overtcms.com`) | Managed Service | Optional one-click publishing, custom domains, CDN hosting, and team collaboration for sites built locally in Studio. |
 
 ---
 
@@ -65,32 +64,32 @@ Every site in Studio consists of **one OvertCMS Core instance + one Git-tracked 
 
 Studio runs a bounded autonomous tool loop (`MAX_TURNS = 24` steps per prompt in `src/ai/runtime.ts`) that inspects before editing, verifies builds, self-heals compiler errors, and records unified Undo steps.
 
-### 71 Tools Across 4 Safety Tiers
+### 77 Tools Across 4 Safety Tiers
 
-1. **Read (26 tools) — runs immediately:**
+1. **Read (29 tools) — runs immediately:**
    - **Codebase (4):** `list_files`, `read_file`, `search_files`, `get_build_status`
    - **Web (1):** `web_fetch` (server-side SSRF-safe URL fetcher returning clean title, meta description, and extracted text)
-   - **Core CMS (21):** `list_sites`, `get_site`, `get_schema`, `list_entries`, `get_entry`, `get_singleton`, `list_media`, `get_visibility`, `preview_visibility_artifact`, `list_redirects`, `list_webhooks`, `list_versions`, `diff_versions`, `load_skill`, `list_schema_versions`, `list_trash`, `list_scheduled`, `search_reference_options`, `list_webhook_deliveries`, `recent_activity`, `list_translations`
+   - **Core CMS (24):** `list_sites`, `get_site`, `get_schema`, `list_entries`, `get_entry`, `get_singleton`, `list_media`, `get_visibility`, `preview_visibility_artifact`, `list_redirects`, `list_webhooks`, `list_versions`, `diff_versions`, `load_skill`, `list_schema_versions`, `list_trash`, `list_scheduled`, `search_reference_options`, `list_webhook_deliveries`, `recent_activity`, `list_translations`, `list_forms`, `get_form`, `list_form_submissions`
 
-2. **Draft (21 tools) — runs immediately, 1-click Undo:**
+2. **Draft (23 tools) — runs immediately, 1-click Undo:**
    - **Codebase & Build (4):** `write_file`, `edit_file`, `delete_file`, `build_preview`
      - Every code write/edit/delete commits a Git snapshot and registers an Undo compensation (`revert` + preview rebuild), so clicking **Undo changes** reverts both CMS drafts and Astro code changes together.
      - `build_preview` runs `astro build` against the site's Core, refreshes the live browser preview immediately on success, and returns compiler output on error so the agent fixes broken code automatically before replying.
-   - **Core CMS (17):** `create_page`, `create_entry`, `update_entry_draft`, `update_singleton_draft`, `add_block`, `update_block`, `move_block`, `remove_block`, `upload_media`, `update_media_meta`, `create_redirect`, `update_visibility`, `update_site_details`, `restore_version`, `restore_entry`, `import_media_from_url`, `translate_entry`
+   - **Core CMS (19):** `create_page`, `create_entry`, `update_entry_draft`, `update_singleton_draft`, `add_block`, `update_block`, `move_block`, `remove_block`, `upload_media`, `update_media_meta`, `create_redirect`, `update_visibility`, `update_site_details`, `restore_version`, `restore_entry`, `import_media_from_url`, `translate_entry`, `create_form`, `update_form`
 
 3. **Schema (4 tools) — asks confirmation by default (toggleable to auto-run):**
    - `create_component`, `update_component`, `create_post_type`, `update_post_type`
 
-4. **High-Impact (20 tools) — always requires explicit click on an Approval Card:**
-   - `publish_entries` (flushes all drafts fail-closed, publishes to Core, and automatically triggers a static build), `schedule_entry`, `unpublish_entry`, `trash_entry`, `delete_post_type`, `delete_component`, `delete_redirect`, `create_webhook`, `delete_webhook`, `test_webhook`, `pause_agent_writes`, `resume_agent_writes`, `import_site_ndjson`, `cancel_schedule`, `archive_entry`, `purge_entry`, `batch_entries`, `delete_media`, `replay_webhook_delivery`, `update_webhook`
+4. **High-Impact (21 tools) — always requires explicit click on an Approval Card:**
+   - `publish_entries` (flushes all drafts fail-closed, publishes to Core, and automatically triggers a static build), `schedule_entry`, `unpublish_entry`, `trash_entry`, `delete_post_type`, `delete_component`, `delete_redirect`, `create_webhook`, `delete_webhook`, `test_webhook`, `pause_agent_writes`, `resume_agent_writes`, `import_site_ndjson`, `cancel_schedule`, `archive_entry`, `purge_entry`, `batch_entries`, `delete_media`, `replay_webhook_delivery`, `update_webhook`, `delete_form`
 
 ### Native Web Search & BYOK Providers
 - Supports **Anthropic, OpenAI, Google Gemini, DeepSeek, OpenRouter, Custom OpenAI-compatible**, and keyless **Demo** mode.
 - **Native Web Search** (toggleable in Settings → AI & models, on by default) is passed automatically for providers that natively support it (**Anthropic** `web_search_20250305`, **OpenRouter** web plugin). All providers (including DeepSeek) have `web_fetch`.
 
-### 13 Built-In Skills + User Custom Skills
+### 16 Built-In Skills + User Custom Skills
 On-demand playbooks loaded via `load_skill`:
-- `astro-static-site`, `page-composition`, `visual-hierarchy`, `motion-and-interaction`, `typography-and-copy`, `imagery-and-media`, `site-architecture-and-navigation`, `seo-and-aeo`, `accessibility`, `conversion-and-trust`, `publishing-and-safety`, `localization`, `landing-patterns`.
+- `page-composition`, `design-direction`, `motion-and-interaction`, `typography-and-copy`, `imagery-and-media`, `site-architecture-and-navigation`, `seo-and-aeo`, `web-performance`, `accessibility`, `conversion-and-trust`, `headless-forms`, `publishing-and-safety`, `localization`, `landing-patterns`, `astro-static-site`, `overtcms-core-architecture`.
 - Users can also import or paste their own **Agent Skills (`SKILL.md`)** in Settings → AI & models → Skills (synced across devices in Cloud mode).
 
 ---

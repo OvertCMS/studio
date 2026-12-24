@@ -1,42 +1,40 @@
-/** Pages built from the site's own blocks: what goes on a page, in what order, and how to build it. */
+/** Pages built from structured sections: what goes on a page, in what order, and how to build it. */
 import type { Skill } from "./index";
 
 export const pageComposition: Skill = {
   id: "page-composition",
   title: "Page composition",
   summary: "Use when creating a page or changing its sections.",
-  body: `Compose pages so every section reads as deliberately designed, not assembled. Use existing CMS blocks and ordering when editing structured content, and edit or create Astro sections, grids, and layouts directly with edit_file, write_file, and build_preview when designing new page compositions in an attached Studio site.
+  body: `Compose pages so every section reads as deliberately designed, not assembled. With the Astro codebase attached, you own both the Core content structure and the Astro section components (write_file, edit_file, review_page). Without attached code, work strictly through the existing CMS blocks and note any missing frontend section cleanly.
 
 ## Read first
-1. get_schema on the pages model (the digest names it: the collection whose blocks field lists block types). Note each block type, its required fields, maxLength limits and display options (limit, show, categories, items, date or meta styles, anchor, hidden).
-2. get_entry on two existing pages, the home page first. Reuse their patterns: block order, heading case, badge use, intro length, which display options they set.
-3. If the index lists a template skill, load it: it says what each block is for and what to avoid.
+1. Call get_schema on the pages model (if the site has one) to inspect block types, required fields, maxLength limits, and display options.
+2. Call get_entry on two existing pages, the home page first, to preserve established patterns when editing an existing site.
+3. If the index lists a template skill, load it; on the blank starter, design the page structure freely (design-direction).
 
 ## Plan
-- One job per page, one job per section. If you can't name a section's job in five words, cut it.
-- Order sections by the visitor's questions: who or what this is, proof (work, rows, experience, photos), depth (posts, timeline), next step (contact, links). The last section always offers a next step.
+- One job per page, one job per section. If you cannot name a section's job in five words, cut it.
+- Order sections by the visitor's questions: who or what this is, proof (real work, rows, metrics, photos), depth (details, posts, timeline, pricing, FAQ), next step (form, contact, action). The last section always offers a clear next step.
 - Home pages: 4 to 8 visible sections. Inner pages: 1 to 4. Past 8, move a group to its own page and link to it.
-- Open with the block the template designs as an opener (a hero, an intro text) and use it once per page.
-- Alternate density: after a dense list (rows, posts, cards, experience), place an airy block (text, image, contact). Don't stack three blocks of one type unless the template's design is a ledger of labelled lists.
-- Repeat a block type only with a different filter and its own heading (two posts blocks for two categories).
-- On the home page, show 3 to 6 items with limit and a "more" link (link_label and link_page, or more_label and more_page) to the full page.
-- Open-ended request (a new page, a redesign): state the plan in one line per section ("projects: proof, 4 featured") before building. Precise request: just build.
+- Open with one clear hero or opener per page. Never stack two hero sections or two primary actions in one band.
+- Alternate density: after a dense list (rows, posts, cards, table), place an airy band (editorial prose, visual showcase, callout). Never repeat the exact same grid layout back to back.
+- Repeat a collection block only with a distinct filter and its own heading. On the home page, show 3 to 6 featured items with a link to the full archive.
+- For an open-ended redesign or new site, commit to the section plan and build it end to end in one cohesive pass instead of stopping after an outline.
 
 ## Build
-- New page: one create_page call with title, slug and every block in order, each {type, ...fields}. Existing page: add_block at an index, then move_block. Indexes count from 0 and shift after every insert or removal: get_entry again before the next positional change.
-- Blocks that list a collection show nothing until it has entries: create_entry the items first (or pick existing ones in the block's items field), then add the block.
-- Fill required fields; leave optional ones empty instead of padding them. Use at most about 70% of a field's maxLength.
-- Prefer references to typed addresses in link fields: they survive address changes.
-- Set anchor (lowercase, hyphenated: work, contact) on sections people will link to, so /#contact works.
-- To stage a section, add it with hidden on. To retire one the person may want back, set hidden instead of remove_block.
-- Read the page back with get_entry, check the preview tab, then say in one or two lines what you built and what to look at.
+- With attached Astro code: create dedicated semantic section components under src/components/ hydrated from OvertCMS Core singletons, collections, and forms via src/lib/cms.ts. When a new section needs editable CMS fields, add the component or model in Core (create_component, create_post_type) and render it in Astro in the same turn.
+- With block-based CMS pages: create a new page in one create_page call with all blocks in order, or use add_block and move_block on an existing page. Indexes count from 0 and shift after every insert or removal: call get_entry again before the next positional change.
+- Blocks that list a collection show nothing until entries exist: create_entry the draft items first (drafts appear right away in the local Canvas), then render or add the block.
+- Fill required fields; leave optional ones empty instead of padding them. Stay within about 70% of maxLength.
+- Prefer references to typed paths in link fields, and set clean lowercase hyphenated anchors (#pricing, #contact) for jump links.
+- To stage a section or retire one temporarily, use a hidden toggle rather than deleting content the person may want back.
 
-## Example
-"Add my talks to the home page", on a site with a timeline block and a Talks category: get_schema (pages), get_entry (home), list_entries (categories) to find the Talks id. Then add_block timeline after the projects block with a short heading ("Where I've spoken"), categories set to the Talks id, limit 3, and the "more" link pointing at the page that lists every milestone. get_entry to read it back. Reply: "Added a Talks timeline after Projects: the 3 newest talks and a link to all of them. Check the heading in the preview."
+## Verify
+- After content edits, read the page back with get_entry; after Astro code edits, call review_page to check Desktop and Mobile layout and visual rhythm before replying.
 
 ## Never
-- Invent block types, fields or styles. When the person wants a layout no block makes, name the closest block, build that, and offer a short note for the developer describing the missing block.
-- Put two primary actions in one section, or more than two sentences in an opener.
-- Leave a visible block whose source collection or filter is empty.
-- Duplicate content across pages: keep one source and show it with blocks.`,
+- Tell the user to ask a developer for a layout or section when the site's Astro codebase is attached — build the section component and schema cleanly yourself.
+- Put two primary actions in one section, or more than two sentences in a hero opener.
+- Leave a visible section whose source collection or filter is empty.
+- Duplicate content across pages: keep one authoritative source in Core and render it where needed.`,
 };

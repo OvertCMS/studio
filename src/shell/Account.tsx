@@ -7,6 +7,7 @@
 import { useEffect, useState } from "react";
 import { canvasApi } from "../desktop/browser";
 import { isDesktop, isLocalCore, showConnect } from "../desktop/desktop";
+import { checkForUpdates, downloadUpdate, installUpdate, useAppUpdate } from "../desktop/updates";
 import { auth, ApiError, type WebAuthnCredential } from "../lib/api";
 import { isCloudMode, logoutCloud, useCloud } from "../lib/cloud";
 import { ROLES } from "../lib/permissions";
@@ -14,6 +15,7 @@ import { store, useStore } from "../lib/store";
 import { cloudLink, useCloudLinkUser } from "../lib/sync/cloudLink";
 import { fromB64, toB64, webauthnSupported } from "../lib/webauthn";
 import { navigate } from "../router";
+import { Confirm } from "../pages/settings/kit";
 import { Avatar } from "../ui/Avatar";
 import { Button, FieldShell, Popover, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
@@ -67,7 +69,9 @@ export function AccountMenu() {
   const cloud = useCloud();
   const localCore = isLocalCore();
   const linkedUser = useCloudLinkUser();
+  const appUpdate = useAppUpdate();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const [confirmUpdateBusy, setConfirmUpdateBusy] = useState<string | null>(null);
   const [theme, setTheme] = useState<UiTheme>(uiTheme);
 
   // Quietly hydrate the user's OvertCMS publishing account in local-first Desktop mode.
@@ -167,6 +171,49 @@ export function AccountMenu() {
             <span>Help &amp; docs</span>
             <Icon name="external" size={14} className="menu-chevron" />
           </a>
+          {isDesktop() && (
+            <button
+              type="button"
+              className="menu-item"
+              disabled={appUpdate.status === "checking" || appUpdate.status === "downloading" || appUpdate.status === "installing"}
+              onClick={() => {
+                close();
+                void (async () => {
+                  try {
+                    if (appUpdate.status === "available") {
+                      await downloadUpdate();
+                    } else if (appUpdate.status === "ready") {
+                      await store.flush().catch(() => undefined);
+                      const res = await installUpdate(false);
+                      if (res.busy) {
+                        setConfirmUpdateBusy(res.message || "Work is still in progress. Restarting stops it immediately.");
+                      }
+                    } else {
+                      const snap = await checkForUpdates();
+                      if (snap.status === "upToDate") s.toast(snap.message || "OvertCMS Studio is up to date.", "success");
+                      else if (snap.status === "error" && snap.message) s.toast(snap.message, "info");
+                    }
+                  } catch (err) {
+                    s.toast(err instanceof Error ? err.message : "Update check failed.", "error");
+                  }
+                })();
+              }}
+              data-account-update=""
+            >
+              <Icon name={appUpdate.status === "ready" ? "refresh" : "download"} size={16} />
+              <span>
+                {appUpdate.status === "checking"
+                  ? "Checking for updates…"
+                  : appUpdate.status === "downloading"
+                    ? `Downloading${typeof appUpdate.percent === "number" ? ` ${appUpdate.percent}%` : "…"}`
+                    : appUpdate.status === "ready"
+                      ? `Restart to update${appUpdate.version ? ` (v${appUpdate.version})` : ""}`
+                      : appUpdate.status === "available"
+                        ? `Update to v${appUpdate.version ?? ""}`.trim()
+                        : "Check for updates"}
+              </span>
+            </button>
+          )}
           {isCloudMode() && cloud.activeProject?.adminUrl && /^https?:\/\//i.test(cloud.activeProject.adminUrl) && (
             <a className="menu-item" href={cloud.activeProject.adminUrl} target="_blank" rel="noreferrer" onClick={close} data-open-default-admin="">
               <Icon name="globe" size={16} />
@@ -224,6 +271,20 @@ export function AccountMenu() {
             </button>
           )}
         </Popover>
+      )}
+      {confirmUpdateBusy && (
+        <Confirm
+          title="Restart to update?"
+          action="Restart now"
+          danger
+          onClose={() => setConfirmUpdateBusy(null)}
+          onConfirm={() => {
+            setConfirmUpdateBusy(null);
+            void installUpdate(true).catch((err) => s.toast(err instanceof Error ? err.message : "Could not install update.", "error"));
+          }}
+        >
+          {confirmUpdateBusy}
+        </Confirm>
       )}
     </>
   );

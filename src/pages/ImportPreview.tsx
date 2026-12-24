@@ -13,12 +13,13 @@ import { Button, Modal, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import "../styles/pages.css";
 
-const ROWS: { key: "postTypes" | "components" | "entries" | "media" | "redirects"; label: string }[] = [
+const ROWS: { key: "postTypes" | "components" | "entries" | "media" | "redirects" | "forms"; label: string }[] = [
   { key: "postTypes", label: "Models" },
   { key: "components", label: "Components" },
   { key: "entries", label: "Entries" },
   { key: "media", label: "Media" },
   { key: "redirects", label: "Redirects" },
+  { key: "forms", label: "Forms" },
 ];
 
 export const errorText = (err: unknown) => (err instanceof ApiError ? (err.issues?.[0]?.message ?? err.message) : err instanceof Error ? err.message : String(err));
@@ -39,10 +40,10 @@ export function ImportPreview({ result, file }: { result: ImportResult; file?: s
       <table className="htable import-counts">
         <tbody>
           {ROWS.map((r) => (
-            <tr key={r.key} className={cx(s[r.key] === 0 && "zero")}>
+            <tr key={r.key} className={cx(!s[r.key] && "zero")}>
               <th scope="row">{r.label}</th>
               <td className="num" data-import-count={r.key}>
-                {s[r.key]}
+                {s[r.key] ?? 0}
               </td>
             </tr>
           ))}

@@ -96,16 +96,36 @@ export function messageOf(body: string): string | undefined {
 
 const short = (text: string, max = 180) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
+export const TOO_LONG = "This chat is too long for the model. Start a new chat, or choose a model with a larger context window.";
+
+/** Whether a provider's message says the conversation is over the model's context window. */
+export const isTooLong = (message: string) =>
+  /prompt is too long|context[ _]length|context window|maximum context|too many (?:input |total )?tokens|input token count.{0,40}exceeds|request too large|reduce the length/i.test(message);
+
+/** A Retry-After header in milliseconds (seconds or a date). */
+function waitOf(header?: string | null): number | undefined {
+  if (!header) return undefined;
+  const s = Number(header);
+  if (Number.isFinite(s)) return Math.max(0, s * 1000);
+  const at = Date.parse(header);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+}
+
 /** One short sentence for an HTTP failure of a provider, never with a key in it. */
-export function httpError(provider: string, status: number, body: string, model?: string): ProviderError {
+export function httpError(provider: string, status: number, body: string, model?: string, retryAfter?: string | null): ProviderError {
   const own = messageOf(body);
+  const retryAfterMs = waitOf(retryAfter);
+  const info = { ...(own ? { detail: redact(own).slice(0, 600) } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  if (status === 413 || (status === 400 && own && isTooLong(own))) return new ProviderError(TOO_LONG, status, "context", info);
+  if ((status === 429 || status === 402) && own && /insufficient_quota|exceeded your current quota|billing|credit balance|insufficient (?:balance|credits)/i.test(`${own} ${body.slice(0, 2000)}`))
+    return new ProviderError(`${provider} says this key's quota or balance is used up. Check the plan and billing there.`, status, "quota", info);
   const said = own ? ` ${short(redact(own))}` : "";
   if (status === 401) return new ProviderError(`${provider} refused the key. Check it, or paste a new one.`, status, "auth");
   if (status === 403) return new ProviderError(`${provider} did not allow this key to do that.${said}`, status, "forbidden");
-  if (status === 429) return new ProviderError(`${provider} says the rate limit or quota is reached. Wait a moment, or check the plan.`, status, "rate");
-  if (status === 404) return new ProviderError(model ? `${provider} has no model "${model}".${said}` : `${provider} answered "not found".${said}`, status, "notFound");
-  if (status >= 500) return new ProviderError(`${provider} is busy or unavailable (${status}). Try again shortly.`, status, "busy");
-  return new ProviderError(`${provider} refused the request (${status}).${said}`, status, "bad");
+  if (status === 429) return new ProviderError(`${provider} says the rate limit or quota is reached. Wait a moment, or check the plan.`, status, "rate", info);
+  if (status === 404) return new ProviderError(model ? `${provider} has no model "${model}".${said}` : `${provider} answered "not found".${said}`, status, "notFound", info);
+  if (status >= 500) return new ProviderError(`${provider} is busy or unavailable (${status}). Try again shortly.`, status, "busy", info);
+  return new ProviderError(`${provider} refused the request (${status}).${said}`, status, "bad", info);
 }
 
 /** One short sentence for a request that never got an answer (offline, blocked, CORS). */
@@ -123,7 +143,7 @@ export async function request(provider: string, url: string, init: RequestInit, 
   } catch (err) {
     throw networkError(provider, err, init.signal ?? undefined);
   }
-  if (!res.ok) throw httpError(provider, res.status, await res.text().catch(() => ""), model);
+  if (!res.ok) throw httpError(provider, res.status, await res.text().catch(() => ""), model, res.headers.get("retry-after"));
   return res;
 }
 

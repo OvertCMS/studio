@@ -1,7 +1,7 @@
 /**
  * Local dev/preview Workspace API + Hardened Static Preview Server middleware for Vite.
  *
- * Mirrors the exact REST contract and static-site security confinement of `overt-cms-managed-api`:
+ * Mirrors the exact REST contract and static-site security confinement of OvertCMS Studio Desktop:
  * - Writes strictly confined to static site files under `src/` and `public/` (config files immutable)
  * - Strict extension allowlist & file/workspace size quotas
  * - Pre-write static source scanner blocking Node system imports, shell execution, and SSR escapes
@@ -17,7 +17,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, st
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { deflateRawSync } from "node:zlib";
 import type { Plugin } from "vite";
-import { ALLOWED_PUBLIC_EXT, ALLOWED_SRC_EXT } from "../src/lib/workspaceRules";
+import { ALLOWED_DOC_EXT, ALLOWED_PUBLIC_EXT, ALLOWED_SRC_EXT } from "../src/lib/workspaceRules";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", ".astro", "dist", ".preview-dist", ".next"]);
 const MAX_FILE_BYTES = 256 * 1024;
@@ -124,13 +124,16 @@ function safePath(root: string, rel: string): { full: string; clean: string } | 
 
 function validateWritablePath(clean: string): string | null {
   const ext = extname(clean).toLowerCase();
+  if (clean.startsWith("docs/")) {
+    return ALLOWED_DOC_EXT.has(ext) ? null : `Extension "${ext}" is not permitted in docs/; only Markdown (.md) notes belong there.`;
+  }
   if (clean.startsWith("src/")) {
     return ALLOWED_SRC_EXT.has(ext) ? null : `Extension "${ext}" is not permitted in src/ for static sites.`;
   }
   if (clean.startsWith("public/")) {
     return ALLOWED_PUBLIC_EXT.has(ext) ? null : `Extension "${ext}" is not permitted in public/ for static sites.`;
   }
-  return `File "${clean}" is locked; Studio can only modify static site files inside src/ and public/.`;
+  return `File "${clean}" is locked; Studio can only modify static site files inside src/ and public/ (or local Markdown notes in docs/).`;
 }
 
 function validateSourceCode(clean: string, content: string): string | null {
@@ -581,6 +584,13 @@ export function workspacePlugin(env: Record<string, string>): Plugin {
         const raw = readFileSync(sp.full, "utf8");
         const lines = raw.split("\n");
         const total = lines.length;
+        const rawParam = parsed.searchParams.get("raw");
+        if (rawParam === "1" || rawParam?.toLowerCase() === "true") {
+          if (Buffer.byteLength(raw, "utf8") > 1024 * 1024) {
+            return apiErr(res, 413, "file_too_large", `File "${sp.clean}" is too large to preview (over 1 MB).`);
+          }
+          return json(res, 200, { path: sp.clean, content: raw, startLine: 1, endLine: total, totalLines: total });
+        }
         const startLine = Math.max(1, Number(parsed.searchParams.get("startLine")) || 1);
         const requestedEnd = Number(parsed.searchParams.get("endLine")) || total;
         const endLine = Math.min(total, Math.max(startLine, Math.min(requestedEnd, startLine + MAX_READ_LINES - 1)));

@@ -390,6 +390,16 @@ export function Popover({
       if (opener?.isConnected && (!at || at === document.body || box?.contains(at))) opener.focus();
     };
   }, [opener]);
+  // A panel whose content changes size (a search narrowing a list) is placed again: one opened
+  // above its anchor keeps its bottom edge there instead of floating off.
+  const [size, setSize] = useState("");
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setSize(`${el.offsetWidth}x${el.offsetHeight}`));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -411,7 +421,7 @@ export function Popover({
     top = Math.max(8, top);
     if (top + h > window.innerHeight - 8) top = Math.max(8, (placement === "right-start" ? window.innerHeight : anchor.y) - h - 6);
     setPos({ left, top });
-  }, [anchor.x, anchor.y, anchor.w, anchor.h, placement]);
+  }, [anchor.x, anchor.y, anchor.w, anchor.h, placement, size]);
   return createPortal(
     <div ref={ref} className={cx("popover", className)} style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, width, minWidth }} role={role} aria-label={role === "dialog" ? label : undefined} onKeyDown={menuKeys}>
       {children}

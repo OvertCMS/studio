@@ -1,70 +1,41 @@
-/** Proven first-page structures for common kinds of site, mapped onto whatever blocks the site has. */
+/** Landing page architectures and visual concepts tailored to the business, never cookie-cutter templates. */
 import type { Skill } from "./index";
 
 export const landingPatterns: Skill = {
   id: "landing-patterns",
   title: "Landing patterns",
   summary: "Use when planning a home or landing page, or a new site.",
-  body: `Proven structures for the first page of common kinds of site. Each is a list of section jobs, top to bottom. Map each job to the closest block in this site's pages model (get_schema), skip jobs that have no block or no true content, and keep the template skill's patterns. Never add a section just to complete a pattern.
+  body: `Choose a landing structure and visual concept tailored to the real subject. On the blank starter (or whenever redesigning with Astro code attached), you own the visual concept, layout architecture, and CMS models (design-direction, astro-static-site). On an existing branded template (like Ledger or Dock), respect its established layout language unless the person asks for a redesign.
 
-## How to use
-1. Work out the kind of site and the visitor's main question from the person, the profile and the existing pages (get_entry).
-2. Pick a pattern and map each job to a block type. Build in one pass with create_page, or add_block and move_block on an existing page (page-composition).
-3. 4 to 8 visible sections on a home page, one primary action (conversion-and-trust).
+## Start with the concept, not a wireframed menu
+1. Check Core status and existing entries (get_schema, list_entries) to see what real content exists.
+2. Decide the 5-line design direction (subject, reader, visual concept, token system, single signature element) before picking section order.
+3. Keep home pages to 4 to 8 purposeful sections with varied density and one primary action (page-composition, conversion-and-trust). Cut any section that has no real content rather than padding with filler.
 
-## Personal
-1. Who you are: name, a one-line headline, a portrait.
-2. About: 2 or 3 specific sentences in the first person, with one or two links.
-3. Now: current work, or experience rows.
-4. Selected proof: 3 to 6 projects, posts or talks.
-5. Contact: one sentence, one link.
+## Personal / Independent
+- Visual concept: editorial ledger, studio index, or quiet specimen page led by strong type and real work.
+- Flow: name + one-line point of view -> 2 to 3 crisp sentences of bio -> current work/experience rows -> 3 to 6 real shipped projects or essays -> direct contact or Core enquiry form.
 
-## Portfolio (designer, photographer, developer)
-1. Name, discipline, and one line on the kind of work and for whom.
-2. Selected work first: 4 to 6 projects, strongest first, with images of the real work.
-3. A short about with clients or employers named.
-4. Experience or services, if the person wants work.
-5. Contact, with availability if true.
-- Case studies: the problem, the constraint, what was done, the result with numbers, what you'd do differently.
+## Portfolio (designer, architect, photographer, engineer)
+- Visual concept: gallery or monograph — generous whitespace, sharp proportions, zero decorative chrome competing with the work.
+- Flow: name + discipline + who you work with -> strongest 4 to 6 projects immediately visible with real media -> concise studio bio with real clients -> selected services/availability -> Core project-enquiry form.
 
-## Product (app, tool, physical product)
-1. What it does for whom, one supporting line, the primary action, an image or a short loop of the real product.
-2. Proof right under it: customers, numbers, a quote.
-3. 3 benefits, each with a concrete example or screenshot, not a feature list.
-4. How it works in 3 steps, only if it is a real sequence.
-5. Pricing, or how to get it.
-6. 4 to 6 questions buyers really ask, answered.
-7. The action again, with the same label as the first.
+## SaaS / Developer Tool / Product
+- Visual concept: tactile product showcase or technical specimen — real interface diagrams, crisp tables, monospace metrics, high-contrast hierarchy (avoid generic glowing purple cards).
+- Flow: clear value prop + who it is for + primary CTA + real product visual -> concrete proof -> 3 workflow outcomes (not abstract feature buzzwords) -> concise how-it-works or architecture diagram -> transparent pricing -> 4 to 6 real buyer FAQs -> closing CTA or Core demo/waitlist form (headless-forms).
 
-## Agency or studio
-1. What you do and for whom in one line; the action ("Start a project", "Book a call").
-2. Client names (real ones only).
-3. 3 or 4 case studies with results.
-4. Services: 3 to 5, one sentence each on the outcome.
-5. Process (if it is a real sequence) and the team, then contact with a response time.
+## Agency / Consultancy / Local Business
+- Visual concept: tailored to the craft (architectural grid for a studio, warm editorial print for hospitality or craft, high-trust precision for legal/medical/advisory).
+- Flow: specialty + ideal client + primary CTA -> real client proof or credentials -> 3 to 4 case studies with specific outcomes -> focused services -> team/process -> Core enquiry/booking form with clear response time.
 
-## Blog or publication
-1. The name and one line on what you write about and how often.
-2. Latest or featured posts: 3 to 6, titles and dates.
-3. Topics (categories) as ways in.
-4. The author in 2 sentences.
-5. Subscribe: the RSS feed or a newsletter address.
+## Editorial / Blog / Publication
+- Visual concept: readable typography-first masthead with generous measure (65ch) and disciplined category taxonomy.
+- Flow: publication name + editorial premise -> featured essay + recent index rows with dates and reading context -> topic links -> concise author/editor note -> Core newsletter form + RSS link.
 
-## Event
-1. Name, date, place (or online) and the action (register, buy a ticket) on the first screen.
-2. What happens and who it's for, in 2 or 3 sentences.
-3. Programme or speakers, in time order.
-4. Practical details: venue, access, price, what's included.
-5. Questions, then the action again. When scheduling the page (schedule_entry), set unpublishAt to the day after the event so it comes down by itself, or plan a recap.
-
-## Docs or knowledge base
-1. What the product is in one line, and the fastest path ("Get started").
-2. 3 to 6 ways in by task (install, configure, deploy), not by internal module.
-3. Popular or recently updated pages.
-4. Where to get help.
-- Each docs page: one task, titled as the task ("Deploy to a VPS"), prerequisites first, then numbered steps.
+## Event / Launch
+- Visual concept: poster-grade typographic hierarchy with date, place, and registration unmistakable above the fold.
+- Flow: event name + date/venue + RSVP/ticket CTA -> what happens and who attends -> chronological schedule/speakers -> practical details & FAQ -> registration Core form (and schedule_entry with unpublishAt if temporary).
 
 ## Never
-- Pad a pattern with invented content: a section without true content is cut, not faked.
-- Override the template's own structure: where the template skill describes how its pages are built, it wins.`,
+- Pad a landing page with invented testimonials, fake partner logos, fabricated statistics, or three generic equal icon cards repeated down the page.`,
 };

@@ -51,35 +51,6 @@
   margin-bottom: 0;
   font-size: 19.5px;
 }
-/* The starts keep their row while the schema loads, then fade in all at once. */
-.intents {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-content: flex-start;
-  gap: 6px;
-  min-height: 28px;
-  opacity: 0;
-  transition: opacity 240ms var(--ease);
-}
-.intents.shown {
-  opacity: 1;
-}
-.intent {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--r-field);
-  background: var(--bg-chip);
-  color: var(--ink-secondary);
-  font-size: var(--fs-secondary);
-  transition:
-    background var(--dur) var(--ease),
-    color var(--dur) var(--ease);
-}
-.intent:hover {
-  background: var(--bg-active);
-  color: var(--ink);
-}
 @keyframes rise {
   from {
     opacity: 0;
@@ -131,6 +102,18 @@
 }
 .composer-input::placeholder {
   color: var(--ink-muted);
+}
+/* Empty, the hint stays on one line and ends in "…" rather than wrap into a second line the
+   one-line field would cut in half; typing brings back wrapping and the field grows (Composer.tsx). */
+.composer-input:placeholder-shown {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-input:placeholder-shown::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .composer-bar {
   display: flex;
@@ -204,9 +187,11 @@
 }
 .composer-site {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 5px;
   min-width: 0;
+  max-width: 45%;
   overflow: hidden;
   white-space: nowrap;
 }
@@ -244,6 +229,227 @@
 .ghost-pill:hover,
 .ghost-pill[aria-expanded="true"] {
   background: var(--bg-hover);
+}
+/* The model in use: one pill, its name in ink, then the thinking level when one is on ("Claude
+   Sonnet 5.5 · High"). On a tight line only the name gives way ("Claude Son… · High"); the site
+   keeps its name (up to 45% of the line, then it too ends in "…"). */
+.ghost-pill.model-pill {
+  flex: 0 1 auto;
+  min-width: 64px;
+  max-width: 300px;
+}
+.model-pill > .model-pill-level {
+  flex: none;
+  color: var(--ink-secondary);
+}
+
+/* The model picker: text-only tabs of the connected AIs along the top, the chosen one's models
+   below, and the thinking levels of the model in use at the right (in a narrow window, a row
+   under the models); hairlines between. Column widths match Composer.tsx's MODELS_W & THINKING_W. */
+.popover.model-picker {
+  overflow: hidden;
+}
+.mp {
+  display: grid;
+  grid-template-rows: auto auto auto;
+  grid-template-columns: minmax(0, 1fr) var(--mp-think, 0px);
+}
+.mp.has-thinking {
+  --mp-think: 150px;
+}
+/* Text-only horizontal provider tabs across the top; scrolls cleanly if many AIs are connected. */
+.mp-tabs {
+  display: flex;
+  grid-area: 1 / 1 / 2 / 3;
+  align-items: center;
+  gap: 3px;
+  padding: 6px;
+  border-bottom: 1px solid var(--menu-sep);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.mp-tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--r-row);
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.mp-tab:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.mp-tab.on {
+  background: var(--bg-active-menu);
+  color: var(--ink);
+}
+.mp-tab-sep {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  margin: 0 3px;
+  background: var(--menu-sep);
+}
+.mp-models,
+.mp-think {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 6px;
+}
+.mp-models {
+  grid-area: 2 / 1;
+}
+.mp-think {
+  grid-area: 2 / 2;
+  border-left: 1px solid var(--menu-sep);
+}
+/* Both columns start with a 28px line (the search, or a name), so their first rows align. */
+.mp-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--control-md);
+  margin-bottom: 4px;
+}
+.mp-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-left: 8px;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* "Thinking" stays whole; the model it sets gives way ("GPT-5.3 C…"). */
+.mp-think .mp-title {
+  flex: none;
+}
+.mp-for {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  padding-right: 8px;
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: var(--fs-label);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-levels {
+  display: flex;
+  flex-direction: column;
+}
+.picker .mp-levels .menu-item {
+  min-height: 28px;
+}
+.mp-think.idle > .mp-head {
+  opacity: 0.55;
+}
+.mp-think .menu-item:disabled {
+  cursor: default;
+}
+/* A narrow window: the levels as a row of chips under the models, wrapping rather than overflowing. */
+.mp-think.row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  grid-area: 3 / 1;
+  padding: 6px 8px;
+  border-top: 1px solid var(--menu-sep);
+  border-left: 0;
+}
+.mp-think.row > .mp-head {
+  margin: 0;
+}
+.mp-think.row .mp-title {
+  flex: none;
+  padding-left: 0;
+}
+.mp-think.row .mp-for {
+  display: none;
+}
+.mp-think.row > .mp-levels {
+  flex: 1 1 auto;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+.picker .mp-think.row .menu-item {
+  width: auto;
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: var(--fs-small);
+}
+.mp-think.row .menu-item[aria-checked="true"] {
+  background: var(--bg-active-menu);
+}
+.mp-think.row .menu-check {
+  display: none;
+}
+.icon-btn.model-refresh {
+  width: 26px;
+  height: 26px;
+}
+.icon-btn.model-refresh:disabled {
+  cursor: default;
+}
+.icon-btn.model-refresh .spinner {
+  width: 12px;
+  height: 12px;
+}
+/* A long list (30–50 curated models) stays compact: plain menu rows, and each maker's name held
+   at the top while its models scroll under it. */
+.model-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: var(--mp-list, 320px);
+  overscroll-behavior: contain;
+}
+.picker .model-list .menu-item {
+  min-height: 28px;
+}
+.model-list [role="group"] > .menu-label {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-elevated);
+}
+.model-list [role="group"] + [role="group"] {
+  margin-top: 2px;
+}
+.model-empty,
+.model-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--ink-menu);
+  font-size: var(--fs-small);
+}
+.model-empty .spinner {
+  width: 12px;
+  height: 12px;
+}
+.model-error {
+  padding-top: 4px;
+  padding-bottom: 2px;
+  color: color-mix(in srgb, var(--amber) 55%, var(--ink));
 }
 .composer-chips,
 .msg-context {
@@ -435,7 +641,7 @@
   gap: 44px;
   max-width: 718px;
   margin: 0 auto;
-  padding: 24px 24px 16px;
+  padding: 24px 24px 36px;
 }
 /* Inside a turn: 40px from the person's message, 16px between prose and a run's line, 20px from
    an open run's card (or to the Edited card). */
@@ -478,7 +684,7 @@
 }
 .chat-compose {
   flex-shrink: 0;
-  padding: 4px 24px 8px;
+  padding: 12px 24px 10px;
 }
 .chat-compose .composer-wrap {
   max-width: 706px;
@@ -566,6 +772,43 @@
 .ai-md hr {
   border: 0;
   border-top: 1px solid var(--border);
+}
+.ai-md .md-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+}
+.ai-md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-small);
+}
+.ai-md th,
+.ai-md td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.ai-md th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+.ai-md tbody tr:last-child td {
+  border-bottom: 0;
+}
+.ai-md ul.md-task-list {
+  padding-left: 0;
+  list-style: none;
+}
+.ai-md .md-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.ai-md .md-task-item input[type="checkbox"] {
+  margin-top: 4px;
+  accent-color: var(--ink);
 }
 /* Under a turn's last reply: Copy and, for the latest turn, its time; quiet until hovered. */
 .msg-actions {
@@ -943,7 +1186,7 @@
 }
 .approval-row-mono {
   margin: 0;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   font-size: 12.5px;
   overflow-wrap: anywhere;
 }
@@ -1170,14 +1413,14 @@
 }
 .agent-row {
   display: grid;
-  grid-template-columns: 6px minmax(150px, 220px) minmax(0, 1fr) auto;
+  grid-template-columns: 6px minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 8px 12px;
+  gap: 2px 12px;
   min-height: 43px;
-  padding: 4px 0;
+  padding: 6px 0;
 }
 .agents-compact .agent-row {
-  grid-template-columns: 6px minmax(120px, 170px) minmax(0, 1fr) auto;
+  grid-template-columns: 6px minmax(0, 1fr) auto auto;
   min-height: 39px;
 }
 .agent-name {
@@ -1198,9 +1441,40 @@
 .agents-compact .agent-name .small {
   display: none;
 }
+/* Name and description stack on the left; status and actions align cleanly on the right. */
+.agent-row.has-desc {
+  row-gap: 1px;
+  padding: 8px 0;
+}
+.agent-desc {
+  grid-row: 2;
+  grid-column: 2 / 3;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-row.has-desc > .ai-dot {
+  grid-area: 1 / 1;
+}
+.agent-row.has-desc > .agent-name {
+  grid-area: 1 / 2;
+}
+.agent-row.has-desc > .agent-status {
+  grid-area: 1 / 3 / 3 / 4;
+}
+.agent-row.has-desc > .agent-actions {
+  grid-area: 1 / 4 / 3 / 5;
+}
 .agent-status {
   min-width: 0;
+  max-width: 220px;
+  text-align: right;
   color: var(--ink-secondary);
+}
+.agents-compact .agent-status {
+  max-width: 150px;
 }
 .agent.off .agent-name strong {
   color: var(--ink-secondary);
@@ -1222,11 +1496,64 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.agent-code-form {
+  margin-top: 2px;
+}
+.agent-code-input {
+  flex: 1;
+  min-width: 0;
+  max-width: 340px;
+}
+.env-req-scope {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--ink-secondary);
+}
+.env-req-scope.public {
+  color: var(--ink);
+}
+.env-req-reason {
+  margin: 0;
+  line-height: 1.45;
+}
+.env-req-keyline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.env-req-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.env-req-field .input {
+  flex: 1;
+  min-width: 0;
+}
 .agent-foot {
   display: flex;
   align-items: center;
   gap: 16px;
   padding-top: 6px;
+}
+.agent-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.agent-more svg {
+  transition: transform var(--dur) var(--ease);
+}
+.agent-more[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.agent-more-count {
+  color: var(--ink-muted);
 }
 .agent-refresh {
   display: inline-flex;

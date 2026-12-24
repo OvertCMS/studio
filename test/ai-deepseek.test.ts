@@ -278,7 +278,7 @@ describe("DeepSeek: over fetch", () => {
     answer(401, JSON.stringify({ error: { message: "Authentication Fails (governor)", type: "authentication_error", code: "authentication_error" } }));
     await expect(listModels(CFG)).rejects.toMatchObject({ kind: "auth", message: expect.stringMatching(/^DeepSeek refused the key/) });
     answer(402, JSON.stringify({ error: { message: "Insufficient Balance", type: "unknown_error" } }));
-    await expect(streamReply(CFG, req, () => undefined)).rejects.toMatchObject({ kind: "bad", message: "DeepSeek refused the request (402). Insufficient Balance" });
+    await expect(streamReply(CFG, req, () => undefined)).rejects.toMatchObject({ kind: "quota", message: "DeepSeek says this key's quota or balance is used up. Check the plan and billing there." });
     answer(503, JSON.stringify({ error: { message: `overloaded for ${DS}` } }));
     const busy = (await streamReply(CFG, req, () => undefined).catch((e: unknown) => e)) as Error & { kind: string };
     expect(busy.kind).toBe("busy");

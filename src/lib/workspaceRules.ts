@@ -6,6 +6,7 @@
  */
 
 export const ALLOWED_SRC_EXT = new Set([".astro", ".css", ".scss", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".json", ".md", ".mdx", ".svg", ".txt", ".html"]);
+export const ALLOWED_DOC_EXT = new Set([".md", ".markdown"]);
 export const ALLOWED_PUBLIC_EXT = new Set([".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".txt", ".xml", ".json", ".webmanifest", ".css", ".js"]);
 
 export const MAX_FILE_BYTES = 256 * 1024;
@@ -18,7 +19,25 @@ export const extOf = (path: string) => {
   return dot > 0 ? name.slice(dot).toLowerCase() : "";
 };
 
-/** Why a file cannot be written to a workspace, or null when it can. */
+/**
+ * True for local planning/notes Markdown files (`docs/*.md`, `src/docs/*.md`, or root `*.md`)
+ * that live locally in the site folder and preview in Canvas without counting as unpublished
+ * site design/layout changes or syncing to OvertCMS Cloud.
+ */
+export function isLocalDocPath(path: string): boolean {
+  const clean = path.trim().replace(/^\/+/, "");
+  if (!clean) return false;
+  if (!ALLOWED_DOC_EXT.has(extOf(clean))) return false;
+  return clean.startsWith("docs/") || clean.startsWith("src/docs/") || !clean.includes("/");
+}
+
+/** True when a local workspace write path is allowed in `docs/` (Markdown notes only). */
+export function isLocalWritableDoc(path: string): boolean {
+  const clean = path.trim().replace(/^\/+/, "");
+  return clean.startsWith("docs/") && ALLOWED_DOC_EXT.has(extOf(clean));
+}
+
+/** Why a file cannot be written to a Cloud-synced workspace, or null when it can. */
 export function writableProblem(path: string): string | null {
   const ext = extOf(path);
   if (path.startsWith("src/")) return ALLOWED_SRC_EXT.has(ext) ? null : `${ext || "This kind of file"} is not allowed in src/.`;

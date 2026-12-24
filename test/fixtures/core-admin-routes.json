@@ -1,7 +1,7 @@
 {
   "source": "GET /admin-api/v1/openapi.json from OvertCMS Core built from current source",
   "coreVersion": "1.0.0",
-  "checked": "2026-12-14: Core source (internal/plane/admin/*.go and internal/plane/entryapi) registers 110 admin routes; openapi.json lists all of them, plus GET /healthz and GET /readyz. Nothing had to be added by hand.",
+  "checked": "2026-12-22, Core 0.4.0 (headless forms): Core source (internal/plane/admin/*.go and internal/plane/entryapi) registers 127 admin routes; openapi.json lists all of them, plus GET /healthz and GET /readyz. Nothing had to be added by hand.",
   "note": "Regenerate from a running Core with: node scripts/core-routes.mjs http://127.0.0.1:8080 . A route the source registers but openapi.json omits goes under handAdded as { method, path, comment }.",
   "routes": [
     {
@@ -170,6 +170,16 @@
       "operationId": "adminListSites"
     },
     {
+      "method": "POST",
+      "path": "/admin-api/v1/sites",
+      "operationId": "adminCreateSite"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}",
+      "operationId": "adminDeleteSite"
+    },
+    {
       "method": "GET",
       "path": "/admin-api/v1/sites/{siteSlug}",
       "operationId": "adminGetSite"
@@ -330,6 +340,61 @@
       "operationId": "adminExportSite"
     },
     {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms",
+      "operationId": "adminListForms"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms",
+      "operationId": "adminCreateForm"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}",
+      "operationId": "adminDeleteForm"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}",
+      "operationId": "adminGetForm"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}",
+      "operationId": "adminUpdateForm"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}/submissions",
+      "operationId": "adminListFormSubmissions"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}/submissions/{submissionId}",
+      "operationId": "adminDeleteFormSubmission"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}/submissions/{submissionId}",
+      "operationId": "adminGetFormSubmission"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}/submissions/{submissionId}",
+      "operationId": "adminUpdateFormSubmission"
+    },
+    {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}/submissions/bulk",
+      "operationId": "adminBulkUpdateFormSubmissions"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/{siteSlug}/forms/{id}/submissions/export",
+      "operationId": "adminExportFormSubmissions"
+    },
+    {
       "method": "POST",
       "path": "/admin-api/v1/sites/{siteSlug}/import",
       "operationId": "adminImportSite"
@@ -425,6 +490,11 @@
       "operationId": "adminDeleteRedirect"
     },
     {
+      "method": "POST",
+      "path": "/admin-api/v1/sites/{siteSlug}/restore",
+      "operationId": "adminRestoreSite"
+    },
+    {
       "method": "GET",
       "path": "/admin-api/v1/sites/{siteSlug}/schema",
       "operationId": "adminGetSiteSchema"
@@ -508,6 +578,11 @@
       "method": "POST",
       "path": "/admin-api/v1/sites/{siteSlug}/webhooks/{id}/test",
       "operationId": "adminTestWebhook"
+    },
+    {
+      "method": "GET",
+      "path": "/admin-api/v1/sites/trash",
+      "operationId": "adminListTrashedSites"
     },
     {
       "method": "GET",

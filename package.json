@@ -1,7 +1,12 @@
 {
-  "name": "@overtcms/admin-studio",
-  "version": "1.0.0",
-  "description": "Studio: the chat-first admin for OvertCMS static sites. Describe a change, watch the live site update beside the chat, then publish.",
+  "name": "@overtcms/studio",
+  "version": "0.1.0",
+  "description": "OvertCMS Studio: local-first desktop app for building, previewing, and publishing OvertCMS static sites.",
+  "homepage": "https://overtcms.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OvertCMS/studio.git"
+  },
   "license": "Apache-2.0",
   "private": true,
   "type": "module",

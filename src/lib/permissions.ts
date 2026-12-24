@@ -7,7 +7,7 @@
  * Roles are organization-wide: one role per account, for every site. Two things narrow it:
  * - `allowedPostTypes` (empty or containing "*": all) limits which post types the account may
  *   touch, for every role, owners included (Core's UserAllowedPostType);
- * - an account with such a limit is "restricted" and may not do site-wide work at all: site
+ * - an account with such a limit is "restricted" and may not do site-wide work at all: forms, site
  *   settings, visibility, redirects, schema changes, API keys, webhooks, export and import, audit
  *   (Core's requireUnrestrictedAdmin).
  */
@@ -25,6 +25,10 @@ export const CAPABILITIES = [
   "media:delete",
   "schema:read",
   "schema:manage",
+  "form:read",
+  "form:manage",
+  "form_submission:read",
+  "form_submission:manage",
   "api_key:manage",
   "user:manage",
   "audit:read",
@@ -46,6 +50,10 @@ export const CAPABILITY_SCOPE: Record<Capability, "site" | "organization"> = {
   "media:delete": "site",
   "schema:read": "site",
   "schema:manage": "site",
+  "form:read": "site",
+  "form:manage": "site",
+  "form_submission:read": "site",
+  "form_submission:manage": "site",
   "api_key:manage": "site",
   "site:manage": "site",
   "user:manage": "organization",
@@ -60,9 +68,9 @@ const MEDIA: Capability[] = ["media:read", "media:upload", "media:delete"];
 export const ROLE_CAPABILITIES: Record<Role, readonly Capability[]> = {
   owner: CAPABILITIES,
   admin: CAPABILITIES.filter((c) => c !== "org:manage"),
-  editor: [...ENTRY, ...MEDIA, "schema:read"],
-  writer: ["entry:read", "entry:create", "entry:edit_own", "media:read", "media:upload", "schema:read"],
-  viewer: ["entry:read", "media:read", "schema:read"],
+  editor: [...ENTRY, ...MEDIA, "schema:read", "form:read", "form_submission:read", "form_submission:manage"],
+  writer: ["entry:read", "entry:create", "entry:edit_own", "media:read", "media:upload", "schema:read", "form:read", "form_submission:read"],
+  viewer: ["entry:read", "media:read", "schema:read", "form:read", "form_submission:read"],
 };
 
 export const ROLES: { value: Role; label: string; help: string }[] = [
@@ -144,6 +152,10 @@ export const POLICIES = {
   "schema.components": { caps: ["schema:manage"], unrestricted: true },
   "schema.postTypes": { caps: ["schema:manage"], postType: true },
   "schema.deletePostType": { caps: ["schema:manage"], postType: true, stepUp: true },
+  "forms.read": { caps: ["form:read"], unrestricted: true },
+  "forms.change": { caps: ["form:manage"], unrestricted: true },
+  "submissions.read": { caps: ["form_submission:read"], unrestricted: true },
+  "submissions.change": { caps: ["form_submission:manage"], unrestricted: true },
   "site.read": { caps: [] },
   "site.update": { caps: ["site:manage"], unrestricted: true },
   "site.visibility": { caps: ["site:manage"] },
@@ -194,8 +206,8 @@ export function allows(user: User | null | undefined, action: Action, postType?:
 /** Core's presetScopeMap. */
 export const PRESET_SCOPES: Record<ApiKeyPreset, readonly ApiKeyScope[]> = {
   public_read: ["delivery:read", "schema:read", "site:read", "entries:read", "media:read"],
-  agent_drafter: ["delivery:read", "schema:read", "site:read", "entries:read", "entries:write", "media:read", "media:write"],
-  agent_publisher: ["delivery:read", "schema:read", "site:read", "entries:read", "entries:write", "entries:publish", "entries:delete", "media:read", "media:write", "media:delete"],
+  agent_drafter: ["delivery:read", "schema:read", "site:read", "entries:read", "entries:write", "media:read", "media:write", "forms:read", "forms:submit"],
+  agent_publisher: ["delivery:read", "schema:read", "site:read", "entries:read", "entries:write", "entries:publish", "entries:delete", "media:read", "media:write", "media:delete", "forms:read", "forms:submit"],
   schema_admin: [
     "delivery:read",
     "schema:read",
@@ -209,6 +221,10 @@ export const PRESET_SCOPES: Record<ApiKeyPreset, readonly ApiKeyScope[]> = {
     "media:read",
     "media:write",
     "media:delete",
+    "forms:read",
+    "forms:write",
+    "forms:submit",
+    "form_submissions:read",
   ],
 };
 

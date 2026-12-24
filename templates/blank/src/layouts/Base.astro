@@ -1,0 +1,32 @@
+---
+import SeoHead from "../components/SeoHead.astro";
+import { getVisibility } from "../lib/cms";
+import "../styles/tokens.css";
+import "../styles/base.css";
+
+interface Props {
+  title?: string;
+  titleMode?: "template" | "absolute";
+  description?: string;
+  path?: string;
+  ogImage?: string | null;
+  ogType?: "website" | "article";
+  noIndex?: boolean;
+  jsonLd?: Record<string, unknown> | Record<string, unknown>[];
+}
+
+const props = Astro.props;
+const vis = await getVisibility();
+const lang = vis.site?.defaultLocale || "en";
+---
+<!doctype html>
+<html lang={lang}>
+  <head>
+    <SeoHead {...props} />
+    <slot name="head" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+    <slot />
+  </body>
+</html>

@@ -7,12 +7,32 @@ import type { ImportSummary, VisibilityArtifact } from "../lib/types";
 /** "demo" is the scripted assistant (providers/demo.ts): no key, no provider. "agent" is a signed-in local CLI account on desktop. */
 export type ProviderId = "anthropic" | "openai" | "gemini" | "deepseek" | "openrouter" | "custom" | "agent" | "demo";
 
+/** Selectable reasoning / thinking effort levels supported by modern models and local CLI accounts. */
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** One selectable model returned by a connected provider or local AI account. */
+export interface ModelOption {
+  id: string;
+  name: string;
+  /** Optional grouping label (e.g. "Anthropic", "OpenAI", or OpenCode's sub-provider). */
+  group?: string;
+  /** Selectable thinking levels; omitted/empty when the model does not expose thinking-level controls. */
+  thinkingLevels?: ThinkingLevel[];
+  defaultThinkingLevel?: ThinkingLevel;
+  contextWindow?: number;
+}
+
 /** What the chat needs to call a provider: the provider, its key (never stored here) and model. */
 export interface ProviderConfig {
   provider: ProviderId;
   /** The API key; optional for a custom OpenAI-compatible server. */
   key?: string;
+  /** Model id for API providers, or selected model id (e.g. "opencode/claude-sonnet-5-5") for local agents. */
   model: string;
+  /** When `provider === "agent"`, the connected local CLI account id ("claude", "codex", "opencode", etc.). */
+  agentId?: string;
+  /** Selected thinking / reasoning level when supported by the active model. */
+  thinkingLevel?: ThinkingLevel;
   /** Custom OpenAI-compatible servers: their base URL, e.g. http://localhost:11434/v1. */
   baseUrl?: string;
   /** Enable native provider web search where the provider supports it (Anthropic, OpenRouter). */
@@ -66,30 +86,69 @@ export interface ToolResult {
 }
 
 /** Why a model stopped. */
-export type StopReason = "end_turn" | "tool_use" | "max_tokens" | "refusal" | "other";
+export type StopReason =
+  | "end_turn"
+  | "tool_use"
+  | "max_tokens"
+  | "refusal"
+  /** The provider paused a long turn of its own (Anthropic's web search): send the reply back as it is to go on. */
+  | "pause"
+  | "other";
+
+/** A provider's own form of a reply, sent back unchanged so the model keeps its reasoning. */
+export interface NativeReply {
+  provider: ProviderId;
+  content: unknown;
+  /** The model that wrote it: encrypted reasoning only goes back to that one. */
+  model?: string;
+  /** What came before it, as a fingerprint: Claude refuses reasoning whose conversation changed since. */
+  prefix?: string;
+}
 
 /** The conversation as the providers see it, in a form each adapter translates. */
 export type ChatMessage =
-  | { role: "user"; text: string }
+  | { role: "user"; text: string; /** Reference or attached images (sent to vision models; never stored in localStorage). */ images?: ToolImage[] }
   | {
       role: "assistant";
       text: string;
       toolCalls: ToolCall[];
       /** The provider's own content blocks, replayed unchanged (thinking signatures, Gemini's thought signatures). */
-      native?: { provider: ProviderId; content: unknown };
+      native?: NativeReply;
     }
   | { role: "tool"; results: ToolResult[] };
+
+/** Metadata returned by a local CLI coding agent turn (workspace snapshot SHAs + Core change signal). */
+export interface AgentTurnMeta {
+  workspaceChanged?: boolean;
+  siteCodeChanged?: boolean;
+  changedDocs?: string[];
+  coreChanged?: boolean;
+  prevCommit?: string | null;
+  commit?: string | null;
+  /** Files someone else changed while the turn ran: its Undo leaves them. */
+  keptFiles?: string[];
+}
 
 /** One model reply, as a provider adapter assembled it from the stream. */
 export interface AssistantTurn {
   text: string;
   toolCalls: ToolCall[];
   stop: StopReason;
-  native?: { provider: ProviderId; content: unknown };
+  native?: NativeReply;
+  agentMeta?: AgentTurnMeta;
 }
 
 /** Streamed pieces of a reply, for the chat to show as they come. */
-export type StreamEvent = { type: "text"; text: string } | { type: "tool"; id: string; name: string } | { type: "toolInput"; id: string; partial: string };
+export type StreamEvent =
+  | { type: "text"; text: string }
+  | { type: "thinking" }
+  /** Something the person should know about this request (their images could not be shown to the model). */
+  | { type: "notice"; text: string }
+  | { type: "tool"; id: string; name: string; input?: Record<string, unknown> }
+  | { type: "toolDone"; id: string; isError?: boolean }
+  /** A local agent waits for the person: an action to approve, or a value to enter. */
+  | { type: "ask"; tool: string; input: Record<string, unknown>; answer: (approved: boolean, result?: string) => void }
+  | { type: "toolInput"; id: string; partial: string };
 
 export interface ProviderRequest {
   system: string;
@@ -103,7 +162,10 @@ export class ProviderError extends Error {
   constructor(
     message: string,
     readonly status = 0,
-    readonly kind: "auth" | "forbidden" | "rate" | "network" | "notFound" | "busy" | "bad" | "aborted" = "bad",
+    /** "quota": the plan or balance is used up (waiting does not help); "context": the conversation is too long. */
+    readonly kind: "auth" | "forbidden" | "rate" | "quota" | "network" | "notFound" | "busy" | "bad" | "context" | "aborted" = "bad",
+    /** The provider's own words (redacted), and how long it asked to wait. */
+    readonly info: { detail?: string; retryAfterMs?: number } = {},
   ) {
     super(message);
   }
@@ -118,6 +180,7 @@ export type ArtifactTab = { id: string; title: string; pinned?: boolean } & (
   | { kind: "diff"; entryIds: string[] }
   | { kind: "schema"; target: "model" | "component"; slug: string }
   | { kind: "visibility"; artifact: VisibilityArtifact }
+  | { kind: "document"; path: string }
   | { kind: "publish" }
   | { kind: "import"; summary: ImportSummary; valid: boolean; lines: number }
 );
@@ -137,6 +200,17 @@ export interface Approval {
   danger?: boolean;
 }
 
+/** Inline environment-variable request card: Studio stores the entered value encrypted without showing it to the AI. */
+export interface EnvRequest {
+  key: string;
+  label: string;
+  reason: string;
+  isPublic: boolean;
+  secret: boolean;
+  placeholder?: string;
+  docsUrl?: string;
+}
+
 /** A line of the transcript, as the chat shows it. */
 export type TranscriptItem =
   | { kind: "user"; id: string; text: string; context?: string[] }
@@ -152,6 +226,7 @@ export type TranscriptItem =
       input: Record<string, unknown>;
       output?: string;
       approval?: Approval;
+      envRequest?: EnvRequest;
       tab?: string;
       /** What the step was about, for the run's line: "Updated Home" (ai/steps.ts). */
       subject?: StepSubject;
@@ -214,4 +289,8 @@ export interface Attachment {
   path?: string;
   /** An element picked in the Canvas's browser: what the model is told about it (its code, its HTML). */
   detail?: string;
+  /** When true, this image is a reference-only attachment (not uploaded to Core Media). */
+  reference?: boolean;
+  /** Downscaled base64 pixels for reference or freshly attached images. */
+  image?: ToolImage;
 }

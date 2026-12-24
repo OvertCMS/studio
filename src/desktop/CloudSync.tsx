@@ -8,7 +8,7 @@
  * 4. Sync, or Sync and go live (Cloud builds the site and puts it live).
  * Opened from the Canvas's Go live pill (src/ai/ui/PreviewBrowser.tsx) and Settings → Site.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import { currentSite } from "../lib/api";
 import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../lib/cloud";
@@ -70,6 +70,13 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<SyncProgress | null>(null);
   const [result, setResult] = useState<SyncResult | null>(null);
+  const syncAbort = useRef<AbortController | null>(null);
+
+  const cancelSync = () => {
+    syncAbort.current?.abort();
+    syncAbort.current = null;
+    onClose();
+  };
 
   const compare = useCallback(async (l: CloudLinkRecord, prefer?: Side) => {
     setStep("loading");
@@ -106,19 +113,26 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
   const title = link ? `Publish ${link.siteName}` : `Publish ${localSiteName}`;
 
   const publishImmediately = useCallback(async (l: CloudLinkRecord) => {
+    const ctrl = new AbortController();
+    syncAbort.current = ctrl;
     setStep("running");
     setError(null);
     setProgress({ step: "code", done: 0, total: 1, label: "Preparing your site…" });
     try {
       const checked = await checkSync(l, "here");
+      if (ctrl.signal.aborted) return;
       setCheck(checked);
-      const res = await runSync(checked, { choices: {}, content: true, publish: true, onProgress: setProgress });
+      const res = await runSync(checked, { choices: {}, content: true, publish: true, signal: ctrl.signal, onProgress: setProgress });
+      if (ctrl.signal.aborted) return;
       setLink((await linkStore.get().catch(() => null)) ?? l);
       setResult(res);
       setStep("done");
     } catch (err) {
+      if (ctrl.signal.aborted) return;
       setError(message(err, "Could not publish this site."));
       setStep("review");
+    } finally {
+      if (syncAbort.current === ctrl) syncAbort.current = null;
     }
   }, []);
 
@@ -149,7 +163,16 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
 
   if (step === "running")
     return (
-      <Modal title={title} onClose={() => undefined} width={560}>
+      <Modal
+        title={title}
+        onClose={cancelSync}
+        width={560}
+        footer={
+          <Button kind="ghost" onClick={cancelSync}>
+            Cancel
+          </Button>
+        }
+      >
         <div className="sync-running" role="status" data-cloud-sync="running">
           <div className="sync-bar" aria-hidden="true">
             <span style={{ width: `${progress && progress.total ? Math.round((progress.done / progress.total) * 100) : 8}%` }} />
@@ -214,12 +237,24 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
         onClose();
       }}
       onRun={async (choices, contentChoices, content, publish) => {
+        const ctrl = new AbortController();
+        syncAbort.current = ctrl;
         setStep("running");
         setProgress(null);
-        const res = await runSync(check, { choices, contentChoices, content, publish, onProgress: setProgress });
-        setLink((await linkStore.get().catch(() => null)) ?? link);
-        setResult(res);
-        setStep("done");
+        try {
+          const res = await runSync(check, { choices, contentChoices, content, publish, signal: ctrl.signal, onProgress: setProgress });
+          if (ctrl.signal.aborted) return;
+          setLink((await linkStore.get().catch(() => null)) ?? link);
+          setResult(res);
+          setStep("done");
+        } catch (err) {
+          if (ctrl.signal.aborted) return;
+          setCheck(null);
+          setError(message(err, "Could not publish this site."));
+          setStep("review");
+        } finally {
+          if (syncAbort.current === ctrl) syncAbort.current = null;
+        }
       }}
     />
   );
@@ -311,6 +346,8 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
   const [projectId, setProjectId] = useState("");
   const [mode, setMode] = useState<"new" | "existing">("new");
   const [siteKey, setSiteKey] = useState("");
+  // The site this dialog was opened for, whatever is open by the time Cloud answers.
+  const site = useRef(currentSite());
   const siteName = s.site?.name || currentSite() || "My site";
   const [name, setName] = useState(siteName);
   const [slug, setSlug] = useState(slugify(currentSite() && currentSite() !== "default" ? currentSite() : siteName));
@@ -322,10 +359,10 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
   useEffect(() => {
     void Promise.all([cloudLink.projects(), cloudLink.sites().catch(() => [] as CloudStudioSite[])]).then(
       ([p, st]) => {
-        const running = p.filter((x) => x.status === "running");
-        setProjects(running);
+        const usable = p.filter((x) => !["failed", "error", "deleted"].includes(x.status));
+        setProjects(usable);
         setSites(st);
-        setProjectId(running[0]?.id ?? "");
+        setProjectId(usable[0]?.id ?? "");
       },
       (err: unknown) => setError(message(err, "Could not load your account.")),
     );
@@ -350,7 +387,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
           onStatus: (label) => setStatusLabel(label),
         });
         onLinked(
-          await linkSite({
+          await linkSite(site.current, {
             orgId: created.orgId,
             projectId: created.id,
             projectName: created.name,
@@ -368,7 +405,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
         const res = await cloudLink.createSite(project.id, { name: cleanName, slug: cleanSlug });
         const made = res.site as { slug?: string; name?: string };
         onLinked(
-          await linkSite({
+          await linkSite(site.current, {
             orgId: project.orgId,
             projectId: project.id,
             projectName: project.name,
@@ -379,17 +416,17 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
           true,
         );
       } else {
-        const site = inProject.find((x) => x.key === siteKey);
-        if (!site) return;
+        const target = inProject.find((x) => x.key === siteKey);
+        if (!target) return;
         onLinked(
-          await linkSite({
+          await linkSite(site.current, {
             orgId: project.orgId,
             projectId: project.id,
             projectName: project.name,
-            siteSlug: site.siteSlug,
-            siteName: site.name,
-            liveUrl: site.liveSiteUrl,
-            deliveryUrl: site.deliveryUrl || project.deliveryUrl,
+            siteSlug: target.siteSlug,
+            siteName: target.name,
+            liveUrl: target.liveSiteUrl,
+            deliveryUrl: target.deliveryUrl || project.deliveryUrl,
           }),
           false,
         );
@@ -671,12 +708,26 @@ function ReviewStep({
 
 // 4. Done ---------------------------------------------------------------------------------------------
 
+/** What Core said about the forms it took, in words for the person: the rest of its notes are for logs. */
+export function formWarnings(warnings: string[] | undefined, where: "live site" | "this computer"): string[] {
+  const out = new Set<string>();
+  for (const w of warnings ?? []) {
+    const captcha = /^form "([^"]+)" uses .* CAPTCHA/.exec(w);
+    if (captcha) out.add(`The ${captcha[1]} form uses a CAPTCHA. Its secret key never leaves a Core, so if ${where === "live site" ? "the live site" : where} has none yet, add it there: the form refuses submissions until then.`);
+    else if (/ignored unknown record type "form"/.test(w)) out.add(`Forms were not published: ${where === "live site" ? "the live site's" : "this computer's"} OvertCMS Core is older than 0.4. They go with the next publish once it is updated.`);
+  }
+  return [...out];
+}
+
 function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: SyncResult; onClose: () => void }) {
   const c = result.content;
   const contentFailed = Boolean(c?.errors?.length);
+  const live = Boolean(result.liveUrl) && !result.publishError;
+  const troubled = Boolean(result.publishError || contentFailed || result.contentPullError || result.failed.length);
+  const formNotes = [...formWarnings(c?.warnings, "live site"), ...formWarnings(result.contentPullWarnings, "this computer")];
   return (
     <Modal
-      title={result.liveUrl ? "Site is live" : "Published"}
+      title={live ? "Site is live" : result.publishError ? "Not published" : troubled ? "Partly synced" : "Synced"}
       onClose={onClose}
       width={500}
       footer={
@@ -699,12 +750,12 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
           </p>
         )}
         <ul className="sync-facts">
-          <li>
+          {(result.pushed.length > 0 || result.pulled.length > 0 || !result.failed.length) && <li>
             <Icon name="check" size={14} /> {result.pushed.length || result.pulled.length ? [result.pushed.length && `${plural(result.pushed.length, "file")} updated`, result.pulled.length && `${plural(result.pulled.length, "file")} pulled`].filter(Boolean).join(", ") : "Code is up to date"}
-          </li>
+          </li>}
           {c && !contentFailed && (result.contentPushed ?? 0) > 0 && (
             <li>
-              <Icon name="check" size={14} /> Published content: {[c.postTypes && plural(c.postTypes, "collection"), c.entries && plural(c.entries, "entry", "entries"), c.redirects && plural(c.redirects, "redirect"), result.mediaUploaded && plural(result.mediaUploaded, "media file")].filter(Boolean).join(", ") || plural(result.contentPushed ?? 0, "item")}
+              <Icon name="check" size={14} /> Published content: {[c.postTypes && plural(c.postTypes, "collection"), c.entries && plural(c.entries, "entry", "entries"), c.redirects && plural(c.redirects, "redirect"), c.forms && plural(c.forms, "form"), result.mediaUploaded && plural(result.mediaUploaded, "media file")].filter(Boolean).join(", ") || plural(result.contentPushed ?? 0, "item")}
             </li>
           )}
           {(result.contentPulled ?? 0) > 0 && (
@@ -713,7 +764,7 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
               {result.mediaPulled ? ` (${plural(result.mediaPulled, "media file")})` : ""}
             </li>
           )}
-          {!result.contentPushed && !result.contentPulled && !contentFailed && !result.contentPullError && (
+          {!result.contentPushed && !result.contentPulled && !contentFailed && !result.contentPullError && !formNotes.length && (
             <li>
               <Icon name="check" size={14} /> Content is up to date
             </li>
@@ -726,7 +777,7 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
         </ul>
         {result.publishError && (
           <p className="form-error" role="alert">
-            Could not finish publishing: {result.publishError}
+            {result.publishError}
           </p>
         )}
         {contentFailed && (
@@ -737,6 +788,20 @@ function DoneStep({ link, result, onClose }: { link: CloudLinkRecord; result: Sy
         {result.contentPullError && (
           <div className="form-error" role="alert">
             Could not bring live content here: {result.contentPullError}
+          </div>
+        )}
+        {(result.mediaPullFailed ?? 0) > 0 && (
+          <div className="form-error" role="alert">
+            {plural(result.mediaPullFailed ?? 0, "media file")} of the live content could not be brought here. Upload {result.mediaPullFailed === 1 ? "it" : "them"} again in Media.
+          </div>
+        )}
+        {formNotes.length > 0 && (
+          <div className="sync-notes" role="status" data-cloud-sync-form-notes="">
+            {formNotes.map((n) => (
+              <p key={n}>
+                <Icon name="warning" size={14} /> <span>{n}</span>
+              </p>
+            ))}
           </div>
         )}
         {result.failed.length > 0 && <PathList title="Did not go through" icon="warning" items={result.failed.map((f) => ({ path: f.path, note: f.reason }))} />}

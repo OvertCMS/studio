@@ -1,0 +1,23 @@
+---
+import { marked } from "marked";
+
+interface Props {
+  /** Markdown or safe HTML content from OvertCMS Core. */
+  content?: string | null;
+  class?: string;
+}
+
+const { content, class: className } = Astro.props;
+
+function sanitizeHtml(html: string): string {
+  return html
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<(iframe|object|embed|form)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\b(href|src)\s*=\s*(['"])\s*javascript:[^'"]*\2/gi, '$1=$2#$2');
+}
+
+const raw = (content || "").trim();
+const rendered = raw ? sanitizeHtml(String(marked.parse(raw, { async: false }))) : "";
+---
+{rendered && <div class:list={["prose", className]} set:html={rendered} />}

@@ -7,9 +7,10 @@
  * function calling with thinking models.
  */
 import type { AssistantTurn, ChatMessage, JsonSchema, ProviderConfig, ProviderRequest, StopReason, StreamEvent, ToolCall } from "../types";
-import { imagesToSend } from "./images";
+import { levelToSend } from "../keys";
+import { imagesToSend, userImagesToSend } from "./images";
 import { ProviderError } from "../types";
-import { readSse, request, tryJson, type SseEvent } from "./sse";
+import { isTooLong, readSse, request, TOO_LONG, tryJson, type SseEvent } from "./sse";
 
 export const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta";
 const NAME = "Gemini";
@@ -39,9 +40,15 @@ function cleanSchema(s: JsonSchema): JsonSchema {
 export function toGeminiContents(messages: ChatMessage[]): Content[] {
   const out: Content[] = [];
   const images = imagesToSend(messages);
+  const userImages = userImagesToSend(messages);
   for (const m of messages) {
-    if (m.role === "user") out.push({ role: "user", parts: [{ text: m.text }] });
-    else if (m.role === "assistant") {
+    if (m.role === "user") {
+      const pics = userImages(m);
+      out.push({
+        role: "user",
+        parts: [{ text: m.text }, ...pics.map((p) => ({ inlineData: { mimeType: p.mediaType, data: p.data } }))],
+      });
+    } else if (m.role === "assistant") {
       if (m.native?.provider === "gemini" && Array.isArray(m.native.content) && m.native.content.length) {
         out.push({ role: "model", parts: m.native.content as Part[] });
         continue;
@@ -70,12 +77,26 @@ export function toGeminiContents(messages: ChatMessage[]): Content[] {
   return merged;
 }
 
+/** Gemini 2.5 takes a token budget (24576 is the most every 2.5 model accepts); later ones take a level by name. */
+const GEMINI_THINKING_BUDGETS: Record<string, number> = { off: 0, minimal: 1024, low: 2048, medium: 8192, high: 24576 };
+
+function thinkingConfig(cfg: ProviderConfig): Record<string, unknown> | undefined {
+  const level = levelToSend(cfg);
+  if (!level) return undefined;
+  if (/gemini-2\.5/.test(cfg.model)) return { thinkingBudget: GEMINI_THINKING_BUDGETS[level] ?? 24576 };
+  return level === "off" ? undefined : { thinkingLevel: level };
+}
+
 export function buildGeminiRequest(cfg: ProviderConfig, req: ProviderRequest): { url: string; init: RequestInit } {
+  const genCfg: Record<string, unknown> = {};
+  if (req.maxTokens) genCfg.maxOutputTokens = req.maxTokens;
+  const thinking = thinkingConfig(cfg);
+  if (thinking) genCfg.thinkingConfig = thinking;
   const body = {
     systemInstruction: { parts: [{ text: req.system }] },
     contents: toGeminiContents(req.messages),
     ...(req.tools.length ? { tools: [{ functionDeclarations: req.tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: cleanSchema(t.input_schema) })) }] } : {}),
-    ...(req.maxTokens ? { generationConfig: { maxOutputTokens: req.maxTokens } } : {}),
+    ...(Object.keys(genCfg).length ? { generationConfig: genCfg } : {}),
   };
   return { url: `${GEMINI_URL}/${modelPath(cfg.model)}:streamGenerateContent?alt=sse`, init: { method: "POST", headers: geminiHeaders(cfg), body: JSON.stringify(body) } };
 }
@@ -95,6 +116,7 @@ export class GeminiParser {
     if (!j) return;
     if (j.error) {
       const code = j.error.code ?? 0;
+      if (isTooLong(j.error.message ?? "")) throw new ProviderError(TOO_LONG, code, "context");
       throw new ProviderError(code === 429 ? "Gemini says the rate limit or quota is reached. Wait a moment." : `Gemini stopped the reply: ${(j.error.message ?? "an error").slice(0, 160)}`, code, code === 429 ? "rate" : "bad");
     }
     if (j.promptFeedback?.blockReason) this.stop = "refusal";
@@ -123,7 +145,7 @@ export class GeminiParser {
   finish(): AssistantTurn {
     let stop = this.stop ?? "max_tokens";
     if (stop === "end_turn" && this.calls.length) stop = "tool_use";
-    return { text: this.text, toolCalls: this.calls, stop, native: { provider: "gemini", content: this.parts } };
+    return { text: this.text, toolCalls: this.calls, stop, native: { provider: "gemini", content: this.parts.filter((p) => p.text !== "" || p.thoughtSignature) } };
   }
 }
 

@@ -9,6 +9,7 @@
  *   `POST /v1/studio/projects`.
  */
 import { useEffect, useState } from "react";
+import { isSyncRunning } from "../lib/sync/engine";
 import { desktop, isLocalCore } from "../desktop/desktop";
 import { createCloudProject, createCloudSite, isCloudMode, loadStudioTemplates, useCloud, type CloudStudioTemplate } from "../lib/cloud";
 import { store } from "../lib/store";
@@ -113,6 +114,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     setError(null);
     try {
       if (localMode) {
+        if (isSyncRunning()) throw new Error("Wait for Cloud sync to finish before creating a site.");
         const res = await desktop.createLocalSite({
           name: name.trim(),
           slug: slug || undefined,

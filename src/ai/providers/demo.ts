@@ -416,7 +416,7 @@ export function demoReply(req: ProviderRequest): Reply {
   const failed = failure(t);
   if (failed) return failed;
   const p = t.prompt;
-  if (/\bundo\b/.test(p)) return { text: "Use **Undo changes** at the top of the chat: it reverts every change of my last turn in one step." };
+  if (/\bundo\b/.test(p)) return { text: "Use **Undo changes** under my last reply: it reverts every change of my last turn in one step." };
   if (/\btranslat/.test(p)) return translate(t);
   if (/\bpublish|go live|ship it\b/.test(p)) return publish(t);
   if (/\bseo\b|llms|robots|sitemap|\brss\b|search engine|crawler|visibility/.test(p)) return visibility(t);

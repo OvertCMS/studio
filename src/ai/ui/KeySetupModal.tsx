@@ -9,7 +9,8 @@ import { Button, FieldShell, HelpTip, Modal, Segmented, Switch, cx } from "../..
 import { Icon } from "../../ui/Icon";
 import { Combobox } from "../../ui/Select";
 import { isCloudMode } from "../../lib/cloud";
-import { PROVIDERS, configuredProviders, getKey, hasKey, keyHintOf, keysVersion, providerInfo, readSettings, removeKey, saveKey, setProviderSettings, setSessionOnly, startDemo, stopDemo, subscribeKeys, wipeKeys, writeSettings } from "../keys";
+import { store } from "../../lib/store";
+import { configuredProviders, listedProviders, getKey, hasKey, keyHintOf, keysVersion, providerInfo, readSettings, removeKey, saveKey, setProviderSettings, setSessionOnly, startDemo, stopDemo, subscribeKeys, wipeKeys, writeSettings } from "../keys";
 import { testConnection } from "../providers";
 import { agentsAvailable } from "../agents";
 import { AgentList } from "./Agents";
@@ -205,7 +206,11 @@ function DemoForm({ onSaved }: { onSaved?: () => void }) {
 /** The key modal: choose a provider, connect it, then the prompt that asked for it runs. */
 export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => void; onSaved?: () => void; initial?: ProviderId }) {
   const settings = useAiSettings();
-  const defaultProvider: ProviderId = initial && initial !== "agent" ? initial : settings.active && settings.active !== "agent" ? settings.active : "anthropic";
+  // The keyless demo only in a Studio set up for trying out (STUDIO_DEMO=on).
+  const demo = Boolean(store.config.demo);
+  const providers = listedProviders(demo);
+  const listed = (id: ProviderId | null | undefined): id is ProviderId => Boolean(id) && id !== "agent" && providers.some((p) => p.id === id);
+  const defaultProvider: ProviderId = listed(initial) ? initial : listed(settings.active) ? settings.active : "anthropic";
   const [provider, setProvider] = useState<ProviderId>(defaultProvider);
   const cloud = isCloudMode() && !agentsAvailable();
   return (
@@ -231,22 +236,24 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
         )}
         <div className="ai-modal-intro">
           <p>{cloud ? "Encrypted in your OvertCMS Cloud vault." : agentsAvailable() ? "Your key stays on this computer." : "Your key stays in this browser."}</p>
-          <Button
-            kind="quiet"
-            size="sm"
-            icon="sparkle"
-            onClick={() => {
-              startDemo();
-              onSaved?.();
-              onClose();
-            }}
-            data-ai-try-demo=""
-          >
-            No key? Try the demo
-          </Button>
+          {demo && (
+            <Button
+              kind="quiet"
+              size="sm"
+              icon="sparkle"
+              onClick={() => {
+                startDemo();
+                onSaved?.();
+                onClose();
+              }}
+              data-ai-try-demo=""
+            >
+              No key? Try the demo
+            </Button>
+          )}
         </div>
         <FieldShell label="Provider" htmlFor="ai-provider">
-          <Segmented<ProviderId> id="ai-provider" value={provider} onChange={setProvider} options={PROVIDERS.map((p) => ({ value: p.id, label: p.label }))} label="Provider" />
+          <Segmented<ProviderId> id="ai-provider" value={provider} onChange={setProvider} options={providers.map((p) => ({ value: p.id, label: p.label }))} label="Provider" />
         </FieldShell>
         <ProviderForm
           provider={provider}
@@ -274,7 +281,8 @@ export function AiSettings() {
   const [wiped, setWiped] = useState(false);
   const ready = configuredProviders();
   const cloud = isCloudMode() && !agentsAvailable();
-  const savedKeyCount = PROVIDERS.filter((p) => p.id !== "demo" && hasKey(p.id)).length;
+  const providers = listedProviders(Boolean(store.config.demo));
+  const savedKeyCount = providers.filter((p) => p.id !== "demo" && hasKey(p.id)).length;
   return (
     <div className="ai-settings" data-ai-settings="">
       {agentsAvailable() && (
@@ -304,7 +312,7 @@ export function AiSettings() {
           )}
         </header>
         <ul className="ai-providers">
-          {PROVIDERS.map((p) => {
+          {providers.map((p) => {
             const hasSaved = p.id !== "demo" && hasKey(p.id);
             const hint = keyHintOf(p.id);
             const on = ready.includes(p.id);

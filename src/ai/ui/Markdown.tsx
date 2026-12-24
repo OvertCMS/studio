@@ -1,8 +1,9 @@
 /**
- * A small, safe Markdown renderer for the assistant's replies. It builds React elements, never
- * HTML strings: raw HTML in the text shows as text, and links open only for http(s) and mailto
- * addresses, in a new tab, with rel="noopener noreferrer". Covers what chat replies use:
- * paragraphs, headings, lists, quotes, fenced code, rules, inline code, bold, italic and links.
+ * A small, safe Markdown renderer for the assistant's replies and Canvas Markdown previews. It
+ * builds React elements, never HTML strings: raw HTML in the text shows as text, and links open
+ * only for http(s) and mailto addresses, in a new tab, with rel="noopener noreferrer". Covers
+ * paragraphs, headings, lists (including GFM task checkboxes), tables, quotes, fenced code, rules,
+ * inline code, bold, italic, strikethrough and links.
  */
 import { createElement as h, Fragment, memo, useMemo, type ReactNode } from "react";
 
@@ -15,10 +16,28 @@ export function safeHref(raw: string): string | null {
   return null;
 }
 
-/** Inline Markdown: `code`, **bold**, *italic* / _italic_, [text](url) (a URL may hold one level of parentheses). */
+/** Splits optional leading YAML frontmatter (`---\nkey: value\n---`) into display pairs and body. */
+export function splitFrontmatter(source: string): { meta: [string, string][]; body: string } {
+  const clean = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!clean.startsWith("---\n")) return { meta: [], body: source };
+  const end = clean.indexOf("\n---", 4);
+  if (end < 0) return { meta: [], body: source };
+  const after = clean.slice(end + 4);
+  if (after && !after.startsWith("\n")) return { meta: [], body: source };
+  const meta: [string, string][] = [];
+  for (const rawLine of clean.slice(4, end).split("\n")) {
+    const m = /^\s*([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(rawLine);
+    if (!m) continue;
+    const val = m[2]!.trim().replace(/^(['"])(.*)\1$/, "$2");
+    if (val) meta.push([m[1]!, val]);
+  }
+  return { meta, body: after.replace(/^\n+/, "") };
+}
+
+/** Inline Markdown: `code`, **bold**, *italic* / _italic_, ~~strike~~, [text](url) (a URL may hold one level of parentheses). */
 export function inline(text: string, prefix = "i"): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|\*([^*\s][^*]*?)\*|(?<![A-Za-z0-9])_([^_\s][^_]*?)_(?![A-Za-z0-9])|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g;
+  const re = /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|~~([^~]+?)~~|\*([^*\s][^*]*?)\*|(?<![A-Za-z0-9])_([^_\s][^_]*?)_(?![A-Za-z0-9])|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g;
   let last = 0;
   let idx = 0;
   let m: RegExpExecArray | null;
@@ -27,10 +46,11 @@ export function inline(text: string, prefix = "i"): ReactNode[] {
     const key = `${prefix}-${idx++}`;
     if (m[2] !== undefined) out.push(h("code", { key }, m[2]));
     else if (m[3] !== undefined || m[4] !== undefined) out.push(h("strong", { key }, ...inline(m[3] ?? m[4]!, `${key}b`)));
-    else if (m[5] !== undefined || m[6] !== undefined) out.push(h("em", { key }, ...inline(m[5] ?? m[6]!, `${key}e`)));
-    else if (m[7] !== undefined) {
-      const href = safeHref(m[8]!);
-      out.push(href ? h("a", { key, href, target: "_blank", rel: "noopener noreferrer" }, ...inline(m[7], `${key}a`)) : h(Fragment, { key }, ...inline(m[7], `${key}f`)));
+    else if (m[5] !== undefined) out.push(h("del", { key }, ...inline(m[5], `${key}d`)));
+    else if (m[6] !== undefined || m[7] !== undefined) out.push(h("em", { key }, ...inline(m[6] ?? m[7]!, `${key}e`)));
+    else if (m[8] !== undefined) {
+      const href = safeHref(m[9]!);
+      out.push(href ? h("a", { key, href, target: "_blank", rel: "noopener noreferrer" }, ...inline(m[8], `${key}a`)) : h(Fragment, { key }, ...inline(m[8], `${key}f`)));
     }
     last = m.index + m[0].length;
   }
@@ -38,8 +58,49 @@ export function inline(text: string, prefix = "i"): ReactNode[] {
   return out;
 }
 
+/** Splits a GFM table row into cells, keeping pipes inside inline code or escaped as `\|`. */
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+    } else if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+    } else if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+const TABLE_SEP = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$/;
+
+function parseAligns(sepLine: string): ("left" | "center" | "right" | undefined)[] {
+  return splitTableRow(sepLine).map((cell) => {
+    const c = cell.trim();
+    const l = c.startsWith(":");
+    const r = c.endsWith(":");
+    if (l && r) return "center";
+    if (r) return "right";
+    if (l) return "left";
+    return undefined;
+  });
+}
+
+const MAX_QUOTE_DEPTH = 16;
+
 /** Block Markdown to React elements with deterministic positional keys so streaming never remounts DOM nodes. */
-export function renderMarkdown(source: string, prefix = "b"): ReactNode[] {
+export function renderMarkdown(source: string, prefix = "b", headingOffset = 2, depth = 0): ReactNode[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const out: ReactNode[] = [];
   let i = 0;
@@ -73,7 +134,7 @@ export function renderMarkdown(source: string, prefix = "b"): ReactNode[] {
     if (heading) {
       flush();
       const hk = nextKey();
-      const level = Math.min(6, heading[1]!.length + 2);
+      const level = Math.min(6, Math.max(1, heading[1]!.length + headingOffset));
       out.push(h(`h${level}`, { key: hk }, ...inline(heading[2]!.replace(/\s*#+\s*$/, ""), hk)));
       i++;
       continue;
@@ -84,29 +145,117 @@ export function renderMarkdown(source: string, prefix = "b"): ReactNode[] {
       i++;
       continue;
     }
-    if (/^\s*>/.test(line)) {
+    if (/^\s*>/.test(line) && depth < MAX_QUOTE_DEPTH) {
       flush();
       const qk = nextKey();
       const body: string[] = [];
       while (i < lines.length && /^\s*>/.test(lines[i]!)) body.push(lines[i++]!.replace(/^\s*>\s?/, ""));
-      out.push(h("blockquote", { key: qk }, ...renderMarkdown(body.join("\n"), `${qk}q`)));
+      out.push(h("blockquote", { key: qk }, ...renderMarkdown(body.join("\n"), `${qk}q`, headingOffset, depth + 1)));
       continue;
     }
-    const bullet = /^\s*([-*+]|\d+[.)])\s+/.exec(line);
+    // GFM pipe table: header row containing `|` followed by a separator row (`| --- | --- |`).
+    if (line.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]!)) {
+      const headers = splitTableRow(line);
+      const aligns = parseAligns(lines[i + 1]!);
+      if (headers.length >= 2 || line.trim().startsWith("|")) {
+        flush();
+        const tk = nextKey();
+        i += 2;
+        const rows: string[][] = [];
+        while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|")) {
+          rows.push(splitTableRow(lines[i]!));
+          i++;
+        }
+        const cols = Math.max(headers.length, aligns.length);
+        out.push(
+          h(
+            "div",
+            { key: tk, className: "md-table-wrap" },
+            h(
+              "table",
+              null,
+              h(
+                "thead",
+                null,
+                h(
+                  "tr",
+                  null,
+                  Array.from({ length: cols }, (_, ci) =>
+                    h("th", { key: `${tk}-h${ci}`, style: aligns[ci] ? { textAlign: aligns[ci] } : undefined }, ...inline(headers[ci] ?? "", `${tk}-h${ci}`)),
+                  ),
+                ),
+              ),
+              rows.length
+                ? h(
+                    "tbody",
+                    null,
+                    ...rows.map((row, ri) =>
+                      h(
+                        "tr",
+                        { key: `${tk}-r${ri}` },
+                        Array.from({ length: cols }, (_, ci) =>
+                          h("td", { key: `${tk}-r${ri}c${ci}`, style: aligns[ci] ? { textAlign: aligns[ci] } : undefined }, ...inline(row[ci] ?? "", `${tk}-r${ri}c${ci}`)),
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+            ),
+          ),
+        );
+        continue;
+      }
+    }
+    const bullet = /^(\s*)([-*+]|\d+[.)])\s+/.exec(line);
     if (bullet) {
       flush();
       const lk = nextKey();
-      const ordered = /\d/.test(bullet[1]!);
-      const items: string[][] = [];
+      const baseIndent = bullet[1]!.length;
+      const ordered = /\d/.test(bullet[2]!);
+      const startNum = ordered ? Number.parseInt(bullet[2]!, 10) : 1;
+      const items: { text: string[]; children: string[] }[] = [];
       while (i < lines.length) {
         const l = lines[i]!;
-        const b = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(l);
-        if (b && /\d/.test(b[1]!) === ordered) items.push([b[2]!]);
-        else if (l.trim() && /^\s{2,}/.test(l) && items.length) items.at(-1)!.push(l.trim());
-        else break;
+        const b = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(l);
+        if (b) {
+          const indent = b[1]!.length;
+          if (indent === baseIndent && /\d/.test(b[2]!) === ordered) {
+            items.push({ text: [b[3]!], children: [] });
+          } else if (indent > baseIndent && items.length) {
+            items.at(-1)!.children.push(l.slice(Math.min(indent, baseIndent + 2)));
+          } else {
+            break;
+          }
+        } else if (l.trim() && /^\s{2,}/.test(l) && items.length) {
+          const last = items.at(-1)!;
+          if (last.children.length) last.children.push(l.slice(Math.min(l.search(/\S/), baseIndent + 2)));
+          else last.text.push(l.trim());
+        } else {
+          break;
+        }
         i++;
       }
-      out.push(h(ordered ? "ol" : "ul", { key: lk }, ...items.map((it, idx) => h("li", { key: `${lk}-i${idx}` }, ...inline(it.join(" "), `${lk}-i${idx}`)))));
+      let hasTasks = false;
+      const listChildren = items.map((it, idx) => {
+        const text = it.text.join(" ");
+        const sub = it.children.length && depth < MAX_QUOTE_DEPTH ? renderMarkdown(it.children.join("\n"), `${lk}-s${idx}`, headingOffset, depth + 1) : [];
+        const task = !ordered ? /^\[([ xX])\]\s+(.*)$/.exec(text) : null;
+        if (task) {
+          hasTasks = true;
+          const done = task[1]!.toLowerCase() === "x";
+          return h(
+            "li",
+            { key: `${lk}-i${idx}`, className: "md-task-item", "data-checked": done ? "true" : "false" },
+            h("input", { type: "checkbox", checked: done, readOnly: true, disabled: true, "aria-label": done ? "Completed task" : "Open task" }),
+            h("span", null, ...inline(task[2]!, `${lk}-i${idx}`)),
+            ...sub,
+          );
+        }
+        return h("li", { key: `${lk}-i${idx}` }, ...inline(text, `${lk}-i${idx}`), ...sub);
+      });
+      const listProps: Record<string, unknown> = { key: lk, className: hasTasks ? "md-task-list" : undefined };
+      if (ordered && startNum > 1) listProps.start = startNum;
+      out.push(h(ordered ? "ol" : "ul", listProps, ...listChildren));
       continue;
     }
     if (!line.trim()) {
@@ -121,7 +270,7 @@ export function renderMarkdown(source: string, prefix = "b"): ReactNode[] {
   return out;
 }
 
-export const Markdown = memo(function Markdown({ text, className }: { text: string; className?: string }) {
-  const nodes = useMemo(() => renderMarkdown(text), [text]);
+export const Markdown = memo(function Markdown({ text, className, headingOffset = 2 }: { text: string; className?: string; headingOffset?: number }) {
+  const nodes = useMemo(() => renderMarkdown(text, "b", headingOffset), [text, headingOffset]);
   return h("div", { className: className ?? "ai-md" }, ...nodes);
 });

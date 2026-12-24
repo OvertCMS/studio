@@ -1,10 +1,11 @@
 /**
- * ⌘K: find a chat, a site, a page of the site (shown on the canvas), Media, a settings
+ * ⌘K: find a chat, a site, a page of the site (shown on the canvas), Media, Forms, a settings
  * tab or an action and go there; and the keyboard shortcuts sheet.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { listThreads } from "../ai/threads";
 import { activeCloudProject, isCloudMode } from "../lib/cloud";
+import { allows } from "../lib/permissions";
 import { siteRoutes } from "../lib/routes";
 import { SHORTCUTS } from "../lib/shortcuts";
 import { store, useStore, type View } from "../lib/store";
@@ -57,6 +58,7 @@ function commands(): Command[] {
   out.push({ id: "sites", label: "All sites", icon: "grid", group: "Go to", run: go(() => navigate("/sites")) });
   if (!noCloudSite) {
     out.push({ id: "media", label: "Media", icon: "media", group: "Go to", run: go(() => navigate("/media")) });
+    if (allows(s.user, "forms.read")) out.push({ id: "forms", label: "Forms", icon: "forms", group: "Go to", run: go(() => navigate("/forms")) });
     for (const sec of [...siteSettingsFor(s.user), ...aiSettingsFor(s.user), ...globalSettingsFor(s.user)]) out.push({ id: `settings:${sec.id}`, label: sec.label, hint: "Settings", icon: sec.icon, group: "Settings", run: go(() => navigate(`/settings/${sec.id}`)) });
   }
   out.push({ id: "theme:light", label: "Light theme", icon: "sun", group: "Look", run: go(() => setUiTheme("light")) });

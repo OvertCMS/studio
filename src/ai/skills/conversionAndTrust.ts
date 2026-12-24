@@ -1,46 +1,42 @@
-/** One clear next step per page, and true reasons to take it. */
+/** One clear next step per page, Core Headless Forms for enquiries, and verifiable proof only. */
 import type { Skill } from "./index";
 
 export const conversionAndTrust: Skill = {
   id: "conversion-and-trust",
   title: "Conversion and trust",
-  summary: "Use when a page must win sign-ups, sales or enquiries.",
-  body: `Get the visitor to take one clear next step, and give them true reasons to take it.
+  summary: "Use when a page must win sign-ups, sales, bookings or enquiries.",
+  body: `Guide every visitor toward one clear next step and earn their trust with concrete, verifiable facts.
 
-## Decide the goal
-- One primary action per page: book a call, email, buy, sign up, download, hire, follow. Everything else is secondary and quieter.
-- These sites are static, so the action is a link: mailto:, a booking or checkout address, a newsletter or contact page. Use the address the person gives. Never invent one; never leave a sample address (.test, example.com) on a page that goes live.
+## Decide the primary action
+- Pick one primary action per page (request a demo, join the waitlist, send an enquiry, book a call, buy, subscribe). Make secondary links visibly quieter.
+- For contact, demo requests, waitlists, RSVPs, quotes, newsletters, or questionnaires, build a real OvertCMS Core Headless Form with create_form and render it via src/components/CoreForm.astro (headless-forms). Never settle for a bare mailto: link when a real form gives a better experience and captures structured leads in Core.
+- Use direct external links only for real third-party checkout, calendar booking, or app download URLs the person supplied. Never leave placeholder domains (.test, example.com) or dead # links.
 
-## Place the ask
-- First screen: what it is, who it's for, the action. Then proof. Then the action again at the end, in the block the template makes for it (contact, links or a call-to-action block).
-- One primary action per section; secondary actions are plain links.
-- Action labels say what happens, verb first, 2 to 5 words: "Book a 20-minute call", "Email me", "Get the template". Never "Submit", "Learn more", "Click here".
-- Next to the ask, say what happens next and how soon ("I reply within two days").
+## Place and label the ask
+- Above the fold: state what it is, who it is for, and the primary action within the first screen. Follow with proof, address key objections, and repeat the same action in the closing band.
+- One primary action per section; secondary actions stay plain links or quiet outline buttons.
+- Action labels name the outcome, verb first, 2 to 5 words ("Book a 20-minute call", "Join the waitlist", "Request a quote"). Never use vague "Submit", "Learn more", or "Click here".
+- Right next to the form or CTA, tell visitors what happens next and when ("We reply within one business day", "No spam — one issue a month").
 
-## Proof
-- Concrete, attributable, checkable: named clients or employers, numbers with a unit and a date, links to shipped work, quotes with a name and role. Put them close to the ask.
-- Only what the person gave you or the site already says. Never invent testimonials, client names or logos, ratings, user counts, awards or press.
-- Specific beats big: "cut report time from a day to an hour for 12 labs" beats "massive time savings".
-- Show the work: project cards, case studies, photos of the real thing, over abstract claims.
-- Availability, scarcity or deadlines only when true (an availability setting, a real date).
+## Verifiable proof only
+- Use concrete, checkable proof: named customers or employers, numbers with a unit and date, links to shipped work, real product screenshots, and attributed quotes with name and role. Place proof directly beside the ask.
+- Use only facts the person gave you or the site already holds (check get_entry, list_entries, get_singleton). Never fabricate testimonials, logos, user counts, ratings, press mentions, or awards.
+- Specific beats grand: "cut invoice turnaround from 3 days to 4 hours across 14 clinics" beats "massive efficiency gains".
 
-## Remove doubt
-- Answer the top 3 objections on the page, in plain words: price or how pricing works, time, what's included, who it's not for.
-- State the price when the person will; "contact us for pricing" loses people who wanted a number.
-- One set of contact details everywhere: profile, contact block, social links, footer words.
-- Before publishing, find sample or broken links: list_entries on the collections with links, get_singleton on settings, get_entry on the page.
+## Remove real objections
+- Answer the top 3 buyer questions clearly on the page: pricing or how pricing works, timeline/onboarding, what is included, and who it is NOT for.
+- State real prices when the person provides them rather than hiding behind vague copy.
+- Keep contact details consistent across header, contact form section, and footer.
 
-## By goal
-- Hire me: the kind of work wanted, availability (only if true), a starting price or rate if the person will share one, response time, a direct email.
-- Product: the price, the platforms, what it costs to try (free tier, trial, refund), screenshots or a short loop of the real thing.
-- Newsletter: what each issue contains, how often, a link to a past issue; subscriber numbers only if real and current.
-- Event: date, place, price, what's included, the deadline if there is one.
-- Agency: who it's for, typical project size or starting budget, two results with numbers, how a project starts.
+## By site goal
+- Product/SaaS: what it does, primary CTA, real UI visual, 3 concrete workflow outcomes, transparent pricing, real buyer FAQ, closing CTA or waitlist/demo form.
+- Agency/Studio: specialty and ideal client, real shipped case studies with outcomes, focused services, simple project-start form with expected response time.
+- Newsletter/Publication: what each issue covers, cadence, link to a sample issue, one-field Core newsletter form.
+- Event: date, venue/timezone, ticket or RSVP Core form, schedule, speakers, practical FAQ.
 
 ## Measure honestly
-- Studio has no analytics. Never claim a change will lift conversions by a number. Change one thing at a time so the person can compare in their own analytics, and say what to compare.
+- Studio does not run conversion analytics. Never promise a percentage lift. Change one major variable at a time so the person can compare in their own analytics.
 
 ## Never
-- Dark patterns: fake urgency or countdowns, guilt-trip decline labels, hidden costs, pre-selected extras.
-- Headlines the page doesn't pay off, or proof borrowed from someone else's work.`,
+- Use dark patterns: fake countdown timers, invented scarcity, guilt-trip decline buttons, pre-checked opt-ins, or headlines the page does not deliver.`,
 };

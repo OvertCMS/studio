@@ -28,7 +28,9 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const IGNORED_DIRS: &[&str] = &[".git", "node_modules", ".astro", "dist", ".preview-dist", ".next"];
+/// The last publish build, for `sync/pack-dist` alone.
+pub(super) const PUBLISH_DIST: &str = ".preview-dist-publish";
+const IGNORED_DIRS: &[&str] = &[".git", ".overtcms", ".agents", "node_modules", ".astro", "dist", ".preview-dist", ".next"];
 pub(super) const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_WORKSPACE_FILES: usize = 300;
 const MAX_WORKSPACE_BYTES: u64 = 10 * 1024 * 1024;
@@ -39,6 +41,7 @@ const MAX_SEARCH_HITS: usize = 80;
 const MAX_READ_LINES: usize = 600;
 
 const SRC_EXT: &[&str] = &["astro", "css", "scss", "ts", "tsx", "js", "jsx", "mjs", "json", "md", "mdx", "svg", "txt", "html"];
+const DOC_EXT: &[&str] = &["md", "markdown"];
 const PUBLIC_EXT: &[&str] = &[
     "svg", "png", "jpg", "jpeg", "webp", "avif", "gif", "ico", "woff2", "woff", "ttf", "otf", "mp4", "webm", "mp3", "ogg", "wav", "pdf", "txt",
     "xml", "json", "webmanifest", "css", "js",
@@ -111,7 +114,7 @@ pub(super) fn safe_path(root: &Path, rel: &str) -> Result<(PathBuf, String), Fai
     }
     let clean = segs.join("/");
     for s in &segs {
-        if IGNORED_DIRS.contains(&s.as_str()) || s.starts_with('.') {
+        if IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(s)) || s.starts_with('.') {
             return Err(fail(StatusCode::FORBIDDEN, "invalid_path", format!("Path \"{clean}\" is managed or hidden and cannot be accessed.")));
         }
     }
@@ -127,15 +130,29 @@ pub(super) fn safe_path(root: &Path, rel: &str) -> Result<(PathBuf, String), Fai
     Ok((full, clean))
 }
 
+/// True for local planning/notes Markdown files (stored in `docs/`, `src/docs/`, or workspace root)
+/// that preview in Studio's Canvas and stay strictly local — never flagged as unpublished site
+/// design/layout code or pushed to OvertCMS Cloud.
+pub(super) fn is_local_doc_path(clean: &str) -> bool {
+    let ext = ext_of(clean);
+    if !DOC_EXT.contains(&ext.as_str()) {
+        return false;
+    }
+    clean.starts_with("docs/") || clean.starts_with("src/docs/") || !clean.contains('/')
+}
+
 pub(super) fn validate_writable(clean: &str) -> Option<String> {
     let ext = ext_of(clean);
+    if clean.starts_with("docs/") {
+        return (!DOC_EXT.contains(&ext.as_str())).then(|| format!("Extension \".{ext}\" is not permitted in docs/; only Markdown (.md) notes belong there."));
+    }
     if clean.starts_with("src/") {
         return (!SRC_EXT.contains(&ext.as_str())).then(|| format!("Extension \".{ext}\" is not permitted in src/ for static sites."));
     }
     if clean.starts_with("public/") {
         return (!PUBLIC_EXT.contains(&ext.as_str())).then(|| format!("Extension \".{ext}\" is not permitted in public/ for static sites."));
     }
-    Some(format!("File \"{clean}\" is locked; Studio can only modify static site files inside src/ and public/."))
+    Some(format!("File \"{clean}\" is locked; Studio can only modify static site files inside src/ and public/ (or local Markdown notes in docs/)."))
 }
 
 pub(super) fn validate_source(clean: &str, content: &str) -> Option<String> {
@@ -200,6 +217,38 @@ pub(super) struct Snapshots {
     root: PathBuf,
 }
 
+/// Checks once whether a real `git` binary is available without triggering macOS's Command Line
+/// Tools installer dialog (when `/usr/bin/git` is only Apple's stub).
+pub(super) fn git_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if Path::new("/opt/homebrew/bin/git").is_file() || Path::new("/usr/local/bin/git").is_file() {
+                return true;
+            }
+            // `xcode-select -p` exits 0 iff Command Line Tools or Xcode is installed (never pops a GUI dialog).
+            return Command::new("/usr/bin/xcode-select")
+                .arg("-p")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Command::new("git")
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    })
+}
+
 impl Snapshots {
     pub(super) fn of(st: &Shared, root: &Path) -> Self {
         // FNV-1a of the folder's path: one history per folder.
@@ -207,15 +256,18 @@ impl Snapshots {
         Self { git_dir: st.config_dir.join("snapshots").join(format!("{id:016x}.git")), root: root.to_path_buf() }
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        if !git_available() {
+            return Err("Git is not available on this computer.".into());
+        }
         let home = std::env::temp_dir();
-        Command::new("git")
+        let out = Command::new("git")
             .arg(format!("--git-dir={}", self.git_dir.display()))
             .arg(format!("--work-tree={}", self.root.display()))
             .args(args)
             .current_dir(&self.root)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
             .env("HOME", &home)
             .env("GIT_AUTHOR_NAME", "OvertCMS Studio")
             .env("GIT_AUTHOR_EMAIL", "studio@overtcms.com")
@@ -223,23 +275,138 @@ impl Snapshots {
             .env("GIT_COMMITTER_EMAIL", "studio@overtcms.com")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
+            .map_err(|e| format!("Could not run git: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() { format!("git {:?} exited with {}", args.first().copied().unwrap_or(""), out.status) } else { err })
+        }
+    }
+
+    fn git_result(&self, args: &[&str]) -> Result<String, String> {
+        self.git_bytes(args).map(|b| String::from_utf8_lossy(&b).trim().to_string())
+    }
+
+    /// Parses NUL-delimited `git diff --no-renames --name-only -z` output so renames report both
+    /// old and new paths and non-ASCII filenames are never octal-quoted (B1).
+    pub(super) fn diff_paths(&self, from_sha: &str, to_sha: &str) -> Result<Vec<String>, String> {
+        let raw = self.git_bytes(&["diff", "--no-renames", "--name-only", "-z", from_sha, to_sha])?;
+        Ok(raw
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect())
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        self.git_result(args).unwrap_or_default()
+    }
+
+    fn commit_exists(&self, sha: &str) -> bool {
+        self.git_result(&["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
+    }
+
+    /// Safely reverts a turn's exact file diff without deleting edits, renames, or non-ASCII files (N3/B1).
+    pub(super) fn revert_turn(&self, before_sha: &str, after_sha: Option<&str>, force: bool, keep: &[String]) -> Result<(), Fail> {
+        if !self.commit_exists(before_sha) {
+            return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", format!("Snapshot commit \"{before_sha}\" was not found.")));
+        }
+        if let Some(after) = after_sha {
+            if !self.commit_exists(after) {
+                return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", format!("End-of-turn commit \"{after}\" was not found.")));
+            }
+        }
+        // Snapshot any uncommitted user edits first so nothing is ever lost irreversibly.
+        let (_, current_head) = self.commit("studio: before undo");
+        let mut target_files = match after_sha {
+            Some(after) => self
+                .diff_paths(before_sha, after)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", e))?,
+            None => self
+                .diff_paths(before_sha, &current_head)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", e))?,
+        };
+        target_files.retain(|f| !keep.contains(f));
+        if target_files.is_empty() {
+            return Ok(());
+        }
+        if let Some(after) = after_sha {
+            if !force && after != current_head {
+                let since_vec = self.diff_paths(after, &current_head).unwrap_or_default();
+                let since: HashSet<&str> = since_vec.iter().map(String::as_str).collect();
+                let conflicts: Vec<&str> = target_files.iter().map(String::as_str).filter(|f| since.contains(f)).collect();
+                if !conflicts.is_empty() {
+                    return Err(fail(
+                        StatusCode::CONFLICT,
+                        "revert_conflict",
+                        format!(
+                            "Cannot undo cleanly because these files were edited after that turn: {}. Your edits were kept safe.",
+                            conflicts.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+        for rel in &target_files {
+            let existed_before = self.git_result(&["cat-file", "-e", &format!("{before_sha}:{rel}")]).is_ok();
+            if existed_before {
+                self.git_result(&["checkout", before_sha, "--", rel])
+                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", format!("Could not restore {rel}: {e}")))?;
+            } else {
+                self.git_result(&["rm", "-f", "--ignore-unmatch", "--", rel])
+                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", format!("Could not remove {rel}: {e}")))?;
+                let disk = self.root.join(rel);
+                if disk.is_file() {
+                    let _ = fs::remove_file(&disk);
+                }
+            }
+        }
+        self.commit(&format!("studio: revert to {}", &before_sha[..before_sha.len().min(7)]));
+        Ok(())
     }
 
     pub(super) fn ensure(&self) {
-        if self.git_dir.join("HEAD").is_file() {
-            return;
+        let already = self.git_dir.join("HEAD").is_file();
+        if !already {
+            let _ = fs::create_dir_all(&self.git_dir);
+            self.git(&["init", "-q"]);
+        } else {
+            // Clear stale index.lock left behind by a crashed process so Undo never silently stops working (P2-8).
+            let lock = self.git_dir.join("index.lock");
+            if let Ok(meta) = fs::metadata(&lock) {
+                if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() >= 60) {
+                    let _ = fs::remove_file(&lock);
+                }
+            }
         }
-        let _ = fs::create_dir_all(&self.git_dir);
-        self.git(&["init", "-q"]);
-        // What is not the site's source stays out of its history, whatever the folder's own .gitignore says.
+        // Always ensure non-source and Studio internal folders stay out of snapshot history,
+        // including for workspaces initialized by older Studio versions.
         let _ = fs::create_dir_all(self.git_dir.join("info"));
-        let _ = fs::write(self.git_dir.join("info").join("exclude"), "/.git\nnode_modules\n.astro\ndist\n.preview-dist*\n.next\n.DS_Store\n");
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", "studio: initial workspace", "--allow-empty"]);
+        let exclude_path = self.git_dir.join("info").join("exclude");
+        let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+        let required = ["/.git", "node_modules", ".astro", "dist", ".preview-dist*", ".next", ".DS_Store", ".overtcms", ".agents", ".env", ".env.*"];
+        let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+        let mut changed = !exclude_path.is_file();
+        for entry in required {
+            if !lines.iter().any(|l| l.trim() == entry) {
+                lines.push(entry.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            let mut body = lines.join("\n");
+            body.push('\n');
+            let _ = fs::write(&exclude_path, body);
+            if already {
+                // Histories from before secrets were left out: stop following them (the files stay).
+                self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ".env", ".env.*"]);
+            }
+        }
+        if !already {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", "studio: initial workspace", "--allow-empty"]);
+        }
     }
 
     pub(super) fn head(&self) -> String {
@@ -283,11 +450,18 @@ struct Body_ {
     glob: Option<String>,
     context_lines: Option<usize>,
     commit: Option<String>,
+    after_commit: Option<String>,
+    /// Files of that turn to leave as they are (someone else changed them while it ran).
+    #[serde(default)]
+    keep: Vec<String>,
+    #[serde(default)]
+    force: bool,
     mode: Option<String>,
     url: Option<String>,
     core_url: Option<String>,
     delivery_url: Option<String>,
     site_slug: Option<String>,
+    site_url: Option<String>,
 }
 
 fn query_map(req: &Request<Body>) -> HashMap<String, String> {
@@ -327,6 +501,23 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
     }
 
     let (root, conn) = root_of(st)?;
+    // Reject workspace requests whose `X-OvertCMS-Site` header does not match the active site (N2).
+    if let Some(expected_site) = req
+        .headers()
+        .get("x-overtcms-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let active_site = conn.active_site_slug();
+        if expected_site != active_site {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "site_mismatch",
+                format!("Active site is \"{active_site}\", not \"{expected_site}\". Switch back to \"{expected_site}\" before editing."),
+            ));
+        }
+    }
     let repo = Snapshots::of(st, &root);
     repo.ensure();
     // Syncing with OvertCMS Cloud: the folder's fingerprints, raw files, Cloud's copy, pulling in.
@@ -361,6 +552,13 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             let text = String::from_utf8_lossy(&raw);
             let lines: Vec<&str> = text.split('\n').collect();
             let total = lines.len();
+            let want_raw = q.get("raw").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if want_raw {
+                if raw.len() > 1024 * 1024 {
+                    return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large", format!("File \"{clean}\" is too large to preview (over 1 MB).")));
+                }
+                return Ok(json_response(StatusCode::OK, json!({ "path": clean, "content": text.into_owned(), "startLine": 1, "endLine": total, "totalLines": total })));
+            }
             let start = q.get("startLine").and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 1).unwrap_or(1);
             let req_end = q.get("endLine").and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 1).unwrap_or(total);
             let end = total.min(start.max(req_end.min(start + MAX_READ_LINES - 1)));
@@ -375,9 +573,12 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                 return Err(fail(StatusCode::FORBIDDEN, "immutable_or_forbidden", e));
             }
             let content = b.content.unwrap_or_default();
+            // Snapshot pending user edits BEFORE writing so Undo only reverts this AI write (B2).
+            let (_, before) = repo.commit("studio: before write");
             write_checked(&root, &full, &clean, &content)?;
-            let (prev, head) = repo.commit(&format!("studio: write {clean}"));
-            Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": content.len(), "commit": head, "prevCommit": prev })))
+            st.agents.note_studio_write(&root, &clean);
+            let (_, head) = repo.commit(&format!("studio: write {clean}"));
+            Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": content.len(), "commit": head, "prevCommit": before })))
         }
 
         (Method::PATCH, "/file") => {
@@ -418,9 +619,11 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                     replacements += 1;
                 }
             }
+            let (_, before) = repo.commit("studio: before edit");
             write_checked(&root, &full, &clean, &src)?;
-            let (prev, head) = repo.commit(&format!("studio: edit {clean}"));
-            Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": src.len(), "replacements": replacements, "commit": head, "prevCommit": prev })))
+            st.agents.note_studio_write(&root, &clean);
+            let (_, head) = repo.commit(&format!("studio: edit {clean}"));
+            Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": src.len(), "replacements": replacements, "commit": head, "prevCommit": before })))
         }
 
         (Method::DELETE, "/file") => {
@@ -431,9 +634,11 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             if !full.is_file() {
                 return Err(fail(StatusCode::NOT_FOUND, "file_not_found", format!("File \"{clean}\" does not exist.")));
             }
+            let (_, before) = repo.commit("studio: before delete");
             fs::remove_file(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
-            let (prev, head) = repo.commit(&format!("studio: delete {clean}"));
-            Ok(json_response(StatusCode::OK, json!({ "path": clean, "commit": head, "prevCommit": prev })))
+            st.agents.note_studio_write(&root, &clean);
+            let (_, head) = repo.commit(&format!("studio: delete {clean}"));
+            Ok(json_response(StatusCode::OK, json!({ "path": clean, "commit": head, "prevCommit": before })))
         }
 
         (Method::POST, "/search") => {
@@ -493,20 +698,19 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
         }
 
         (Method::POST, "/revert") => {
-            let b = read_body(req, 4096).await?;
+            let b = read_body(req, 256 * 1024).await?;
             let sha = b.commit.unwrap_or_default();
             let sha = sha.trim();
             if !(7..=40).contains(&sha.len()) || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", "valid commit SHA required"));
             }
-            // src/ and public/ exactly as they were: files made since then go too (a plain checkout keeps them).
-            for dir in ["src", "public"] {
-                repo.git(&["restore", "--source", sha, "--staged", "--worktree", "--", dir]);
-                if root.join(dir).exists() {
-                    repo.git(&["clean", "-fdq", "--", dir]);
+            let after_clean = b.after_commit.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(after) = after_clean {
+                if !(7..=40).contains(&after.len()) || !after.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", "valid afterCommit SHA required"));
                 }
             }
-            repo.commit(&format!("studio: revert to {}", &sha[..7]));
+            repo.revert_turn(sha, after_clean, b.force, &b.keep)?;
             Ok(json_response(StatusCode::OK, status(st, &root, &repo)))
         }
 
@@ -544,6 +748,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                 core_url: b.core_url,
                 delivery_url: b.delivery_url,
                 site_slug: b.site_slug,
+                site_url: b.site_url,
             };
             Ok(json_response(StatusCode::OK, build(st, &root, &conn, mode, overrides).await))
         }
@@ -617,6 +822,7 @@ pub fn node_binary() -> Option<PathBuf> {
             dirs.push(dir.join("bin"));
             dirs.push(dir.join("resources").join("bin"));
             dirs.push(dir.to_path_buf());
+            #[cfg(debug_assertions)]
             dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("bin"));
             for d in dirs {
                 for name in ["node", "node.exe"] {
@@ -650,19 +856,27 @@ fn astro_entry(root: &Path) -> Option<PathBuf> {
     entry.is_file().then_some(entry)
 }
 
-/// Finds `npm` next to the bundled Node or on the person's login PATH.
-pub(super) fn npm_binary() -> Option<PathBuf> {
+/// Finds npm as `(program, prefix_args)`: prefers Studio's own bundled `node` + `../npm/bin/npm-cli.js`
+/// so sites install and build on a clean Mac without Node.js or npm installed, falling back to a
+/// sibling `npm` or PATH `npm`.
+pub(super) fn npm_command() -> Option<(PathBuf, Vec<String>)> {
     if let Some(node) = node_binary() {
-        if let Some(dir) = node.parent() {
+        if let Some(bin_dir) = node.parent() {
+            if let Some(res_dir) = bin_dir.parent() {
+                let cli_js = res_dir.join("npm").join("bin").join("npm-cli.js");
+                if cli_js.is_file() {
+                    return Some((node, vec![cli_js.to_string_lossy().to_string()]));
+                }
+            }
             for name in ["npm", "npm.cmd"] {
-                let p = dir.join(name);
+                let p = bin_dir.join(name);
                 if p.is_file() {
-                    return Some(p);
+                    return Some((p, vec![]));
                 }
             }
         }
     }
-    super::agents::find_bin(&["npm"])
+    super::agents::find_bin(&["npm"]).map(|p| (p, vec![]))
 }
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -674,13 +888,42 @@ pub(super) fn needs_install(root: &Path) -> bool {
     !nm.join("astro").join("dist").join("index.js").is_file() || nm.join(INSTALL_MARKER).exists()
 }
 
+/// Runs a command with a process group and kills the entire group cleanly if `timeout` elapses.
+async fn run_cmd_with_group_timeout(mut cmd: tokio::process::Command, timeout: Duration) -> Result<std::process::Output, String> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    let pid = child.id();
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(o)) => Ok(o),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(p) = pid {
+                unsafe {
+                    libc::kill(-(p as i32), libc::SIGTERM);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                unsafe {
+                    libc::kill(-(p as i32), libc::SIGKILL);
+                }
+            }
+            Err(format!("timed out after {} seconds", timeout.as_secs()))
+        }
+    }
+}
+
 /// Installs npm packages for a site folder when `node_modules` is missing or interrupted.
 pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
     if !root.join("package.json").is_file() {
         return Err("This folder has no package.json.".into());
     }
-    let Some(npm) = npm_binary() else {
-        return Err("Could not find npm on this computer. Install Node.js or run `npm install` in this folder.".into());
+    let Some((npm_prog, npm_prefix_args)) = npm_command() else {
+        return Err("Studio could not find its bundled npm runtime. Reinstall OvertCMS Studio or install Node.js.".into());
     };
     let nm = root.join("node_modules");
     let marker = nm.join(INSTALL_MARKER);
@@ -699,28 +942,25 @@ pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
     if let Some(node_dir) = node_binary().and_then(|n| n.parent().map(|p| p.to_string_lossy().to_string())) {
         path_parts.push(node_dir);
     }
-    if let Some(npm_dir) = npm.parent().map(|p| p.to_string_lossy().to_string()) {
+    if let Some(npm_dir) = npm_prog.parent().map(|p| p.to_string_lossy().to_string()) {
         if !path_parts.contains(&npm_dir) {
             path_parts.push(npm_dir);
         }
     }
     path_parts.push(super::agents::search_path().to_string());
-    let mut cmd = tokio::process::Command::new(&npm);
-    cmd.args(["install", "--no-audit", "--no-fund", "--prefer-offline"])
+    let mut cmd = tokio::process::Command::new(&npm_prog);
+    cmd.args(&npm_prefix_args)
+        .args(["install", "--no-audit", "--no-fund", "--prefer-offline"])
         .current_dir(root)
         .env_clear()
         .env("PATH", path_parts.join(":"))
         .env("HOME", &tmp_home)
         .env("npm_config_cache", &npm_cache)
         .env("NO_COLOR", "1")
-        .env("CI", "1")
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let output = match tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(format!("Could not start npm install: {e}")),
-        Err(_) => return Err(format!("npm install took longer than {} seconds.", INSTALL_TIMEOUT.as_secs())),
+        .env("CI", "1");
+    let output = match run_cmd_with_group_timeout(cmd, INSTALL_TIMEOUT).await {
+        Ok(o) => o,
+        Err(msg) => return Err(format!("npm install {msg}.")),
     };
     let combined = strip_ansi(&format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
     let tail: String = {
@@ -739,14 +979,24 @@ struct BuildOverrides {
     core_url: Option<String>,
     delivery_url: Option<String>,
     site_slug: Option<String>,
+    /// Where the site will be live: what canonical links and the sitemap fall back to.
+    site_url: Option<String>,
+}
+
+pub(super) async fn build_for_agent(st: &Shared, root: &Path, conn: &Connection) -> Value {
+    build(st, root, conn, "preview", BuildOverrides::default()).await
 }
 
 async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, overrides: BuildOverrides) -> Value {
     let _one_at_a_time = st.build_lock.lock().await;
     let started = Instant::now();
     let preview_url = st.preview_url();
-    let done = |ok: bool, output: String, err: Option<String>| {
+    let done = |ok: bool, output: String, err: Option<String>, stats: Option<(usize, u64)>| {
         let mut v = json!({ "ok": ok, "mode": mode, "previewUrl": preview_url, "durationMs": started.elapsed().as_millis() as u64, "output": output });
+        if let Some((pages, js_bytes)) = stats {
+            v["pageCount"] = json!(pages);
+            v["jsBytes"] = json!(js_bytes);
+        }
         if let Some(e) = err {
             v["error"] = json!(e);
         }
@@ -754,19 +1004,19 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     };
 
     let Some(node) = node_binary() else {
-        return done(false, String::new(), Some("Studio could not find its Node runtime.".into()));
+        return done(false, String::new(), Some("Studio could not find its Node runtime.".into()), None);
     };
     let astro = match (!needs_install(root)).then(|| astro_entry(root)).flatten() {
         Some(a) => a,
         None => {
             if let Err(msg) = install_packages(root).await {
-                return done(false, msg.clone(), Some(msg));
+                return done(false, msg.clone(), Some(msg), None);
             }
             match astro_entry(root) {
                 Some(a) => a,
                 None => {
                     let msg = "Astro is not installed in this folder after npm install.".to_string();
-                    return done(false, msg.clone(), Some(msg));
+                    return done(false, msg.clone(), Some(msg), None);
                 }
             }
         }
@@ -786,75 +1036,227 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
             ConnectionKind::Cloud => String::new(),
         });
 
+    let local_site_slug = conn.active_site_slug();
     let site_slug = overrides
         .site_slug
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| conn.active_site_slug());
+        .unwrap_or_else(|| local_site_slug.clone());
     let delivery_url = overrides
         .delivery_url
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
             if conn.kind == ConnectionKind::Core && !core_url.is_empty() {
-                Some(format!("{}/__site-delivery/{}/delivery/v1", st.origin(), site_slug))
+                if mode != "publish" && conn.builtin {
+                    Some(format!("{}/__site-draft/{}/{}/delivery/v1", st.origin(), st.draft_secret, site_slug))
+                } else {
+                    Some(format!("{}/__site-delivery/{}/delivery/v1", st.origin(), site_slug))
+                }
             } else {
                 None
             }
         });
 
     // Scrubbed: nothing from this computer's environment reaches the site's build.
+    // Always load encrypted site env vars from the LOCAL site slug (`conn.active_site_slug()`),
+    // never the Cloud delivery override slug (N1).
+    let user_env = match super::site_env::load_for_process(&st.config_dir, &conn.id, &local_site_slug) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&out_dir);
+            return done(false, e.clone(), Some(format!("Could not read this site's environment variables: {e}")), None);
+        }
+    };
     let mut cmd = tokio::process::Command::new(&node);
     cmd.arg(&astro)
         .args(["build", "--outDir"])
         .arg(&out_dir)
         .current_dir(root)
-        .env_clear()
-        .env("PATH", format!("{node_dir}:/usr/bin:/bin"))
+        .env_clear();
+    for (k, v) in &user_env {
+        cmd.env(k, v);
+    }
+    cmd.env("PATH", format!("{node_dir}:/usr/bin:/bin"))
         .env("HOME", &tmp_home)
         .env("NODE_ENV", "production")
         .env("ASTRO_TELEMETRY_DISABLED", "1")
+        .env("OVERTCMS_BUILD_MODE", mode)
         .env("OVERTCMS_URL", &core_url)
-        .env("OVERTCMS_SITE", &site_slug)
-        .kill_on_drop(true);
+        .env("OVERTCMS_SITE", &site_slug);
     if let Some(delivery) = delivery_url {
         cmd.env("OVERTCMS_DELIVERY_URL", delivery);
     }
-    let output = match tokio::time::timeout(BUILD_TIMEOUT, cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return done(false, String::new(), Some(format!("Could not start the build: {e}"))),
-        Err(_) => {
+    // As Cloud's own builds do, so a site published from here has the same canonical address.
+    if let Some(site_url) = overrides.site_url.as_deref().and_then(public_origin) {
+        cmd.env("SITE_URL", site_url);
+    }
+    let output = match run_cmd_with_group_timeout(cmd, BUILD_TIMEOUT).await {
+        Ok(o) => o,
+        Err(msg) => {
             let _ = fs::remove_dir_all(&out_dir);
-            return done(false, String::new(), Some(format!("The build took longer than {} seconds.", BUILD_TIMEOUT.as_secs())));
+            return done(false, String::new(), Some(format!("The build {msg}.")), None);
         }
     };
     let combined = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    let combined = strip_ansi(combined.trim());
+    let combined = super::site_env::scrub_known_secrets(&strip_ansi(combined.trim()), &user_env);
     let tail: String = {
         let chars: Vec<char> = combined.chars().collect();
         chars[chars.len().saturating_sub(8000)..].iter().collect()
     };
     if !output.status.success() || !out_dir.join("index.html").is_file() {
         let _ = fs::remove_dir_all(&out_dir);
-        return done(false, tail, Some("Build failed".into()));
+        return done(false, tail, Some("Build failed".into()), None);
     }
     if let Some(e) = verify_static_output(&out_dir) {
         let _ = fs::remove_dir_all(&out_dir);
-        return done(false, e.clone(), Some(e));
+        return done(false, e.clone(), Some(e), None);
     }
-    let final_dir = root.join(".preview-dist");
+    if mode == "publish" {
+        let mut extra_origins: Vec<String> = Vec::new();
+        for raw in [Some(st.origin()), conn.core_url.clone()].into_iter().flatten() {
+            if let Ok(u) = url::Url::parse(&raw) {
+                if let (Some(host), Some(port)) = (u.host_str(), u.port()) {
+                    let is_loop = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+                    if is_loop {
+                        for h in ["127.0.0.1", "localhost", "[::1]"] {
+                            let hp = format!("{h}:{port}");
+                            if !extra_origins.contains(&hp) {
+                                extra_origins.push(hp);
+                            }
+                        }
+                    } else {
+                        let hp = format!("{host}:{port}");
+                        if !extra_origins.contains(&hp) {
+                            extra_origins.push(hp);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = verify_no_loopback_urls(&out_dir, &extra_origins) {
+            let _ = fs::remove_dir_all(&out_dir);
+            return done(false, e.clone(), Some(e), None);
+        }
+    }
+    let stats = collect_build_stats(&out_dir);
+    // A publish build has its own folder: a preview build (which holds drafts) that finishes before
+    // it is packed can never take its place.
+    let final_dir = root.join(if mode == "publish" { PUBLISH_DIST } else { ".preview-dist" });
     let old = root.join(format!(".preview-dist-old-{}", started.elapsed().as_nanos()));
     if final_dir.exists() && fs::rename(&final_dir, &old).is_err() {
         let _ = fs::remove_dir_all(&final_dir);
     }
     if let Err(e) = fs::rename(&out_dir, &final_dir) {
-        return done(false, tail, Some(format!("Could not swap in the new build: {e}")));
+        return done(false, tail, Some(format!("Could not swap in the new build: {e}")), None);
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let _ = fs::remove_dir_all(old);
     });
-    done(true, tail, None)
+    let mut v = done(true, tail, None, Some(stats));
+    let checked = final_dir.clone();
+    let problems = tokio::task::spawn_blocking(move || super::sitecheck::problems(&checked)).await.unwrap_or_default();
+    if !problems.is_empty() {
+        v["problems"] = json!(problems);
+    }
+    v
+}
+
+/// An `http(s)` address without its trailing slash; none for anything else.
+fn public_origin(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw.trim()).ok()?;
+    (matches!(u.scheme(), "https" | "http") && u.host_str().is_some()).then(|| u.to_string().trim_end_matches('/').to_string())
+}
+
+fn collect_build_stats(dist: &Path) -> (usize, u64) {
+    let (mut pages, mut js_bytes) = (0usize, 0u64);
+    let mut stack = vec![dist.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            let p = ent.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                let ext = ext_of(&p.to_string_lossy());
+                if ext == "html" {
+                    pages += 1;
+                } else if ext == "js" || ext == "mjs" {
+                    js_bytes += ent.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+        }
+    }
+    (pages, js_bytes)
+}
+
+/// Blocks publish builds whose generated HTML, XML, feeds, scripts, or manifests contain
+/// loopback Studio/Core URLs (`/__site-delivery/`, `/__site-draft/`, `127.0.0.1`, `[::1]`, active
+/// Studio/Core `host:port` in any URL form, or `localhost` inside HTML/XML URL attributes/tags).
+/// Tutorial prose or library strings mentioning generic `http://localhost:3000` are NOT blocked.
+pub(super) fn verify_no_loopback_urls(dist: &Path, active_hosts: &[String]) -> Option<String> {
+    static ANYWHERE_LOOPBACK_RE: OnceLock<Regex> = OnceLock::new();
+    static URL_ATTR_LOCALHOST_RE: OnceLock<Regex> = OnceLock::new();
+    let anywhere_re = ANYWHERE_LOOPBACK_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:https?:\\?/\\?/|\\?/\\?/)(?:127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#"'\s\\]|$)"#)
+            .expect("anywhere loopback regex")
+    });
+    let attr_localhost_re = URL_ATTR_LOCALHOST_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:(?:href|src|action|content)\s*=\s*["']|<loc>\s*)(?:https?:\\?/\\?/|\\?/\\?/)localhost(?::\d+)?(?:[/?#"'\s<\\]|$)"#)
+            .expect("url attr localhost regex")
+    });
+    const ALWAYS_NEEDLES: &[&str] = &["/__site-delivery/", "/__site-draft/"];
+    const TEXT_EXTS: &[&str] = &["html", "xml", "txt", "json", "js", "mjs", "css", "webmanifest"];
+    let mut stack = vec![dist.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            let full = ent.path();
+            if ft.is_dir() {
+                stack.push(full);
+            } else if ft.is_file() {
+                let rel = full.strip_prefix(dist).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                let ext = ext_of(&rel);
+                if !TEXT_EXTS.contains(&ext.as_str()) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&full) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                for needle in ALWAYS_NEEDLES {
+                    if text.contains(needle) {
+                        return Some(format!(
+                            "Publish build blocked: \"{rel}\" contains local development address \"{needle}\". Set your live site address or form action to use the live Delivery URL before publishing."
+                        ));
+                    }
+                }
+                for host_port in active_hosts {
+                    if !host_port.is_empty() && text.contains(host_port.as_str()) {
+                        return Some(format!(
+                            "Publish build blocked: \"{rel}\" contains local Studio/Core address \"{host_port}\". Set your live site address or form action to use the live Delivery URL before publishing."
+                        ));
+                    }
+                }
+                if let Some(m) = anywhere_re.find(&text) {
+                    return Some(format!(
+                        "Publish build blocked: \"{rel}\" contains loopback address \"{}\". Set your live site address or form action to use the live Delivery URL before publishing.",
+                        m.as_str().trim()
+                    ));
+                }
+                if matches!(ext.as_str(), "html" | "xml") {
+                    if let Some(m) = attr_localhost_re.find(&text) {
+                        return Some(format!(
+                            "Publish build blocked: \"{rel}\" contains localhost URL \"{}\". Set your live site address or form action to use the live Delivery URL before publishing.",
+                            m.as_str().trim()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -899,4 +1301,141 @@ pub(super) fn verify_static_output(dist: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_no_loopback_urls_blocks_local_urls_and_allows_live_html() {
+        let dir = std::env::temp_dir().join(format!("overtcms-loopback-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let active = vec!["127.0.0.1:47820".to_string(), "localhost:47820".to_string(), "[::1]:47820".to_string()];
+
+        // Live HTML + tutorial prose mentioning http://localhost:3000 + vendor JS mentioning http://localhost:8097 are allowed.
+        fs::write(
+            dir.join("index.html"),
+            r#"<html><body><a href="https://example.com/">OK</a><p>Run dev at <code>http://localhost:3000</code></p></body></html>"#,
+        )
+        .unwrap();
+        fs::write(dir.join("vendor.js"), r#"const devTools = "http://localhost:8097";"#).unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).is_none());
+
+        // Block active loopback / __site-delivery
+        fs::write(dir.join("contact.html"), r#"<form action="http://127.0.0.1:47820/__site-delivery/default/delivery/v1/forms/contact/submit"></form>"#).unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).expect("blocks 127.0.0.1").contains("contact.html"));
+        fs::remove_file(dir.join("contact.html")).unwrap();
+
+        // Block IPv6 [::1]
+        fs::write(dir.join("ipv6.html"), r#"<img src="http://[::1]:47820/x.png">"#).unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).expect("blocks [::1]").contains("ipv6.html"));
+        fs::remove_file(dir.join("ipv6.html")).unwrap();
+
+        // Block protocol-relative //127.0.0.1
+        fs::write(dir.join("proto.html"), r#"<script src="//127.0.0.1:47820/x.js"></script>"#).unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).expect("blocks //127.0.0.1").contains("proto.html"));
+        fs::remove_file(dir.join("proto.html")).unwrap();
+
+        // Block JSON-escaped http:\/\/127.0.0.1
+        fs::write(dir.join("feed.json"), r#"{"url":"http:\/\/127.0.0.1:47820\/api"}"#).unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).expect("blocks json escaped loopback").contains("feed.json"));
+        fs::remove_file(dir.join("feed.json")).unwrap();
+
+        // Block localhost without port in HTML src attribute
+        fs::write(dir.join("img.html"), r#"<img src="http://localhost/x.png">"#).unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).expect("blocks localhost src").contains("img.html"));
+        fs::remove_file(dir.join("img.html")).unwrap();
+
+        // Block localhost in sitemap <loc>
+        fs::write(dir.join("sitemap.xml"), "<loc>http://localhost:4321/about</loc>").unwrap();
+        assert!(verify_no_loopback_urls(&dir, &active).expect("blocks sitemap localhost").contains("sitemap.xml"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_build_stats_counts_html_pages_and_js_bytes() {
+        let dir = std::env::temp_dir().join(format!("overtcms-stats-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("_astro")).unwrap();
+        fs::write(dir.join("index.html"), "<html></html>").unwrap();
+        fs::write(dir.join("about.html"), "<html></html>").unwrap();
+        fs::write(dir.join("_astro").join("app.js"), "console.log(1);").unwrap();
+        let (pages, js_bytes) = collect_build_stats(&dir);
+        assert_eq!(pages, 2);
+        assert_eq!(js_bytes, 15);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_turn_preserves_later_user_files_and_rejects_unknown_sha_and_conflicts() {
+        let base = std::env::temp_dir().join(format!("overtcms-revert-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("site");
+        let git_dir = base.join("snapshots.git");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/index.astro"), "<h1>Original</h1>\n").unwrap();
+
+        let repo = Snapshots { git_dir: git_dir.clone(), root: root.clone() };
+        repo.ensure();
+        let before = repo.head();
+
+        // Unknown SHA must return 400 and never delete untracked files.
+        fs::write(root.join("src/untracked.txt"), "keep me").unwrap();
+        let bad = repo.revert_turn("deadbeef12345", None, false, &[]).expect_err("unknown sha must fail");
+        assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+        assert!(root.join("src/untracked.txt").is_file());
+        let _ = fs::remove_file(root.join("src/untracked.txt"));
+
+        // Simulate CLI turn editing index.astro and adding cli-only.astro.
+        fs::write(root.join("src/index.astro"), "<h1>CLI Edit</h1>\n").unwrap();
+        fs::write(root.join("src/cli-only.astro"), "<p>CLI</p>\n").unwrap();
+        let (_, after) = repo.commit("studio: CLI turn");
+
+        // User adds an unrelated file AFTER the CLI turn.
+        fs::write(root.join("src/user-later.astro"), "<p>User work</p>\n").unwrap();
+
+        // Reverting the CLI turn restores index.astro, deletes cli-only.astro, and KEEPS user-later.astro!
+        repo.revert_turn(&before, Some(&after), false, &[]).expect("surgical revert should succeed");
+        assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "<h1>Original</h1>\n");
+        assert!(!root.join("src/cli-only.astro").exists());
+        assert_eq!(fs::read_to_string(root.join("src/user-later.astro")).unwrap(), "<p>User work</p>\n");
+
+        // Conflict protection: if user edits the SAME file touched by a CLI turn, revert returns 409 without clobbering.
+        let before2 = repo.head();
+        fs::write(root.join("src/index.astro"), "<h1>CLI 2</h1>\n").unwrap();
+        let (_, after2) = repo.commit("studio: CLI turn 2");
+        fs::write(root.join("src/index.astro"), "<h1>My Manual Edit</h1>\n").unwrap();
+        let conflict = repo.revert_turn(&before2, Some(&after2), false, &[]).expect_err("conflict must refuse");
+        assert_eq!(conflict.0, StatusCode::CONFLICT);
+        assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "<h1>My Manual Edit</h1>\n");
+
+        // B1: renamed file AND non-ASCII filename must both restore cleanly on Undo.
+        fs::write(root.join("src/about.astro"), "<h1>About Us</h1>\n").unwrap();
+        fs::write(root.join("src/über.astro"), "<h1>Über</h1>\n").unwrap();
+        let (_, before_rename) = repo.commit("studio: seed rename + unicode");
+        fs::rename(root.join("src/about.astro"), root.join("src/company.astro")).unwrap();
+        fs::write(root.join("src/über.astro"), "<h1>Über Edited</h1>\n").unwrap();
+        let (_, after_rename) = repo.commit("studio: rename + unicode edit");
+        repo.revert_turn(&before_rename, Some(&after_rename), false, &[]).expect("rename + unicode undo should succeed");
+        assert_eq!(fs::read_to_string(root.join("src/about.astro")).unwrap(), "<h1>About Us</h1>\n");
+        assert!(!root.join("src/company.astro").exists());
+        assert_eq!(fs::read_to_string(root.join("src/über.astro")).unwrap(), "<h1>Über</h1>\n");
+
+        // A file someone else saved while the turn ran stays as they left it.
+        let before3 = repo.head();
+        fs::write(root.join("src/index.astro"), "<h1>Agent</h1>\n").unwrap();
+        fs::write(root.join("src/mine.astro"), "<p>Mine</p>\n").unwrap();
+        let (_, after3) = repo.commit("studio: turn 3");
+        repo.revert_turn(&before3, Some(&after3), false, &["src/mine.astro".to_string()]).unwrap();
+        assert_ne!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "<h1>Agent</h1>\n");
+        assert_eq!(fs::read_to_string(root.join("src/mine.astro")).unwrap(), "<p>Mine</p>\n");
+
+        // Case-insensitive hidden directory check on macOS APFS (P3).
+        assert!(safe_path(&root, "NODE_MODULES/evil/index.js").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

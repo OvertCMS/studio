@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Typecheck, Test & Build (Web + Blank Starter)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm ci --prefix templates/blank
+      - name: Verify blank starter build
+        env:
+          OVERTCMS_BUILD_MODE: preview
+        run: npm run build --prefix templates/blank
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: node scripts/css-classes.mjs
+
+  desktop:
+    name: Rust Check & Test (Desktop)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout OvertCMS templates for starter zips
+        uses: actions/checkout@v4
+        with:
+          repository: OvertCMS/templates
+          path: _overt-cms-templates
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Prepare embedded desktop assets for Rust compilation
+        env:
+          STUDIO_TEMPLATES_DIR: ${{ github.workspace }}/_overt-cms-templates
+        run: |
+          mkdir -p src-tauri/admin-dist src-tauri/resources/bin src-tauri/resources/npm
+          touch src-tauri/resources/bin/.ci-placeholder src-tauri/resources/npm/.ci-placeholder
+          node scripts/desktop-templates.mjs
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked

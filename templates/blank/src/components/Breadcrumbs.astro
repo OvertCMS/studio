@@ -1,0 +1,68 @@
+---
+import { resolveCanonical, safeJsonLd } from "../lib/cms";
+
+export interface BreadcrumbItem {
+  label: string;
+  href?: string;
+}
+
+interface Props {
+  items: BreadcrumbItem[];
+  baseUrl?: string;
+  class?: string;
+}
+
+const { items, baseUrl, class: className } = Astro.props;
+const ldItems = items.map((item, idx) => {
+  const url = item.href ? resolveCanonical(baseUrl, item.href) ?? item.href : undefined;
+  return {
+    "@type": "ListItem",
+    position: idx + 1,
+    name: item.label,
+    ...(url ? { item: url } : {}),
+  };
+});
+const ld = items.length > 1 ? { "@context": "https://schema.org", "@type": "BreadcrumbList", itemListElement: ldItems } : null;
+---
+{items.length > 0 && (
+  <nav aria-label="Breadcrumb" class:list={["breadcrumbs", className]}>
+    <ol>
+      {items.map((item, idx) => (
+        <li>
+          {item.href && idx < items.length - 1 ? (
+            <a href={item.href}>{item.label}</a>
+          ) : (
+            <span aria-current={idx === items.length - 1 ? "page" : undefined}>{item.label}</span>
+          )}
+        </li>
+      ))}
+    </ol>
+    {ld && <script type="application/ld+json" set:html={safeJsonLd(ld)} />}
+  </nav>
+)}
+
+<style>
+  .breadcrumbs ol {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    font-size: var(--text-sm);
+    color: var(--ink-muted);
+  }
+  .breadcrumbs li + li::before {
+    content: "/";
+    margin-right: 0.4rem;
+    opacity: 0.5;
+  }
+  .breadcrumbs a {
+    text-decoration: none;
+  }
+  .breadcrumbs a:hover {
+    text-decoration: underline;
+    color: var(--ink);
+  }
+</style>

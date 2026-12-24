@@ -1,42 +1,43 @@
-/** Images that fit their frames, carry meaning and are described: reuse first, draw simple ones, never fake. */
+/** Images that fit their frames, carry meaning, and are visually inspected: reuse first, compose cleanly when none exist. */
 import type { Skill } from "./index";
 
 export const imageryAndMedia: Skill = {
   id: "imagery-and-media",
   title: "Imagery and media",
-  summary: "Use when choosing, uploading, drawing or describing images.",
-  body: `Choose, prepare and describe images so they carry meaning and fit the template's frames. You can't see pixels: list_media gives each file's name, type, width, height, alt text and caption. Work from those, and ask when they aren't enough.
+  summary: "Use when choosing, inspecting, uploading, drawing or describing images.",
+  body: `Choose, inspect, prepare, and describe images so they carry real meaning, fit their frames without distortion, and load fast. Use list_media to find existing assets and view_media to inspect actual image pixels directly before writing alt text, setting focal points, or placing a hero image.
 
-## Find the frame, then the file
-1. Read the field's instruction for its frame: ratio, minimum size, crop ("16:10, at least 1200x750", "square, at least 400x400", "1200x630"). The template skill gives frames the instructions don't.
-2. list_media with words from the subject (team, desk, logo). Check width and height: narrower than the minimum blurs; a ratio more than 5% off the frame's gets cropped (width / height: 16:10 is 1.6, 3:2 is 1.5, 1200x630 is 1.9).
-3. Prefer the person's own photos. Attached media arrive with their ids.
-4. Nothing fits: say what's missing in one line with the exact spec ("a 16:10 screenshot, 1200x750 or larger, product near the top") and keep the current image or leave the field empty.
+## Find and inspect first
+1. Check the slot's expected frame: aspect ratio, crop, and display size (16:10 hero, 4:3 card, 1:1 avatar, 1200x630 share image).
+2. Call list_media to see available files, dimensions, MIME types, and existing alt text.
+3. Call view_media on candidate images when writing alt text, choosing focal points, or matching color palette and mood so your description and crop match what the pixels actually show.
+4. Prefer the person's own photos and screenshots. Attached reference images are for visual inspiration only unless uploaded to Media.
 
-## Make
-- Icons, marks, simple diagrams: draw SVG and upload with upload_media. A viewBox (0 0 24 24 for icons), shapes only (path, circle, rect, line, polyline, polygon), stroke or fill currentColor so it follows light and dark themes, stroke-width 1.5 to 2 at 24px. Text, styles, scripts and links are stripped.
-- Raster uploads (PNG, JPEG, WebP, GIF, AVIF, at most 5 MB) only from files the person supplied, or import_media_from_url from a public address they gave or a source whose licence allows it (set credit). Video and other files: the person uploads them in Media, or you set an address field the template offers (video_url and similar) to an address they give.
-- Never generate or fake photographs of real people, places, products or events, and never use an image that implies a client, award or result the site can't back.
+## When you have no images
+- Never place empty gray placeholder boxes, broken URLs, or fabricated photos of people, offices, or products.
+- Design the page around strong typography, hairline rules, structured editorial lists, real interface diagrams, tables, or clean subject-specific inline SVG marks instead (design-direction).
+- Tell the person in one line the exact asset spec if a real photo would elevate a specific slot ("a 16:10 hero photo, at least 1400x875, subject on the right").
 
-## Place
-- Upload fields take { assetId, alt, caption }. A matching *_url field is a fallback used only when the upload is empty: set one, not both. Replacing a sample: set the upload and clear the sample's *_url with null.
-- One family per collection: same ratio, same kind (all screenshots, all illustrations or all photos), similar light. Mixed treatments make a grid look broken.
-- Mind the crop: when a frame shows only part of the image (a card showing the top 160px, a circle), say where the subject must sit.
-- Photo grids: 6 or 9 images, landscape and portrait mixed. Logos: square files with padding, for circles.
-- Share images: 1200x630, subject centred, no small text near the edges.
-- Don't upload a file twice: search list_media first and reuse its id.
+## Create and upload
+- Icons, brand marks, and crisp diagrams: draw clean inline SVG (explicit viewBox, simple geometric paths, currentColor so light and dark themes work automatically, 1.5 to 2px stroke at 24px) or upload via upload_media.
+- Raster uploads (PNG, JPEG, WebP, AVIF): upload only files the person supplied, or call import_media_from_url for a public address they gave or a properly licensed source (recording credit).
+- Core serves original media files without server-side resizing: warn the person if an uploaded raster image exceeds 300 KB so large raw photos do not hurt LCP (web-performance).
+- Never upload the same file twice: check list_media first and reuse its id.
 
-## Describe
-- Alt text says what the image shows and why it's there, in the site's language, under 125 characters. No "Image of" or "Photo of"; don't repeat the caption or the heading beside it.
-- You can't see the image: base alt on its existing alt, caption, file name and what the person said. Unsure: ask one question ("What does offsite-2.jpg show?"), or write a cautious factual alt and flag it in your reply.
-- Logos: the organisation's name. Decorative images: empty alt only when the field allows it.
-- Captions add who, where, when or credit; never restate the alt.
-- Fix alt for every use with update_media_meta (the file's default), or for one use in the field's own alt. It also sets title, credit, and the focal point crops keep in view (x, y from 0 to 1).
-- Deleting a file (delete_media) waits for an approval. A file in use is refused and the reply says where: tell the person before forcing it.
-- File names: lowercase words joined by hyphens that describe the content (harbour-at-dusk.webp).
+## Place in Astro and Core
+- In Astro, render images through src/components/Picture.astro (or explicit width, height, alt, loading, decoding, and object-position from focalPoint) so images never cause layout shift.
+- Set priority={true} (loading="eager", fetchpriority="high") on the single above-the-fold hero image only; keep every below-the-fold image lazy.
+- Keep one visual family per grid: matching aspect ratios, consistent framing, and similar lighting.
+- Upload fields in Core take { assetId, alt, caption }. Clear sample fallback URLs when setting a real upload.
+- Share images (og:image): 1200x630, subject centered, no tiny text near the edges.
+
+## Describe and maintain
+- Write factual alt text under 125 characters stating what the image shows in context. Never start with "Image of" or "Photo of", and do not repeat the adjacent caption.
+- Logos use the organization name; purely decorative flourishes use alt="" and aria-hidden="true".
+- Use update_media_meta to set default alt text, title, credit, and focalPoint ({ x, y } from 0 to 1) across every use.
+- Deleting a file (delete_media) waits for an approval card and refuses files still referenced by entries unless confirmed.
 
 ## Never
-- Stretch a small image into a large frame, or put a portrait in a landscape slot.
-- Put text visitors must read inside an image.
-- Use an image only as decoration where the template expects meaning (a cover, a project, a person).`,
+- Stretch a small image into a wide hero, squeeze a portrait into a landscape card without focal framing, or embed body text inside raster images.
+- Fabricate photographs of real people, clients, awards, or products the site cannot back.`,
 };

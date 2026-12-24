@@ -97,6 +97,21 @@ impl Canvas {
         self.views.lock().map(|v| v.iter().map(|(id, x)| state_event(id, &x.last)).collect()).unwrap_or_default()
     }
 
+    /// Returns the active (visible) Canvas view id, or the first open view id if none are visible.
+    pub fn active_id(&self) -> Option<String> {
+        let guard = self.views.lock().ok()?;
+        guard
+            .iter()
+            .find(|(_, v)| v.visible)
+            .or_else(|| guard.iter().next())
+            .map(|(id, _)| id.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn read_state_sync_url(&self, id: &str) -> Option<String> {
+        self.views.lock().ok()?.get(id).map(|v| v.last.url.clone()).filter(|u| !u.is_empty())
+    }
+
     /// Opens a view at `url`, placed at `bounds` (or moves an open one there).
     /// Opens the view `id` on `url`, or places it if it is open already (then `Ok(true)`).
     pub async fn open(&self, st: &Shared, id: &str, url: &str, bounds: Bounds, visible: bool) -> Result<bool> {
@@ -330,8 +345,16 @@ impl Canvas {
     }
 
     pub fn devtools(&self, id: &str) -> Result<()> {
-        self.webview(id)?.open_devtools();
-        Ok(())
+        #[cfg(debug_assertions)]
+        {
+            self.webview(id)?.open_devtools();
+            return Ok(());
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = self.webview(id)?;
+            Err("Developer tools are only enabled in debug builds.".into())
+        }
     }
 
     pub fn focus(&self, id: &str) -> Result<()> {
@@ -379,19 +402,32 @@ impl Canvas {
     }
 
     /// Keeps Studio's address bar, progress and Back/Forward in step with the views, and collects
-    /// what pages could not post themselves.
+    /// what pages could not post themselves. Uses adaptive intervals to avoid idle WebKit/main-thread churn.
     pub async fn watch(st: Shared) {
         let mut tick: u64 = 0;
         loop {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            tick += 1;
-            let views: Vec<(String, bool, bool)> = st.canvas.views.lock().map(|v| v.iter().map(|(id, x)| (id.clone(), x.visible, x.last.loading)).collect()).unwrap_or_default();
+            let views: Vec<(String, bool, bool)> = st
+                .canvas
+                .views
+                .lock()
+                .map(|v| v.iter().map(|(id, x)| (id.clone(), x.visible, x.last.loading)).collect())
+                .unwrap_or_default();
+            if views.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                continue;
+            }
+            let any_loading = views.iter().any(|(_, _, loading)| *loading);
+            let step_ms = if any_loading { 200 } else { 500 };
+            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+            tick = tick.wrapping_add(1);
             for (id, visible, loading) in views {
-                // Often while it shows or loads; now and then otherwise.
-                if visible || loading || tick % 10 == 0 {
+                // Fast while loading; once per second when visible & idle; every ~5s when hidden.
+                let should_refresh = loading || (visible && (any_loading && tick % 5 == 0 || !any_loading && tick % 2 == 0)) || (!visible && tick % 10 == 0);
+                if should_refresh {
                     st.canvas.refresh(&id).await;
                 }
-                if visible && tick % 6 == 0 {
+                let should_drain = visible && ((any_loading && tick % 8 == 0) || (!any_loading && tick % 3 == 0));
+                if should_drain {
                     if let Ok(Value::Array(msgs)) = st.canvas.eval(&id, "window.__overtCanvas ? window.__overtCanvas.drain() : []", Duration::from_millis(800)).await {
                         for m in msgs {
                             st.canvas.message(m);

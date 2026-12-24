@@ -3,14 +3,14 @@
  * the approval scope), input schema builders, Core error handling, rights checks, and the small
  * helpers receipts and outputs share. tools.ts holds the table and the original tools; the modules
  * next to this one hold the tools for Core features added later (history.ts, lifecycle.ts,
- * content.ts, media.ts, webhooks.ts). Nothing here imports a tool, so any module can import it.
+ * content.ts, media.ts, webhooks.ts, forms.ts). Nothing here imports a tool, so any module can import it.
  */
 import { ApiError, type siteApi } from "../../lib/api";
 import { clone, isObject, looseEqual } from "../../lib/patch";
 import { allows, can, type Action } from "../../lib/permissions";
 import type { Entry, Store } from "../../lib/store";
 import type { AdminEntry, Data, PostType, SiteInfo, User } from "../../lib/types";
-import type { Approval, ArtifactTab, JsonSchema, PreviewView, ToolTier } from "../types";
+import type { Approval, ArtifactTab, EnvRequest, JsonSchema, PreviewView, ToolTier } from "../types";
 
 // What a tool works with ------------------------------------------------------------------------
 
@@ -25,6 +25,8 @@ export interface ToolEnv {
   listSites: () => Promise<SiteInfo[]>;
   /** Records how to take back a draft write that is not in the store's history. */
   compensate: (label: string, undo: () => Promise<void>) => void;
+  /** Pauses for an inline chat card asking the user to enter a build-time env var (value never goes to AI). */
+  requestEnv?: (req: EnvRequest) => Promise<{ saved: boolean; skipped?: boolean; key: string }>;
 }
 
 export interface ToolOutcome {
@@ -38,6 +40,8 @@ export interface ToolOutcome {
   secret?: { label: string; value: string };
   /** Pictures for the model (the Canvas's screenshot). */
   images?: { mediaType: string; data: string }[];
+  /** Set by load_skill so Studio's own compiled playbooks are wrapped as <skill source="studio">. */
+  skillSource?: "studio" | "template" | "custom" | "mixed";
 }
 
 export interface Prepared {

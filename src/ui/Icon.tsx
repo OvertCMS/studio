@@ -14,6 +14,9 @@ const PATHS: Record<string, string> = {
   layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
   content: '<rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/>',
   media: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m21 16-5-5-9 9"/>',
+  forms: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8.5h5"/><rect x="7" y="11.5" width="10" height="4.5" rx="1"/>',
+  star: '<path d="m12 3.8 2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z"/>',
+  "star-fill": '<path fill="currentColor" d="m12 3.8 2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z"/>',
   settings: '<path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h4"/><path d="M12 17h8"/><circle cx="10" cy="17" r="2"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   grid: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
@@ -114,6 +117,19 @@ const PATHS: Record<string, string> = {
   bolt: '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
   filter: '<path d="M4 5h16"/><path d="M7 12h10"/><path d="M10 19h4"/>',
+  // The AI providers, in the model picker's rail (ai/ui/Composer.tsx): Studio's own line marks, one
+  // shape each, not the makers' logos. A burst (Claude), a hexagon (OpenAI, Codex), a rise
+  // (Antigravity), brackets (OpenCode), a four-point star (Gemini), a fish (DeepSeek), routes
+  // (OpenRouter), a server (a custom endpoint), a prompt (the other local agents).
+  "ai-burst": '<path d="M12 3.5v17M3.5 12h17M7 7l10 10M17 7 7 17"/>',
+  "ai-hex": '<path d="M12 3.2 19.6 7.6v8.8L12 20.8l-7.6-4.4V7.6z"/><circle cx="12" cy="12" r="2.6"/>',
+  "ai-rise": '<path d="M4.5 19.5a7.5 7.5 0 0 1 15 0"/><path d="M12 15.5V4.5"/><path d="M8.5 8 12 4.5 15.5 8"/>',
+  "ai-brackets": '<path d="M9 4.5H6.5a1.5 1.5 0 0 0-1.5 1.5v12a1.5 1.5 0 0 0 1.5 1.5H9"/><path d="M15 4.5h2.5A1.5 1.5 0 0 1 19 6v12a1.5 1.5 0 0 1-1.5 1.5H15"/><path d="M12 9.5v5"/>',
+  "ai-star": '<path d="M12 3.5c.6 4.5 4 7.9 8.5 8.5-4.5.6-7.9 4-8.5 8.5-.6-4.5-4-7.9-8.5-8.5 4.5-.6 7.9-4 8.5-8.5z"/>',
+  "ai-fish": '<path d="M3 12c2.6-3.6 7.6-5 11.6-2.4L20.5 6v12l-5.9-3.6C10.6 17 5.6 15.6 3 12z"/><path d="M7.8 11.2h.01"/>',
+  "ai-route": '<path d="M3.5 12H8l4-5.5h7"/><path d="M8 12l4 5.5h7"/><path d="m17 4 2.5 2.5L17 9"/><path d="m17 15 2.5 2.5L17 20"/>',
+  "ai-server": '<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/>',
+  "ai-prompt": '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m7.5 10 2.5 2-2.5 2"/><path d="M12.5 15h4"/>',
 };
 
 export function Icon({ name, size = 16, className }: { name: string; size?: number; className?: string }) {

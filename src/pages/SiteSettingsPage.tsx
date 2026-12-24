@@ -23,6 +23,7 @@ import { Select } from "../ui/Select";
 import { ImportDialog, ImportDrop, exportSite } from "./ImportPreview";
 import { ApiKeySettings } from "./settings/ApiKeys";
 import { DomainsSettings } from "./settings/Domains";
+import { EnvVarsSettings } from "./settings/EnvVars";
 import { McpConnect } from "./settings/McpConnect";
 import { Confirm, Facts, Loading, Section, Time, cancelled, errorText, useLoad } from "./settings/kit";
 import { VisibilitySettings } from "./settings/Visibility";
@@ -612,6 +613,7 @@ export function SiteSettingsSection({ id }: { id: string }) {
         <div className="set-body" key={s.slug ?? ""}>
           {sec.id === "site" && <General />}
           {sec.id === "domains" && <DomainsSettings />}
+          {sec.id === "env" && <EnvVarsSettings />}
           {sec.id === "visibility" && <VisibilitySettings />}
           {sec.id === "redirects" && (
             <>

@@ -1,47 +1,42 @@
-/** Pages that work with a keyboard, a screen reader, zoom and reduced motion: the content's share of it. */
+/** Keyboard navigation, screen readers, focus management, contrast, forms, and accessible content in Astro + Core. */
 import type { Skill } from "./index";
 
 export const accessibility: Skill = {
   id: "accessibility",
   title: "Accessibility",
-  summary: "Use when writing alt text, headings or links, or checking a page.",
-  body: `Make every page usable with a keyboard, a screen reader, zoom and reduced motion. Own both semantic markup and contrast in the Astro codebase (when attached, via read_file, edit_file, and build_preview) and accessible editorial content in Core (alt text, headings, labels, and link clarity).
+  summary: "Use when writing alt text, headings, forms, focus styles or checking a page.",
+  body: `Make every page effortless with a keyboard, screen reader, browser zoom, and reduced motion. With the Astro codebase attached, you own semantic HTML, landmarks, focus rings, contrast, target sizes, and accessible form errors (read_file, edit_file, review_page). On headless sites without attached code, fix content-level accessibility in Core and list the exact code items the external frontend should verify.
 
-## Text alternatives
-- Every meaningful image has alt text: what it shows and why, under 125 characters, no "Image of". Logos: the organisation's name. Decorative images: empty alt only where the field allows (imagery-and-media).
-- Information never lives only in an image, a video or an animation: say it in text nearby.
-- Videos with speech need captions or a transcript in the text; muted loops carry nothing essential.
-- Icon-only buttons and links (dock items, social links) need their label field filled: it's what screen readers announce.
+## Landmarks, headings, and skip link
+- Keep Base.astro's skip link (<a class="skip-link" href="#main">) and give the page's primary <main id="main"> landmark.
+- Use real semantic landmarks: header, nav (with aria-label when more than one nav exists), main, article, section, footer.
+- Exactly one H1 per page; follow strict H2, H3, H4 order without skipping levels or using headings for visual size.
+- Use lists for 3+ parallel items and real <table> with <thead>/<th scope="col"> only for tabular data.
 
-## Structure
-- One top heading per page: the page or post title in most templates. In Markdown bodies, sections start at ##, then ###; never skip a level, never use a heading for size.
-- Block headings run in order down the page. Don't drop a section's heading when the section changes topic, unless the template's design has no labels.
-- Lists for 3 or more parallel items; tables only for tabular data, with a header row.
-- Emoji never replace words, and a heading has one at most: screen readers read their names aloud ("waving hand").
+## Focus, keyboard, targets, and dialogs
+- Never strip focus outlines without providing a high-contrast :focus-visible ring (2px solid with offset).
+- Every interactive control (buttons, links, mobile menu toggles, form inputs) must be keyboard operable and at least 24x24px (aim for 44x44px touch targets on mobile).
+- Icon-only buttons and links must carry a clear aria-label (never an empty button with only an SVG).
+- For modals or drawers, prefer native <dialog> with showModal() so Escape, backdrop, and focus return work cleanly; mark decorative icons aria-hidden="true".
 
-## Links and actions
-- Link text names the destination or the action and makes sense alone ("Read the Fieldnote case study"). Never "click here", "read more" or a bare URL.
-- Same text, same destination: two links with one label go to one place.
-- mailto: links name the action ("Email Theo"), not just the address.
-- Say when a link downloads a file or leaves the site, if the template doesn't show it.
+## Forms and status announcements
+- Always pair every input with a visible <label for="..."> (never placeholder-only inputs).
+- Associate inline error messages via aria-invalid="true" and aria-describedby, and announce submission results in a focused role="status" or role="alert" live region (CoreForm.astro handles this out of the box; see headless-forms).
 
-## Language and reading
-- Plain words, sentences under 25 words, a term defined the first time it appears.
-- Dates that can't be misread (14 January 2026), or the site's date setting.
-- Interface words (skip link, "Present", tooltips, empty states) usually live in a labels object in settings: keep them filled, short and in the site's language.
-- When the site's language changes, the interface words change with it (localization).
+## Contrast, color, and motion
+- Enforce WCAG AA contrast in both light and dark themes: at least 4.5:1 for normal text and 3:1 for large text (>=24px or >=18.66px bold), buttons, and interactive borders.
+- Never convey meaning by color alone ("items in green").
+- Honor prefers-reduced-motion on every transition and animation (motion-and-interaction).
 
-## Colour, contrast and motion
-- Enforce strong color contrast: at least 4.5:1 for normal text and 3:1 for large text, buttons, and borders. When the Astro codebase is attached, fix contrast or focus-ring issues directly in CSS with edit_file and verify via build_preview. On headless sites, adjust exposed theme options or note the exact contrast target.
-- Never carry meaning by colour alone in content ("the items in green").
-- Pair every animation with prefers-reduced-motion support and never rely on motion alone to convey information (motion-and-interaction).
+## Text alternatives and link clarity
+- Inspect images via list_media and view_media, and save factual alt text under 125 characters with update_media_meta (no "Image of"; logos use the brand name; purely decorative graphics use alt=""). Check entry-level alt overrides and heading copy with get_entry and update_entry_draft.
+- Write self-explanatory link labels ("Read the Fieldnote case study", never "Click here" or "Learn more"). Same text goes to the same destination.
+- Keep interface copy (skip links, empty states, form buttons) in the site's active language (localization).
 
-## Checking a page
-1. get_entry the page; walk its blocks in order. list_media for the default alt of images it uses.
-2. Note: missing or weak alt, skipped heading levels, vague or duplicate link text, empty labels, colour-only meaning, text inside images, sample text left in place.
-3. Fix what content can fix, as drafts, in one turn. Report the rest as developer notes, worst first, one line each.
+## Verify
+- Run review_page after edits to inspect contrast samples, unlabeled inputs, small targets, missing alt text, and heading hierarchy across Desktop and Mobile.
+- Report accurately what automated and visual review checked — never claim formal legal compliance (such as WCAG AAA certification) without a full manual assistive-technology audit.
 
 ## Never
-- Claim a page is accessible or compliant: you checked the content, not the code.
-- Remove alt text, labels or headings to make a design look cleaner.`,
+- Remove alt text, labels, focus rings, or headings to make a layout look minimal.`,
 };

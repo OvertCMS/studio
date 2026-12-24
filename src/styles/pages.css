@@ -953,6 +953,17 @@ button.set-avatar:hover .avatar {
   grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
   gap: 2px 12px;
 }
+.event-warning {
+  display: flex;
+  gap: 8px;
+  margin: 6px 0 0;
+  color: color-mix(in srgb, var(--amber) 55%, var(--fg));
+  font-size: var(--fs-small);
+}
+.event-warning svg {
+  flex: none;
+  margin-top: 2px;
+}
 .opt {
   display: inline-flex;
   align-items: center;
@@ -2091,6 +2102,7 @@ button.set-avatar:hover .avatar {
   align-content: start;
   gap: 2px;
   width: 100%;
+  height: 100%;
   min-height: 132px;
   padding: 14px 14px 12px;
   border: 1px solid var(--border);
@@ -2138,10 +2150,15 @@ button.set-avatar:hover .avatar {
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
+/* State · Updated on one line when they fit; otherwise "Updated …" moves to a
+   second line and its "·" (hung in the gap to its left) is clipped away with
+   it. A state too long even for a line of its own ends in an ellipsis. */
 .site-card-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  column-gap: 13px;
+  row-gap: 2px;
   max-width: 100%;
   margin-top: auto;
   padding-top: 14px;
@@ -2149,6 +2166,27 @@ button.set-avatar:hover .avatar {
   color: var(--ink-muted);
   font-size: var(--fs-small);
   white-space: nowrap;
+}
+.site-card-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.site-card-state > [data-site-card-state] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.site-card-foot > time {
+  position: relative;
+}
+.site-card-foot > time::before {
+  position: absolute;
+  left: -9px;
+  content: "·";
+  content: "·" / "";
 }
 .site-card-more {
   position: absolute;
@@ -2182,5 +2220,103 @@ button.set-avatar:hover .avatar {
   }
   .site-card-open {
     min-height: 0;
+  }
+}
+
+/* Settings → Environment variables */
+.env-form {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.env-form-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.4fr);
+  gap: 12px;
+}
+.env-val-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.env-val-wrap .input {
+  flex: 1;
+  min-width: 0;
+}
+.env-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+.env-empty {
+  margin: 8px 0 0;
+}
+.env-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  overflow: hidden;
+}
+.env-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+.env-row:first-child {
+  border-top: 0;
+}
+.env-row-main {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.env-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.env-row-key {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.env-row-val {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.env-scope {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-chip);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+.env-scope.public {
+  color: var(--ink);
+}
+.env-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+@media (max-width: 680px) {
+  .env-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .env-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .env-row-actions {
+    justify-content: flex-end;
   }
 }
