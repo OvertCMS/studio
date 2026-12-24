@@ -4,11 +4,30 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSImageCompressionFactor};
+use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSImageCompressionFactor};
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString};
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 use std::ffi::c_void;
 use std::sync::Mutex;
+
+/// Brings OvertCMS Studio to the foreground on macOS even when the user is in another app (e.g. browser OAuth).
+pub fn activate_app() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+/// Sets or clears the macOS Dock icon badge label (must be called on the main thread).
+pub fn set_dock_badge(label: Option<&str>) {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let tile = app.dockTile();
+        let ns = label.map(NSString::from_str);
+        tile.setBadgeLabel(ns.as_deref());
+    }
+}
 
 /// Where a page is, as its browser knows it.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]

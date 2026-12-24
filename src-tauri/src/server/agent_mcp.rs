@@ -52,7 +52,7 @@ pub struct AgentMcp {
 }
 
 /// The person's answer to a question a running agent asked.
-#[derive(Default, Debug, serde::Deserialize)]
+#[derive(Clone, Default, Debug, serde::Deserialize)]
 pub struct Answer {
     #[serde(default)]
     pub approved: bool,
@@ -260,12 +260,81 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "studio_review_page",
-            "description": "Inspect the rendered page in the Studio Canvas: checks error overlay, console/network failures, horizontal overflow, heading hierarchy, title/meta/canonical/JSON-LD, image dimensions and alt text, contrast/labels/focus, and attaches a live screenshot.",
+            "name": "studio_browser_snapshot",
+            "description": "Read the structured DOM outline of the active Studio Canvas page: title, URL, headings, landmarks, interactive elements with ref ids, and Astro source files (passwords masked).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "studio_browser_click",
+            "description": "Click an element on the active Studio Canvas page by snapshot ref (e.g. \"e4\"), CSS selector, or visible text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Optional site path to navigate to before reviewing (e.g. \"/\" or \"/pricing\")." }
+                    "ref": { "type": "string", "description": "Element ref id from studio_browser_snapshot." },
+                    "selector": { "type": "string", "description": "CSS selector." },
+                    "text": { "type": "string", "description": "Visible link or button text." }
+                }
+            }
+        },
+        {
+            "name": "studio_browser_type",
+            "description": "Type text into an input or textarea on the active Studio Canvas page by ref, selector, or accessible label.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "label": { "type": "string" },
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean", "description": "Submit the enclosing form after typing." }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "studio_browser_navigate",
+            "description": "Navigate the active Studio Canvas tab to another route on the active site's local dev or preview server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Route path on the active site (e.g. \"/about\" or \"/pricing\")." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "studio_browser_network",
+            "description": "Read recent network requests (failed or all) captured from the active Studio Canvas page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "failedOnly": { "type": "boolean", "description": "Return only 4xx/5xx/network errors (default false)." },
+                    "limit": { "type": "integer", "description": "Maximum requests to return (default 40)." }
+                }
+            }
+        },
+        {
+            "name": "studio_browser_device",
+            "description": "Switch the active Studio Canvas preview viewport between desktop and mobile (390px) to inspect responsive layouts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "enum": ["desktop", "mobile"] }
+                },
+                "required": ["device"]
+            }
+        },
+        {
+            "name": "studio_review_page",
+            "description": "Inspect the rendered page in the Studio Canvas across BOTH desktop and mobile (390px) viewports: checks error overlay, console/network failures, horizontal overflow, heading hierarchy, title/meta/canonical/JSON-LD, image dimensions and alt text, contrast/labels/focus, and attaches live desktop + mobile screenshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional site path to navigate to before reviewing (e.g. \"/\" or \"/pricing\")." },
+                    "mobile": { "type": "boolean", "description": "Include mobile 390px review and screenshot (default true)." }
                 }
             }
         },
@@ -618,6 +687,7 @@ pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
                     | "studio_read_local_file"
                     | "studio_list_local_dir"
                     | "studio_ask_user"
+                    | "studio_browser_navigate"
             );
             let st = st.clone();
             answer_slowly(streams && slow, async move {
@@ -628,6 +698,43 @@ pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
         }
         _ => rpc_err(id, -32601, &format!("Method not found: {method}")),
     }
+}
+
+/// Shows the Canvas as a phone or a desktop, and waits until its view has changed. False if it did not.
+async fn show_device(st: &Shared, canvas_id: &str, mobile: bool) -> bool {
+    if st.canvas.is_mobile(canvas_id) == mobile {
+        return true;
+    }
+    let _ = st.events.send(json!({ "type": "canvas-device", "id": canvas_id, "mobile": mobile }));
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if st.canvas.is_mobile(canvas_id) == mobile {
+            // The page loads again as the new device sees it.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            for _ in 0..30 {
+                let idle = st.canvas.eval(canvas_id, "window.__overtCanvas ? window.__overtCanvas.idle().ready : false", Duration::from_secs(2)).await;
+                if matches!(idle, Ok(Value::Bool(true))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Looks at the page as a desktop, then as a phone, and leaves the Canvas the way the person had it.
+/// `None` for a viewport the Canvas did not change to (or that was not asked for).
+async fn look_at_viewports<T, S, L>(was_mobile: bool, include_mobile: bool, show: impl Fn(bool) -> S, look: impl Fn(bool) -> L) -> (Option<T>, Option<T>)
+where
+    S: std::future::Future<Output = bool>,
+    L: std::future::Future<Output = T>,
+{
+    let desktop = if show(false).await { Some(look(false).await) } else { None };
+    let mobile = if include_mobile && desktop.is_some() && show(true).await { Some(look(true).await) } else { None };
+    show(was_mobile).await;
+    (desktop, mobile)
 }
 
 /// Checks that a `studio_review_page` navigation target stays strictly on the active dev or preview origin.
@@ -900,6 +1007,101 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
                 Err(e) => tool_text(format!("Screenshot failed: {e}"), true),
             }
         }
+        "studio_browser_snapshot" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            match st
+                .canvas
+                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.outline() : null", Duration::from_secs(5))
+                .await
+            {
+                Ok(val) => tool_text(serde_json::to_string_pretty(&val).unwrap_or_default(), false),
+                Err(e) => tool_text(format!("Could not read Canvas snapshot: {e}"), true),
+            }
+        }
+        "studio_browser_click" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            let arg_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+            let expr = format!("window.__overtCanvas ? window.__overtCanvas.click({arg_json}) : 'Canvas helper unavailable'");
+            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+                Ok(val) => tool_text(val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()), false),
+                Err(e) => tool_text(format!("Click failed: {e}"), true),
+            }
+        }
+        "studio_browser_type" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            let arg_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+            let expr = format!("window.__overtCanvas ? window.__overtCanvas.type({arg_json}) : 'Canvas helper unavailable'");
+            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+                Ok(val) => tool_text(val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()), false),
+                Err(e) => tool_text(format!("Type failed: {e}"), true),
+            }
+        }
+        "studio_browser_navigate" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("/").trim();
+            let dev_url = st.dev.status().url;
+            let preview_url = st.preview_url();
+            let base = dev_url.clone().unwrap_or_else(|| preview_url.clone());
+            let target = if path.starts_with("http://") || path.starts_with("https://") {
+                path.to_string()
+            } else {
+                format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+            };
+            let mut allowed_origins = vec![preview_url];
+            if let Some(du) = dev_url {
+                allowed_origins.push(du);
+            }
+            if !is_allowed_review_target(&target, &allowed_origins) {
+                return tool_text(format!("Refused to navigate outside the active site's local dev/preview origin: {target}"), true);
+            }
+            if let Err(e) = st.canvas.navigate(&canvas_id, &target) {
+                return tool_text(format!("Could not navigate to {target}: {e}"), true);
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            let meta = st
+                .canvas
+                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.where() : null", Duration::from_secs(3))
+                .await
+                .unwrap_or(Value::Null);
+            tool_text(serde_json::to_string_pretty(&json!({ "navigated": target, "page": meta })).unwrap_or_default(), false)
+        }
+        "studio_browser_network" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            let failed_only = args.get("failedOnly").and_then(Value::as_bool).unwrap_or(false);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40).clamp(1, 200) as usize;
+            let expr = format!(
+                "window.__overtCanvas ? window.__overtCanvas.net(0, {}) : []",
+                if failed_only { "true" } else { "false" }
+            );
+            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+                Ok(Value::Array(arr)) => {
+                    let start = arr.len().saturating_sub(limit);
+                    tool_text(serde_json::to_string_pretty(&json!({ "total": arr.len(), "requests": &arr[start..] })).unwrap_or_default(), false)
+                }
+                Ok(other) => tool_text(other.to_string(), false),
+                Err(e) => tool_text(format!("Could not read network log: {e}"), true),
+            }
+        }
+        "studio_browser_device" => {
+            let Some(canvas_id) = st.canvas.active_id() else {
+                return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
+            };
+            let mobile = args.get("device").and_then(Value::as_str).unwrap_or("desktop") == "mobile";
+            if !show_device(st, &canvas_id, mobile).await {
+                return tool_text("The Canvas did not change its viewport: it may be closed or hidden. Ask the user to open the Canvas.".into(), true);
+            }
+            tool_text(json!({ "device": if mobile { "mobile" } else { "desktop" } }).to_string(), false)
+        }
         "studio_review_page" => {
             let Some(canvas_id) = st.canvas.active_id() else {
                 return tool_text("No Canvas browser tab is open in Studio right now. Run studio_build_preview to verify the build.".into(), true);
@@ -930,16 +1132,43 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
                 }
                 tokio::time::sleep(Duration::from_millis(900)).await;
             }
-            let report = st
-                .canvas
-                .eval(&canvas_id, "window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : (window.__overtCanvas ? window.__overtCanvas.where() : null)", Duration::from_secs(8))
-                .await
-                .unwrap_or_else(|e| json!({ "error": e }));
-            let mut content = vec![json!({
+            let include_mobile = args.get("mobile").and_then(Value::as_bool).unwrap_or(true);
+            let look = |mobile: bool| {
+                let canvas_id = &canvas_id;
+                async move {
+                    let report = st
+                        .canvas
+                        .eval(canvas_id, "window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : null", Duration::from_secs(8))
+                        .await
+                        .unwrap_or_else(|e| json!({ "error": e }));
+                    let shot = st.canvas.screenshot(canvas_id, Some(if mobile { 420.0 } else { 1280.0 }), 0.72).await.ok();
+                    (report, shot)
+                }
+            };
+            let was_mobile = st.canvas.is_mobile(&canvas_id);
+            let (desktop, mobile) = look_at_viewports(was_mobile, include_mobile, |mobile| show_device(st, &canvas_id, mobile), look).await;
+            let Some((desktop_report, desktop_shot)) = desktop else {
+                return tool_text("The Canvas did not change to its desktop viewport: it may be closed or hidden. Ask the user to open the Canvas.".into(), true);
+            };
+            let (mobile_report, mobile_shot) = mobile.unwrap_or_else(|| (json!({ "error": "The Canvas did not change to its mobile viewport, so mobile was not checked." }), None));
+            let mut content = Vec::new();
+            let combined = if include_mobile {
+                json!({ "desktop": desktop_report, "mobile": mobile_report })
+            } else {
+                desktop_report
+            };
+            content.push(json!({
                 "type": "text",
-                "text": serde_json::to_string_pretty(&report).unwrap_or_default()
-            })];
-            if let Ok(bytes) = st.canvas.screenshot(&canvas_id, Some(1280.0), 0.72).await {
+                "text": serde_json::to_string_pretty(&combined).unwrap_or_default()
+            }));
+            if let Some(bytes) = desktop_shot {
+                content.push(json!({
+                    "type": "image",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "mimeType": "image/jpeg"
+                }));
+            }
+            if let Some(bytes) = mobile_shot {
                 content.push(json!({
                     "type": "image",
                     "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -963,6 +1192,34 @@ mod tests {
         assert!(matches!(gate(json!({"id": "1", "data": {}, "clearUnpublishAt": false})), Gate::Free));
     }
 
+    #[tokio::test]
+    async fn a_review_sees_both_viewports_and_leaves_the_canvas_as_it_was() {
+        for was in [true, false] {
+            for include_mobile in [true, false] {
+                let now = std::cell::Cell::new(was);
+                let show = |mobile| {
+                    now.set(mobile);
+                    async { true }
+                };
+                let look = |_| std::future::ready(now.get());
+                let (desktop, mobile) = look_at_viewports(was, include_mobile, show, look).await;
+                assert_eq!(desktop, Some(false), "the desktop check ran on the desktop page");
+                assert_eq!(mobile, include_mobile.then_some(true));
+                assert_eq!(now.get(), was);
+            }
+        }
+        let (desktop, mobile) = look_at_viewports(true, true, |_| async { false }, std::future::ready).await;
+        assert_eq!((desktop, mobile), (None, None));
+    }
+
+    #[test]
+    fn typing_names_its_field_by_label() {
+        let defs = tool_definitions();
+        let tool = defs.as_array().unwrap().iter().find(|d| d["name"] == "studio_browser_type").unwrap();
+        assert!(tool["inputSchema"]["properties"]["label"].is_object());
+        assert_eq!(tool["inputSchema"]["required"], json!(["text"]));
+    }
+
     #[test]
     fn tool_definitions_cover_core_studio_checks() {
         let defs = tool_definitions();
@@ -980,6 +1237,12 @@ mod tests {
         assert!(names.contains(&"studio_read_local_file"));
         assert!(names.contains(&"studio_list_local_dir"));
         assert!(names.contains(&"studio_ask_user"));
+        assert!(names.contains(&"studio_browser_snapshot"));
+        assert!(names.contains(&"studio_browser_click"));
+        assert!(names.contains(&"studio_browser_type"));
+        assert!(names.contains(&"studio_browser_navigate"));
+        assert!(names.contains(&"studio_browser_network"));
+        assert!(names.contains(&"studio_browser_device"));
         // Publish and delete are Core's tools, behind the approval gate below: never Studio's own.
         assert!(!names.iter().any(|n| n.contains("publish") || n.contains("delete")));
     }

@@ -1,12 +1,15 @@
 /**
- * Subtle background completion and needs-input notifications when Studio's window is unfocused.
+ * Subtle background completion and needs-input notifications when Studio's window is unfocused,
+ * paired with macOS Dock badge/attention and click-to-reveal on desktop.
  */
+import { isDesktop } from "../desktop/desktop";
 import { readSettings } from "./keys";
 
 function playChime(kind: "done" | "input") {
   try {
-    const AudioCtx = (globalThis as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
-      ?? (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      (globalThis as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ??
+      (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
@@ -33,12 +36,33 @@ function playChime(kind: "done" | "input") {
 }
 
 export function notifyBackground(title: string, body: string, kind: "done" | "input") {
-  if (typeof document === "undefined" || !document.hidden) return;
+  if (typeof document === "undefined") return;
+  const unfocused = document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus());
+  if (!unfocused) return;
   if (readSettings().notifications === false) return;
   playChime(kind);
+  if (isDesktop()) {
+    void fetch("/desktop-api/v1/badge", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ count: 1 }),
+    }).catch(() => undefined);
+    void fetch("/desktop-api/v1/attention", {
+      method: "POST",
+      credentials: "same-origin",
+    }).catch(() => undefined);
+  }
   try {
     if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-      new Notification(title, { body, silent: true });
+      const n = new Notification(title, { body, silent: true });
+      n.onclick = () => {
+        if (isDesktop()) {
+          void fetch("/desktop-api/v1/reveal", { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+        } else {
+          window.focus();
+        }
+      };
     }
   } catch {
     // Desktop notifications unavailable.

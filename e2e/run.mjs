@@ -755,7 +755,7 @@ async function shellSuite(browser) {
       const media = await admin(`${SITE_API}/media?limit=100`);
       const files = JSON.stringify(media);
       expect(files.includes("dropped-dot"), "the dropped image is not in Media");
-      await page.click('[data-attached-kind="media"] button');
+      await page.click('[data-attached-kind="media"] button[aria-label^="Remove "]');
       return `${routes.length} routes; ${target} and back; Changes; llms.txt; 390px; Publish live; dropped-dot.png uploaded`;
     });
 
@@ -2292,11 +2292,11 @@ async function aiSuite(browser) {
       await page.waitForSelector("[data-chat]");
       await ask("Publish the changes");
       await page.waitForSelector("[data-approval]", { timeout: 20000 });
-      // At work, a run stays closed and says what it waits for, shimmering; the card is under its line.
+      // At work, a run stays closed and says what it waits for, shimmering; the card is above the composer.
       const waiting = page.locator('.steps[data-tool-group-state="running"]').last();
       const says = (await waiting.locator(".steps-text").innerText()).trim();
       expect(/^Waiting for your approval…( · \d+s)?$/.test(says) && (await waiting.locator(".steps-text.shimmer").count()) === 1, `the waiting run says “${says}”`);
-      expect((await waiting.locator("[data-tool-group-toggle]").getAttribute("aria-expanded")) === "false" && (await waiting.locator(":scope > [data-approval]").count()) === 1, "the waiting run is open, or its card is not under its line");
+      expect((await waiting.locator("[data-tool-group-toggle]").getAttribute("aria-expanded")) === "false" && (await page.locator("[data-composer-banners] > [data-approval]").count()) === 1, "the waiting run is open, or its card is not above the composer");
       const rows = await page.locator("[data-approval-row]").count();
       expect(rows >= 1, "the Approval Card lists nothing");
       expect((await page.locator('[data-browser="browser"]').count()) === 1, "the approval took the browser away from the page");

@@ -18,7 +18,7 @@ const MAX_HISTORY_CHARS = 40_000;
 const MAX_AGENT_SYSTEM_CHARS = 30_000;
 
 /** CLIs into which Studio injects BOTH Core MCP (`overtcms`) and Studio loopback MCP (`studio`). */
-export const MCP_CAPABLE_CLI_AGENTS = new Set(["claude", "codex", "opencode"]);
+export const MCP_CAPABLE_CLI_AGENTS = new Set(["claude", "codex", "opencode", "antigravity"]);
 
 function formatHistory(messages: ChatMessage[]): string {
   const blocks: string[] = [];
@@ -168,7 +168,7 @@ export async function streamLocalAgent(
   }));
 
   const activeSkills = skillsFor(store.manifest).map(({ id, title, summary, body }) => ({ id, title, summary, body }));
-  const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const runId = req.agentOptions?.runId?.trim() || `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const activeSiteSlug = (store.slug || "").trim();
   const settings = readSettings();
   const permissionMode = req.agentOptions?.permissionMode ?? settings.permissionMode ?? "ask";
@@ -240,6 +240,8 @@ export async function streamLocalAgent(
           tool?: string;
           exitCode?: number | null;
           stderrTail?: string | null;
+          usage?: { usedTokens: number; maxTokens?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number };
+          limit?: { windowLabel: string; usedPercent: number; resetsAt?: number };
         };
         try {
           parsed = JSON.parse(ev.data) as typeof parsed;
@@ -271,6 +273,10 @@ export async function streamLocalAgent(
             input: parsed.input ?? {},
             answer: (yes, result, scope) => void answerAgentAsk(agentId, ask, yes, result, scope),
           });
+        } else if (parsed.type === "usage" && parsed.usage && typeof parsed.usage.usedTokens === "number") {
+          onEvent({ type: "usage", usage: parsed.usage });
+        } else if (parsed.type === "rate_limit" && parsed.limit && typeof parsed.limit.usedPercent === "number") {
+          onEvent({ type: "rateLimit", limit: parsed.limit });
         } else if (parsed.type === "error") {
           streamError = parsed.message || `${label} returned an error.`;
         } else if (parsed.type === "done") {
@@ -334,7 +340,7 @@ export async function streamLocalAgent(
   if (streamError) {
     if (!text.trim()) {
       const err = new ProviderError(streamError, 502, "bad") as ProviderError & { agentMeta?: AgentTurnMeta };
-      if (agentMeta.workspaceChanged || agentMeta.coreChanged) err.agentMeta = agentMeta;
+      if (agentMeta.workspaceChanged || agentMeta.coreChanged || agentMeta.sessionInvalid) err.agentMeta = agentMeta;
       throw err;
     }
     const notice = `\n\n> ${label} stopped with an error: ${streamError}`;

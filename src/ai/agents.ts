@@ -315,6 +315,20 @@ export async function fetchAgentModels(agentId: string, refresh = false): Promis
   return Array.isArray(res.models) ? res.models : [];
 }
 
+/** Sends a live mid-turn steer instruction directly into an active ACP/Codex session without killing it. */
+export async function steerAgentTurn(agentId: string, runId: string, prompt: string): Promise<boolean> {
+  if (!agentsAvailable() || !agentId.trim() || !runId.trim() || !prompt.trim()) return false;
+  try {
+    const res = await call<{ delivered?: boolean }>(`/agents/${encodeURIComponent(agentId.trim())}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ runId, prompt }),
+    });
+    return Boolean(res.delivered);
+  } catch {
+    return false;
+  }
+}
+
 /** The agents on this computer; looks once, the first time something shows them. */
 export function useAgents(): State {
   const s = useSyncExternalStore(subscribe, () => state);

@@ -18,11 +18,15 @@
 //! A second server, on the preview port, serves the site's latest build to the Canvas.
 
 pub mod agent_mcp;
+pub mod agent_protocols;
 pub mod agents;
 mod assets;
 mod canvas_api;
+pub mod chats;
 pub mod desktop;
 pub mod devserver;
+pub mod diagnostics;
+pub mod jsonrpc_stdio;
 pub mod local_files;
 pub mod localadmin;
 pub mod localcore;
@@ -30,6 +34,7 @@ mod preview;
 mod proxy;
 pub mod site_env;
 mod sitecheck;
+pub mod speech;
 mod sync;
 pub mod templates;
 mod webfetch;

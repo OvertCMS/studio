@@ -19,15 +19,16 @@ import { setSiteEnvVar } from "../lib/siteEnv";
 import { isWorkspaceAvailable, workspaceApi, refreshPreview } from "../lib/workspace";
 import { BUILD_BRIEF, digestOf, systemPrompt } from "./context";
 import { approvalForAsk } from "./agentAsks";
-import { activeConfig, agentLabel, readSettings, redact } from "./keys";
+import { steerAgentTurn } from "./agents";
+import { activeConfig, agentLabel, readSettings, redact, utilityConfig } from "./keys";
 import { notifyBackground } from "./notify";
 import { fetchMediaAsToolImage } from "./providers/images";
 import { entryWords } from "./steps";
-import { autoTitleThread, cleanAutoTitle, onThreadDeleted, saveThread } from "./threads";
+import { autoTitleThread, cleanAutoTitle, newThread, onThreadDeleted, saveChatAttachment, saveThread } from "./threads";
 import { streamReply } from "./providers";
 import { pause, repairHistory, retryDelay, shortenHistory } from "./recover";
 import { entrySubject, envFor, runTool, specsOf, subjectOf, toolNamed, toolsFor, type ToolEnv } from "./tools";
-import { ProviderError, type AgentTurnMeta, type Approval, type ApprovalScope, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type EnvRequest, type NativeReply, type PermissionMode, type PreviewView, type ProviderConfig, type QueuedPrompt, type StreamEvent, type Thread, type ToolImage, type ToolResult, type TranscriptItem, type UserQuestion, type UserQuestionAnswers, type UserQuestionRequest } from "./types";
+import { ProviderError, type AgentTurnMeta, type Approval, type ApprovalScope, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type EnvRequest, type NativeReply, type PermissionMode, type PreviewView, type ProviderConfig, type QueuedPrompt, type SentAttachment, type StreamEvent, type Thread, type ToolImage, type ToolResult, type TranscriptItem, type UserMediaAttachment, type UserQuestion, type UserQuestionAnswers, type UserQuestionRequest } from "./types";
 
 export const MAX_TURNS = 48;
 /** Pictures that go with one message. */
@@ -149,6 +150,39 @@ function editedEntries(env: ToolEnv, changes: GroupChange[]): EditedEntry[] {
   });
 }
 
+/** Characters of an attached text kept with the chat, to attach it again when the message is edited. */
+const MAX_KEPT_TEXT = 100_000;
+
+/**
+ * Where in the AI's messages a transcript line stands. A prompt is found by its id. Chats saved
+ * before messages carried one are counted, from the last fresh start on: what came before it is gone.
+ */
+export function messageIndexOf(thread: Pick<Thread, "items" | "messages">, itemIdx: number): number {
+  const { items, messages } = thread;
+  if (items.slice(itemIdx).some((it) => it.kind === "divider")) return 0;
+  const at = messages.findIndex((m) => m.role === "user" && m.itemId === items[itemIdx]?.id);
+  if (at >= 0) return at;
+  const start = items.findLastIndex((it, i) => i < itemIdx && it.kind === "divider") + 1;
+  let prior = items.slice(start, itemIdx).filter((it) => it.kind === "user").length;
+  const found = messages.findIndex((m) => m.role === "user" && !m.itemId && prior-- === 0);
+  if (found >= 0) return found;
+  const later = new Set(items.slice(itemIdx + 1).map((it) => it.id));
+  const next = messages.findIndex((m) => m.role === "user" && m.itemId && later.has(m.itemId));
+  return next >= 0 ? next : messages.length;
+}
+
+/** What a sent message had attached, ready to send again. */
+async function reattach(item: Extract<TranscriptItem, { kind: "user" }>): Promise<Attachment[]> {
+  const out: Attachment[] = [];
+  for (const { imageUrl, ...a } of item.sent ?? []) {
+    const image = imageUrl ? await fetchMediaAsToolImage(a.id, imageUrl) : null;
+    // A reference picture is nothing without its pixels.
+    if (a.reference && !image) continue;
+    out.push(image ? { ...a, image } : a);
+  }
+  return out;
+}
+
 export class ChatRuntime {
   thread: Thread;
   status: "idle" | "running" = "idle";
@@ -163,6 +197,7 @@ export class ChatRuntime {
   private approvedFolders = new Set<string>();
   private approvedSessionKeys = new Set<string>();
   private pendingSteer: { text: string; attachments: Attachment[] } | null = null;
+  private activeAgentRun: { agentId: string; runId: string } | null = null;
   private userStopped = false;
   private lastTurn: Turn | null = null;
   private note: string | null = null;
@@ -171,6 +206,8 @@ export class ChatRuntime {
   private rafId: number | null = null;
   private deltaTimer: ReturnType<typeof setTimeout> | null = null;
   private flushDeltaFn: (() => void) | null = null;
+  /** Ends the reply's current paragraph block, so its next words start a new one below. */
+  private endSegmentFn: (() => void) | null = null;
   private disposed = false;
   private stopNotice: string | null = null;
   /**
@@ -377,9 +414,8 @@ export class ChatRuntime {
   }
 
   /**
-   * Race-safe interrupt & steer: if a turn is running, aborts it cleanly and runs this prompt
-   * the instant abort + snapshot settle; if the turn already finished in the race window, starts
-   * immediately as a normal turn so no message is ever lost.
+   * Race-safe interrupt & steer: tries native mid-turn steering first when an ACP/Codex session
+   * is active (avoiding process restart); otherwise aborts cleanly and runs this prompt immediately.
    */
   steerNow(text: string, attachments: Attachment[] = [], queuedId?: string) {
     const clean = text.trim();
@@ -392,9 +428,118 @@ export class ChatRuntime {
       void this.send(clean, attachments);
       return;
     }
+    if (this.activeAgentRun && attachments.length === 0) {
+      const { agentId, runId } = this.activeAgentRun;
+      void steerAgentTurn(agentId, runId, clean).then((delivered) => {
+        if (this.disposed) return;
+        if (delivered) {
+          // What the agent says from here on answers this message, so it goes below it.
+          this.endSegmentFn?.();
+          const id = uid();
+          this.push({ kind: "user", id, text: clean });
+          this.thread.messages = [...this.thread.messages, { role: "user", text: clean, itemId: id }];
+          this.touch();
+        } else if (this.status === "idle") {
+          // The turn ended while the agent was asked.
+          void this.send(clean, attachments);
+        } else {
+          this.pendingSteer = { text: clean, attachments: [...attachments] };
+          this.stop("Interrupted to follow your new instruction.");
+          this.emit();
+        }
+      });
+      return;
+    }
     this.pendingSteer = { text: clean, attachments: [...attachments] };
     this.stop("Interrupted to follow your new instruction.");
     this.emit();
+  }
+
+  /** Starts a fresh AI context inside the same chat & Canvas tabs (`/clear`). */
+  startFreshContext() {
+    if (this.status !== "idle") return;
+    this.thread = {
+      ...this.thread,
+      messages: [],
+      providerSessions: {},
+      usage: undefined,
+      items: [...this.thread.items, { kind: "divider", id: uid(), label: "Fresh context" }],
+    };
+    this.lastTurn = null;
+    this.touch();
+  }
+
+  /**
+   * Rewinds the chat back to just before a given user turn so the user can edit & resend it.
+   * Optionally restores the workspace snapshot recorded at that turn.
+   */
+  async rewindToTurn(userItemId: string, restoreFiles = false): Promise<{ text: string; attachments: Attachment[] } | null> {
+    if (this.status !== "idle") return null;
+    const itemIdx = this.thread.items.findIndex((it) => it.id === userItemId && it.kind === "user");
+    if (itemIdx < 0) return null;
+    const target = this.thread.items[itemIdx] as Extract<TranscriptItem, { kind: "user" }>;
+    const sha = this.checkpointAt(userItemId);
+    if (restoreFiles && sha && isWorkspaceAvailable()) {
+      try {
+        await workspaceApi.revert(sha, null, false);
+      } catch (err) {
+        // The chat stays as it is: going back in it alone would leave files it no longer explains.
+        this.notice(`Your files could not be put back, so the chat was not rewound. ${redact(err instanceof Error ? err.message : String(err))}`, "error");
+        return null;
+      }
+      await refreshPreview().catch(() => undefined);
+    }
+    const attachments = await reattach(target);
+    this.thread = {
+      ...this.thread,
+      items: this.thread.items.slice(0, itemIdx),
+      messages: this.thread.messages.slice(0, messageIndexOf(this.thread, itemIdx)),
+      providerSessions: {},
+    };
+    this.lastTurn = null;
+    this.touch();
+    return { text: target.text, attachments };
+  }
+
+  /** The snapshot of the site's files from before this message: its own turn's, or the next one that changed any. */
+  checkpointAt(userItemId: string): string | null {
+    const from = this.thread.items.findIndex((it) => it.id === userItemId);
+    if (from < 0) return null;
+    for (const it of this.thread.items.slice(from)) if (it.kind === "user" && it.checkpointSha) return it.checkpointSha;
+    return null;
+  }
+
+  /** Clones the chat up through a chosen turn index into a new chat to explore another direction. */
+  branchFromTurn(turnEndItemId: string): string {
+    const idx = this.thread.items.findIndex((it) => it.id === turnEndItemId);
+    const end = idx >= 0 ? idx + 1 : this.thread.items.length;
+    // The next prompt, or the next fresh start, is where this branch's memory ends.
+    const next = this.thread.items.findIndex((it, i) => i >= end && (it.kind === "user" || it.kind === "divider"));
+    const copy = newThread(this.thread.site);
+    copy.title = `${this.thread.title.replace(/\s*\(copy\)$/i, "")} (copy)`;
+    copy.items = this.thread.items.slice(0, end);
+    copy.messages = this.thread.messages.slice(0, next < 0 ? undefined : messageIndexOf(this.thread, next));
+    copy.tabs = [...this.thread.tabs];
+    copy.activeTab = this.thread.activeTab;
+    this.deps.save(copy);
+    return copy.id;
+  }
+
+  /** Regenerates the chat title using the fastest configured utility model. */
+  async regenerateTitle(): Promise<boolean> {
+    if (this.disposed || !this.deps.generateTitle) return false;
+    const cfg = utilityConfig() ?? this.deps.config();
+    if (!cfg) return false;
+    const firstUser = this.thread.items.find((i): i is Extract<TranscriptItem, { kind: "user" }> => i.kind === "user")?.text ?? "";
+    const lastReply = [...this.thread.items].reverse().find((i): i is Extract<TranscriptItem, { kind: "assistant" }> => i.kind === "assistant" && Boolean(i.text.trim()))?.text ?? "";
+    if (!firstUser) return false;
+    const raw = await this.deps.generateTitle(cfg, firstUser, lastReply).catch(() => null);
+    const next = raw ? cleanAutoTitle(raw) : "";
+    if (!next || this.disposed) return false;
+    this.thread = { ...this.thread, title: next, renamed: false };
+    this.deps.save(this.thread);
+    this.emit();
+    return true;
   }
 
   // Undo ------------------------------------------------------------------------------------------------
@@ -522,9 +667,38 @@ export class ChatRuntime {
       return;
     }
     this.userStopped = false;
+    // Busy from here on: the pictures below take a moment, and a second prompt must not start meanwhile.
+    this.status = "running";
+    this.abort = new AbortController();
+    const signal = this.abort.signal;
+    if (isDesktop()) void desktop.setBusy(true).catch(() => undefined);
     const prompt = text.trim();
-    const isFirstTurn = this.thread.messages.length === 0;
-    this.push({ kind: "user", id: uid(), text: prompt, context: attachments.length ? attachments.map((a) => a.label) : undefined });
+    const isFirstTurn = !this.thread.items.some((i) => i.kind === "user") && !this.thread.renamed;
+    const userItemId = uid();
+    const persistedImages: UserMediaAttachment[] = [];
+    const sent: SentAttachment[] = [];
+    for (const { image, ...a } of attachments) sent.push(a.textContent && a.textContent.length > MAX_KEPT_TEXT ? { ...a, textContent: a.textContent.slice(0, MAX_KEPT_TEXT) } : a);
+    for (const [at, a] of attachments.entries()) {
+      if (a.image) {
+        const savedUrl = await saveChatAttachment(this.thread.id, a.image).catch(() => null);
+        if (savedUrl) {
+          persistedImages.push({ url: savedUrl, label: a.label, mediaType: a.image.mediaType });
+          sent[at]!.imageUrl = savedUrl;
+        } else {
+          persistedImages.push({ url: `data:${a.image.mediaType};base64,${a.image.data}`, label: a.label, mediaType: a.image.mediaType });
+        }
+      } else if (a.kind === "media" && !a.reference && store.assets.some((x) => x.id === a.id && x.kind === "image")) {
+        persistedImages.push({ url: mediaSrc(a.id), label: a.label });
+      }
+    }
+    this.push({
+      kind: "user",
+      id: userItemId,
+      text: prompt,
+      context: attachments.length ? attachments.map((a) => a.label) : undefined,
+      ...(persistedImages.length ? { images: persistedImages } : {}),
+      ...(sent.length ? { sent } : {}),
+    });
     // Immediate fallback title while the first turn runs (replaced by an AI title once it finishes).
     if (isFirstTurn) this.thread.title = short(prompt, 48);
 
@@ -583,17 +757,14 @@ export class ChatRuntime {
     if (unread) this.notice(`${unread === 1 ? "1 image" : `${unread} images`} could not be shown to the model${userImages.length >= MAX_IMAGES ? ` (at most ${MAX_IMAGES} go with one message)` : ""}.`);
     this.thread.messages = [
       ...this.thread.messages,
-      { role: "user", text: `${note}${prompt}${context}${inlineFilesBlock}`, ...(userImages.length ? { images: userImages } : {}) },
+      { role: "user", itemId: userItemId, text: `${note}${prompt}${context}${inlineFilesBlock}`, ...(userImages.length ? { images: userImages } : {}) },
     ];
-    this.status = "running";
-    this.abort = new AbortController();
-    const signal = this.abort.signal;
-    if (isDesktop()) void desktop.setBusy(true).catch(() => undefined);
     this.touch();
 
-    if (!(await this.deps.ready(this.thread.site))) {
+    if (!(await this.deps.ready(this.thread.site).catch(() => false))) {
       this.notice("This site could not be opened.", "error");
       this.status = "idle";
+      this.abort = null;
       if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
       this.touch();
       return;
@@ -611,6 +782,7 @@ export class ChatRuntime {
       }
       this.flushDeltaFn?.();
       this.flushDeltaFn = null;
+      this.endSegmentFn = null;
       const changed = safely(() => env.store.groupChanges(), []);
       turn.stepId = this.deps.endGroup();
       const entries = turn.stepId ? safely(() => editedEntries(env, changed), []) : [];
@@ -626,11 +798,15 @@ export class ChatRuntime {
           this.push({ kind: "diff", id: turn.diffItem, summary });
         }
       }
+      if (turn.firstWorkspacePrevCommit) {
+        this.patch(userItemId, (i) => (i.kind === "user" && !i.checkpointSha ? { ...i, checkpointSha: turn.firstWorkspacePrevCommit } : i), false);
+      }
       if (turn.stepId || turn.compensations.length) this.lastTurn = turn;
       // Keep the static live canvas immediately synced whenever CMS content or code changed without a rebuild.
       if (turn.needsPreviewRebuild && isWorkspaceAvailable()) {
         void refreshPreview({ content: Boolean(turn.contentChanged) });
       }
+      this.activeAgentRun = null;
       this.abort = null;
       this.approvals.clear();
       this.questions.clear();
@@ -736,6 +912,11 @@ export class ChatRuntime {
         }
       };
       this.flushDeltaFn = flushDelta;
+      this.endSegmentFn = () => {
+        flushDelta();
+        item = null;
+        segmentText = "";
+      };
       const finishCliTool = (targetId?: string, isError = false) => {
         const tid = targetId ? (cliTools.get(targetId) ?? null) : activeCliToolItem;
         if (!tid) return;
@@ -796,6 +977,16 @@ export class ChatRuntime {
           void this.askFor(cfg, e, env, asks);
           return;
         }
+        if (e.type === "usage") {
+          this.thread = { ...this.thread, usage: e.usage };
+          this.emitSoon();
+          return;
+        }
+        if (e.type === "rateLimit") {
+          this.thread = { ...this.thread, rateLimit: e.limit };
+          this.emitSoon();
+          return;
+        }
         if (e.type === "notice") {
           flushDelta();
           this.notice(e.text);
@@ -822,6 +1013,10 @@ export class ChatRuntime {
         savedSess!.site === this.thread.site &&
         this.thread.messages.length > 1 &&
         !retriedStaleSession;
+      const runId = cfg.provider === "agent" ? `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}` : "";
+      if (cfg.provider === "agent" && agentId) {
+        this.activeAgentRun = { agentId, runId };
+      }
       let reply;
       try {
         reply = await this.deps.stream(
@@ -833,6 +1028,7 @@ export class ChatRuntime {
             ...(cfg.provider === "agent"
               ? {
                   agentOptions: {
+                    runId,
                     permissionMode,
                     resumeSessionId: canResume ? savedSess!.sessionId : null,
                     extraDirs: [...this.approvedFolders],
@@ -844,6 +1040,7 @@ export class ChatRuntime {
           onEvent,
           signal,
         );
+        this.activeAgentRun = null;
         flushDelta();
         if (retryNote) this.drop(retryNote);
         retryNote = null;
@@ -867,6 +1064,7 @@ export class ChatRuntime {
         }
         if (abortedMeta?.workspaceChanged && abortedMeta.prevCommit) {
           const sha = abortedMeta.prevCommit;
+          turn.firstWorkspacePrevCommit ??= sha;
           const afterSha = abortedMeta.commit ?? null;
           const kept = abortedMeta.keptFiles;
           turn.compensations.push({
@@ -930,6 +1128,7 @@ export class ChatRuntime {
       }
       if (reply.agentMeta?.workspaceChanged && reply.agentMeta.prevCommit) {
         const sha = reply.agentMeta.prevCommit;
+        turn.firstWorkspacePrevCommit ??= sha;
         const afterSha = reply.agentMeta.commit ?? null;
         const kept = reply.agentMeta.keptFiles;
         turn.compensations.push({
@@ -1040,8 +1239,8 @@ export class ChatRuntime {
     }
     if (e.tool === "ask_user") {
       const rawQs = Array.isArray(e.input.questions) ? e.input.questions : [];
+      const usedIds = new Set<string>();
       const questions: UserQuestion[] = rawQs
-        .slice(0, 4)
         .map((q, idx) => {
           const rec = (q && typeof q === "object" ? q : {}) as Record<string, unknown>;
           const opts = Array.isArray(rec.options)
@@ -1054,8 +1253,12 @@ export class ChatRuntime {
                 })
                 .filter((x): x is { label: string; description?: string } => Boolean(x))
             : undefined;
+          // Answers are kept by id, so two questions never share one.
+          const named = typeof rec.id === "string" ? rec.id.trim() : "";
+          const id = named && !usedIds.has(named) ? named : `q${idx + 1}`;
+          usedIds.add(id);
           return {
-            id: typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `q${idx + 1}`,
+            id,
             question: typeof rec.question === "string" ? rec.question.trim() : "",
             ...(rec.multiSelect === true ? { multiSelect: true } : {}),
             ...(opts?.length ? { options: opts } : {}),
@@ -1296,13 +1499,14 @@ const TITLE_SYSTEM =
   "Write a concise 3 to 6 word title summarizing this website editing chat. Return only the plain title — no quotes, no markdown, no prefixes, and no trailing period.";
 
 async function generateAiThreadTitle(cfg: ProviderConfig, prompt: string, reply: string): Promise<string | null> {
-  // Never spawn a second CLI coding agent in the site folder just to generate a chat title.
-  if (cfg.provider === "agent") return null;
+  // Prefer the fastest cheap utility API model (works even for CLI-agent chats when any API key is saved).
+  const target = utilityConfig() ?? (cfg.provider === "agent" ? null : { ...cfg, thinkingLevel: "off" as const, webSearch: false });
+  if (!target) return null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 12_000);
   try {
     const res = await streamReply(
-      cfg,
+      target,
       {
         system: TITLE_SYSTEM,
         messages: [{ role: "user", text: `User request: ${short(prompt, 320)}\nAssistant summary: ${short(reply, 320)}` }],

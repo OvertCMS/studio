@@ -518,8 +518,8 @@
   padding: 0 10px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-row);
-  background: var(--bg-surface);
-  color: var(--ink-primary);
+  background: var(--bg-elevated);
+  color: var(--ink);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -1679,7 +1679,7 @@ textarea.input {
   min-width: 0;
 }
 .template-card-title {
-  font-size: var(--fs-base);
+  font-size: var(--fs-ui);
   font-weight: 500;
   color: var(--ink);
   overflow: hidden;

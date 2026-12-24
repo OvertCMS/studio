@@ -437,6 +437,36 @@ export function activeConfig(): ProviderConfig | null {
 }
 
 /**
+ * Picks the fastest cheap configured API-key model for background utility tasks (auto-titling,
+ * manual title regeneration, voice cleanup) without wasting heavy reasoning tokens or spawning a CLI.
+ */
+export function utilityConfig(): ProviderConfig | null {
+  const ready = configuredProviders().filter((p) => p !== "agent" && p !== "demo");
+  if (!ready.length) return null;
+  const fastModels: Partial<Record<ProviderId, string[]>> = {
+    anthropic: ["claude-haiku-5-5", "claude-3-5-haiku-latest"],
+    openai: ["gpt-5-mini", "gpt-4o-mini"],
+    gemini: ["gemini-2.5-flash", "gemini-2.0-flash"],
+    deepseek: ["deepseek-flash"],
+  };
+  const order: Array<Exclude<ProviderId, "agent" | "demo">> = ["anthropic", "openai", "gemini", "deepseek", "openrouter", "custom"];
+  for (const pid of order) {
+    if (!ready.includes(pid)) continue;
+    const base = providerConfig(pid);
+    if (!base.model && !fastModels[pid]?.length) continue;
+    const savedList = readSettings().providers[pid]?.models ?? [];
+    const preferred = fastModels[pid]?.find((m) => savedList.length === 0 || savedList.includes(m));
+    return {
+      ...base,
+      model: preferred || base.model,
+      thinkingLevel: "off",
+      webSearch: false,
+    };
+  }
+  return null;
+}
+
+/**
  * The config of one provider (for "agent", of one local AI account: `agentId`, else the one in use),
  * as `activeConfig` gives it for the active one. The model picker lists any connected provider's
  * models with it; its `model` is empty when none is chosen and the provider has no default.

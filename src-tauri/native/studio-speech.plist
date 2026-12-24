@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.overtcms.studio.speech</string>
+  <key>CFBundleName</key>
+  <string>OvertCMS Studio</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Studio turns your recording into text for your message.</string>
+</dict>
+</plist>

@@ -62,6 +62,13 @@ export interface PickedElement {
   source: string[];
   box: { x: number; y: number; width: number; height: number };
   style: { color: string; background: string; font: string };
+  elements?: PickedElement[];
+  styleChanges?: Array<{ selector: string; source?: string | null; property: string; previousValue: string; value: string }>;
+  region?: { x: number; y: number; width: number; height: number };
+  note?: string;
+  /** What was drawn over the page, line by line, in the window's coordinates. */
+  strokes?: Array<Array<[number, number]>>;
+  viewport?: { width: number; height: number };
 }
 
 export type DesktopEvent =
@@ -85,6 +92,10 @@ export type DesktopEvent =
   | { type: "page-error"; canvas: string; text: string }
   /** A native desktop application menu item was clicked (src-tauri/src/menu.rs). */
   | { type: "menu-action"; action: string }
+  /** Agent browser tool requested switching Canvas viewport between desktop and mobile. */
+  | { type: "canvas-device"; id: string; mobile: boolean }
+  /** Host memory/disk resource warning emitted by the background watchdog. */
+  | { type: "resource-warning"; kind: "memory" | "disk"; message: string }
   /** Built-in auto-updater state transition (src-tauri/src/updates.rs). */
   | {
       type: "update";

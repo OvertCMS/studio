@@ -7,16 +7,20 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const FIRST_CORE_PORT: u16 = 47825;
 /// Proactively refresh the local Core owner session before Core's 15-minute access cookie expires.
 const SESSION_FRESH_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_RECENT_CORE_LOGS: usize = 200;
+const MAX_CORE_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +39,9 @@ pub struct LocalCore {
     agent_api_keys: RwLock<HashMap<String, String>>,
     draft_preview_keys: RwLock<HashMap<String, String>>,
     pid: Mutex<Option<u32>>,
+    config_dir: RwLock<Option<PathBuf>>,
+    recent_logs: Mutex<VecDeque<String>>,
+    log_write_lock: Mutex<()>,
     lifecycle_lock: tokio::sync::Mutex<()>,
     auth_lock: tokio::sync::Mutex<()>,
     agent_key_lock: tokio::sync::Mutex<()>,
@@ -51,6 +58,9 @@ impl Default for LocalCore {
             agent_api_keys: RwLock::new(HashMap::new()),
             draft_preview_keys: RwLock::new(HashMap::new()),
             pid: Mutex::new(None),
+            config_dir: RwLock::new(None),
+            recent_logs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_CORE_LOGS)),
+            log_write_lock: Mutex::new(()),
             lifecycle_lock: tokio::sync::Mutex::new(()),
             auth_lock: tokio::sync::Mutex::new(()),
             agent_key_lock: tokio::sync::Mutex::new(()),
@@ -93,9 +103,14 @@ fn load_or_create_creds(dir: &Path) -> Result<CoreCreds, String> {
     Ok(creds)
 }
 
-/// Finds the bundled `overtcms` binary in `Contents/Resources/bin/` (macOS), `bin/` (Windows/Linux),
-/// `src-tauri/resources/bin/` (dev), or next to the app executable.
+/// Finds the bundled `overtcms` binary.
 pub fn core_binary() -> Option<PathBuf> {
+    bundled_binary(&["overtcms", "overtcms.exe"])
+}
+
+/// Finds a program Studio ships with in `Contents/Resources/bin/` (macOS), `bin/` (Windows/Linux),
+/// `src-tauri/resources/bin/` (dev), or next to the app executable.
+pub fn bundled_binary(names: &[&str]) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let mut dirs: Vec<PathBuf> = vec![];
@@ -111,7 +126,7 @@ pub fn core_binary() -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("bin"));
     for d in dirs {
-        for name in ["overtcms", "overtcms.exe"] {
+        for name in names {
             let p = d.join(name);
             if p.is_file() {
                 return Some(p);
@@ -163,6 +178,36 @@ fn agent_key_name(slug: &str, approved: bool) -> String {
 impl LocalCore {
     pub fn base_url(&self) -> Option<String> {
         self.base_url.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn recent_logs(&self) -> Vec<String> {
+        self.recent_logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn append_log(&self, config_dir: &Path, stream: &str, line: &str) {
+        let formatted = format!("[{stream}] {line}");
+        if let Ok(mut buf) = self.recent_logs.lock() {
+            if buf.len() >= MAX_RECENT_CORE_LOGS {
+                buf.pop_front();
+            }
+            buf.push_back(formatted.clone());
+        }
+        let _lock = self.log_write_lock.lock().ok();
+        let logs_dir = config_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let log_path = logs_dir.join("core.log");
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() >= MAX_CORE_LOG_FILE_BYTES {
+                let _ = fs::rename(logs_dir.join("core.log.1"), logs_dir.join("core.log.2"));
+                let _ = fs::rename(&log_path, logs_dir.join("core.log.1"));
+            }
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "{formatted}");
+        }
     }
 
     pub fn cookie_header(&self) -> Option<String> {
@@ -254,21 +299,63 @@ impl LocalCore {
             .env("OVERTCMS_MAX_USERS", "0")
             .env("OVERTCMS_LOG_LEVEL", "warn")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| format!("Could not start local OvertCMS Core: {e}"))?;
         let pid = child.id();
+        if let Ok(mut d) = self.config_dir.write() {
+            *d = Some(config_dir.to_path_buf());
+        }
         if let Ok(mut g) = self.pid.lock() {
             *g = pid;
         }
+        if let Some(p) = pid {
+            crate::process_guard::register_child(config_dir, p, "localcore");
+        }
+        if let Some(stdout) = child.stdout.take() {
+            let this = Arc::clone(self);
+            let cfg_dir = config_dir.to_path_buf();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    this.append_log(&cfg_dir, "out", line.trim_end_matches(&['\r', '\n'][..]));
+                    buf.clear();
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let this = Arc::clone(self);
+            let cfg_dir = config_dir.to_path_buf();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    this.append_log(&cfg_dir, "err", line.trim_end_matches(&['\r', '\n'][..]));
+                    buf.clear();
+                }
+            });
+        }
         // Reap child and clear stale pid / base_url if Core exits unexpectedly so we never signal a recycled PID.
         let this = Arc::clone(self);
+        let cfg_dir = config_dir.to_path_buf();
         tokio::spawn(async move {
             let _ = child.wait().await;
+            if let Some(p) = pid {
+                crate::process_guard::unregister_child(&cfg_dir, p);
+            }
             let mut cleared = false;
             if let Ok(mut g) = this.pid.lock() {
                 if *g == pid {
@@ -598,14 +685,11 @@ impl LocalCore {
     }
 
     pub fn stop_now(&self) {
-        if let Ok(mut g) = self.pid.lock() {
-            if let Some(pid) = g.take() {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGTERM);
-                }
-                #[cfg(not(unix))]
-                let _ = pid;
+        let taken = self.pid.lock().ok().and_then(|mut g| g.take());
+        if let Some(pid) = taken {
+            crate::process_guard::terminate_process_group(pid, 1500);
+            if let Some(dir) = self.config_dir.read().ok().and_then(|d| d.clone()) {
+                crate::process_guard::unregister_child(&dir, pid);
             }
         }
     }

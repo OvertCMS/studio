@@ -172,6 +172,14 @@ impl DevServer {
         self.logs_since(0, n).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")
     }
 
+    pub fn recent_logs(&self) -> String {
+        self.tail(250)
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.status().state, "starting" | "ready")
+    }
+
     /// Makes sure it runs for this connection: starts it, or keeps the one already running for it.
     pub async fn ensure(&self, st: &Shared, conn: &Connection) -> Status {
         let Some(root) = folder_of(conn) else {
@@ -351,6 +359,9 @@ impl DevServer {
             Err(e) => return fail(self, format!("Could not start the site's dev server: {e}")),
         };
         let pid = child.id();
+        if let Some(p) = pid {
+            crate::process_guard::register_child(&st.config_dir, p, "devserver");
+        }
         let stdin = child.stdin.take();
         let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<u16>(1);
 
@@ -401,8 +412,12 @@ impl DevServer {
         // Watch it: an exit we did not ask for is an error, with its last words.
         {
             let dev = dev.clone();
+            let cfg_dir = st.config_dir.clone();
             tokio::spawn(async move {
                 let status = child.wait().await;
+                if let Some(p) = pid {
+                    crate::process_guard::unregister_child(&cfg_dir, p);
+                }
                 if dev.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }

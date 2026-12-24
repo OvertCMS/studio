@@ -13,7 +13,7 @@
  * The split: the conversation (about 42%) beside the canvas, with a divider that drags,
  * answers the arrow keys and remembers where it was; below 900px a Chat | Browser switch.
  */
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { onDesktopEvent } from "../../desktop/browser";
 import { isCommandMod } from "../../lib/shortcuts";
 import { pageOf, viewKey } from "../../lib/routes";
@@ -27,13 +27,17 @@ import { Empty, Popover, Segmented, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { clearDraft, loadDraft, saveDraft } from "../drafts";
 import { activeConfig } from "../keys";
+import { fetchMediaAsToolImage } from "../providers/images";
 import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
-import { deleteThread, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
+import { chatsReady, deleteThread, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
 import { activeLabel, editedTitle, formatWorkedDuration, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
-import type { ArtifactTab, Attachment, QueuedPrompt, TranscriptItem } from "../types";
+import type { ArtifactTab, Attachment, QueuedPrompt, TranscriptItem, UserMediaAttachment } from "../types";
 import { Composer, withAttachment } from "./Composer";
 import { ComposerBanners } from "./ComposerBanners";
+import { heldSendState, joinDraft, type HeldSend } from "./composerText";
+import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
+import { ImageLightbox } from "./ImageLightbox";
 import { Markdown } from "./Markdown";
 import { PreviewBrowser } from "./PreviewBrowser";
 import { SelectionQuoteBar } from "./SelectionQuoteBar";
@@ -107,11 +111,12 @@ export function stepWhere(item: Pick<ToolItem, "input">): string | null {
 }
 
 /** One step in an open run: its receipt, cut by a fade, what it worked on (muted), and a chevron that opens its detail. */
-function StepRow({ item, rt, onPill }: { item: ToolItem; rt: ChatRuntime; onPill: (id: string) => void }) {
-  const [open, setOpen] = useState(false);
+function StepRow({ item, rt, onPill, found = false }: { item: ToolItem; rt: ChatRuntime; onPill: (id: string) => void; /** Find in chat stands on this step. */ found?: boolean }) {
+  const [toggled, setOpen] = useState(false);
+  const open = toggled || found;
   const where = stepWhere(item);
   return (
-    <div className={cx("step", item.status, open && "open")} data-tool={item.name} data-tool-status={item.status}>
+    <div className={cx("step", item.status, open && "open", found && "find-hit-active")} data-find-item={item.id} data-tool={item.name} data-tool-status={item.status}>
       <button type="button" className="step-row" onClick={() => setOpen(!open)} aria-expanded={open} data-tool-toggle="">
         <span className="step-text">{stepLabel(item)}</span>
         {where && (
@@ -163,7 +168,7 @@ const active = (i: ToolItem) => i.status === "running" || i.status === "awaiting
  * +4 −1 ›"). Open, the steps are rows of a quiet card; one step alone opens straight to its detail.
  * Approval cards and one-time secrets stay under the line, always in view; a failed run opens.
  */
-function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: ChatRuntime; onPill: (id: string) => void; working?: boolean }) {
+function Steps({ items, rt, onPill, working = false, forceOpen = false, activeMatchId = null }: { items: ToolItem[]; rt: ChatRuntime; onPill: (id: string) => void; working?: boolean; forceOpen?: boolean; activeMatchId?: string | null }) {
   const [manual, setManual] = useState<boolean | null>(null);
   const running = items.some(active);
   // Between two steps of the run (the model choosing the next), the line goes on shimmering.
@@ -177,7 +182,7 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
     return () => clearInterval(id);
   }, [busy, runStart]);
   const failed = items.some((i) => i.status === "error");
-  const open = manual ?? (!running && failed);
+  const open = forceOpen || (manual ?? (!running && failed));
   const one = items.length === 1 ? items[0]! : null;
   const elapsed = busy && runStart !== null ? formatWorkedDuration(Math.max(1000, now - runStart)) : null;
   const activeText = (running && activeLabel(items)) || "Working…";
@@ -190,7 +195,7 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
   });
   const oneAttrs = one ? { "data-tool": one.name, "data-tool-status": one.status } : {};
   return (
-    <div className={cx("steps", open && "open", busy && "running", one && "one", one?.status === "error" && "error")} data-tool-group={items.length} data-tool-group-state={running ? "running" : working ? "working" : "done"} {...oneAttrs}>
+    <div className={cx("steps", open && "open", busy && "running", one && "one", one?.status === "error" && "error", one && one.id === activeMatchId && "find-hit-active")} data-find-item={one?.id} data-tool-group={items.length} data-tool-group-state={running ? "running" : working ? "working" : "done"} {...oneAttrs}>
       <button type="button" className="steps-line" aria-expanded={open} onClick={() => setManual(!open)} data-tool-group-toggle="" {...(one ? { "data-tool-toggle": "" } : {})}>
         <span className={cx("steps-text", busy && "shimmer")}>{label}</span>
         {!busy && <Counts words={words} />}
@@ -214,7 +219,7 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
       ) : (
         <div className="steps-card" hidden={!open} data-steps-card="">
           {items.map((i) => (
-            <StepRow key={i.id} item={i} rt={rt} onPill={onPill} />
+            <StepRow key={i.id} item={i} rt={rt} onPill={onPill} found={i.id === activeMatchId} />
           ))}
         </div>
       )}
@@ -276,8 +281,18 @@ export function turnsOf(items: TranscriptItem[]): Row[][] {
   return turns;
 }
 
-/** At a turn's end, shown on hover or focus: Copy its reply; for the latest turn, always shown, also Undo changes and when it ended. */
-function ReplyActions({ text, at, onUndo }: { text?: string; at?: number; onUndo?: () => void }) {
+/** At a turn's end, shown on hover or focus: Copy, Branch chat; for the latest turn, also Undo changes and when it ended. */
+function ReplyActions({
+  text,
+  at,
+  onUndo,
+  onBranch,
+}: {
+  text?: string;
+  at?: number;
+  onUndo?: () => void;
+  onBranch?: () => void;
+}) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
     void navigator.clipboard?.writeText(text ?? "").then(
@@ -295,6 +310,11 @@ function ReplyActions({ text, at, onUndo }: { text?: string; at?: number; onUndo
           <Icon name={copied ? "check" : "copy"} size={14} />
         </button>
       )}
+      {onBranch && (
+        <button type="button" className="msg-action" onClick={onBranch} aria-label="Branch chat from here" data-tip="Branch chat" data-branch-chat="">
+          <Icon name="branch" size={14} />
+        </button>
+      )}
       {onUndo && (
         <button type="button" className="msg-action" onClick={onUndo} aria-label="Undo changes" data-tip="Undo changes" data-undo-turn="">
           <Icon name="undo" size={14} />
@@ -309,32 +329,125 @@ function ReplyActions({ text, at, onUndo }: { text?: string; at?: number; onUndo
   );
 }
 
-function Line({ item, rt, onPill, onChanges }: { item: TranscriptItem; rt: ChatRuntime; onPill: (id: string) => void; onChanges: (ids: string[]) => void }) {
+const FOLD_USER_CHARS = 520;
+
+function UserMessageBubble({
+  item,
+  canEdit,
+  forceExpanded,
+  onEdit,
+  onOpenImage,
+}: {
+  item: Extract<TranscriptItem, { kind: "user" }>;
+  canEdit: boolean;
+  forceExpanded: boolean;
+  onEdit?: () => void;
+  onOpenImage?: (images: UserMediaAttachment[], idx: number) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const long = item.text.length > FOLD_USER_CHARS || item.text.split("\n").length > 8;
+  const open = expanded || forceExpanded || !long;
+  const images = item.images ?? [];
+  const nonImgContext = (item.context ?? []).filter((c) => !images.some((im) => im.label === c));
+  return (
+    <div className="msg msg-user" data-msg="user" data-find-item={item.id}>
+      {images.length > 0 && (
+        <div className={cx("user-media-grid", images.length === 1 && "single")} data-user-media="">
+          {images.map((im, idx) => (
+            <button
+              key={`${im.url}:${idx}`}
+              type="button"
+              className="user-media-tile"
+              onClick={() => onOpenImage?.(images, idx)}
+              aria-label={`View ${im.label}`}
+            >
+              <img src={im.url} alt={im.label} loading="lazy" />
+            </button>
+          ))}
+        </div>
+      )}
+      {nonImgContext.length > 0 && (
+        <div className="msg-context">
+          {nonImgContext.map((c) => (
+            <span key={c} className="ctx-chip">
+              <Icon name="file" size={11} />
+              <span>{c}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className={cx("user-msg-body", !open && "folded")}>
+        <p>{item.text}</p>
+      </div>
+      <div className="user-msg-foot">
+        {long && !forceExpanded && (
+          <button type="button" className="user-fold-btn" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? "Show less" : "Show full message"}
+          </button>
+        )}
+        {canEdit && onEdit && (
+          <button type="button" className="user-edit-btn" onClick={onEdit} aria-label="Edit from here" data-tip="Edit from here" data-edit-turn={item.id}>
+            <Icon name="pen" size={12} />
+            <span>Edit</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Line({
+  item,
+  rt,
+  onPill,
+  onChanges,
+  findQuery,
+  canEdit,
+  onEditTurn,
+  onOpenImage,
+}: {
+  item: TranscriptItem;
+  rt: ChatRuntime;
+  onPill: (id: string) => void;
+  onChanges: (ids: string[]) => void;
+  findQuery: string;
+  canEdit: boolean;
+  onEditTurn?: (item: Extract<TranscriptItem, { kind: "user" }>) => void;
+  onOpenImage?: (images: UserMediaAttachment[], idx: number) => void;
+}) {
+  const q = findQuery.trim().toLowerCase();
   switch (item.kind) {
     case "user":
       return (
-        <div className="msg msg-user" data-msg="user">
-          {item.context && (
-            <div className="msg-context">
-              {item.context.map((c) => (
-                <span key={c} className="ctx-chip">
-                  <Icon name="file" size={11} />
-                  <span>{c}</span>
-                </span>
-              ))}
-            </div>
-          )}
-          <p>{item.text}</p>
-        </div>
+        <UserMessageBubble
+          item={item}
+          canEdit={canEdit}
+          forceExpanded={Boolean(q && item.text.toLowerCase().includes(q))}
+          onEdit={onEditTurn ? () => onEditTurn(item) : undefined}
+          onOpenImage={onOpenImage}
+        />
       );
     case "assistant":
       return (
-        <div className="msg msg-assistant" data-msg="assistant">
+        <div className="msg msg-assistant" data-msg="assistant" data-find-item={item.id}>
           <Markdown text={item.text} />
         </div>
       );
+    case "divider":
+      return (
+        <div className="chat-divider" role="separator" data-fresh-divider="">
+          <span>{item.label}</span>
+        </div>
+      );
     case "tool":
-      return <Steps items={[item]} rt={rt} onPill={onPill} />;
+      return (
+        <Steps
+          items={[item]}
+          rt={rt}
+          onPill={onPill}
+          forceOpen={Boolean(q && `${item.label} ${item.output ?? ""}`.toLowerCase().includes(q))}
+        />
+      );
     case "edits":
       return <EditedCard item={item} onChanges={onChanges} />;
     case "diff":
@@ -350,7 +463,23 @@ function Line({ item, rt, onPill, onChanges }: { item: TranscriptItem; rt: ChatR
 
 // The conversation ------------------------------------------------------------------------------------
 
-function Transcript({ rt, onPill }: { rt: ChatRuntime; onPill: (id: string) => void }) {
+function Transcript({
+  rt,
+  onPill,
+  findQuery,
+  activeMatchId,
+  onEditTurn,
+  onBranchTurn,
+  onOpenImage,
+}: {
+  rt: ChatRuntime;
+  onPill: (id: string) => void;
+  findQuery: string;
+  activeMatchId: string | null;
+  onEditTurn: (item: Extract<TranscriptItem, { kind: "user" }>) => void;
+  onBranchTurn: (endItemId: string) => void;
+  onOpenImage: (images: UserMediaAttachment[], idx: number) => void;
+}) {
   const items = rt.thread.items;
   const turns = useMemo(() => turnsOf(items), [items]);
   const running = rt.status === "running";
@@ -362,6 +491,7 @@ function Transcript({ rt, onPill }: { rt: ChatRuntime; onPill: (id: string) => v
   // a turn with nothing to show yet, in the place the first step or the answer then takes.
   const betweenSteps = running && !hasRunningTool && lastRow?.kind === "group";
   const thinking = running && !hasRunningTool && !streamingAssistant && !betweenSteps;
+  const q = findQuery.trim().toLowerCase();
   // View changes: the browser's Changes, for the entries the turn changed.
   const onChanges = (ids: string[]) => {
     rt.openTab({ id: "diff", kind: "diff", title: "Changes", entryIds: ids });
@@ -374,15 +504,52 @@ function Transcript({ rt, onPill }: { rt: ChatRuntime; onPill: (id: string) => v
         // The reply's actions come at the turn's end, once it has ended.
         const reply = latest && running ? undefined : turn.findLast((row): row is { kind: "line"; item: Extract<TranscriptItem, { kind: "assistant" }> } => row.kind === "line" && row.item.kind === "assistant");
         const turnKey = turn[0]?.kind === "line" ? turn[0].item.id : turn[0]?.items[0]?.id ?? String(t);
+        const turnLastItemId = (() => {
+          const last = turn.at(-1);
+          if (!last) return turnKey;
+          return last.kind === "line" ? last.item.id : last.items.at(-1)?.id ?? turnKey;
+        })();
         return (
-          <div key={turnKey} className="turn">
-            {turn.map((row) => (row.kind === "group" ? <Steps key={row.items[0]!.id} items={row.items} rt={rt} onPill={onPill} working={latest && betweenSteps && row === lastRow} /> : <Line key={row.item.id} item={row.item} rt={rt} onPill={onPill} onChanges={onChanges} />))}
+          <div key={turnKey} className="turn" data-turn-anchor={turnKey}>
+            {turn.map((row) =>
+              row.kind === "group" ? (
+                <Steps
+                  key={row.items[0]!.id}
+                  items={row.items}
+                  rt={rt}
+                  onPill={onPill}
+                  working={latest && betweenSteps && row === lastRow}
+                  activeMatchId={activeMatchId}
+                  forceOpen={Boolean(q && row.items.some((it) => `${it.label} ${it.output ?? ""}`.toLowerCase().includes(q)))}
+                />
+              ) : (
+                <div key={row.item.id} className={cx(activeMatchId === row.item.id && "find-hit-active")}>
+                  <Line
+                    item={row.item}
+                    rt={rt}
+                    onPill={onPill}
+                    onChanges={onChanges}
+                    findQuery={findQuery}
+                    canEdit={!running}
+                    onEditTurn={onEditTurn}
+                    onOpenImage={onOpenImage}
+                  />
+                </div>
+              ),
+            )}
             {latest && thinking && (
               <p className="chat-thinking" role="status" data-thinking="">
                 <span className="shimmer">Thinking…</span>
               </p>
             )}
-            {(reply || (latest && rt.canUndo)) && <ReplyActions text={reply?.item.text} at={latest ? rt.thread.updatedAt : undefined} onUndo={latest && rt.canUndo ? () => void rt.undoLastTurn() : undefined} />}
+            {(reply || (latest && rt.canUndo)) && (
+              <ReplyActions
+                text={reply?.item.text}
+                at={latest ? rt.thread.updatedAt : undefined}
+                onBranch={!running && reply ? () => onBranchTurn(turnLastItemId) : undefined}
+                onUndo={latest && rt.canUndo ? () => void rt.undoLastTurn() : undefined}
+              />
+            )}
           </div>
         );
       })}
@@ -490,6 +657,35 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
               <Icon name="pin" size={16} />
               <span>{meta.pinned ? "Unpin" : "Pin"}</span>
             </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              onClick={() => {
+                setMenu(null);
+                void rt.regenerateTitle().then((ok) => {
+                  if (!ok) store.toast("Connect an API key to auto-regenerate chat titles.", "info");
+                });
+              }}
+              data-chat-retitle=""
+            >
+              <Icon name="sparkle" size={16} />
+              <span>Regenerate title</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              disabled={rt.status === "running"}
+              onClick={() => {
+                setMenu(null);
+                rt.startFreshContext();
+              }}
+              data-chat-fresh=""
+            >
+              <Icon name="refresh" size={16} />
+              <span>Fresh context</span>
+            </button>
             <div className="menu-sep" role="separator" />
             <button
               type="button"
@@ -569,30 +765,89 @@ function ChatPane({
   }, [site, threadKey, text, attachments]);
   useEffect(() => {
     if (!ask) return;
-    setText(ask.text);
+    setText((draft) => joinDraft(draft, ask.text));
     textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ask?.n]);
   const [keyModal, setKeyModal] = useState<string | null>(null);
+  const [lastTypedAt, setLastTypedAt] = useState(0);
+  const [heldSend, setHeldSend] = useState<HeldSend>({ count: 0, cancel: () => undefined });
+  const onHeldSendChange = useCallback((count: number, cancel: () => void) => setHeldSend((prev) => heldSendState(prev, count, cancel)), []);
+  const [showScrollEnd, setShowScrollEnd] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findIdx, setFindIdx] = useState(0);
+  const [lightbox, setLightbox] = useState<{ images: UserMediaAttachment[]; index: number } | null>(null);
+  const [annotateFromLightbox, setAnnotateFromLightbox] = useState<UserMediaAttachment | null>(null);
+  const [rewindAsk, setRewindAsk] = useState<Extract<TranscriptItem, { kind: "user" }> | null>(null);
+  const [hoverTurn, setHoverTurn] = useState<{ id: string; text: string; top: number } | null>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const scrollPillTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const running = rt?.status === "running";
+
+  const promptHistory = useMemo(() => {
+    const out: string[] = [];
+    for (const it of rt?.thread.items ?? []) {
+      if (it.kind === "user" && it.text.trim() && out.at(-1) !== it.text.trim()) {
+        out.push(it.text.trim());
+      }
+    }
+    return out;
+  }, [rt?.thread.items]);
+
+  const userTurns = useMemo(
+    () => (rt?.thread.items ?? []).filter((it): it is Extract<TranscriptItem, { kind: "user" }> => it.kind === "user"),
+    [rt?.thread.items],
+  );
+
+  // In-chat search matches across user messages, assistant replies, and tool outputs.
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!findOpen || !q || !rt) return [];
+    const hits: string[] = [];
+    for (const it of rt.thread.items) {
+      if ((it.kind === "user" || it.kind === "assistant") && it.text.toLowerCase().includes(q)) {
+        hits.push(it.id);
+      } else if (it.kind === "tool" && `${it.label} ${it.output ?? ""}`.toLowerCase().includes(q)) {
+        hits.push(it.id);
+      }
+    }
+    return hits;
+  }, [findOpen, findQuery, rt, rt?.thread.items]);
+
+  const activeMatchId = findMatches.length > 0 ? (findMatches[Math.min(findIdx, findMatches.length - 1)] ?? null) : null;
+  useEffect(() => setFindIdx(0), [findQuery]);
+  useEffect(() => {
+    if (!activeMatchId || !list.current) return;
+    const node = list.current.querySelector(`[data-find-item="${CSS.escape(activeMatchId)}"]`);
+    node?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [activeMatchId, findIdx]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isCommandMod(e) && !e.altKey && !e.shiftKey && e.key === "." && rt?.status === "running") {
         e.preventDefault();
         rt.stop();
+      } else if (isCommandMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f" && rt && rt.thread.items.length > 0) {
+        e.preventDefault();
+        setFindOpen(true);
+        setTimeout(() => findInputRef.current?.select(), 20);
       }
     };
     window.addEventListener("keydown", onKey);
     const offMenu = onDesktopEvent((ev) => {
       if (ev.type === "menu-action" && ev.action === "stop-agent" && rt?.status === "running") {
         rt.stop();
+      } else if (ev.type === "resource-warning") {
+        store.toast(ev.message, "info");
       }
     });
     return () => {
       window.removeEventListener("keydown", onKey);
       offMenu();
+      if (scrollPillTimer.current) clearTimeout(scrollPillTimer.current);
     };
   }, [rt]);
   const version = rt?.getVersion() ?? 0;
@@ -615,6 +870,7 @@ function ChatPane({
     }
     const { prompt: clean, a } = consumeComposer(prompt);
     stick.current = true;
+    setShowScrollEnd(false);
     if (rt) void rt.send(clean, a);
     else startChat(site, clean, a);
   };
@@ -629,36 +885,189 @@ function ChatPane({
     stick.current = true;
     rt.steerNow(clean, a);
   };
-  const onEditQueued = (q: QueuedPrompt) => {
-    setText(q.text);
-    if (q.attachments.length) onAttachments(() => q.attachments);
+  /** Puts a message back in the composer, with what it had attached, beside anything already there. */
+  const putBack = (words: string, attached: Attachment[]) => {
+    setText((draft) => joinDraft(words, draft));
+    onAttachments((cur) => cur.reduce(withAttachment, attached));
     textareaRef.current?.focus();
+  };
+  const onEditQueued = (q: QueuedPrompt) => putBack(q.text, q.attachments);
+  const rewind = (item: Extract<TranscriptItem, { kind: "user" }>, files: boolean) => {
+    void rt?.rewindToTurn(item.id, files).then((res) => {
+      if (res) putBack(res.text, res.attachments);
+    });
   };
   const onQuote = (snippet: string) => {
     setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
     textareaRef.current?.focus();
   };
+  const handleEditTurn = (item: Extract<TranscriptItem, { kind: "user" }>) => {
+    if (!rt || running) return;
+    if (rt.checkpointAt(item.id)) setRewindAsk(item);
+    else rewind(item, false);
+  };
+  const handleBranchTurn = (endItemId: string) => {
+    if (!rt || running) return;
+    const copyId = rt.branchFromTurn(endItemId);
+    navigate(`/chat/${encodeURIComponent(copyId)}`);
+  };
+  const scrollToEnd = () => {
+    const el = list.current;
+    if (!el) return;
+    stick.current = true;
+    setShowScrollEnd(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+
   return (
     <section className="chat-pane" aria-label="Chat" data-chat-pane="">
       <header className="chat-head" data-tauri-drag-region="deep">
         <ChatTitle rt={rt} site={site} />
         {onToggleCanvas && <CanvasToggle open={Boolean(canvasOpen)} onClick={onToggleCanvas} />}
       </header>
-      <div
-        className="chat-scroll"
-        ref={list}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-        }}
-      >
-        {rt && rt.thread.items.length > 0 ? <Transcript rt={rt} onPill={onPill} /> : <Welcome />}
+      {findOpen && (
+        <div className="chat-find-bar" role="search" aria-label="Find in chat" data-chat-find="">
+          <Icon name="search" size={13} />
+          <input
+            ref={findInputRef}
+            type="text"
+            className="chat-find-input"
+            placeholder="Find in chat…"
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setFindOpen(false);
+                setFindQuery("");
+              } else if (e.key === "Enter" && findMatches.length > 0) {
+                e.preventDefault();
+                setFindIdx((i) => (e.shiftKey ? (i - 1 + findMatches.length) % findMatches.length : (i + 1) % findMatches.length));
+              }
+            }}
+          />
+          {findQuery.trim() && (
+            <span className="chat-find-count num">
+              {findMatches.length ? `${Math.min(findIdx + 1, findMatches.length)}/${findMatches.length}` : "0/0"}
+            </span>
+          )}
+          <button
+            type="button"
+            className="chat-find-btn"
+            disabled={!findMatches.length}
+            aria-label="Previous match"
+            onClick={() => setFindIdx((i) => (i - 1 + findMatches.length) % findMatches.length)}
+          >
+            <Icon name="chevron-up" size={13} />
+          </button>
+          <button
+            type="button"
+            className="chat-find-btn"
+            disabled={!findMatches.length}
+            aria-label="Next match"
+            onClick={() => setFindIdx((i) => (i + 1) % findMatches.length)}
+          >
+            <Icon name="chevron-down" size={13} />
+          </button>
+          <button
+            type="button"
+            className="chat-find-btn"
+            aria-label="Close find"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery("");
+            }}
+          >
+            <Icon name="x" size={13} />
+          </button>
+        </div>
+      )}
+      <div className="chat-stage-wrap">
+        <div
+          className="chat-scroll"
+          ref={list}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+            stick.current = dist < 48;
+            if (dist < 80) {
+              if (scrollPillTimer.current) {
+                clearTimeout(scrollPillTimer.current);
+                scrollPillTimer.current = null;
+              }
+              setShowScrollEnd(false);
+            } else if (!showScrollEnd && !scrollPillTimer.current) {
+              scrollPillTimer.current = setTimeout(() => {
+                scrollPillTimer.current = null;
+                setShowScrollEnd(true);
+              }, 150);
+            }
+          }}
+        >
+          {rt && rt.thread.items.length > 0 ? (
+            <Transcript
+              rt={rt}
+              onPill={onPill}
+              findQuery={findOpen ? findQuery : ""}
+              activeMatchId={activeMatchId}
+              onEditTurn={handleEditTurn}
+              onBranchTurn={handleBranchTurn}
+              onOpenImage={(images, index) => setLightbox({ images, index })}
+            />
+          ) : (
+            <Welcome />
+          )}
+        </div>
+        {userTurns.length >= 6 && (
+          <nav className="chat-minimap" aria-label="Chat turns" onMouseLeave={() => setHoverTurn(null)}>
+            {userTurns.map((u, idx) => (
+              <button
+                key={u.id}
+                type="button"
+                className="chat-minimap-tick"
+                aria-label={`Jump to turn ${idx + 1}`}
+                onMouseEnter={(e) => {
+                  setHoverTurn({ id: u.id, text: u.text.slice(0, 120), top: e.currentTarget.offsetTop });
+                }}
+                onClick={() => {
+                  const node = list.current?.querySelector(`[data-turn-anchor="${CSS.escape(u.id)}"]`);
+                  node?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }}
+              />
+            ))}
+            {hoverTurn && (
+              <div className="chat-minimap-pop" style={{ top: `${hoverTurn.top}px` }}>
+                {hoverTurn.text}
+              </div>
+            )}
+          </nav>
+        )}
+        {showScrollEnd && (
+          <button type="button" className="scroll-end-pill" onClick={scrollToEnd} data-scroll-end="">
+            <Icon name="arrow-down" size={13} />
+            <span>{running ? "Scroll to end · Working" : "Scroll to end"}</span>
+          </button>
+        )}
       </div>
-      <SelectionQuoteBar containerRef={list} onQuote={onQuote} />
+      <SelectionQuoteBar
+        containerRef={list}
+        onQuote={onQuote}
+        onSendComment={(snippet) => {
+          if (running && rt) rt.queuePrompt(snippet);
+          else send(snippet);
+        }}
+      />
       <div className="chat-compose">
-        <ComposerBanners rt={rt} onEditQueued={onEditQueued} />
+        <ComposerBanners
+          rt={rt}
+          onEditQueued={onEditQueued}
+          lastTypedAt={lastTypedAt}
+          heldSendCount={heldSend.count}
+          onCancelHeldSend={heldSend.cancel}
+        />
         <Composer
           site={site}
+          chatKey={threadKey}
           value={text}
           onChange={setText}
           onSend={() => send()}
@@ -671,9 +1080,64 @@ function ChatPane({
           attachments={attachments}
           onAttachments={onAttachments}
           onConnect={() => setKeyModal("")}
-          placeholder={rt?.thread.items.length ? "Reply…" : undefined}
+          onTyped={() => setLastTypedAt(Date.now())}
+          onHeldSendChange={onHeldSendChange}
+          onFreshContext={rt ? () => rt.startFreshContext() : undefined}
+          onOpenPublish={() => s.setUi({ publishOpen: true })}
+          promptHistory={promptHistory}
+          usage={rt?.thread.usage}
+          onInspectImage={(url, label) => setLightbox({ images: [{ url, label }], index: 0 })}
+          placeholder={rt?.thread.items.length ? "Reply… (@ to mention · / for actions)" : undefined}
         />
       </div>
+      {lightbox && (
+        <ImageLightbox
+          images={lightbox.images}
+          index={lightbox.index}
+          onClose={() => setLightbox(null)}
+          onNavigate={(index) => setLightbox((prev) => (prev ? { ...prev, index } : null))}
+          onAddToChat={(img) => {
+            setLightbox(null);
+            void fetchMediaAsToolImage(img.label, img.url).then((image) => {
+              if (!image) {
+                store.toast(`${img.label} could not be added to the message.`, "error");
+                return;
+              }
+              onAttachments((cur) => withAttachment(cur, { kind: "media", id: `ref:${Date.now().toString(36)}`, label: img.label, reference: true, image }));
+              textareaRef.current?.focus();
+            });
+          }}
+          onAnnotate={(img) => {
+            setLightbox(null);
+            setAnnotateFromLightbox(img);
+          }}
+        />
+      )}
+      {annotateFromLightbox && (
+        <ImageAnnotatorModal
+          src={annotateFromLightbox.url}
+          filename={annotateFromLightbox.label}
+          onClose={() => setAnnotateFromLightbox(null)}
+          onSave={(img, name) => {
+            onAttachments((cur) => withAttachment(cur, { kind: "media", id: `ref:${Date.now().toString(36)}`, label: name, reference: true, image: img }));
+            setAnnotateFromLightbox(null);
+          }}
+        />
+      )}
+      {rewindAsk && rt && (
+        <Confirm
+          title="Edit from this message?"
+          action="Rewind chat & files"
+          onClose={() => setRewindAsk(null)}
+          onConfirm={() => {
+            const target = rewindAsk;
+            setRewindAsk(null);
+            rewind(target, true);
+          }}
+        >
+          This rewinds the chat back to this message and restores your site files to how they were before this turn.
+        </Confirm>
+      )}
       {keyModal !== null && (
         <Suspense fallback={null}>
           <KeySetupModal
@@ -742,6 +1206,8 @@ export function ChatSplit({ threadId }: { threadId: string | null }) {
   const rt = thread ? runtimeFor(thread) : null;
   // The same split before and after the first message, so the preview never reloads.
   useRuntime(rt);
+  // Its chats are still being read from the disk: neither found nor missing yet.
+  if (threadId && !thread && !chatsReady()) return <div className="page-center" aria-busy="true" data-chat-opening="" />;
   if (threadId && !thread)
     return (
       <div className="page-center">

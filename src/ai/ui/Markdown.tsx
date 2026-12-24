@@ -5,7 +5,7 @@
  * paragraphs, headings, lists (including GFM task checkboxes), tables, quotes, fenced code, rules,
  * inline code, bold, italic, strikethrough and links.
  */
-import { createElement as h, Fragment, memo, useMemo, type ReactNode } from "react";
+import { createElement as h, Fragment, memo, useMemo, useState, type ReactNode } from "react";
 
 /** The address a link may open, or null: http(s) and mailto only, no control characters. */
 export function safeHref(raw: string): string | null {
@@ -97,6 +97,67 @@ function parseAligns(sepLine: string): ("left" | "center" | "right" | undefined)
   });
 }
 
+function csvEscape(cell: string): string {
+  const s = cell.replace(/\r?\n/g, " ");
+  return /[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function htmlEscape(cell: string): string {
+  return cell.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function TableCopyBar({ headers, rows }: { headers: string[]; rows: string[][] }) {
+  const [copied, setCopied] = useState<string | null>(null);
+  const flash = (kind: string) => {
+    setCopied(kind);
+    setTimeout(() => setCopied(null), 1300);
+  };
+  const copyMd = () => {
+    const sep = headers.map(() => "---");
+    const lines = [
+      `| ${headers.join(" | ")} |`,
+      `| ${sep.join(" | ")} |`,
+      ...rows.map((r) => `| ${headers.map((_, i) => r[i] ?? "").join(" | ")} |`),
+    ].join("\n");
+    void navigator.clipboard?.writeText(lines).then(() => flash("MD"), () => undefined);
+  };
+  const copyCsv = () => {
+    const lines = [
+      headers.map(csvEscape).join(","),
+      ...rows.map((r) => headers.map((_, i) => csvEscape(r[i] ?? "")).join(",")),
+    ].join("\n");
+    void navigator.clipboard?.writeText(lines).then(() => flash("CSV"), () => undefined);
+  };
+  const copyHtml = () => {
+    const tableHtml = `<table><thead><tr>${headers.map((c) => `<th>${htmlEscape(c)}</th>`).join("")}</tr></thead><tbody>${rows
+      .map((r) => `<tr>${headers.map((_, i) => `<td>${htmlEscape(r[i] ?? "")}</td>`).join("")}</tr>`)
+      .join("")}</tbody></table>`;
+    const plain = [headers.join("\t"), ...rows.map((r) => headers.map((_, i) => r[i] ?? "").join("\t"))].join("\n");
+    if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+      const item = new ClipboardItem({
+        "text/html": new Blob([tableHtml], { type: "text/html" }),
+        "text/plain": new Blob([plain], { type: "text/plain" }),
+      });
+      void navigator.clipboard.write([item]).then(() => flash("Table"), () => undefined);
+    } else {
+      void navigator.clipboard?.writeText(tableHtml).then(() => flash("Table"), () => undefined);
+    }
+  };
+  return h(
+    "div",
+    { className: "md-table-tools", "aria-label": "Copy table" },
+    copied
+      ? h("span", { className: "md-table-copied" }, `Copied ${copied}`)
+      : h(
+          Fragment,
+          null,
+          h("button", { type: "button", className: "md-table-btn", onClick: copyHtml, "data-tip": "Copy formatted table" }, "Copy table"),
+          h("button", { type: "button", className: "md-table-btn", onClick: copyCsv, "data-tip": "Copy as CSV" }, "CSV"),
+          h("button", { type: "button", className: "md-table-btn", onClick: copyMd, "data-tip": "Copy as Markdown" }, "MD"),
+        ),
+  );
+}
+
 const MAX_QUOTE_DEPTH = 16;
 
 /** Block Markdown to React elements with deterministic positional keys so streaming never remounts DOM nodes. */
@@ -167,6 +228,7 @@ export function renderMarkdown(source: string, prefix = "b", headingOffset = 2, 
           i++;
         }
         const cols = Math.max(headers.length, aligns.length);
+        const normHeaders = Array.from({ length: cols }, (_, ci) => headers[ci] ?? "");
         out.push(
           h(
             "div",
@@ -201,6 +263,7 @@ export function renderMarkdown(source: string, prefix = "b", headingOffset = 2, 
                   )
                 : null,
             ),
+            h(TableCopyBar, { headers: normHeaders, rows }),
           ),
         );
         continue;

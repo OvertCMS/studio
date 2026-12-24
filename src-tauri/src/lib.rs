@@ -7,6 +7,7 @@
 mod canvas;
 mod keep_awake;
 mod menu;
+pub mod process_guard;
 mod secrets;
 mod server;
 mod settings;
@@ -16,8 +17,9 @@ mod updates;
 mod webkit;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, UserAttentionType, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
@@ -26,6 +28,49 @@ static QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub fn allow_force_quit() {
     ALLOW_FORCE_QUIT.store(true, Ordering::SeqCst);
+}
+
+/// Unminimizes, shows, and brings the main Studio window to the foreground (even from background apps).
+pub fn reveal_main_window(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = handle.get_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        if let Some(wv) = handle.get_webview("main") {
+            let _ = wv.set_focus();
+        }
+        #[cfg(target_os = "macos")]
+        webkit::activate_app();
+    });
+}
+
+/// Sets or clears the macOS Dock icon badge (suppressed if the main window is currently focused).
+pub fn set_dock_badge(app: &tauri::AppHandle, label: Option<&str>) {
+    let focused = app
+        .get_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    let next = if focused { None } else { label.map(|s| s.to_string()) };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            webkit::set_dock_badge(next.as_deref());
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = next;
+}
+
+/// Requests gentle Dock/taskbar user attention when Studio is unfocused.
+pub fn request_attention(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_window("main") {
+        if !win.is_focused().unwrap_or(false) {
+            let _ = win.request_user_attention(Some(UserAttentionType::Informational));
+        }
+    }
 }
 
 pub(crate) fn confirm_quit_if_busy(app: &tauri::AppHandle) -> bool {
@@ -74,6 +119,43 @@ const MIN: (f64, f64) = (960.0, 620.0);
 #[allow(dead_code)]
 struct SingleInstanceGuard(std::fs::File);
 
+fn activation_socket_path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("studio.sock")
+}
+
+fn signal_existing_instance(config_dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        if let Ok(mut stream) = UnixStream::connect(activation_socket_path(config_dir)) {
+            let _ = stream.write_all(b"focus\n");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = config_dir;
+}
+
+fn start_activation_listener(app: tauri::AppHandle, config_dir: std::path::PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixListener;
+        let path = activation_socket_path(&config_dir);
+        let _ = std::fs::remove_file(&path);
+        if let Ok(listener) = UnixListener::bind(&path) {
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stream.is_ok() {
+                        reveal_main_window(&app);
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (app, config_dir);
+}
+
 fn acquire_single_instance(config_dir: &std::path::Path) -> Option<SingleInstanceGuard> {
     let _ = std::fs::create_dir_all(config_dir);
     let path = config_dir.join("studio.lock");
@@ -89,6 +171,136 @@ fn acquire_single_instance(config_dir: &std::path::Path) -> Option<SingleInstanc
     Some(SingleInstanceGuard(file))
 }
 
+fn bounds_visible_on_any_monitor(bounds: &settings::WindowBounds, window: &tauri::WebviewWindow) -> bool {
+    let Ok(monitors) = window.available_monitors() else {
+        return false;
+    };
+    if monitors.is_empty() || bounds.width < 600 || bounds.height < 400 {
+        return false;
+    }
+    let cx = bounds.x.saturating_add((bounds.width / 2) as i32);
+    let cy = bounds.y.saturating_add(40);
+    monitors.iter().any(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let left = pos.x - 2;
+        let top = pos.y - 2;
+        let right = pos.x.saturating_add(size.width as i32) + 2;
+        let bottom = pos.y.saturating_add(size.height as i32) + 2;
+        cx >= left && cx <= right && cy >= top && cy <= bottom
+    })
+}
+
+fn capture_window_bounds(window: &tauri::WebviewWindow) -> Option<settings::WindowBounds> {
+    if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
+        return None;
+    }
+    let pos = window.outer_position().ok()?;
+    let size = window.inner_size().ok()?;
+    if size.width < 600 || size.height < 400 {
+        return None;
+    }
+    Some(settings::WindowBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized: window.is_maximized().unwrap_or(false),
+    })
+}
+
+fn open_startup_recovery_window(app: &tauri::App, config_dir: &std::path::Path, err_msg: &str) {
+    let logs_dir = config_dir.join("logs");
+    let recent = std::fs::read(logs_dir.join("core.log"))
+        .ok()
+        .map(|raw| {
+            // Redacted first: half a line would hide what a secret in it is.
+            let clean = server::diagnostics::redact_text(&String::from_utf8_lossy(&raw));
+            server::diagnostics::tail(&clean, 3500).to_string()
+        })
+        .unwrap_or_default();
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let html = format!(
+        "<!doctype html><html><head><meta charset='utf-8'><title>OvertCMS Studio Recovery</title>\
+        <style>body{{font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#161616;color:#efefef;margin:0;padding:28px;line-height:1.5}}\
+        h1{{font-size:18px;margin:0 0 8px}}p{{color:#b4b4b4;font-size:14px;margin:0 0 16px}}\
+        pre{{background:#0e0e0e;border:1px solid #2b2b2b;border-radius:8px;padding:12px;font-size:12px;overflow:auto;max-height:220px;white-space:pre-wrap;color:#d6d6d6}}\
+        .row{{display:flex;gap:10px;margin-top:16px}}\
+        a{{display:inline-block;padding:8px 14px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:500;background:#2a2a2a;color:#fff;border:1px solid #3a3a3a}}\
+        a.pri{{background:#efefef;color:#111;border-color:#efefef}}</style></head><body>\
+        <h1>OvertCMS Studio could not start</h1>\
+        <p>{}</p>\
+        {}<div class='row'>\
+        <a class='pri' href='https://startup-recovery.invalid/logs'>Open Logs Folder</a>\
+        <a href='https://startup-recovery.invalid/releases'>Download Latest Release</a>\
+        <a href='https://startup-recovery.invalid/quit'>Quit</a></div></body></html>",
+        esc(err_msg),
+        if recent.is_empty() {
+            String::new()
+        } else {
+            format!("<pre>{}</pre>", esc(&recent))
+        }
+    );
+    let encoded = percent_encoding::utf8_percent_encode(&html, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let url: url::Url = match format!("data:text/html;charset=utf-8,{encoded}").parse() {
+        Ok(url) => url,
+        Err(e) => return recovery_window_failed(app.handle(), config_dir, err_msg, &e.to_string()),
+    };
+    let logs_path = logs_dir;
+    let handle = app.handle().clone();
+    let opened = WebviewWindowBuilder::new(app, "recovery", WebviewUrl::External(url))
+        .title("OvertCMS Studio — Recovery")
+        .inner_size(580.0, 440.0)
+        .center()
+        .on_navigation(move |u| {
+            if u.host_str() == Some("startup-recovery.invalid") {
+                match u.path() {
+                    "/logs" => {
+                        let _ = std::fs::create_dir_all(&logs_path);
+                        let _ = handle.opener().reveal_item_in_dir(&logs_path);
+                    }
+                    "/releases" => {
+                        let _ = handle.opener().open_url(updates::RELEASES_PAGE_URL, None::<&str>);
+                    }
+                    "/quit" => {
+                        handle.exit(1);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            u.scheme() == "data"
+        })
+        .build();
+    if let Err(e) = opened {
+        recovery_window_failed(app.handle(), config_dir, err_msg, &e.to_string());
+    }
+}
+
+/// Even the recovery window did not open: the reason goes to the log, and a system dialog says it.
+fn recovery_window_failed(app: &tauri::AppHandle, config_dir: &std::path::Path, err_msg: &str, why: &str) {
+    use std::io::Write;
+    use tauri_plugin_dialog::DialogExt;
+    let line = format!("{err_msg} The recovery window did not open: {why}");
+    eprintln!("OvertCMS Studio: {line}");
+    let logs = config_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("studio.log")) {
+        let _ = writeln!(f, "{line}");
+    }
+    let quit = app.clone();
+    app.dialog()
+        .message(err_msg)
+        .title("OvertCMS Studio could not start")
+        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+        .show(move |_| quit.exit(1));
+}
+
 pub fn run() {
     // One TLS backend for the proxy and the WebSocket relay (ring: no system crypto library needed).
     #[allow(deprecated)]
@@ -100,18 +312,30 @@ pub fn run() {
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let Some(instance_guard) = acquire_single_instance(&config_dir) else {
-                eprintln!("OvertCMS Studio is already running.");
+                signal_existing_instance(&config_dir);
                 app.handle().exit(0);
                 return Ok(());
             };
             app.manage(instance_guard);
+            start_activation_listener(app.handle().clone(), config_dir.clone());
+            // Reap any orphaned child processes left behind by a prior crashed Studio process on this boot.
+            let _ = process_guard::reap_orphans(&config_dir);
+
             let settings = settings::Settings::load(&config_dir);
+            let saved_bounds = settings.window.clone();
             let version = app.package_info().version.to_string();
-            let st = state::AppState::new(app.handle().clone(), config_dir, settings, version);
-            let (port, _preview_port) = tauri::async_runtime::block_on(server::start(st.clone()))?;
+            let st = state::AppState::new(app.handle().clone(), config_dir.clone(), settings, version);
+            let (port, _preview_port) = match tauri::async_runtime::block_on(server::start(st.clone())) {
+                Ok(ports) => ports,
+                Err(err) => {
+                    open_startup_recovery_window(app, &config_dir, &format!("The local Studio server failed to start: {err}"));
+                    return Ok(());
+                }
+            };
             tauri::async_runtime::spawn(canvas::Canvas::watch(st.clone()));
             keep_awake::spawn(st.clone());
             updates::spawn_background_checks(st.clone());
+            server::diagnostics::spawn_watchdog(st.clone());
             app.manage(st.clone());
             let origin = format!("http://127.0.0.1:{port}");
             let url = format!("{origin}/__desktop/enter?t={}", st.token);
@@ -186,13 +410,66 @@ pub fn run() {
             }
 
             let window = builder.build()?;
+            // Restore saved window bounds only if still visible on a connected display.
+            // If an external monitor was unplugged, keep default centered bounds without clobbering saved ones
+            // until the user explicitly moves or resizes the window.
+            let allow_bounds_save = Arc::new(AtomicBool::new(saved_bounds.is_none()));
+            if let Some(ref b) = saved_bounds {
+                if bounds_visible_on_any_monitor(b, &window) {
+                    let _ = window.set_size(PhysicalSize::new(b.width, b.height));
+                    let _ = window.set_position(PhysicalPosition::new(b.x, b.y));
+                    if b.maximized {
+                        let _ = window.maximize();
+                    }
+                    allow_bounds_save.store(true, Ordering::SeqCst);
+                }
+            }
+
+            // Placing the window is not the person moving it: only a change from here on is remembered.
+            let placed = capture_window_bounds(&window);
+
+            let pending_save: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
             let close_app = app.handle().clone();
-            window.on_window_event(move |ev| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+            let ev_st = st.clone();
+            let ev_win = window.clone();
+            let ev_allow = allow_bounds_save.clone();
+            let ev_pending = pending_save.clone();
+            window.on_window_event(move |ev| match ev {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if ev_allow.load(Ordering::SeqCst) {
+                        if let Some(b) = capture_window_bounds(&ev_win) {
+                            ev_st.update(|s| s.window = Some(b));
+                        }
+                    }
                     if confirm_quit_if_busy(&close_app) {
                         api.prevent_close();
                     }
                 }
+                tauri::WindowEvent::Focused(true) => {
+                    set_dock_badge(&close_app, None);
+                }
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    if !ev_allow.load(Ordering::SeqCst) {
+                        if capture_window_bounds(&ev_win) == placed {
+                            return;
+                        }
+                        ev_allow.store(true, Ordering::SeqCst);
+                    }
+                    if let Ok(mut guard) = ev_pending.lock() {
+                        if let Some(h) = guard.take() {
+                            h.abort();
+                        }
+                        let st2 = ev_st.clone();
+                        let win2 = ev_win.clone();
+                        *guard = Some(tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            if let Some(b) = capture_window_bounds(&win2) {
+                                st2.update(|s| s.window = Some(b));
+                            }
+                        }));
+                    }
+                }
+                _ => {}
             });
             menu::install(app)?;
             app.on_menu_event(menu::handle_event);
@@ -208,18 +485,23 @@ pub fn run() {
         .expect("error while building OvertCMS Studio")
         .run(|app, event| {
             match event {
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => {
+                    reveal_main_window(app);
+                }
                 tauri::RunEvent::ExitRequested { api, .. } => {
                     if confirm_quit_if_busy(app) {
                         api.prevent_exit();
                     }
                 }
                 tauri::RunEvent::Exit => {
-                    // Quitting stops active AI agent subprocesses (with 2s SIGTERM -> SIGKILL wait),
-                    // the site's dev server, and bundled local Core.
+                    set_dock_badge(app, None);
+                    // Quitting stops active AI agent subprocesses, the site's dev server, and bundled local Core.
                     if let Some(st) = app.try_state::<state::Shared>() {
                         st.agents.stop_all();
                         st.dev.stop_now();
                         st.local_core.stop_now();
+                        let _ = std::fs::remove_file(activation_socket_path(&st.config_dir));
                     }
                 }
                 _ => {}

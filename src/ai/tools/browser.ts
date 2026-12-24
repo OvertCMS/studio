@@ -57,10 +57,13 @@ async function settle(id: string, max = 10_000) {
   }
 }
 
+/** A helper's arguments as script text: a list is one argument each. */
+export const argsOf = (arg: unknown) => (arg === undefined ? "" : Array.isArray(arg) ? arg.map((a) => JSON.stringify(a)).join(",") : JSON.stringify(arg));
+
 /** Runs one of the page's Canvas helpers (canvas.js) with JSON arguments. */
 async function helper<T>(id: string, name: string, arg?: unknown, timeoutMs = 8000): Promise<T> {
   try {
-    return await canvasApi.eval<T>(id, `(function(){var c=window.__overtCanvas;if(!c)throw new Error("The page has not finished loading.");return c.${name}(${arg === undefined ? "" : JSON.stringify(arg)});})()`, timeoutMs);
+    return await canvasApi.eval<T>(id, `(function(){var c=window.__overtCanvas;if(!c)throw new Error("The page has not finished loading.");return c.${name}(${argsOf(arg)});})()`, timeoutMs);
   } catch (err) {
     throw new ToolError(err instanceof Error ? err.message : String(err));
   }

@@ -6,7 +6,7 @@
  * right. Under the card, a quiet line: the site on the left, the model and its thinking level on the
  * right (or "Connect AI key"). Images dropped or pasted onto it are uploaded to Media and attached.
  */
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { desktop, isDesktop } from "../../desktop/desktop";
 import { mediaSrc } from "../../lib/api";
 import { setSiteEnvVar } from "../../lib/siteEnv";
@@ -15,11 +15,14 @@ import { store, useStore } from "../../lib/store";
 import { Button, Popover, SearchBox, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { activeConfig, agentLabel, canTurnThinkingOff, claudeCaps, configuredProviders, isAgentId, keysVersion, levelToSend, modelLabel, providerConfig, providerInfo, readSettings, retireDemo, setActiveModel, setThinkingLevel, subscribeKeys, thinkingLevelLabel, thinkingLevelsForModel, writeSettings } from "../keys";
-import type { Attachment, ModelOption, PermissionMode, ProviderConfig, ProviderId, ThinkingLevel } from "../types";
+import type { Attachment, ContextUsage, ModelOption, PermissionMode, ProviderConfig, ProviderId, ThinkingLevel } from "../types";
 import { agentsAvailable, useAgents } from "../agents";
+import { loadDraft, saveDraft } from "../drafts";
 import { useProviderModels } from "../models";
 import { downscaleImageFile } from "../providers/images";
 import { detectPastedSecrets, replaceSecretWithPlaceholder, type DetectedSecret } from "../secretDetect";
+import { historyIndex, joinDraft, splice, triggerAt } from "./composerText";
+import { startMicRecorder, transcribeAudioWav, type RecorderSession } from "../speech";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { scaled } from "../../ui/scale";
 
@@ -752,6 +755,27 @@ function SecretChip({
   );
 }
 
+interface SlashCommand {
+  id: string;
+  label: string;
+  hint: string;
+  icon: string;
+}
+
+const SLASH_COMMANDS: SlashCommand[] = [
+  { id: "clear", label: "/clear", hint: "Start fresh AI context in this chat", icon: "refresh" },
+  { id: "review", label: "/review", hint: "Review the active page on desktop and mobile", icon: "eye" },
+  { id: "seo", label: "/seo", hint: "Check titles, meta tags, headings, and schema", icon: "search" },
+  { id: "accessibility", label: "/accessibility", hint: "Check contrast, alt text, and labels", icon: "check" },
+  { id: "publish", label: "/publish", hint: "Open Publish for pending changes", icon: "upload" },
+];
+
+function formatTokensCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1000)}K`;
+  return String(n);
+}
+
 export function Composer({
   site,
   value,
@@ -768,6 +792,14 @@ export function Composer({
   autoFocus,
   textareaRef,
   onIntent,
+  onTyped,
+  onHeldSendChange,
+  onFreshContext,
+  onOpenPublish,
+  promptHistory = [],
+  usage,
+  onInspectImage,
+  chatKey = "new",
   children,
 }: {
   site: string | null;
@@ -787,18 +819,296 @@ export function Composer({
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   /** The person started writing (the chat's code can load ahead of Send). */
   onIntent?: () => void;
+  /** Fires on each keystroke so docked banners can hold briefly while typing. */
+  onTyped?: () => void;
+  /** Reports when Enter was pressed while images are still uploading (`count > 0` = held). */
+  onHeldSendChange?: (count: number, cancel: () => void) => void;
+  /** `/clear` handler to start fresh context in the same chat. */
+  onFreshContext?: () => void;
+  /** `/publish` handler to open the publish dialog. */
+  onOpenPublish?: () => void;
+  /** Prior user prompts in this chat for Arrow-Up recall. */
+  promptHistory?: string[];
+  /** Latest reported context window usage for this chat. */
+  usage?: ContextUsage;
+  /** Opens a clicked image thumbnail in the zoomable lightbox. */
+  onInspectImage?: (url: string, label: string) => void;
+  /** The chat it writes in: its stashed draft is kept with it. */
+  chatKey?: string;
   children?: ReactNode;
 }) {
   const s = useStore();
   const own = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? own;
   const [uploading, setUploading] = useState<string[]>([]);
+  /** Enter was pressed while images upload: what to do once they are ready. */
+  const [heldSend, setHeldSend] = useState<"send" | "steer" | null>(null);
+  const uploadFailed = useRef(false);
   const [drag, setDrag] = useState(false);
   const [secrets, setSecrets] = useState<DetectedSecret[]>([]);
   const [annotating, setAnnotating] = useState<{ attachment: Attachment; src: string } | null>(null);
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const stashKey = `${chatKey}:stash`;
+  const readStash = () => {
+    const kept = loadDraft(site ?? "", stashKey);
+    return kept.updatedAt ? { text: kept.text, attachments: kept.attachments } : null;
+  };
+  const [stashed, setStashedState] = useState<{ text: string; attachments: Attachment[] } | null>(readStash);
+  const setStashed = (next: { text: string; attachments: Attachment[] } | null) => {
+    setStashedState(next);
+    saveDraft(site ?? "", stashKey, next?.text ?? "", next?.attachments ?? []);
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => setStashedState(readStash()), [site, stashKey]);
+  const [menuIndex, setMenuIndex] = useState(0);
+  /** The microphone: "opening" while macOS asks the person, "on" while it records. */
+  const [mic, setMic] = useState<"off" | "opening" | "on">("off");
+  const recording = mic === "on";
+  const [transcribing, setTranscribing] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const recorderRef = useRef<RecorderSession | null>(null);
+  /** The press that is down on the microphone button, if it began a recording. */
+  const micPress = useRef<number | null>(null);
+  /** Counts recordings: one that was cancelled while the microphone opened must not start. */
+  const micRun = useRef(0);
+  const pasteInlineUntil = useRef<number>(0);
   const lastStopAt = useRef(0);
   const depth = useRef(0);
   const canUpload = Boolean(site && s.slug === site && s.ready && s.can("media:upload"));
+
+  // The newest text, for work that ends later than it began (dictation).
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  // The caret as of the text it was read in; words put in from elsewhere leave it at their end.
+  const [caretIn, setCaretIn] = useState({ value: "", at: 0 });
+  const caret = caretIn.value === value ? caretIn.at : value.length;
+  const put = (text: string, at = text.length) => {
+    onChange(text);
+    setCaretIn({ value: text, at });
+    requestAnimationFrame(() => {
+      ref.current?.focus();
+      if (ref.current?.value === text) ref.current.setSelectionRange(at, at);
+    });
+  };
+
+  const [dismissedAt, setDismissedAt] = useState<string | null>(null);
+  const found = useMemo(() => triggerAt(value, caret), [value, caret]);
+  const triggerKey = found && `${found.kind}:${found.start}`;
+  useEffect(() => {
+    if (triggerKey !== dismissedAt) setDismissedAt(null);
+  }, [triggerKey, dismissedAt]);
+  const trigger = triggerKey === dismissedAt ? null : found;
+
+  const mentionItems = useMemo(() => {
+    if (!trigger || trigger.kind !== "mention" || !site || s.slug !== site || !s.ready) return [];
+    const q = trigger.query;
+    const out: Array<{ key: string; label: string; hint?: string; icon: string; attachment: Attachment }> = [];
+    for (const pt of s.schema.postTypes) {
+      const list = pt.kind === "singleton" ? [s.singleton(pt.slug)].filter(Boolean) : s.list(pt.slug).slice(0, 40);
+      for (const e of list) {
+        if (!e) continue;
+        const label = s.label(e);
+        const hint = pt.kind === "singleton" ? "Site" : pt.pluralName;
+        if (q && !`${label} ${hint} ${e.slug ?? ""}`.toLowerCase().includes(q)) continue;
+        out.push({
+          key: `e:${e.id}`,
+          label,
+          hint,
+          icon: pt.slug === "pages" ? "pages" : "file",
+          attachment: { kind: "entry", id: e.id, label },
+        });
+      }
+    }
+    for (const c of s.schema.components) {
+      const label = c.label || c.slug;
+      if (q && !`${label} ${c.slug}`.toLowerCase().includes(q)) continue;
+      out.push({
+        key: `c:${c.slug}`,
+        label,
+        hint: "Section",
+        icon: "component",
+        attachment: { kind: "component", id: c.slug, label },
+      });
+    }
+    for (const m of s.assets.slice(0, 30)) {
+      if (q && !m.filename.toLowerCase().includes(q)) continue;
+      out.push({
+        key: `m:${m.id}`,
+        label: m.filename,
+        hint: "Media",
+        icon: "media",
+        attachment: { kind: "media", id: m.id, label: m.filename },
+      });
+    }
+    return out.slice(0, 8);
+  }, [trigger, site, s]);
+
+  const slashItems = useMemo(() => {
+    if (!trigger || trigger.kind !== "slash") return [];
+    return SLASH_COMMANDS.filter((c) => !trigger.query || c.id.includes(trigger.query) || c.hint.toLowerCase().includes(trigger.query));
+  }, [trigger]);
+
+  const commandOpen = Boolean((trigger?.kind === "mention" && mentionItems.length > 0) || (trigger?.kind === "slash" && slashItems.length > 0));
+  useEffect(() => setMenuIndex(0), [trigger?.kind, trigger?.query]);
+
+  // Held-send automation: when all uploads finish while a send is held, it goes on its way.
+  const cancelHeld = useCallback(() => setHeldSend(null), []);
+  const heldCount = heldSend ? uploading.length : 0;
+  useEffect(() => {
+    onHeldSendChange?.(heldCount, cancelHeld);
+  }, [heldCount, cancelHeld, onHeldSendChange]);
+  useEffect(() => {
+    if (!heldSend || uploading.length > 0) return;
+    setHeldSend(null);
+    // An image that did not upload was announced; the message waits for the person to decide.
+    if (uploadFailed.current || !value.trim()) return;
+    if (!running) onSend();
+    else if (heldSend === "steer" && onSteer) onSteer();
+    else onQueue?.();
+  }, [heldSend, uploading.length, value, running, onSend, onQueue, onSteer]);
+
+  // Type-anywhere / Paste-anywhere focus redirect + Shift+Cmd+V inline-paste bypass detector.
+  useEffect(() => {
+    const isBlockedTarget = (el: HTMLElement | null) => {
+      if (!el) return false;
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable) return true;
+      if (el.closest(".modal-backdrop, .popover, [role='dialog'], [data-chat-find], [data-quote-comment]")) return true;
+      return false;
+    };
+    const onWinKey = (e: KeyboardEvent) => {
+      if (isCommandMod(e) && e.shiftKey && (e.code === "KeyV" || e.key.toLowerCase() === "v")) {
+        pasteInlineUntil.current = Date.now() + 1000;
+        return;
+      }
+      if (e.key === "Escape" && heldSend) {
+        setHeldSend(null);
+        return;
+      }
+      if (e.key === "Escape" && mic !== "off") {
+        cancelRecording();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (e.key.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (isBlockedTarget(target) || document.querySelector("[role='dialog'], .modal-backdrop")) return;
+      if (target?.closest("button, a, [role='button'], [role='menuitem'], [data-ask-user], [data-composer-approval]")) return;
+      if (!ref.current) return;
+      ref.current.focus();
+    };
+    const onWinPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (isBlockedTarget(target) || !ref.current || target === ref.current) return;
+      const files = [...(e.clipboardData?.files ?? [])];
+      if (files.length) {
+        e.preventDefault();
+        ref.current.focus();
+        void upload(files);
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    window.addEventListener("paste", onWinPaste);
+    return () => {
+      window.removeEventListener("keydown", onWinKey);
+      window.removeEventListener("paste", onWinPaste);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heldSend, mic, ref]);
+
+  const cancelRecording = () => {
+    micRun.current++;
+    micPress.current = null;
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setMic("off");
+  };
+  // Leaving the page lets go of the microphone.
+  useEffect(
+    () => () => {
+      micRun.current++;
+      recorderRef.current?.cancel();
+      recorderRef.current = null;
+    },
+    [],
+  );
+
+  const stopAndTranscribe = async () => {
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    setMic("off");
+    if (!rec) return;
+    const run = micRun.current;
+    setTranscribing(true);
+    try {
+      const wav = await rec.stop();
+      const vocab = [
+        s.site?.name || "",
+        ...[...s.entries.values()].slice(0, 30).map((e) => s.label(e)),
+        ...s.schema.components.slice(0, 20).map((c) => c.label || ""),
+      ].filter(Boolean);
+      const transcript = await transcribeAudioWav(wav, vocab);
+      if (run !== micRun.current) return;
+      if (transcript) put(joinDraft(valueRef.current, transcript, " "));
+      else s.toast("No speech heard.", "info");
+    } catch (err) {
+      s.toast(err instanceof Error ? err.message : "Voice transcription failed.", "error");
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const startRecording = async () => {
+    if (mic !== "off" || transcribing) return;
+    const run = ++micRun.current;
+    setMic("opening");
+    try {
+      const rec = await startMicRecorder(setMicLevel);
+      // Let go of, or cancelled, while macOS asked about the microphone.
+      if (run !== micRun.current) {
+        rec.cancel();
+        return;
+      }
+      recorderRef.current = rec;
+      setMic("on");
+    } catch (err) {
+      if (run !== micRun.current) return;
+      setMic("off");
+      s.toast(err instanceof Error ? err.message : "Could not access microphone.", "error");
+    }
+  };
+
+  const applySlashCommand = (cmd: SlashCommand) => {
+    if (cmd.id === "clear" && running) {
+      s.toast("Stop the reply first, then start a fresh context.", "info");
+      return;
+    }
+    onChange("");
+    if (cmd.id === "clear") {
+      onFreshContext?.();
+      return;
+    }
+    if (cmd.id === "publish") {
+      onOpenPublish?.();
+      return;
+    }
+    const prompts: Record<string, string> = {
+      review: "Review the active page on both desktop and mobile viewports and fix any layout, visual, or console issues.",
+      seo: "Review this site's titles, meta descriptions, heading hierarchy, canonical URLs, and structured data, then fix any issues.",
+      accessibility: "Check this site for contrast, missing image alt text, unlabeled inputs, and keyboard accessibility, then fix any issues.",
+    };
+    const next = prompts[cmd.id];
+    if (next) put(next);
+  };
+
+  const applyMention = (item: (typeof mentionItems)[number]) => {
+    if (!trigger) return;
+    // The words after the mention stay; one space is enough between the two halves.
+    const end = /\s$/.test(value.slice(0, trigger.start)) && /^ /.test(value.slice(trigger.end)) ? trigger.end + 1 : trigger.end;
+    const next = splice(value, trigger.start, end, "");
+    put(next.text, next.caret);
+    onAttachments((list) => withAttachment(list, item.attachment));
+  };
+
   useLayoutEffect(() => {
     if (ref.current) fitHeight(ref.current);
   }, [value, ref]);
@@ -902,12 +1212,14 @@ export function Composer({
         await attachReference(images);
         return;
       }
+      if (!uploading.length) uploadFailed.current = false;
       for (const f of images) {
         setUploading((u) => [...u, f.name]);
         try {
           const [asset, img] = await Promise.all([store.upload(f), downscaleImageFile(f).catch(() => null)]);
           onAttachments((list) => withAttachment(list, { kind: "media", id: asset.id, label: asset.filename, ...(img ? { image: img } : {}) }));
         } catch (err) {
+          uploadFailed.current = true;
           s.toast(`${f.name}: ${err instanceof Error ? err.message : "not uploaded"}`, "error");
         } finally {
           setUploading((u) => {
@@ -923,7 +1235,11 @@ export function Composer({
 
   const safeSend = () => {
     if (Date.now() - lastStopAt.current < 500) return;
-    if (uploading.length > 0 || !value.trim()) return;
+    if (!value.trim()) return;
+    if (uploading.length > 0) {
+      setHeldSend("send");
+      return;
+    }
     onSend();
   };
 
@@ -934,6 +1250,47 @@ export function Composer({
 
   return (
     <div className="composer-wrap">
+      {commandOpen && trigger && (
+        <div className="composer-cmd-menu" role="listbox" aria-label={trigger.kind === "slash" ? "Quick actions" : "Mention from site"} data-composer-cmd-menu="">
+          {trigger.kind === "slash"
+            ? slashItems.map((cmd, idx) => (
+                <button
+                  key={cmd.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === menuIndex}
+                  className={cx("composer-cmd-row", idx === menuIndex && "on")}
+                  onMouseEnter={() => setMenuIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashCommand(cmd);
+                  }}
+                >
+                  <Icon name={cmd.icon} size={14} />
+                  <strong className="mono">{cmd.label}</strong>
+                  <span className="muted small">{cmd.hint}</span>
+                </button>
+              ))
+            : mentionItems.map((m, idx) => (
+                <button
+                  key={m.key}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === menuIndex}
+                  className={cx("composer-cmd-row", idx === menuIndex && "on")}
+                  onMouseEnter={() => setMenuIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyMention(m);
+                  }}
+                >
+                  <Icon name={m.icon} size={14} />
+                  <strong>{m.label}</strong>
+                  {m.hint && <span className="muted small">{m.hint}</span>}
+                </button>
+              ))}
+        </div>
+      )}
       <div
         className={cx("composer", drag && "dragging")}
         data-composer=""
@@ -992,8 +1349,20 @@ export function Composer({
               const thumbSrc = refImg && a.image ? `data:${a.image.mediaType};base64,${a.image.data}` : mediaSrc(a.id);
               return (
                 <span key={`${a.kind}:${a.id}:${a.path ?? ""}`} className={cx("ctx-chip", image && "ctx-thumb")} data-tip={refImg ? `${a.label} (reference)` : a.localPath ? a.localPath : image ? a.label : undefined} data-attached={a.path ? `${a.id}:${a.path}` : a.id} data-attached-kind={a.kind}>
-                  {image ? <img src={thumbSrc} alt="" /> : <Icon name={chipIcon(a)} size={12} />}
+                  {image ? (
+                    <img
+                      src={thumbSrc}
+                      alt=""
+                      onClick={() => onInspectImage?.(thumbSrc, a.label)}
+                      style={onInspectImage ? { cursor: "zoom-in" } : undefined}
+                    />
+                  ) : (
+                    <Icon name={chipIcon(a)} size={12} />
+                  )}
                   <span className={cx(image && "sr-only")}>{a.label}</span>
+                  <button type="button" aria-label={`Remove ${a.label}`} onClick={() => onAttachments((list) => list.filter((x) => !sameAttachment(x, a)))}>
+                    <Icon name="x" size={11} />
+                  </button>
                   {image && (
                     <button
                       type="button"
@@ -1005,9 +1374,6 @@ export function Composer({
                       <Icon name="pen" size={10} />
                     </button>
                   )}
-                  <button type="button" aria-label={`Remove ${a.label}`} onClick={() => onAttachments((list) => list.filter((x) => !sameAttachment(x, a)))}>
-                    <Icon name="x" size={11} />
-                  </button>
                 </span>
               );
             })}
@@ -1029,8 +1395,16 @@ export function Composer({
           autoFocus={autoFocus}
           onFocus={onIntent}
           onChange={(e) => {
+            setHistoryIdx(-1);
+            if (heldSend) setHeldSend(null);
             onChange(e.target.value);
+            setCaretIn({ value: e.target.value, at: e.target.selectionStart });
             onIntent?.();
+            onTyped?.();
+          }}
+          onSelect={(e) => {
+            const { value: now, selectionStart: at } = e.currentTarget;
+            setCaretIn((c) => (c.value === now && c.at === at ? c : { value: now, at }));
           }}
           onPaste={(e) => {
             const files = [...e.clipboardData.files];
@@ -1051,15 +1425,18 @@ export function Composer({
                 cleaned = replaceSecretWithPlaceholder(cleaned, d.raw, d.suggestedKey);
               }
               if (cleaned.trim()) {
-                onChange(value ? `${value}${cleaned}` : cleaned);
+                const next = splice(value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd, cleaned);
+                put(next.text, next.caret);
               }
               return;
             }
-            // Auto-fold very large pastes (>6,000 chars) into a removable text file chip.
-            if (pasted.length > AUTO_FOLD_PASTE_CHARS) {
+            // Auto-fold very large pastes (>6,000 UTF-8 bytes) unless user pressed Shift+Cmd+V to paste inline.
+            const byteLen = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(pasted).length : pasted.length;
+            const bypassFold = Date.now() < pasteInlineUntil.current;
+            if (byteLen > AUTO_FOLD_PASTE_CHARS && !bypassFold) {
               e.preventDefault();
               const id = `paste:${Date.now().toString(36)}`;
-              const label = `pasted-text-${Math.round(pasted.length / 1000)}k.txt`;
+              const label = `pasted-text-${Math.round(byteLen / 1000)}k.txt`;
               onAttachments((list) =>
                 withAttachment(list, {
                   kind: "file",
@@ -1067,19 +1444,72 @@ export function Composer({
                   label,
                   textContent: pasted,
                   mimeType: "text/plain",
-                  sizeBytes: pasted.length,
+                  sizeBytes: byteLen,
                   pastedText: true,
                 }),
               );
-              s.toast(`Folded long paste into ${label}.`, "info");
+              s.toast(`Folded long paste into ${label}. Use ⇧⌘V to paste inline.`, "info");
             }
           }}
           onKeyDown={(e) => {
+            if (commandOpen && trigger) {
+              const count = trigger.kind === "slash" ? slashItems.length : mentionItems.length;
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setMenuIndex((i) => (i + 1) % count);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setMenuIndex((i) => (i - 1 + count) % count);
+                return;
+              }
+              if (e.key === "Enter" || e.key === "Tab") {
+                e.preventDefault();
+                if (trigger.kind === "slash") {
+                  const chosen = slashItems[menuIndex];
+                  if (chosen) applySlashCommand(chosen);
+                } else {
+                  const chosen = mentionItems[menuIndex];
+                  if (chosen) applyMention(chosen);
+                }
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setDismissedAt(triggerKey);
+                return;
+              }
+            }
+            // Arrow-Up recalls prior prompts in this chat when composer is empty (or already browsing history).
+            const at = historyIndex(value, promptHistory, historyIdx);
+            if (e.key === "ArrowUp" && !e.shiftKey && !e.metaKey && !e.ctrlKey && promptHistory.length > 0 && (!value || at >= 0)) {
+              const next = Math.min(promptHistory.length - 1, at + 1);
+              if (next !== at) {
+                e.preventDefault();
+                setHistoryIdx(next);
+                onChange(promptHistory[promptHistory.length - 1 - next]!);
+                return;
+              }
+            }
+            if (e.key === "ArrowDown" && at >= 0) {
+              e.preventDefault();
+              const next = at - 1;
+              setHistoryIdx(next);
+              onChange(next < 0 ? "" : promptHistory[promptHistory.length - 1 - next]!);
+              return;
+            }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              if (uploading.length > 0 || !value.trim()) return;
+              if (!value.trim()) return;
+              const steers = running && (isCommandMod(e) || e.altKey) && Boolean(onSteer);
+              if (uploading.length > 0) {
+                setHeldSend(steers ? "steer" : "send");
+                return;
+              }
               if (running) {
-                if ((isCommandMod(e) || e.altKey) && onSteer) onSteer();
+                if (steers) onSteer!();
                 else if (onQueue) onQueue();
               } else {
                 safeSend();
@@ -1101,8 +1531,90 @@ export function Composer({
               />
             )}
             {children}
+            {stashed ? (
+              <button
+                type="button"
+                className="stash-pill"
+                data-tip="Restore stashed draft"
+                onClick={() => {
+                  const back = stashed;
+                  // What is in the box now takes its place, rather than being lost.
+                  setStashed(value.trim() || attachments.length ? { text: value, attachments: [...attachments] } : null);
+                  onChange(back.text);
+                  onAttachments(() => back.attachments);
+                  ref.current?.focus();
+                }}
+                data-restore-stash=""
+              >
+                <Icon name="history" size={12} />
+                <span>Restore draft</span>
+              </button>
+            ) : value.trim().length > 24 ? (
+              <button
+                type="button"
+                className="icon-btn stash-btn"
+                aria-label="Stash draft"
+                data-tip="Stash draft for later"
+                onClick={() => {
+                  setStashed({ text: value, attachments: [...attachments] });
+                  onChange("");
+                  onAttachments(() => []);
+                }}
+                data-stash-draft=""
+              >
+                <Icon name="history" size={14} />
+              </button>
+            ) : null}
           </div>
           <div className="composer-right">
+            {isDesktop() && (
+              <button
+                type="button"
+                className={cx("icon-btn mic-btn", recording && "recording")}
+                aria-label={recording ? "Stop recording" : transcribing ? "Transcribing voice" : "Dictate message (click or hold)"}
+                data-tip={recording ? "Stop recording (Esc to cancel)" : "Voice input (tap or hold)"}
+                disabled={transcribing}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  if (mic !== "off") {
+                    if (recording) void stopAndTranscribe();
+                    else cancelRecording();
+                    return;
+                  }
+                  // Kept while the pointer leaves the button, so letting go anywhere ends the hold.
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  micPress.current = Date.now();
+                  void startRecording();
+                }}
+                onPointerUp={() => {
+                  const since = micPress.current;
+                  micPress.current = null;
+                  // A tap goes on recording until the next one; a hold ends here.
+                  if (since === null || Date.now() - since < 300) return;
+                  if (recording) void stopAndTranscribe();
+                  else if (mic === "opening") cancelRecording();
+                }}
+                onPointerCancel={() => {
+                  if (micPress.current !== null) cancelRecording();
+                }}
+                onClick={(e) => {
+                  // The keyboard's click: the pointer's was handled above.
+                  if (e.detail !== 0) return;
+                  if (recording) void stopAndTranscribe();
+                  else if (mic === "off") void startRecording();
+                  else cancelRecording();
+                }}
+                data-voice-btn=""
+              >
+                {transcribing ? (
+                  <span className="spinner" />
+                ) : recording ? (
+                  <span className="mic-wave" style={{ transform: `scaleY(${0.35 + micLevel * 0.9})` }} />
+                ) : (
+                  <Icon name="mic" size={15} />
+                )}
+              </button>
+            )}
             {running ? (
               <>
                 {value.trim() && onQueue && (
@@ -1144,6 +1656,40 @@ export function Composer({
           </span>
         )}
         <span className="composer-foot-fill" />
+        {usage && usage.usedTokens > 0 && (
+          <span
+            className={cx(
+              "context-meter num",
+              usage.maxTokens && usage.usedTokens / usage.maxTokens >= 0.9
+                ? "danger"
+                : usage.maxTokens && usage.usedTokens / usage.maxTokens >= 0.8
+                  ? "warn"
+                  : undefined,
+            )}
+            data-tip={
+              usage.maxTokens
+                ? `Context: ${formatTokensCompact(usage.usedTokens)} of ${formatTokensCompact(usage.maxTokens)} tokens${usage.cachedInputTokens ? ` (${formatTokensCompact(usage.cachedInputTokens)} cached)` : ""}`
+                : `Tokens used: ${formatTokensCompact(usage.usedTokens)}`
+            }
+            data-context-meter=""
+          >
+            {usage.maxTokens ? (
+              <>
+                <span className="context-meter-bar">
+                  <span
+                    className="context-meter-fill"
+                    style={{ width: `${Math.min(100, Math.round((usage.usedTokens / usage.maxTokens) * 100))}%` }}
+                  />
+                </span>
+                <span>
+                  {formatTokensCompact(usage.usedTokens)} / {formatTokensCompact(usage.maxTokens)}
+                </span>
+              </>
+            ) : (
+              <span>{formatTokensCompact(usage.usedTokens)} tokens</span>
+            )}
+          </span>
+        )}
         <PermissionPill />
         <ModelSelect onConnect={onConnect} />
       </div>

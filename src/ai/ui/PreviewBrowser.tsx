@@ -43,7 +43,7 @@ import { Select } from "../../ui/Select";
 import { languageLabel } from "../../shell/LocaleTag";
 import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, onDesktopEvent, onReloadCanvases, registerCanvasController, reloadCanvases, useCanvasState, useDevServer, type DevStatus, type PickedElement } from "../../desktop/browser";
 import type { ChatRuntime } from "../runtime";
-import type { Attachment } from "../types";
+import type { ToolImage, Attachment } from "../types";
 import { ChangesView } from "./Changes";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { Markdown, splitFrontmatter } from "./Markdown";
@@ -1436,8 +1436,37 @@ interface Native {
 
 const clipText = (t: string, n: number) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
 
-/** A "Point to ask" pick, as the chat attaches it: what the model is told about the element. */
-function elementAttachment(info: PickedElement): Attachment {
+/** The page's picture with what the person drew on it. */
+async function drawnPicture(view: string, info: PickedElement): Promise<ToolImage | null> {
+  if (!info.strokes?.length || !info.viewport?.width) return null;
+  const shot = await canvasApi.screenshot(view);
+  const img = new Image();
+  img.src = `data:${shot.mediaType};base64,${shot.data}`;
+  await img.decode();
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0);
+  const scale = canvas.width / info.viewport.width;
+  ctx.scale(scale, scale);
+  ctx.strokeStyle = "#237ee4";
+  ctx.lineWidth = 3;
+  ctx.lineCap = ctx.lineJoin = "round";
+  for (const pts of info.strokes) {
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    // A dot is a line of one point.
+    if (pts.length === 1) ctx.lineTo(pts[0]![0] + 0.1, pts[0]![1]);
+    ctx.stroke();
+  }
+  const data = canvas.toDataURL("image/jpeg", 0.84).split(",")[1];
+  return data ? { mediaType: "image/jpeg", data } : null;
+}
+
+/** A "Point to ask" pick, as the chat attaches it: what the model is told about the element, and what was drawn. */
+export function elementAttachment(info: PickedElement, drawing: ToolImage | null = null): Attachment {
   const label = clipText(info.name || info.text || `<${info.tag}>`, 60);
   const detail = [
     `Page: ${info.path}${info.title ? ` (“${info.title}”)` : ""}`,
@@ -1448,10 +1477,19 @@ function elementAttachment(info: PickedElement): Attachment {
     `Box: ${info.box.width}×${info.box.height} px at x ${info.box.x}, y ${info.box.y} (page coordinates)`,
     `Style: color ${info.style.color}; background ${info.style.background}; font ${info.style.font}`,
     `HTML: ${info.html}`,
+    info.elements?.length ? `Additional selected elements (${info.elements.length}): ${info.elements.map((e) => `${e.selector}${e.source[0] ? ` (${e.source[0]})` : ""}`).join(", ")}` : "",
+    info.region ? `Selected region: ${info.region.width}×${info.region.height} at (${info.region.x}, ${info.region.y})` : "",
+    info.styleChanges?.length
+      ? `Visual style tweaks requested (apply these changes in the site CSS/component):\n${info.styleChanges
+          .map((c) => `- ${c.selector}${c.source ? ` [${c.source}]` : ""}: ${c.property}: ${c.previousValue || "inherit"} → ${c.value}`)
+          .join("\n")}`
+      : "",
+    drawing ? "The attached picture shows the page with the person's drawing over it, in blue: it marks what they mean." : "",
+    info.note ? `User note on selection: ${info.note}` : "",
   ]
     .filter(Boolean)
     .join("\n");
-  return { kind: "element", id: `${info.path}|${info.selector}`, label, path: info.path.split(/[?#]/)[0] || "/", detail };
+  return { kind: "element", id: `${info.path}|${info.selector}${info.region ? `|${info.region.x},${info.region.y}` : ""}${drawing ? `|drawing-${Date.now().toString(36)}` : ""}`, label, path: info.path.split(/[?#]/)[0] || "/", detail, ...(drawing ? { image: drawing } : {}) };
 }
 
 /** The dev server starting, or stopped by an error (with its output, Restart and a way out). */
@@ -1820,6 +1858,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     if (!native) return;
     return onDesktopEvent((e) => {
       const L = latest.current;
+      if (e.type === "canvas-device") {
+        if (e.id === L?.view) setMobile(e.mobile);
+        return;
+      }
       if (!L?.on || !("canvas" in e) || e.canvas !== L.view) return;
       if (e.type === "state" || e.type === "page-nav") L.follow(e.url);
       else if (e.type === "load" && e.finished && L.point) void canvasApi.eval(e.canvas, "window.__overtCanvas && window.__overtCanvas.pick(true)").catch(() => undefined);
@@ -1975,7 +2017,14 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     },
     picked: (info) => {
       setPoint(false);
-      void focusStudio().then(() => _onPoint(elementAttachment(info)));
+      void Promise.all([
+        drawnPicture(frontView, info).catch(() => null),
+        focusStudio(),
+      ]).then(([drawing]) => {
+        if (info.strokes?.length && !drawing) store.toast("Your drawing could not be added to the message.", "error");
+        _onPoint(elementAttachment(info, drawing));
+        if (info.note?.trim() && onAsk) onAsk(info.note.trim());
+      });
     },
     reveal: () => {
       setMode("browser");

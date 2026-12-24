@@ -115,6 +115,8 @@ const PATHS: Record<string, string> = {
   component: '<path d="m12 3 3.5 3.5L12 10 8.5 6.5z"/><path d="m17.5 8.5 3.5 3.5-3.5 3.5L14 12z"/><path d="m6.5 8.5 3.5 3.5-3.5 3.5L3 12z"/><path d="m12 14 3.5 3.5L12 21l-3.5-3.5z"/>',
   plug: '<path d="M9 2v5"/><path d="M15 2v5"/><path d="M5 7h14"/><path d="M6 7v4a6 6 0 0 0 12 0V7"/><path d="M12 17v5"/>',
   bolt: '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>',
+  branch: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5a6 6 0 0 1-6 6H8.5"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
   filter: '<path d="M4 5h16"/><path d="M7 12h10"/><path d="M10 19h4"/>',
   // The AI providers, in the model picker's rail (ai/ui/Composer.tsx): Studio's own line marks, one

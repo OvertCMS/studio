@@ -53,6 +53,8 @@ struct View {
     theme: Option<String>,
     last: ViewState,
     zoom: f64,
+    /// Shown as a phone.
+    mobile: bool,
 }
 
 pub struct Canvas {
@@ -194,7 +196,7 @@ impl Canvas {
             let _ = webview.with_webview(|pw| unsafe { crate::webkit::set_inspectable(pw.inner()) });
         }
         if let Ok(mut v) = self.views.lock() {
-            v.insert(canvas_id, View { webview, visible, bounds, theme: None, last: ViewState::default(), zoom: 1.0 });
+            v.insert(canvas_id, View { webview, visible, bounds, theme: None, last: ViewState::default(), zoom: 1.0, mobile: false });
         }
         Ok(false)
     }
@@ -309,6 +311,9 @@ impl Canvas {
     /// A phone (its user agent) or the computer; the page reloads to see it.
     pub fn device(&self, id: &str, mobile: bool) -> Result<()> {
         let wv = self.webview(id)?;
+        if let Some(v) = self.views.lock().map_err(|_| "busy".to_string())?.get_mut(id) {
+            v.mobile = mobile;
+        }
         #[cfg(target_os = "macos")]
         {
             // The phone's user agent, and its rounded screen (the frame Studio draws around it).
@@ -323,6 +328,10 @@ impl Canvas {
             let _ = (wv, mobile);
             Ok(())
         }
+    }
+
+    pub fn is_mobile(&self, id: &str) -> bool {
+        self.views.lock().ok().and_then(|v| v.get(id).map(|v| v.mobile)).unwrap_or(false)
     }
 
     /// The site in dark or light (`None`: as the computer is).

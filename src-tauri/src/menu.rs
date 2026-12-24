@@ -6,11 +6,15 @@
 
 use crate::state::Shared;
 use serde_json::json;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuEvent, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{App, AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 const DOCS_URL: &str = "https://docs.overtcms.com";
+static LAST_CLOSE_TAB: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn install(app: &App) -> tauri::Result<()> {
     let handle = app.handle();
@@ -83,6 +87,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .build(handle)?;
 
     let shortcuts = MenuItemBuilder::with_id("keyboard-shortcuts", "Keyboard Shortcuts").build(handle)?;
+    let export_diagnostics = MenuItemBuilder::with_id("export-diagnostics", "Export Support Diagnostics…").build(handle)?;
     let docs = MenuItemBuilder::with_id("open-docs", "OvertCMS Documentation").build(handle)?;
     let check_updates_help = MenuItemBuilder::with_id("check-updates-help", "Check for Updates…").build(handle)?;
 
@@ -177,6 +182,8 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .item(&shortcuts)
         .item(&docs)
         .separator()
+        .item(&export_diagnostics)
+        .separator()
         .item(&check_updates_help);
     #[cfg(not(target_os = "macos"))]
     {
@@ -216,6 +223,35 @@ pub fn handle_event(app: &AppHandle, event: MenuEvent) {
         }
         "open-docs" => {
             let _ = app.opener().open_url(DOCS_URL, None::<&str>);
+        }
+        "export-diagnostics" => {
+            if let Some(st) = app.try_state::<Shared>() {
+                let st = st.inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(msg) = crate::server::diagnostics::export(&st).await {
+                        st.app
+                            .dialog()
+                            .message(msg)
+                            .title("Diagnostics could not be saved")
+                            .kind(MessageDialogKind::Error)
+                            .show(|_| {});
+                    }
+                });
+            }
+        }
+        "close-tab" => {
+            // Suppress Cmd+W auto-repeat so holding the key closes one tab rather than wiping every tab.
+            if let Ok(mut last) = LAST_CLOSE_TAB.lock() {
+                let now = Instant::now();
+                // A repeat counts as the last press, so a key held down stays one press.
+                let repeat = last.replace(now).is_some_and(|t| now.duration_since(t) < Duration::from_millis(220));
+                if repeat {
+                    return;
+                }
+            }
+            if let Some(st) = app.try_state::<Shared>() {
+                let _ = st.events.send(json!({ "type": "menu-action", "action": "close-tab" }));
+            }
         }
         "close-window" => {
             // Use `get_window` (not `get_webview_window`), which works even when Canvas child webviews are attached.

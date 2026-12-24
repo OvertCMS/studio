@@ -202,7 +202,11 @@
   });
 
   // Moves within the page (pushState) that the browser does not announce.
-  const moved = () => send({ type: "nav", url: location.href, title: document.title });
+  const moved = () => {
+    // What was picked, drawn and tried on the last page stays there.
+    if (picking && location.href !== pickedOn) setPicking(true);
+    send({ type: "nav", url: location.href, title: document.title });
+  };
   for (const fn of ["pushState", "replaceState"]) {
     const orig = history[fn];
     history[fn] = function (...args) {
@@ -324,9 +328,16 @@
     if (name && (leaf || name.length <= 80)) bits.push(JSON.stringify(clip(name, role === "paragraph" || role === "listitem" || role === "blockquote" ? 180 : 100)));
     bits.push(`[ref=${refOf(el)}]`);
     if (role === "heading") bits.push(`[level=${el.tagName.slice(1) || el.getAttribute("aria-level") || "2"}]`);
-    if (el.tagName === "A" && el.getAttribute("href")) bits.push(`→ ${el.getAttribute("href")}`);
+    if (el.tagName === "A" && el.getAttribute("href")) {
+      const href = el.getAttribute("href");
+      bits.push(`→ ${href.startsWith("data:") ? "data:[redacted]" : clip(href, 180)}`);
+    }
     if (role === "textbox" || role === "searchbox" || role === "combobox" || role === "slider") {
-      if ("value" in el) bits.push(`value=${JSON.stringify(clip(String(el.value), 80))}`);
+      if ("value" in el) {
+        const isSecret = el.type === "password" || getComputedStyle(el).webkitTextSecurity === "disc";
+        const val = isSecret && el.value ? "••••••••" : clip(String(el.value), 80);
+        bits.push(`value=${JSON.stringify(val)}`);
+      }
       if (el.getAttribute("placeholder")) bits.push(`placeholder=${JSON.stringify(el.getAttribute("placeholder"))}`);
     }
     if (role === "checkbox" || role === "radio") bits.push(el.checked ? "[checked]" : "[unchecked]");
@@ -448,6 +459,31 @@
     }
     throw new Error("Say which element: a ref from browser_snapshot, a CSS selector or its text.");
   }
+  const FIELDS = "input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]),textarea,select,[contenteditable=''],[contenteditable=true],[role=textbox]";
+  /** The field a tool types in: its ref or selector, its label (or placeholder or name), else the one with the focus. */
+  function findField(t) {
+    if (t.ref || t.selector) return find(t);
+    const label = one(t.label);
+    if (!label) {
+      const on = document.activeElement;
+      if (on && on.matches?.(FIELDS)) return on;
+      throw new Error("Say which field: a ref from the page's snapshot, a CSS selector or its label.");
+    }
+    const want = label.toLowerCase();
+    let best = null;
+    let bestScore = 0;
+    for (const el of document.querySelectorAll(FIELDS)) {
+      if (hidden(el)) continue;
+      const names = [nameOf(el), el.getAttribute("placeholder"), el.getAttribute("name"), el.id].map((n) => one(n).toLowerCase()).filter(Boolean);
+      const score = Math.max(0, ...names.map((n) => (n === want ? 3 : n.startsWith(want) ? 2 : n.includes(want) ? 1 : 0)));
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+    if (!best) throw new Error(`No field on the page is labeled “${label}”`);
+    return best;
+  }
   const describe = (el) => {
     const role = roleOf(el) || el.tagName.toLowerCase();
     const name = clip(nameOf(el), 80);
@@ -463,9 +499,32 @@
     const ev = type.startsWith("pointer") ? new PointerEvent(type, { pointerId: 1, pointerType: "mouse", isPrimary: true, ...init }) : new MouseEvent(type, init);
     return el.dispatchEvent(ev);
   }
+  // Subtle animated cursor indicator shown briefly while the AI clicks, hovers, or types on the page.
+  let cursorEl = null;
+  let cursorTimer = 0;
+  function showAgentCursor(x, y) {
+    if (!cursorEl) {
+      cursorEl = document.createElement("div");
+      cursorEl.id = "overt-agent-cursor";
+      cursorEl.style.cssText = "all:initial;position:fixed;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:999px;border:2px solid #237ee4;background:rgb(35 126 228 / .18);pointer-events:none;z-index:2147483646;transition:left 160ms cubic-bezier(.2,0,0,1),top 160ms cubic-bezier(.2,0,0,1),opacity 220ms ease,transform 160ms ease;opacity:0;";
+      document.documentElement.appendChild(cursorEl);
+    }
+    cursorEl.style.left = `${x}px`;
+    cursorEl.style.top = `${y}px`;
+    cursorEl.style.opacity = "1";
+    cursorEl.style.transform = "scale(1.15)";
+    requestAnimationFrame(() => {
+      if (cursorEl) cursorEl.style.transform = "scale(1)";
+    });
+    clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(() => {
+      if (cursorEl) cursorEl.style.opacity = "0";
+    }, 900);
+  }
   function click(t) {
     const el = find(t);
     const { x, y, r } = center(el);
+    showAgentCursor(x, y);
     if (r.width === 0 && r.height === 0) throw new Error(`${describe(el)} has no size on the page: it cannot be clicked.`);
     const hit = document.elementFromPoint(x, y);
     const target = hit && (hit === el || el.contains(hit)) ? hit : el;
@@ -492,6 +551,7 @@
   function hover(t) {
     const el = find(t);
     const { x, y } = center(el);
+    showAgentCursor(x, y);
     for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) pointer(type, el, x, y, { bubbles: !type.endsWith("enter") });
     return `Hovering ${describe(el)} (scripts see it; CSS :hover does not apply to a scripted pointer)`;
   }
@@ -499,8 +559,8 @@
     const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     return Object.getOwnPropertyDescriptor(proto, "value")?.set;
   };
-  function fill(t) {
-    const el = find(t);
+  function fill(t, field) {
+    const el = field || find(t);
     el.scrollIntoView({ block: "center", behavior: "instant" });
     el.focus({ preventScroll: true });
     const value = String(t.value ?? "");
@@ -533,7 +593,7 @@
         el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
       }
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      if (t.submit) return `${press({ key: "Enter" }, el)} after typing in ${describe(el)}`;
+      if (t.submit) return `${press({ key: "Enter", submit: true }, el)} after typing in ${describe(el)}`;
       return `Typed ${JSON.stringify(clip(value, 80))} in ${describe(el)}`;
     }
     if (el.isContentEditable) {
@@ -559,7 +619,7 @@
     if (go) {
       if (key === "Enter") {
         const form = el.form || el.closest?.("form");
-        if (el instanceof HTMLTextAreaElement) {
+        if (el instanceof HTMLTextAreaElement && !(t.submit && form)) {
           document.execCommand("insertText", false, "\n");
         } else if (el.matches?.("a[href],button,summary,[role=button],[role=link]")) {
           el.click();
@@ -608,30 +668,273 @@
     return { ready: document.readyState === "complete" && inflight === 0 && since >= quiet, readyState: document.readyState, inflight, quietFor: since };
   }
 
-  // ------------------------------------------------------------------ "Point to ask"
+  // ------------------------------------------------------------------ "Point to ask" + Inline Visual Annotator & Live Style Tweaker
   let picking = false;
   let suppressUntil = 0;
   let host = null;
+  let shadow = null;
   let box = null;
   let tag = null;
+  let selLayer = null;
+  let regionBox = null;
+  let drawSvg = null;
+  let toolbarEl = null;
+  let panelEl = null;
   let hovered = null;
+  let mode = "select"; // "select" | "region" | "draw"
+  let selectedEls = [];
+  let selectedRegion = null; // in page coordinates, as the strokes are: both stay put as the page scrolls
+  let strokes = [];
+  let activeStroke = null;
+  let regionDrag = null;
+  let styleOpen = false;
+  let noteText = "";
+  let pickedOn = "";
+  const styleOriginals = new Map(); // el -> its style attribute before anything was tried
+  const styleChanges = new Map(); // `${idx}:${prop}` -> { selector, source, property, previousValue, value }
   const accent = "#237ee4";
+
+  const hexOf = (c, otherwise) => (c ? `#${[c.r, c.g, c.b].map((n) => Math.round(n).toString(16).padStart(2, "0")).join("")}` : otherwise);
+  const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+
+  function restoreAllStyles() {
+    for (const [el, before] of styleOriginals) {
+      if (before === null) el.removeAttribute("style");
+      else el.setAttribute("style", before);
+    }
+    styleOriginals.clear();
+    styleChanges.clear();
+  }
+
+  function applyLiveStyle(el, prop, nextVal) {
+    if (!el) return;
+    if (!styleOriginals.has(el)) styleOriginals.set(el, el.getAttribute("style"));
+    const prevComputed = getComputedStyle(el).getPropertyValue(prop).trim();
+    el.style.setProperty(prop, nextVal, "important");
+    const key = `${cssPath(el)}|${prop}`;
+    const existing = styleChanges.get(key);
+    styleChanges.set(key, {
+      selector: cssPath(el),
+      source: nearestSource(el),
+      property: prop,
+      previousValue: existing ? existing.previousValue : prevComputed,
+      value: nextVal,
+    });
+    renderSelectionBoxes();
+  }
+
+  function renderSelectionBoxes() {
+    if (!selLayer) return;
+    selLayer.innerHTML = "";
+    selectedEls.forEach((el, idx) => {
+      if (!el.isConnected) return;
+      const r = el.getBoundingClientRect();
+      const d = document.createElement("div");
+      d.className = "sel-box";
+      Object.assign(d.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+      const badge = document.createElement("span");
+      badge.className = "sel-num";
+      badge.textContent = String(idx + 1);
+      d.appendChild(badge);
+      selLayer.appendChild(d);
+    });
+    if (regionBox) {
+      if (selectedRegion) {
+        Object.assign(regionBox.style, {
+          display: "block",
+          left: `${selectedRegion.x - scrollX}px`,
+          top: `${selectedRegion.y - scrollY}px`,
+          width: `${selectedRegion.width}px`,
+          height: `${selectedRegion.height}px`,
+        });
+      } else {
+        regionBox.style.display = "none";
+      }
+    }
+  }
+
+  function renderStrokes() {
+    if (!drawSvg) return;
+    drawSvg.innerHTML = strokes
+      .map((pts) => `<polyline points="${pts.map((p) => `${p[0] - scrollX},${p[1] - scrollY}`).join(" ")}" fill="none" stroke="${accent}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>`)
+      .join("");
+  }
+
+  function renderToolbar() {
+    if (!toolbarEl) return;
+    const count = selectedEls.length + (selectedRegion ? 1 : 0) + (strokes.length ? 1 : 0);
+    const changes = styleChanges.size;
+    toolbarEl.innerHTML = `
+      <button type="button" class="tb-btn ${mode === "select" ? "on" : ""}" data-act="mode-select">Select</button>
+      <button type="button" class="tb-btn ${mode === "region" ? "on" : ""}" data-act="mode-region">Region</button>
+      <button type="button" class="tb-btn ${mode === "draw" ? "on" : ""}" data-act="mode-draw">Draw</button>
+      ${strokes.length ? `<button type="button" class="tb-btn" data-act="undo-stroke">Undo</button>` : ""}
+      ${count > 0 ? `<button type="button" class="tb-btn pri" data-act="send">Add to chat${changes ? ` (${changes} style)` : ""}</button>` : ""}
+      <button type="button" class="tb-btn" data-act="cancel">Esc</button>
+    `;
+  }
+
+  function renderPanel() {
+    if (!panelEl) return;
+    const primary = selectedEls[selectedEls.length - 1] || null;
+    if (!primary && !selectedRegion && strokes.length === 0) {
+      panelEl.style.display = "none";
+      return;
+    }
+    panelEl.style.display = "block";
+    const anchorRect = primary
+      ? primary.getBoundingClientRect()
+      : selectedRegion
+        ? { left: selectedRegion.x - scrollX, top: selectedRegion.y - scrollY, bottom: selectedRegion.y - scrollY + selectedRegion.height, right: selectedRegion.x - scrollX + selectedRegion.width }
+        : { left: innerWidth / 2 - 150, top: 64, bottom: 64, right: innerWidth / 2 + 150 };
+    const panelW = styleOpen && primary ? 316 : 292;
+    const left = Math.max(10, Math.min(anchorRect.left, innerWidth - panelW - 10));
+    const below = anchorRect.bottom + 10;
+    const top = below + (styleOpen ? 330 : 96) < innerHeight ? below : Math.max(54, anchorRect.top - (styleOpen ? 330 : 96));
+    Object.assign(panelEl.style, { left: `${left}px`, top: `${top}px`, width: `${panelW}px` });
+
+    const cs = primary ? getComputedStyle(primary) : null;
+    const fontSize = cs ? Math.round(parseFloat(cs.fontSize) || 16) : 16;
+    const fontWeight = cs ? String(cs.fontWeight || "400") : "400";
+    const radius = cs ? Math.round(parseFloat(cs.borderRadius) || 0) : 0;
+    const px = (name) => (cs ? Math.round(parseFloat(cs.getPropertyValue(name)) || 0) : 0);
+    const shownOpacity = cs ? parseFloat(cs.opacity) : 1;
+    const opacity = Math.round((Number.isFinite(shownOpacity) ? shownOpacity : 1) * 100);
+    const textHex = hexOf(cs && parseRgb(cs.color), "#1a1a1a");
+    // An element with no fill of its own shows the one behind it.
+    const bgHex = hexOf(primary && effectiveBg(primary), "#ffffff");
+    const weights = ["400", "500", "600", "700", "800"];
+    if (!weights.includes(fontWeight)) weights.unshift(fontWeight);
+    const side = (label, prop, min = 0) => `<label><span>${label}</span><input type="number" min="${min}" max="400" value="${px(prop)}" data-style="${prop}" data-unit="px" /></label>`;
+
+    const headerLabel = primary
+      ? `${describe(primary)}${selectedEls.length > 1 ? ` (+${selectedEls.length - 1})` : ""}`
+      : selectedRegion
+        ? `Region ${Math.round(selectedRegion.width)}×${Math.round(selectedRegion.height)}`
+        : `Drawing (${strokes.length})`;
+
+    panelEl.innerHTML = `
+      <div class="pn-head">
+        <span class="pn-title">${esc(headerLabel)}</span>
+        ${primary ? `<button type="button" class="pn-toggle ${styleOpen ? "on" : ""}" data-act="toggle-style">Style${styleChanges.size ? ` · ${styleChanges.size}` : ""}</button>` : ""}
+      </div>
+      ${styleOpen && primary ? `
+        <div class="pn-styles">
+          <label><span>Size</span><input type="number" min="8" max="120" value="${fontSize}" data-style="font-size" data-unit="px" /></label>
+          <label><span>Weight</span><select data-style="font-weight">
+            ${weights.map((w) => `<option value="${w}" ${fontWeight === w ? "selected" : ""}>${w}</option>`).join("")}
+          </select></label>
+          <label><span>Text</span><input type="color" value="${textHex}" data-style="color" /></label>
+          <label><span>Fill</span><input type="color" value="${bgHex}" data-style="background-color" /></label>
+          <label><span>Radius</span><input type="number" min="0" max="999" value="${radius}" data-style="border-radius" data-unit="px" /></label>
+          ${side("Pad top", "padding-top")}
+          ${side("Pad bottom", "padding-bottom")}
+          ${side("Pad left", "padding-left")}
+          ${side("Pad right", "padding-right")}
+          ${side("Space above", "margin-top", -400)}
+          ${side("Space below", "margin-bottom", -400)}
+          <label><span>Opacity</span><input type="number" min="0" max="100" value="${opacity}" data-style="opacity" data-unit="%" /></label>
+        </div>
+      ` : ""}
+      <div class="pn-row">
+        <input type="text" class="pn-note" placeholder="What should change? (Enter to add)" value="${esc(noteText)}" />
+        <button type="button" class="tb-btn pri" data-act="send">Add to chat</button>
+      </div>
+    `;
+    const noteInput = panelEl.querySelector(".pn-note");
+    if (noteInput) {
+      noteInput.addEventListener("input", (ev) => { noteText = ev.target.value; });
+      noteInput.addEventListener("keydown", (ev) => {
+        ev.stopPropagation();
+        if (ev.key === "Enter" && !ev.shiftKey) {
+          ev.preventDefault();
+          commitVisualPick();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          cancelVisualPick();
+        }
+      });
+      if (!styleOpen) noteInput.focus();
+    }
+    for (const ctrl of panelEl.querySelectorAll("[data-style]")) {
+      const prop = ctrl.getAttribute("data-style");
+      const unit = ctrl.getAttribute("data-unit") || "";
+      const onChange = () => {
+        // A field that leaves the page reports a last change: the picking it belonged to is over.
+        if (!picking || !prop || !primary || !selectedEls.includes(primary)) return;
+        let val = ctrl.value;
+        if (unit === "%") val = String(Math.max(0, Math.min(100, Number(val) || 0)) / 100);
+        else if (unit) val = `${val}${unit}`;
+        applyLiveStyle(primary, prop, val);
+        renderToolbar();
+      };
+      ctrl.addEventListener("input", onChange);
+      ctrl.addEventListener("change", onChange);
+    }
+  }
+
   function overlay() {
     if (host) return;
     host = document.createElement("div");
     host.id = "overt-canvas-pick";
     host.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
-    const shadow = host.attachShadow({ mode: "closed" });
+    shadow = host.attachShadow({ mode: "closed" });
     shadow.innerHTML = `<style>
-      .box{position:fixed;border:2px solid ${accent};background:color-mix(in srgb, ${accent} 10%, transparent);border-radius:3px;pointer-events:none;transition:left 50ms ease-out,top 50ms ease-out,width 50ms ease-out,height 50ms ease-out;box-sizing:border-box}
-      .box{display:none}
-      .tag{display:none;position:fixed;font:500 11px/1 ui-sans-serif,-apple-system,system-ui,sans-serif;color:#fff;background:${accent};padding:4px 6px;border-radius:4px;white-space:nowrap;pointer-events:none;max-width:60vw;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgb(0 0 0 / .18)}
-      .hint{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;font:500 12px/1 ui-sans-serif,-apple-system,system-ui,sans-serif;color:#fff;background:rgb(24 24 27 / .92);padding:6px 6px 6px 11px;border-radius:7px;box-shadow:0 4px 18px rgb(0 0 0 / .2);pointer-events:none;white-space:nowrap}
-      .hint kbd{font:inherit;font-size:11px;background:rgb(255 255 255 / .16);border-radius:4px;padding:2px 5px}
-      </style><div class="box"></div><div class="tag"></div><div class="hint">Click what you want to ask about<kbd>esc</kbd></div>`;
+      *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+      .box{display:none;position:fixed;border:2px solid ${accent};background:color-mix(in srgb,${accent} 10%,transparent);border-radius:3px;pointer-events:none;transition:left 50ms ease-out,top 50ms ease-out,width 50ms ease-out,height 50ms ease-out}
+      .tag{display:none;position:fixed;font:500 11px/1 -apple-system,system-ui,sans-serif;color:#fff;background:${accent};padding:4px 6px;border-radius:4px;white-space:nowrap;pointer-events:none;max-width:60vw;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgb(0 0 0 / .2)}
+      .sel-box{position:fixed;border:2px solid ${accent};background:color-mix(in srgb,${accent} 14%,transparent);border-radius:3px;pointer-events:none}
+      .sel-num{position:absolute;top:-9px;left:-9px;width:18px;height:18px;border-radius:999px;background:${accent};color:#fff;font-size:10px;font-weight:600;display:flex;align-items:center;justify-content:center}
+      .region{display:none;position:fixed;border:2px dashed ${accent};background:color-mix(in srgb,${accent} 10%,transparent);border-radius:4px;pointer-events:none}
+      .draw-svg{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none}
+      .tb{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:4px;background:rgb(24 24 27 / .94);border:1px solid rgb(255 255 255 / .12);padding:4px;border-radius:9px;box-shadow:0 6px 24px rgb(0 0 0 / .28);pointer-events:auto;backdrop-filter:blur(10px)}
+      .tb-btn{appearance:none;border:0;background:transparent;color:#d4d4d8;font-size:12px;font-weight:500;padding:5px 9px;border-radius:6px;cursor:pointer;line-height:1}
+      .tb-btn:hover{background:rgb(255 255 255 / .1);color:#fff}
+      .tb-btn.on{background:rgb(255 255 255 / .16);color:#fff}
+      .tb-btn.pri{background:${accent};color:#fff}
+      .tb-btn.pri:hover{filter:brightness(1.08)}
+      .pn{display:none;position:fixed;background:rgb(24 24 27 / .96);color:#f4f4f5;border:1px solid rgb(255 255 255 / .14);border-radius:10px;padding:9px;box-shadow:0 10px 30px rgb(0 0 0 / .36);pointer-events:auto;backdrop-filter:blur(12px)}
+      .pn-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
+      .pn-title{font-size:11.5px;font-weight:500;color:#e4e4e7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .pn-toggle{appearance:none;border:1px solid rgb(255 255 255 / .16);background:transparent;color:#d4d4d8;font-size:11px;padding:3px 7px;border-radius:5px;cursor:pointer;white-space:nowrap}
+      .pn-toggle.on{background:rgb(255 255 255 / .16);color:#fff}
+      .pn-styles{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid rgb(255 255 255 / .1)}
+      .pn-styles label{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#a1a1aa}
+      .pn-styles input[type=number],.pn-styles select{width:68px;background:rgb(255 255 255 / .08);color:#fff;border:1px solid rgb(255 255 255 / .14);border-radius:5px;padding:3px 5px;font-size:11px}
+      .pn-styles input[type=color]{width:34px;height:22px;border:1px solid rgb(255 255 255 / .16);border-radius:4px;background:transparent;padding:0;cursor:pointer}
+      .pn-row{display:flex;align-items:center;gap:6px}
+      .pn-note{flex:1;min-width:0;background:rgb(255 255 255 / .08);color:#fff;border:1px solid rgb(255 255 255 / .15);border-radius:6px;padding:6px 8px;font-size:12px;outline:none}
+      .pn-note:focus{border-color:rgb(255 255 255 / .36)}
+    </style>
+    <div class="box"></div><div class="tag"></div><div class="sel-layer"></div><div class="region"></div>
+    <svg class="draw-svg"></svg>
+    <div class="tb"></div><div class="pn"></div>`;
     box = shadow.querySelector(".box");
     tag = shadow.querySelector(".tag");
+    selLayer = shadow.querySelector(".sel-layer");
+    regionBox = shadow.querySelector(".region");
+    drawSvg = shadow.querySelector(".draw-svg");
+    toolbarEl = shadow.querySelector(".tb");
+    panelEl = shadow.querySelector(".pn");
+
+    const onUiClick = (e) => {
+      const btn = e.target.closest?.("[data-act]");
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const act = btn.getAttribute("data-act");
+      if (act.startsWith("mode-")) { mode = act.slice(5); highlight(null); renderToolbar(); }
+      else if (act === "undo-stroke") { strokes.pop(); renderStrokes(); renderToolbar(); renderPanel(); }
+      else if (act === "toggle-style") { styleOpen = !styleOpen; renderPanel(); }
+      else if (act === "send") { commitVisualPick(); }
+      else if (act === "cancel") { cancelVisualPick(); }
+    };
+    toolbarEl.addEventListener("click", onUiClick);
+    panelEl.addEventListener("click", onUiClick);
     document.documentElement.appendChild(host);
+  }
+  function isInOverlay(e) {
+    return e.composedPath && e.composedPath().includes(host);
   }
   function setPickCursor(on) {
     const existing = document.getElementById("overt-canvas-pick-cursor");
@@ -654,7 +957,12 @@
   }
   function highlight(el) {
     hovered = el;
-    if (!host || !el) return;
+    if (!host) return;
+    if (!el || mode !== "select") {
+      box.style.display = "none";
+      tag.style.display = "none";
+      return;
+    }
     const r = el.getBoundingClientRect();
     Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px`, display: "block" });
     const src = nearestSource(el);
@@ -667,6 +975,7 @@
     Object.assign(tag.style, { left: `${left}px`, top: `${top}px` });
   }
   const swallow = (e) => {
+    if (isInOverlay(e)) return;
     if (!picking && Date.now() > suppressUntil) return;
     e.preventDefault();
     e.stopPropagation();
@@ -678,9 +987,26 @@
     return el;
   }
   function onMove(e) {
-    if (!picking) return;
-    const el = elementAt(e.clientX, e.clientY);
-    if (el && el !== hovered) highlight(el);
+    if (!picking || isInOverlay(e)) return;
+    if (mode === "region" && regionDrag) {
+      selectedRegion = {
+        x: Math.min(regionDrag.x, e.clientX + scrollX),
+        y: Math.min(regionDrag.y, e.clientY + scrollY),
+        width: Math.abs(e.clientX + scrollX - regionDrag.x),
+        height: Math.abs(e.clientY + scrollY - regionDrag.y),
+      };
+      renderSelectionBoxes();
+      return;
+    }
+    if (mode === "draw" && activeStroke) {
+      activeStroke.push([Math.round(e.clientX + scrollX), Math.round(e.clientY + scrollY)]);
+      renderStrokes();
+      return;
+    }
+    if (mode === "select") {
+      const el = elementAt(e.clientX, e.clientY);
+      if (el && el !== hovered) highlight(el);
+    }
   }
   function cssPath(el) {
     const parts = [];
@@ -702,6 +1028,24 @@
     }
     return parts.join(" > ");
   }
+  const PRIVATE_FIELD = /password|one-time|otp|cc-|card|cvc|cvv|ssn|secret|token|api-?key/i;
+  /**
+   * An element's HTML as the chat may have it: the build's marks, scripts, what is in private
+   * fields and embedded files are left out. The copy is made in a document that loads and runs nothing.
+   */
+  function shareableHtml(el) {
+    const copy = document.implementation.createHTMLDocument("").importNode(el, true);
+    for (const n of [copy, ...copy.querySelectorAll("*")]) {
+      if (n.tagName === "SCRIPT" || n.tagName === "STYLE") n.textContent = "";
+      if (n.tagName === "TEXTAREA") n.textContent = "";
+      if (n.tagName === "INPUT" && ["type", "name", "id", "autocomplete"].some((a) => PRIVATE_FIELD.test(n.getAttribute(a) || "") || (a === "type" && /^hidden$/i.test(n.getAttribute(a) || "")))) n.removeAttribute("value");
+      for (const a of [...n.attributes]) {
+        if (a.name.startsWith("data-astro-") || a.name === "nonce") n.removeAttribute(a.name);
+        else if (/data:/i.test(a.value)) n.setAttribute(a.name, a.value.replace(/\bdata:[a-z0-9.+-]+\/[^"')\s]*/gi, "data:…"));
+      }
+    }
+    return copy.outerHTML;
+  }
   function info(el) {
     const r = el.getBoundingClientRect();
     let heading = "";
@@ -709,7 +1053,7 @@
       const h = n.matches?.("h1,h2,h3,h4") ? n : n.querySelector?.(":scope > h1, :scope > h2, :scope > h3, :scope > header h1, :scope > header h2");
       if (h) heading = one(h.textContent);
     }
-    const html = el.outerHTML.replace(/\sdata-astro-[\w-]+="[^"]*"/g, "");
+    const html = shareableHtml(el);
     const sources = [];
     for (let n = el; n && sources.length < 3; n = n.parentElement) {
       const s = sourceOf(n);
@@ -728,51 +1072,149 @@
       html: clip(html, 900),
       section: clip(heading, 120),
       source: sources,
-      box: { x: Math.round(r.left), y: Math.round(r.top + scrollY), width: Math.round(r.width), height: Math.round(r.height) },
+      box: { x: Math.round(r.left + scrollX), y: Math.round(r.top + scrollY), width: Math.round(r.width), height: Math.round(r.height) },
       style: { color: cs.color, background: cs.backgroundColor, font: `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily.split(",")[0]}` },
     };
   }
-  function commitPick(e) {
-    const el = elementAt(e.clientX, e.clientY) || hovered;
-    if (!el) return;
+  function commitVisualPick() {
+    const diffs = [...styleChanges.values()];
+    // The page as it is, not as it was tried: what was tried goes along as changes.
+    restoreAllStyles();
+    const region = selectedRegion && { x: Math.round(selectedRegion.x), y: Math.round(selectedRegion.y), width: Math.round(selectedRegion.width), height: Math.round(selectedRegion.height) };
+    const primaryEl = selectedEls[0] || (mode === "select" && !region && !strokes.length ? hovered : null);
+    const base = primaryEl
+      ? info(primaryEl)
+      : {
+          url: location.href,
+          path: location.pathname + location.search + location.hash,
+          title: document.title,
+          selector: "body",
+          role: "region",
+          tag: "body",
+          name: selectedRegion ? `Region ${Math.round(selectedRegion.width)}×${Math.round(selectedRegion.height)}` : "Page annotation",
+          text: "",
+          html: "",
+          section: "",
+          source: [],
+          box: region || { x: Math.round(scrollX), y: Math.round(scrollY), width: innerWidth, height: innerHeight },
+          style: { color: "", background: "", font: "" },
+        };
+    const extraElements = selectedEls.slice(1).map((el) => info(el));
+    // Studio draws the strokes on its picture of the page: in the window's coordinates, thinned to a fair size.
+    const every = Math.max(1, Math.ceil(strokes.reduce((n, pts) => n + pts.length, 0) / 1500));
+    const drawn = strokes.map((pts) => pts.filter((_p, i) => i % every === 0 || i === pts.length - 1).map((p) => [Math.round(p[0] - scrollX), Math.round(p[1] - scrollY)]));
+    const payload = {
+      ...base,
+      ...(extraElements.length ? { elements: extraElements } : {}),
+      ...(diffs.length ? { styleChanges: diffs } : {}),
+      ...(region ? { region } : {}),
+      ...(noteText.trim() ? { note: noteText.trim() } : {}),
+      ...(drawn.length ? { strokes: drawn, viewport: { width: innerWidth, height: innerHeight } } : {}),
+    };
     suppressUntil = Date.now() + 400;
     setPicking(false);
-    send({ type: "point", info: info(el) });
+    send({ type: "point", info: payload });
   }
-  function onPointerDown(e) {
-    if (!picking) {
-      if (Date.now() <= suppressUntil) swallow(e);
-      return;
-    }
-    swallow(e);
-    if (e.button === 0) commitPick(e);
-  }
-  function onClick(e) {
-    if (!picking) {
-      if (Date.now() <= suppressUntil) swallow(e);
-      return;
-    }
-    swallow(e);
-    commitPick(e);
-  }
-  function onKey(e) {
-    if (!picking || e.key !== "Escape") return;
-    swallow(e);
+  function cancelVisualPick() {
+    restoreAllStyles();
     setPicking(false);
     send({ type: "point-cancel" });
+  }
+  function onPointerDown(e) {
+    if (isInOverlay(e)) return;
+    if (!picking) {
+      if (Date.now() <= suppressUntil) swallow(e);
+      return;
+    }
+    swallow(e);
+    if (e.button !== 0) return;
+    if (mode === "region") {
+      regionDrag = { x: e.clientX + scrollX, y: e.clientY + scrollY };
+      selectedRegion = { ...regionDrag, width: 0, height: 0 };
+      renderSelectionBoxes();
+      return;
+    }
+    if (mode === "draw") {
+      activeStroke = [[Math.round(e.clientX + scrollX), Math.round(e.clientY + scrollY)]];
+      strokes.push(activeStroke);
+      renderStrokes();
+      return;
+    }
+    const el = elementAt(e.clientX, e.clientY) || hovered;
+    if (!el) return;
+    if (e.shiftKey) {
+      const idx = selectedEls.indexOf(el);
+      if (idx >= 0) selectedEls.splice(idx, 1);
+      else selectedEls.push(el);
+    } else {
+      selectedEls = [el];
+    }
+    renderSelectionBoxes();
+    renderToolbar();
+    renderPanel();
+  }
+  function onPointerUp(e) {
+    // The page never hears the end of a press it did not hear begin; a drag may end over the toolbar.
+    swallow(e);
+    if (!picking) return;
+    if (mode === "region" && regionDrag) {
+      regionDrag = null;
+      if (selectedRegion && (selectedRegion.width < 8 || selectedRegion.height < 8)) selectedRegion = null;
+      renderSelectionBoxes();
+      renderToolbar();
+      renderPanel();
+    } else if (mode === "draw" && activeStroke) {
+      activeStroke = null;
+      renderToolbar();
+      renderPanel();
+    }
+  }
+  function onClick(e) {
+    if (isInOverlay(e)) return;
+    if (!picking) {
+      if (Date.now() <= suppressUntil) swallow(e);
+      return;
+    }
+    swallow(e);
+  }
+  function onKey(e) {
+    if (!picking) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelVisualPick();
+    }
   }
   function setPicking(on) {
     picking = Boolean(on);
     if (picking) {
+      pickedOn = location.href;
       overlay();
+      mode = "select";
+      selectedEls = [];
+      selectedRegion = null;
+      strokes = [];
+      activeStroke = null;
+      regionDrag = null;
+      styleOpen = false;
+      noteText = "";
+      restoreAllStyles();
       if (box) box.style.display = "none";
       if (tag) tag.style.display = "none";
       hovered = null;
       host.style.display = "block";
+      renderSelectionBoxes();
+      renderStrokes();
+      renderToolbar();
+      renderPanel();
       setPickCursor(true);
     } else {
+      restoreAllStyles();
       if (host) host.style.display = "none";
       hovered = null;
+      selectedEls = [];
+      selectedRegion = null;
+      strokes = [];
       setPickCursor(false);
     }
     return picking;
@@ -780,10 +1222,17 @@
   addEventListener("pointermove", onMove, true);
   addEventListener("mousemove", onMove, true);
   addEventListener("pointerdown", onPointerDown, true);
-  for (const t of ["mousedown", "mouseup", "pointerup", "dblclick", "contextmenu", "auxclick"]) addEventListener(t, swallow, true);
+  addEventListener("pointerup", onPointerUp, true);
+  addEventListener("pointercancel", onPointerUp, true);
+  for (const t of ["mousedown", "mouseup", "dblclick", "contextmenu", "auxclick"]) addEventListener(t, swallow, true);
   addEventListener("click", onClick, true);
   addEventListener("keydown", onKey, true);
-  addEventListener("scroll", () => picking && hovered && highlight(hovered), true);
+  addEventListener("scroll", () => {
+    if (!picking) return;
+    if (hovered && mode === "select") highlight(hovered);
+    renderSelectionBoxes();
+    renderStrokes();
+  }, true);
 
   // ------------------------------------------------------------------ the site's light or dark
   function theme(t) {
@@ -1033,6 +1482,8 @@
       click,
       hover,
       fill,
+      // `text` is what to type here, never the element to look for.
+      type: (t) => fill({ value: t.text ?? t.value ?? "", append: t.append, submit: t.submit }, findField(t)),
       press: (t) => press(t),
       scroll,
       idle,
@@ -1044,6 +1495,7 @@
       take,
       logs: (since = 0, level) => logs.filter((l) => l.n > since && (!level || l.level === level || (level === "warn+" && (l.level === "warn" || l.level === "error")))),
       network: (since = 0) => net.filter((r) => r.n > since),
+      net: (since = 0, failedOnly = false) => net.filter((r) => r.n > since && (!failedOnly || r.status === 0 || Boolean(r.error) || (typeof r.status === "number" && r.status >= 400))),
       clearLogs: () => {
         logs.length = 0;
         net.length = 0;

@@ -16,7 +16,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["unstable"] }
+# webview-data-url: the page shown when Studio's own server cannot start.
+tauri = { version = "2", features = ["unstable", "webview-data-url"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
@@ -42,8 +43,11 @@ bytes = "1"
 http-body-util = "0.1"
 libc = "0.2"
 base64 = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
 # Already in the build (rustls uses it): SHA-256 for sync manifests and the sign-in PKCE challenge.
 ring = "0.17"
+# Already in the build (the updater uses it): checks a downloaded update again before it is installed.
+minisign-verify = "0.3"
 
 # The Canvas's browser on macOS: WebKit's own calls for what Tauri does not offer (pictures of the
 # page, back and forward, the device's user agent, light or dark).
@@ -51,7 +55,7 @@ ring = "0.17"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSData", "NSError", "NSDictionary", "NSValue", "NSGeometry", "NSObject"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAppearance", "NSView", "NSResponder", "NSGraphics", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAppearance", "NSView", "NSResponder", "NSGraphics", "NSWindow", "NSApplication", "NSDockTile"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
 
 [profile.release]

@@ -127,13 +127,58 @@ pub fn classify_check_error(err: &str) -> String {
     {
         "Could not reach GitHub to check for updates. Check your internet connection.".into()
     } else {
-        format!("Update check failed: {err}")
+        format!("Update check failed: {}", crate::server::diagnostics::redact_text(err))
     }
 }
 
 struct PendingRelease {
     update: Update,
-    downloaded: Option<Vec<u8>>,
+    downloaded_path: Option<PathBuf>,
+}
+
+fn update_cache_path(config_dir: &Path, version: &str) -> PathBuf {
+    let safe: String = version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    config_dir.join("updates").join(format!("pending-{safe}.bin"))
+}
+
+/// Removes downloads of other versions (all of them without one), half-written files included.
+fn prune_cached_updates(config_dir: &Path, keep: Option<&str>) {
+    let keep = keep.map(|v| update_cache_path(config_dir, v));
+    for file in std::fs::read_dir(config_dir.join("updates")).into_iter().flatten().flatten() {
+        if Some(file.path()) != keep {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// Whether the archive is the one the release was signed as. It has been on disk since it was
+/// downloaded, where anything could have changed it.
+fn archive_is_signed(archive: &[u8], signature: &str, public_key: &str) -> bool {
+    use base64::Engine;
+    let text = |b64: &str| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok().and_then(|b| String::from_utf8(b).ok());
+    let key = text(public_key).and_then(|k| minisign_verify::PublicKey::decode(&k).ok());
+    let sig = text(signature).and_then(|s| minisign_verify::Signature::decode(&s).ok());
+    matches!((key, sig), (Some(k), Some(s)) if k.verify(archive, &s, true).is_ok())
+}
+
+/// The downloaded archive, if it is there whole; a damaged one is removed.
+async fn read_cached_update(st: &Shared, path: &Path, signature: &str) -> Option<Vec<u8>> {
+    let public_key = st.app.config().plugins.0.get("updater")?.get("pubkey")?.as_str()?.to_string();
+    let (path, signature) = (path.to_path_buf(), signature.to_string());
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).ok()?;
+        if archive_is_signed(&bytes, &signature, &public_key) {
+            return Some(bytes);
+        }
+        let _ = std::fs::remove_file(&path);
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub struct Updates {
@@ -180,13 +225,35 @@ impl Updates {
     }
 }
 
-/// Starts the background check loop: 15 seconds after launch, then every 6 hours.
+/// Starts the background check loop: 15s after launch (with one 2-min retry if transient error),
+/// then every 6 hours, plus a 15s re-check whenever a Mac wakes from sleep (>5 min wall jump).
 pub fn spawn_background_checks(st: Shared) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        loop {
+        let first = check(&st, false).await;
+        if first.status == "idle" && first.version.is_none() {
+            // Transient offline boot (e.g. Wi-Fi still joining): retry once after 2 minutes.
+            tokio::time::sleep(Duration::from_secs(120)).await;
             let _ = check(&st, false).await;
-            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+        }
+        let mut last_check = std::time::Instant::now();
+        let mut last_wall = std::time::SystemTime::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let now_wall = std::time::SystemTime::now();
+            let woke = now_wall
+                .duration_since(last_wall)
+                .map(|d| d > Duration::from_secs(5 * 60))
+                .unwrap_or(false);
+            last_wall = now_wall;
+            if woke {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let _ = check(&st, false).await;
+                last_check = std::time::Instant::now();
+            } else if last_check.elapsed() >= Duration::from_secs(6 * 60 * 60) {
+                let _ = check(&st, false).await;
+                last_check = std::time::Instant::now();
+            }
         }
     });
 }
@@ -195,7 +262,7 @@ pub fn spawn_background_checks(st: Shared) {
 pub async fn check(st: &Shared, manual: bool) -> UpdateSnapshot {
     let _guard = st.updates.op_lock.lock().await;
     let cur = st.updates.snapshot();
-    // Do not clobber an active download, already-downloaded update, or active install (N16).
+    // Do not clobber an active download, already-downloaded update, or active install.
     if matches!(cur.status, "downloading" | "installing") || (!manual && cur.status == "ready") {
         return cur;
     }
@@ -238,15 +305,17 @@ pub async fn check(st: &Shared, manual: bool) -> UpdateSnapshot {
             let notes = update.body.clone().filter(|b| !b.trim().is_empty());
             {
                 let mut p = st.updates.pending.lock().await;
-                let keep_downloaded = p
-                    .as_ref()
-                    .filter(|pr| pr.update.version == ver && pr.downloaded.is_some())
-                    .and_then(|pr| pr.downloaded.clone());
+                prune_cached_updates(&st.config_dir, Some(&ver));
+                // Downloaded already, in this run or before a restart.
+                let cached = update_cache_path(&st.config_dir, &ver);
+                let known = p.as_ref().is_some_and(|pr| pr.update.version == ver && pr.downloaded_path.is_some());
+                let there = cached.is_file() && (known || read_cached_update(st, &cached, &update.signature).await.is_some());
+                let keep_path = there.then_some(cached);
                 *p = Some(PendingRelease {
                     update,
-                    downloaded: keep_downloaded.clone(),
+                    downloaded_path: keep_path.clone(),
                 });
-                let ready = keep_downloaded.is_some();
+                let ready = keep_path.is_some();
                 st.updates.set(|s| {
                     s.status = if ready { "ready" } else { "available" };
                     s.version = Some(ver);
@@ -258,6 +327,7 @@ pub async fn check(st: &Shared, manual: bool) -> UpdateSnapshot {
         }
         Ok(None) => {
             *st.updates.pending.lock().await = None;
+            prune_cached_updates(&st.config_dir, None);
             if manual {
                 st.updates.set(|s| {
                     s.status = "upToDate";
@@ -297,7 +367,7 @@ pub async fn download(st: &Shared) -> Result<UpdateSnapshot, String> {
     let Some(rel) = p.as_mut() else {
         return Err("No update is waiting to be downloaded. Check for updates first.".into());
     };
-    if rel.downloaded.is_some() {
+    if rel.downloaded_path.as_ref().is_some_and(|p| p.is_file()) {
         st.updates.set(|s| {
             s.status = "ready";
             s.percent = Some(100);
@@ -339,7 +409,22 @@ pub async fn download(st: &Shared) -> Result<UpdateSnapshot, String> {
         .await;
     match res {
         Ok(bytes) => {
-            rel.downloaded = Some(bytes);
+            // Spill downloaded archive to disk so clicking "Later" does not pin ~100 MB in RAM.
+            let cache_path = update_cache_path(&st.config_dir, &ver);
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp_path = cache_path.with_extension("bin.tmp");
+            if let Err(e) = std::fs::write(&tmp_path, &bytes).and_then(|_| std::fs::rename(&tmp_path, &cache_path)) {
+                let msg = format!("Could not cache downloaded update v{ver}: {e}");
+                st.updates.set(|s| {
+                    s.status = "available";
+                    s.percent = None;
+                    s.message = Some(msg.clone());
+                });
+                return Err(msg);
+            }
+            rel.downloaded_path = Some(cache_path);
             st.updates.set(|s| {
                 s.status = "ready";
                 s.percent = Some(100);
@@ -348,7 +433,7 @@ pub async fn download(st: &Shared) -> Result<UpdateSnapshot, String> {
             Ok(st.updates.snapshot())
         }
         Err(e) => {
-            let msg = format!("Could not download update v{ver}: {e}");
+            let msg = format!("Could not download update v{ver}: {}", crate::server::diagnostics::redact_text(&e.to_string()));
             st.updates.set(|s| {
                 s.status = "available";
                 s.percent = None;
@@ -377,11 +462,21 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
         ));
     }
     let mut p = st.updates.pending.lock().await;
-    let Some(rel) = p.as_ref() else {
+    let Some(rel) = p.as_mut() else {
         return Err((StatusCode::CONFLICT, "update_not_ready", "No downloaded update is ready to install.".into()));
     };
-    let Some(bytes) = rel.downloaded.clone() else {
+    let Some(cache_path) = rel.downloaded_path.clone().filter(|path| path.is_file()) else {
         return Err((StatusCode::CONFLICT, "update_not_ready", "Download the update before installing.".into()));
+    };
+    let Some(bytes) = read_cached_update(st, &cache_path, &rel.update.signature).await else {
+        let msg = "The downloaded update is damaged. Download it again.".to_string();
+        rel.downloaded_path = None;
+        st.updates.set(|s| {
+            s.status = "available";
+            s.percent = None;
+            s.message = Some(msg.clone());
+        });
+        return Err((StatusCode::CONFLICT, "update_damaged", msg));
     };
     let target_ver = rel.update.version.clone();
     st.updates.set(|s| {
@@ -398,7 +493,7 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
     if let Err(e) = rel.update.install(bytes) {
         let _ = std::fs::remove_file(pending_marker_path(&st.config_dir));
         // Bring BOTH local Core (full restart clearing cached base_url/cookies) AND the active
-        // site's dev server back so local sites remain usable after a failed update (N8).
+        // site's dev server back so local sites remain usable after a failed update.
         if let Ok(core_url) = st.local_core.restart(&st.config_dir, &st.http).await {
             st.ensure_local_connection(core_url);
         }
@@ -415,6 +510,7 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
         });
         return Err((StatusCode::INTERNAL_SERVER_ERROR, "update_install_failed", msg));
     }
+    let _ = std::fs::remove_file(&cache_path);
     *p = None;
     crate::allow_force_quit();
     st.app.restart();
@@ -541,6 +637,29 @@ mod tests {
         assert!(classify_check_error("HTTP 404 Not Found fetching latest.json").contains("No published update"));
         assert!(classify_check_error("HTTP 429 rate limit exceeded").contains("rate-limited"));
         assert!(classify_check_error("dns error: failed to lookup host").contains("internet connection"));
+    }
+
+    #[test]
+    fn only_the_signed_archive_of_the_offered_version_is_kept() {
+        // A published minisign example: the key, and its signature of the word "test".
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let key = b64("untrusted comment: key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3");
+        let sig = b64("untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1556193335\tfile:test\ny/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==");
+        assert!(archive_is_signed(b"test", &sig, &key));
+        assert!(!archive_is_signed(b"tesT", &sig, &key));
+        assert!(!archive_is_signed(b"test", "", &key));
+
+        let dir = std::env::temp_dir().join(format!("overtcms-update-cache-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("updates")).unwrap();
+        for v in ["0.4.1", "0.4.2"] {
+            std::fs::write(update_cache_path(&dir, v), b"x").unwrap();
+        }
+        prune_cached_updates(&dir, Some("0.4.2"));
+        assert!(update_cache_path(&dir, "0.4.2").is_file() && !update_cache_path(&dir, "0.4.1").exists());
+        prune_cached_updates(&dir, None);
+        assert!(!update_cache_path(&dir, "0.4.2").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

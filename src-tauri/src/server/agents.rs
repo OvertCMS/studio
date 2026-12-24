@@ -119,7 +119,7 @@ const AGENTS: &[Agent] = &[
         id: "antigravity",
         name: "Antigravity",
         maker: "Google",
-        description: "Edits site code only (Google OAuth; no CMS or browser tools yet)",
+        description: "Google's Antigravity coding agent (Google sign-in)",
         primary: true,
         bins: &["agy", "antigravity"],
         status: Status::AgyStatus,
@@ -155,45 +155,49 @@ fn home() -> PathBuf {
 
 fn build_search_path() -> String {
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
-    let from_shell = std::process::Command::new(&shell)
-        .args(["-lc", "printf '%s' \"$PATH\""])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
-        .and_then(|mut child| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            return None;
+    let probe = |flag: &str, timeout_secs: u64| -> Option<String> {
+        std::process::Command::new(&shell)
+            .args([flag, "printf '%s' \"$PATH\""])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .and_then(|mut child| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if !status.success() {
+                                return None;
+                            }
+                            let mut out = String::new();
+                            if let Some(mut stdout) = child.stdout.take() {
+                                use std::io::Read;
+                                let _ = stdout.read_to_string(&mut out);
+                            }
+                            let trimmed = out.trim().to_string();
+                            return (!trimmed.is_empty()).then_some(trimmed);
                         }
-                        let mut out = String::new();
-                        if let Some(mut stdout) = child.stdout.take() {
-                            use std::io::Read;
-                            let _ = stdout.read_to_string(&mut out);
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return None;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
                         }
-                        return Some(out.trim().to_string());
-                    }
-                    Ok(None) => {
-                        if std::time::Instant::now() >= deadline {
+                        Err(_) => {
                             let _ = child.kill();
                             let _ = child.wait();
                             return None;
                         }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
                     }
                 }
-            }
-        })
-        .unwrap_or_default();
+            })
+    };
+    // Try interactive login shell first (picks up nvm/mise/homebrew from .zshrc), with fast non-interactive fallback.
+    let from_shell = probe("-ilc", 2).or_else(|| probe("-lc", 3)).unwrap_or_default();
     let h = home();
     let mut dirs: Vec<String> = from_shell.split(':').filter(|d| d.starts_with('/')).map(str::to_string).collect();
     // Pick up the newest nvm-managed Node bin dir if present (nvm is typically loaded only in .zshrc).
@@ -650,7 +654,7 @@ fn first_line(s: &str) -> String {
 }
 
 async fn describe(config_dir: &Path, a: &'static Agent) -> Value {
-    let mcp_support = matches!(a.id, "claude" | "codex" | "opencode");
+    let mcp_support = matches!(a.id, "claude" | "codex" | "opencode" | "antigravity");
     let base = json!({
         "id": a.id, "name": a.name, "maker": a.maker, "description": a.description, "primary": a.primary, "docs": a.docs,
         "mcpSupport": mcp_support,
@@ -707,9 +711,9 @@ async fn describe(config_dir: &Path, a: &'static Agent) -> Value {
             None => ("unknown", None, None),
         },
         Status::OpenCodeAuth => {
-            if version.as_deref().and_then(parse_major_version).is_some_and(|maj| maj >= 2) {
+            if let Some(refusal) = unsupported_version(a.id, version.as_deref()) {
                 unsupported = true;
-                ("unknown", None, Some("OpenCode 2.x is not supported yet (use OpenCode 1.x).".into()))
+                ("unknown", None, Some(refusal.into()))
             } else {
                 let provs = opencode_authenticated_providers();
                 if !provs.is_empty() {
@@ -827,16 +831,54 @@ pub struct AgentModel {
 
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Process ids of the agents at work on a chat turn: what quitting stops, and what makes a save of
+/// the person's own count as theirs.
+#[derive(Clone, Default)]
+pub struct ActiveChats(std::sync::Arc<Mutex<HashSet<u32>>>);
+
+impl ActiveChats {
+    /// Counts the process as active until the guard drops, however its turn ends.
+    pub fn track(&self, pid: Option<u32>) -> ChatPidGuard {
+        if let (Some(p), Ok(mut chats)) = (pid, self.0.lock()) {
+            chats.insert(p);
+        }
+        ChatPidGuard { chats: self.clone(), pid }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().map(|c| c.is_empty()).unwrap_or(true)
+    }
+
+    fn drain(&self) -> Vec<u32> {
+        self.0.lock().map(|mut c| c.drain().collect()).unwrap_or_default()
+    }
+}
+
+pub struct ChatPidGuard {
+    chats: ActiveChats,
+    pid: Option<u32>,
+}
+
+impl Drop for ChatPidGuard {
+    fn drop(&mut self) {
+        if let (Some(p), Ok(mut chats)) = (self.pid, self.chats.0.lock()) {
+            chats.remove(&p);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Agents {
     runs: Mutex<HashMap<String, Run>>,
     installs: Mutex<HashMap<String, Run>>,
     models: Mutex<HashMap<String, (std::time::Instant, Vec<AgentModel>)>>,
-    active_chats: Mutex<HashSet<u32>>,
+    pub active_chats: ActiveChats,
     /// Files saved through Studio itself while an agent runs: the person's (or another chat's), so the
     /// agent's Undo leaves them alone.
     studio_writes: Mutex<Vec<(std::time::Instant, PathBuf, String)>>,
     last_runs: Mutex<HashMap<String, LastRunMeta>>,
+    /// Live active-turn steer registry for native mid-turn steering without killing CLI processes.
+    pub steer_hub: super::agent_protocols::SteerHub,
 }
 
 fn kill_pgid(pid: u32, hard: bool) {
@@ -862,7 +904,7 @@ fn pgid_alive(_pid: u32) -> bool {
 impl Agents {
     /// True when any agent chat turn or CLI installation is currently running.
     pub fn has_active_work(&self) -> bool {
-        let chats = self.active_chats.lock().map(|c| !c.is_empty()).unwrap_or(false);
+        let chats = !self.active_chats.is_empty();
         let installs = self
             .installs
             .lock()
@@ -899,11 +941,7 @@ impl Agents {
                 }
             }
         }
-        if let Ok(mut chats) = self.active_chats.lock() {
-            for pid in chats.drain() {
-                pids.push(pid);
-            }
-        }
+        pids.extend(self.active_chats.drain());
         for pid in &pids {
             kill_pgid(*pid, false);
         }
@@ -916,21 +954,6 @@ impl Agents {
                 if pgid_alive(*pid) {
                     kill_pgid(*pid, true);
                 }
-            }
-        }
-    }
-}
-
-struct ChatPidGuard {
-    st: Shared,
-    pid: Option<u32>,
-}
-
-impl Drop for ChatPidGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            if let Ok(mut chats) = self.st.agents.active_chats.lock() {
-                chats.remove(&pid);
             }
         }
     }
@@ -1507,6 +1530,9 @@ async fn start_oauth_flow(
                 }
             }
         }
+        if code == 0 {
+            crate::reveal_main_window(&st2.app);
+        }
         let _ = st2.events.send(json!({ "type": "agent-sign-in", "id": id, "exit": code }));
     });
     json_response(StatusCode::OK, json!({ "started": true, "kind": "browser", "needsCode": initial_needs_code }))
@@ -1625,6 +1651,22 @@ pub async fn handle(st: &Shared, method: &Method, rest: &[&str], req: Request<Bo
         (Method::POST, [id, "chat"]) => {
             let Some(a) = agent(id) else { return error(StatusCode::NOT_FOUND, "unknown_agent", "No such agent.") };
             chat(st, a, req).await
+        }
+        (Method::POST, [id, "steer"]) => {
+            let Some(_) = agent(id) else { return error(StatusCode::NOT_FOUND, "unknown_agent", "No such agent.") };
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SteerBody {
+                run_id: String,
+                prompt: String,
+            }
+            let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024).await.unwrap_or_default();
+            let body: SteerBody = match serde_json::from_slice(&bytes) {
+                Ok(b) => b,
+                Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_json", &e.to_string()),
+            };
+            let delivered = st.agents.steer_hub.steer(body.run_id.trim(), body.prompt.trim().to_string()).await;
+            json_response(StatusCode::OK, json!({ "delivered": delivered }))
         }
         (m, [id, action]) => {
             let Some(a) = agent(id) else { return error(StatusCode::NOT_FOUND, "unknown_agent", "No such agent.") };
@@ -2204,7 +2246,7 @@ fn strip_antigravity_effort_paren(display: &str) -> String {
     trimmed.to_string()
 }
 
-fn resolve_antigravity_model_for_effort(model: &str, level: Option<&str>) -> String {
+pub fn resolve_antigravity_model_for_effort(model: &str, level: Option<&str>) -> String {
     let Some(lvl) = level else { return model.to_string() };
     let eff = if lvl == "minimal" { "low" } else { lvl };
     if let Some((base, _)) = split_antigravity_effort_suffix(model) {
@@ -2728,8 +2770,8 @@ fn materialize_chat_attachments(workspace: &Path, attachments: &[ChatAttachment]
 }
 
 const MAX_CHAT_BODY: usize = 48 * 1024 * 1024;
-const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-const CHAT_MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+pub const CHAT_MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 fn strip_ansi_line(s: &str) -> String {
     // Strip OSC sequences (including OSC-8 hyperlinks like `\x1b]8;;https://...\x07`),
@@ -2901,8 +2943,9 @@ fn summarize_tool_input(input: Option<&Value>) -> Value {
 }
 
 /// Marks `core_changed` ONLY for known mutating Core MCP tools (never read-only calls like
-/// `cms_get_context` or unrelated words like `"performance"`, P2-14 / N17).
-fn note_tool_name(acc: &mut StreamAcc, name: &str) {
+/// `cms_get_context` or unrelated words like `"performance"`).
+/// Whether a tool of Core's, under any of the names the agents give it, changes the site's content.
+pub fn is_core_write_tool(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     let short = low
         .strip_prefix("mcp__overtcms__")
@@ -2929,7 +2972,11 @@ fn note_tool_name(acc: &mut StreamAcc, name: &str) {
         "cms_duplicate_",
         "cms_revert_",
     ];
-    if WRITE_PREFIXES.iter().any(|p| short.starts_with(p)) {
+    WRITE_PREFIXES.iter().any(|p| short.starts_with(p))
+}
+
+fn note_tool_name(acc: &mut StreamAcc, name: &str) {
+    if is_core_write_tool(name) {
         acc.core_changed = true;
     }
 }
@@ -3037,7 +3084,48 @@ fn parse_claude_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                 }
             }
         }
+        "rate_limit_event" => {
+            if let Some(info) = v.get("rate_limit_info").or_else(|| v.get("rateLimitInfo")) {
+                let util = info.get("utilization").and_then(Value::as_f64);
+                let resets = info.get("resets_at").or_else(|| info.get("resetsAt")).and_then(Value::as_i64).map(|s| s * 1000);
+                let rtype = info.get("rate_limit_type").and_then(Value::as_str).unwrap_or("five_hour");
+                let label = if rtype.contains("seven") { "7-day usage" } else { "5-hour usage" };
+                if let Some(u) = util {
+                    out.push(json!({
+                        "type": "rate_limit",
+                        "limit": {
+                            "windowLabel": label,
+                            "usedPercent": (u * 100.0).clamp(0.0, 100.0),
+                            "resetsAt": resets,
+                        }
+                    }));
+                }
+            }
+        }
         "result" => {
+            if let Some(u) = v.get("usage") {
+                let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_create = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let total_in = input + cache_create + cache_read;
+                let max_ctx = v
+                    .get("modelUsage")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.values().find_map(|entry| entry.get("contextWindow").and_then(Value::as_u64)));
+                if total_in + output > 0 {
+                    out.push(json!({
+                        "type": "usage",
+                        "usage": {
+                            "usedTokens": total_in + output,
+                            "maxTokens": max_ctx,
+                            "inputTokens": total_in,
+                            "cachedInputTokens": cache_read,
+                            "outputTokens": output,
+                        }
+                    }));
+                }
+            }
             let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let text = v.get("result").and_then(Value::as_str).unwrap_or("").trim();
             if is_err {
@@ -3327,7 +3415,7 @@ struct OpenCodeSseState {
     finished: bool,
     /// Requests waiting for a decision: id, and what it is about.
     pending_permissions: Vec<(String, Value)>,
-    pending_questions: Vec<String>,
+    pending_questions: Vec<(String, Value)>,
 }
 
 fn opencode_error_text(err: Option<&Value>) -> String {
@@ -3485,10 +3573,11 @@ fn parse_opencode_sse_event(raw: &str, state: &mut OpenCodeSseState, acc: &mut S
                 ));
             }
         }
-        // The chat has no form for OpenCode's own questions: it asks in its reply instead.
         "question.asked" => {
-            if let Some(req_id) = props.and_then(|p| p.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                state.pending_questions.push(req_id.to_string());
+            if let Some(p) = props {
+                if let Some(req_id) = p.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    state.pending_questions.push((req_id.to_string(), Value::Object(p.clone())));
+                }
             }
         }
         "session.status" => {
@@ -3588,6 +3677,7 @@ async fn spawn_opencode_serve(
         .env("PATH", search_path())
         .env("NO_COLOR", "1")
         .env("OPENCODE_SERVER_PASSWORD", &password)
+        .env("OPENCODE_PASSWORD", &password)
         .env("OVERTCMS_SITE", active_site_slug)
         .env("OVERTCMS_STUDIO_MCP_URL", studio_url)
         .env("OVERTCMS_STUDIO_MCP_TOKEN", studio_token)
@@ -3670,7 +3760,7 @@ async fn spawn_opencode_serve(
 impl Agents {
     /// Called for every file Studio itself writes or deletes.
     pub fn note_studio_write(&self, root: &Path, clean: &str) {
-        if self.active_chats.lock().map(|c| c.is_empty()).unwrap_or(true) {
+        if self.active_chats.is_empty() {
             return;
         }
         if let Ok(mut w) = self.studio_writes.lock() {
@@ -3746,16 +3836,48 @@ fn finalize_workspace_snapshot(
     (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary)
 }
 
+/// Why this version of an agent cannot be used, in words the person can act on. OpenCode 2 speaks
+/// another protocol (sessions, events and questions all changed).
+fn unsupported_version(agent_id: &str, version: Option<&str>) -> Option<&'static str> {
+    (agent_id == "opencode" && version.and_then(parse_major_version).is_some_and(|major| major >= 2))
+        .then_some("OpenCode 2.x is not supported yet. Install OpenCode 1.x (npm install -g opencode-ai@1), or choose another model.")
+}
+
+/// The CLI as Studio starts it: found on the person's PATH, in the site folder, with its own profile
+/// where it has one, and never holding a Core key. It reaches Core through Studio only.
+fn agent_command(bin: &Path, cwd: &Path, config_dir: &Path, agent_id: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.current_dir(cwd)
+        .env("PATH", search_path())
+        .env("NO_COLOR", "1")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("OVERTCMS_API_KEY")
+        .env("MCP_TOOL_TIMEOUT", super::agent_mcp::TOOL_TIMEOUT.as_millis().to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_agent_env(&mut cmd, config_dir, agent_id);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+fn sse_response(rx: tokio::sync::mpsc::Receiver<Value>) -> Response {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|v| (Ok::<_, Infallible>(Event::default().data(v.to_string())), rx))
+    });
+    let mut res = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
 async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let Some((bin, version)) = find_working_agent_bin(&st.config_dir, a).await else {
         return error(StatusCode::NOT_FOUND, "not_installed", &format!("{} is not installed on this computer.", a.name));
     };
-    if a.id == "opencode" && version.as_deref().and_then(parse_major_version).is_some_and(|maj| maj >= 2) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "unsupported_version",
-            "OpenCode 2.x is not supported yet. Install OpenCode 1.x or switch to another AI provider.",
-        );
+    if let Some(refusal) = unsupported_version(a.id, version.as_deref()) {
+        return error(StatusCode::BAD_REQUEST, "unsupported_version", refusal);
     }
     let bytes = match axum::body::to_bytes(req.into_body(), MAX_CHAT_BODY).await {
         Ok(b) => b,
@@ -3826,8 +3948,10 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         }
     }
     // With no site folder they go into the agent's own temporary one.
+    let mut image_paths: Vec<PathBuf> = Vec::new();
     if !body.attachments.is_empty() {
         let saved = materialize_chat_attachments(&cwd, &body.attachments);
+        image_paths.extend(saved.iter().map(|p| cwd.join(p)));
         if !saved.is_empty() {
             let list = saved.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n");
             prompt.push_str(&format!("\n\n[Attached reference image(s) saved in your working directory for visual inspection:\n{list}\nInspect these files before designing.]"));
@@ -3850,30 +3974,18 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     }
     let combined = if system.is_empty() { prompt.clone() } else { format!("{system}\n\n{prompt}") };
 
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.current_dir(&cwd)
-        .env("PATH", search_path())
-        .env("NO_COLOR", "1")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        // The agent reaches Core through Studio only, never with a key of its own.
-        .env_remove("OVERTCMS_API_KEY")
-        .env("MCP_TOOL_TIMEOUT", super::agent_mcp::TOOL_TIMEOUT.as_millis().to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_agent_env(&mut cmd, &st.config_dir, a.id);
+    let mut cmd = agent_command(&bin, &cwd, &st.config_dir, a.id);
     let mut local_mcp_url: Option<String> = None;
     let mut core_mcp_url: Option<String> = None;
     let mut active_site_slug = "default".to_string();
-    let mcp_capable = matches!(a.id, "claude" | "codex" | "opencode");
+    let mcp_capable = matches!(a.id, "claude" | "codex" | "opencode" | "antigravity");
     if let Some(c) = &active_conn {
         active_site_slug = c.active_site_slug().to_string();
         cmd.env("OVERTCMS_SITE", &active_site_slug);
         if let Some(u) = &c.core_url {
             let clean_url = u.trim().trim_end_matches('/');
             cmd.env("OVERTCMS_URL", clean_url);
-            // Only wire Core MCP keys into MCP-capable CLIs; Antigravity is site-code-only.
+            // Only wire Core MCP keys into MCP-capable CLIs.
             // The agent talks to Studio's own endpoint (`agent_mcp.rs`), which holds the key and asks the
             // person before anything is published or deleted.
             if c.builtin && mcp_capable && st.local_core.ensure_agent_api_key(&st.http, &active_site_slug, false).await.is_some() {
@@ -3896,8 +4008,104 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let studio_mcp_url = format!("{}/__agent-mcp", st.origin());
     cmd.env("OVERTCMS_STUDIO_MCP_URL", &studio_mcp_url);
     cmd.env("OVERTCMS_STUDIO_MCP_TOKEN", &studio_mcp_guard.token);
-    #[cfg(unix)]
-    cmd.process_group(0);
+
+    let selected_model = sanitize_model_arg(body.model.as_deref());
+    let thinking_level = sanitize_thinking_level(body.thinking_level.as_deref());
+    let mut _mcp_guard = TempFileGuard(None);
+
+    // Antigravity (`agy acp`) and Codex (`codex app-server`) speak a session protocol: Studio's MCP
+    // tools, live approvals and questions, usage, and follow-ups into the running turn. A CLI too old
+    // for it runs the plain way below.
+    if a.id == "antigravity" || a.id == "codex" {
+        use super::agent_protocols::{AgentSession, TurnHost, TurnParams};
+        let mcp_host = st.clone();
+        let host = TurnHost {
+            config_dir: st.config_dir.clone(),
+            version: st.version.clone(),
+            steer_hub: st.agents.steer_hub.clone(),
+            active_chats: st.agents.active_chats.clone(),
+            ask: std::sync::Arc::new(move |tx, tool, input| {
+                let st = mcp_host.clone();
+                Box::pin(async move { st.agent_mcp.ask(&tx, tool, &input).await })
+            }),
+        };
+        let params = TurnParams {
+            cwd: cwd.clone(),
+            workspace_root: workspace_root.clone(),
+            system: system.clone(),
+            prompt: prompt.clone(),
+            model: selected_model.clone(),
+            thinking_level: thinking_level.clone(),
+            resume_session_id: resume_session_id.clone(),
+            full_access,
+            approved_folders: approved_folders.clone(),
+            studio_mcp_url: studio_mcp_url.clone(),
+            studio_mcp_token: studio_mcp_guard.token.clone(),
+            core_mcp_url: local_mcp_url.clone(),
+            site_slug: active_site_slug.clone(),
+            run_id: run_id.clone(),
+            images: body
+                .attachments
+                .iter()
+                .take(8)
+                .filter(|att| !att.data_base64.trim().is_empty())
+                .map(|att| (att.media_type.clone(), att.data_base64.trim().to_string()))
+                .collect(),
+            image_paths,
+        };
+        let mut session_cmd = agent_command(&bin, &cwd, &st.config_dir, a.id);
+        session_cmd
+            .env("OVERTCMS_SITE", &active_site_slug)
+            .env("OVERTCMS_STUDIO_MCP_URL", &studio_mcp_url)
+            .env("OVERTCMS_STUDIO_MCP_TOKEN", &studio_mcp_guard.token);
+        match AgentSession::connect(a.id, &host, session_cmd, &params, &tx).await {
+            Ok(mut session) => {
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    let _guard = studio_mcp_guard;
+                    let res = session.run(&host, &params, &tx).await;
+                    let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary) =
+                        finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, a.name);
+                    let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
+                    let meta = LastRunMeta {
+                        workspace_changed,
+                        site_code_changed,
+                        changed_docs,
+                        core_changed: res.core_changed,
+                        prev_commit: commit_prev,
+                        commit: commit_after,
+                        kept_files,
+                        exit_code: Some(if res.error.is_none() { 0 } else { 1 }),
+                        session_id: Some(res.session_id),
+                        session_invalid: false,
+                        diff_summary,
+                    };
+                    if let Some(message) = res.error {
+                        let _ = tx.send(json!({ "type": "error", "message": message })).await;
+                    } else if res.streamed_chars == 0 {
+                        let _ = tx.send(json!({ "type": "notice", "message": format!("{} finished without returning a reply.", a.name) })).await;
+                    }
+                    let mut done = serde_json::to_value(&meta).unwrap_or_else(|_| json!({}));
+                    done["type"] = json!("done");
+                    // Recorded before the last event, so Undo is offered even when nobody was listening.
+                    if let (Some(rid), Ok(mut runs)) = (run_id, st2.agents.last_runs.lock()) {
+                        if runs.len() >= 32 {
+                            runs.clear();
+                        }
+                        runs.insert(rid, meta);
+                    }
+                    let _ = tx.send(done).await;
+                });
+                return sse_response(rx);
+            }
+            Err(e) if e.fallback_to_cli => {}
+            Err(e) => {
+                let _ = tx.send(json!({ "type": "error", "message": e.message })).await;
+                let _ = tx.send(json!({ "type": "done", "exitCode": 1, "sessionInvalid": e.session_invalid })).await;
+                return sse_response(rx);
+            }
+        }
+    }
 
     let mcp_endpoints = McpEndpoints {
         core_url: local_mcp_url.as_deref(),
@@ -3907,13 +4115,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         studio_token: &studio_mcp_guard.token,
     };
 
-    let selected_model = sanitize_model_arg(body.model.as_deref());
-    let thinking_level = sanitize_thinking_level(body.thinking_level.as_deref());
-    let mut _mcp_guard = TempFileGuard(None);
-
-    // OpenCode real-time streaming via `opencode serve` + SSE `/event` (true
-    // token-by-token deltas instead of `opencode run --format json`'s buffered post-part output).
-    // Falls back cleanly to `opencode run --format json` if `opencode serve` fails to bind.
+    // OpenCode 1.x real-time streaming via `opencode serve` + SSE `/event`.
     if a.id == "opencode" {
         let oc_mcp_json = build_opencode_mcp_config_json(&mcp_endpoints);
         let core_base = active_conn
@@ -3933,11 +4135,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         .await
         {
             let child_pid = oc_run.child.id();
-            if let Some(pid) = child_pid {
-                if let Ok(mut chats) = st.agents.active_chats.lock() {
-                    chats.insert(pid);
-                }
-            }
+            let pid_guard = st.agents.active_chats.track(child_pid);
             let st2 = st.clone();
             let agent_name = a.name;
             let system_for_oc = system.clone();
@@ -3947,7 +4145,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             tokio::spawn(async move {
                 use futures_util::StreamExt;
                 let _studio_mcp_guard = studio_mcp_guard;
-                let _pid_guard = ChatPidGuard { st: st2.clone(), pid: child_pid };
+                let _pid_guard = pid_guard;
                 let client = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(10))
                     .build()
@@ -3955,6 +4153,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                 let mut acc = StreamAcc::default();
                 let mut aborted = false;
                 let mut session_id: Option<String> = None;
+                let mut session_invalid = false;
 
                 let run_res: Result<(), String> = async {
                     // 1. Open SSE `/event` BEFORE posting the prompt so zero deltas are missed.
@@ -3969,31 +4168,52 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                         .error_for_status()
                         .map_err(|e| format!("OpenCode event stream refused: {e}"))?;
 
-                    // 2. Create ephemeral session.
-                    let sess_url = format!("{}/session?directory={}", oc_run.base_url, oc_run.dir_query);
-                    let sess_val: Value = client
-                        .post(&sess_url)
-                        .header(header::AUTHORIZATION, &oc_run.auth_header)
-                        // As `opencode run` does: nobody is there to answer its own forms or plan mode.
-                        .json(&json!({ "permission": [
-                            { "permission": "question", "pattern": "*", "action": "deny" },
-                            { "permission": "plan_enter", "pattern": "*", "action": "deny" },
-                            { "permission": "plan_exit", "pattern": "*", "action": "deny" },
-                        ] }))
-                        .send()
-                        .await
-                        .map_err(|e| format!("Could not start OpenCode session: {e}"))?
-                        .error_for_status()
-                        .map_err(|e| format!("OpenCode session error: {e}"))?
-                        .json()
-                        .await
-                        .map_err(|e| format!("Invalid OpenCode session response: {e}"))?;
-                    let sid = sess_val
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "OpenCode returned an empty session id.".to_string())?
-                        .to_string();
+                    // 2. Reuse existing session when resuming, or create a new session.
+                    let sid = if let Some(ref existing_sid) = resume_session_id {
+                        let check_url = format!("{}/session/{}?directory={}", oc_run.base_url, existing_sid, oc_run.dir_query);
+                        let ok = client
+                            .get(&check_url)
+                            .header(header::AUTHORIZATION, &oc_run.auth_header)
+                            .send()
+                            .await
+                            .ok()
+                            .is_some_and(|r| r.status().is_success());
+                        if !ok {
+                            // A new session would know only the last message: the chat sends it all again.
+                            session_invalid = true;
+                            return Err("OpenCode no longer has this chat's session.".to_string());
+                        }
+                        Some(existing_sid.clone())
+                    } else {
+                        None
+                    };
+                    let sid = match sid {
+                        Some(existing) => existing,
+                        None => {
+                            let sess_url = format!("{}/session?directory={}", oc_run.base_url, oc_run.dir_query);
+                            let sess_val: Value = client
+                                .post(&sess_url)
+                                .header(header::AUTHORIZATION, &oc_run.auth_header)
+                                .json(&json!({ "permission": [
+                                    { "permission": "plan_enter", "pattern": "*", "action": "deny" },
+                                    { "permission": "plan_exit", "pattern": "*", "action": "deny" },
+                                ] }))
+                                .send()
+                                .await
+                                .map_err(|e| format!("Could not start OpenCode session: {e}"))?
+                                .error_for_status()
+                                .map_err(|e| format!("OpenCode session error: {e}"))?
+                                .json()
+                                .await
+                                .map_err(|e| format!("Invalid OpenCode session response: {e}"))?;
+                            sess_val
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| "OpenCode returned an empty session id.".to_string())?
+                                .to_string()
+                        }
+                    };
                     session_id = Some(sid.clone());
 
                     // 3. Submit prompt asynchronously so tokens stream immediately over `/event`.
@@ -4062,12 +4282,32 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                                                     break;
                                                 }
                                             }
-                                            for q in oc_state.pending_questions.drain(..) {
-                                                let _ = client
-                                                    .post(format!("{}/question/{q}/reject?directory={}", oc_run.base_url, oc_run.dir_query))
-                                                    .header(header::AUTHORIZATION, &oc_run.auth_header)
-                                                    .send()
-                                                    .await;
+                                            for (q_id, q_payload) in oc_state.pending_questions.drain(..) {
+                                                let c = client.clone();
+                                                let reply_url = format!("{}/question/{q_id}/reply?directory={}", oc_run.base_url, oc_run.dir_query);
+                                                let reject_url = format!("{}/question/{q_id}/reject?directory={}", oc_run.base_url, oc_run.dir_query);
+                                                let auth = oc_run.auth_header.clone();
+                                                let (st3, tx3) = (st2.clone(), tx.clone());
+                                                tokio::spawn(async move {
+                                                    let card = super::agent_protocols::questions_for_card(&q_payload);
+                                                    let ans = st3.agent_mcp.ask(&tx3, "ask_user", &card).await;
+                                                    drop(tx3);
+                                                    if ans.approved {
+                                                        let reply = super::agent_protocols::opencode_question_reply(&card, ans.result.as_deref());
+                                                        let _ = c
+                                                            .post(&reply_url)
+                                                            .header(header::AUTHORIZATION, auth)
+                                                            .json(&reply)
+                                                            .send()
+                                                            .await;
+                                                    } else {
+                                                        let _ = c
+                                                            .post(&reject_url)
+                                                            .header(header::AUTHORIZATION, auth)
+                                                            .send()
+                                                            .await;
+                                                    }
+                                                });
                                             }
                                             // What OpenCode asks about (a file outside the site, a command the
                                             // person's own settings hold back) is the person's to allow.
@@ -4162,7 +4402,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                                 kept_files: kept_files.clone(),
                                 exit_code,
                                 session_id: session_id.clone(),
-                                session_invalid: false,
+                                session_invalid,
                                 diff_summary: diff_summary.clone(),
                             },
                         );
@@ -4192,19 +4432,14 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                         "keptFiles": kept_files,
                         "exitCode": exit_code,
                         "sessionId": session_id,
-                        "sessionInvalid": false,
+                        "sessionInvalid": session_invalid,
                         "diffSummary": diff_summary,
                         "stderrTail": (!stderr_clean.is_empty()).then_some(stderr_clean),
                     }))
                     .await;
             });
 
-            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|v| (Ok::<_, Infallible>(Event::default().data(v.to_string())), rx))
-            });
-            let mut res = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
-            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return res;
+            return sse_response(rx);
         }
     }
 
@@ -4284,7 +4519,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             stdin_payload = Some(if resume_session_id.is_some() { prompt } else { combined });
         }
         "antigravity" => {
-            // Antigravity is site-code-only (its `--settings` flag does not read `mcpServers`).
+            // Without the session protocol there is no way to hand it Studio's MCP servers.
             let msg = if resume_session_id.is_some() {
                 fit_cli_payload("", &prompt, 48_000)
             } else {
@@ -4375,18 +4610,14 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "spawn_failed", &format!("Could not start {}: {e}", a.name)),
     };
     let child_pid = child.id();
-    if let Some(pid) = child_pid {
-        if let Ok(mut chats) = st.agents.active_chats.lock() {
-            chats.insert(pid);
-        }
-    }
+    let pid_guard = st.agents.active_chats.track(child_pid);
     async fn terminate_child(pid: Option<u32>, child: &mut tokio::process::Child) {
         if let Some(p) = pid {
             kill_pgid(p, false);
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         // Always SIGKILL the entire process group after the grace window so any spawned child
-        // processes cannot keep editing files after Stop (N13).
+        // processes cannot keep editing files after Stop.
         if let Some(p) = pid {
             kill_pgid(p, true);
         }
@@ -4401,7 +4632,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     tokio::spawn(async move {
         let _mcp_config_guard = _mcp_guard;
         let _studio_mcp_guard = studio_mcp_guard;
-        let _pid_guard = ChatPidGuard { st: st2.clone(), pid: child_pid };
+        let _pid_guard = pid_guard;
         // Write prompt to stdin concurrently so a CLI that prints immediately cannot deadlock
         // and Stop/abort stays responsive during large prompt writes.
         let stdin_handle = match (child.stdin.take(), stdin_payload) {
@@ -4483,7 +4714,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             }
             tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(|r| r.ok())
         };
-        // Bound stderr drain so a lingering background child holding stderr open never hangs the turn (N28).
+        // Bound stderr drain so a lingering background child holding stderr open never hangs the turn.
         let stderr_text = match stderr_handle {
             Some(h) => tokio::time::timeout(Duration::from_secs(2), h)
                 .await
@@ -4599,6 +4830,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_agent_starts_in_its_own_profile_and_without_a_core_key() {
+        let dir = std::env::temp_dir().join(format!("overt-agent-env-{}", std::process::id()));
+        let env = |id: &str| {
+            let cmd = agent_command(Path::new("/bin/echo"), &dir, &dir, id);
+            cmd.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect::<std::collections::HashMap<_, _>>()
+        };
+        for id in ["antigravity", "codex", "claude", "opencode"] {
+            let env = env(id);
+            // `None`: taken out of what the program would inherit.
+            assert_eq!(env.get("OVERTCMS_API_KEY"), Some(&None), "{id}");
+            assert_eq!(env.get("CLAUDECODE"), Some(&None), "{id}");
+        }
+        let agy = env("antigravity");
+        let profile = studio_antigravity_profile_dir(&dir).to_string_lossy().into_owned();
+        assert_eq!(agy.get("GEMINI_HOME"), Some(&Some(profile)));
+        for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            assert_eq!(agy.get(key), Some(&None), "{key}");
+        }
+        assert!(!env("codex").contains_key("GEMINI_HOME"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_two_is_refused_with_what_to_do() {
+        assert!(unsupported_version("opencode", Some("2.0.1")).unwrap().contains("Install OpenCode 1.x"));
+        assert!(unsupported_version("opencode", Some("1.18.21")).is_none());
+        assert!(unsupported_version("opencode", None).is_none());
+        assert!(unsupported_version("codex", Some("2.0.0")).is_none());
+    }
+
+    #[test]
+    fn a_running_turn_is_known_until_its_guard_goes() {
+        let chats = ActiveChats::default();
+        let guard = chats.track(Some(4242));
+        assert!(!chats.is_empty());
+        drop(guard);
+        assert!(chats.is_empty());
+        assert!(chats.drain().is_empty());
+    }
+
+    #[test]
     fn sse_blocks_keep_characters_split_across_chunks() {
         let whole = "data: {\"t\":\"Über\"}\n\ndata: 2\r\n\r\n".as_bytes();
         let cut = whole.iter().position(|b| *b == 0xC3).unwrap() + 1;
@@ -4615,7 +4887,7 @@ mod tests {
         let (a, root) = (Agents::default(), PathBuf::from("/site"));
         let started = std::time::Instant::now();
         a.note_studio_write(&root, "src/idle.astro");
-        a.active_chats.lock().unwrap().insert(1);
+        let _turn = a.active_chats.track(Some(1));
         a.note_studio_write(&root, "src/mine.astro");
         a.note_studio_write(Path::new("/other"), "src/b.astro");
         assert_eq!(a.studio_writes_since(started, Some(&root)), vec!["src/mine.astro".to_string()]);
@@ -4630,7 +4902,8 @@ mod tests {
         parse_opencode_sse_event(r#"{"type":"question.asked","properties":{"id":"q1","sessionID":"child"}}"#, &mut state, &mut acc);
         assert_eq!(state.pending_permissions[0].0, "p1");
         assert_eq!(state.pending_permissions[0].1["patterns"][0], "/tmp/*");
-        assert_eq!(state.pending_questions, vec!["q1".to_string()]);
+        let q_ids: Vec<&str> = state.pending_questions.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(q_ids, vec!["q1"]);
     }
 
     #[test]

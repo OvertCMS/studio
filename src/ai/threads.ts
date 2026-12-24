@@ -1,16 +1,17 @@
 /**
- * Chat threads, kept locally on this computer only (localStorage, per site, with a size cap);
+ * Chats, kept locally on this computer only (a database on desktop, localStorage in a browser);
  * chats never leave the device and are never synced to Core or OvertCMS Cloud. Light on purpose:
  * the sidebar lists, renames and deletes threads without loading the AI runtime, which saves them
  * as a conversation runs.
  */
 import { useRef, useSyncExternalStore } from "react";
 import { activeCloudProject, isCloudMode } from "../lib/cloud";
+import { isDesktop } from "../desktop/desktop";
 import { redact } from "./keys";
-import type { ArtifactTab, Thread } from "./types";
+import type { ArtifactTab, Thread, ToolImage } from "./types";
 
 export const THREADS_PREFIX = "overtcms.studio.ai.threads.";
-/** Characters of threads kept per site; the oldest go first. */
+/** Characters of threads kept per site in browser fallback storage; the oldest go first. */
 export const SITE_CAP = 1_000_000;
 const MAX_OUTPUT = 4000;
 
@@ -22,6 +23,208 @@ export interface ThreadMeta {
   pinned?: boolean;
 }
 
+export interface ChatSearchHit extends ThreadMeta {
+  snippet?: string;
+}
+
+function activeScopeId(): string {
+  const projectId = isCloudMode() ? activeCloudProject()?.id : null;
+  return projectId ? `cloud:${projectId}` : "local";
+}
+
+// Desktop SQLite cache (synchronized asynchronously with `/desktop-api/v1/chats`) ---------------------
+const desktopChats = new Map<string, Map<string, Thread>>();
+const hydratedScopes = new Set<string>();
+const hydrating = new Map<string, Promise<void>>();
+/** Scopes whose chats could not be read, and when to try again. */
+const retryAt = new Map<string, number>();
+const RETRY_MS = 5000;
+/** Deleted here: a save still on its way, or a list read a moment earlier, must not bring them back. */
+const deletedIds = new Set<string>();
+/** Characters of one chat sent to the database; past it the oldest exchanges go. */
+const DESKTOP_CHAT_CAP = 10_000_000;
+
+function scopeMap(scope = activeScopeId()): Map<string, Thread> {
+  let m = desktopChats.get(scope);
+  if (!m) {
+    m = new Map();
+    desktopChats.set(scope, m);
+  }
+  return m;
+}
+
+/** Whether every saved chat of the active scope is known, so one not found does not exist. */
+export function chatsReady(scope = activeScopeId()): boolean {
+  return !isDesktop() || hydratedScopes.has(scope) || retryAt.has(scope);
+}
+
+/** Reads the scope's chats from the database, with any that only localStorage holds. */
+export function hydrateDesktopChats(scope = activeScopeId()): Promise<void> {
+  if (!isDesktop() || hydratedScopes.has(scope) || (retryAt.get(scope) ?? 0) > Date.now()) return Promise.resolve();
+  let run = hydrating.get(scope);
+  if (!run) {
+    run = readDesktopChats(scope).finally(() => hydrating.delete(scope));
+    hydrating.set(scope, run);
+  }
+  return run;
+}
+
+async function readDesktopChats(scope: string): Promise<void> {
+  try {
+    const res = await fetch(`/desktop-api/v1/chats?scope=${encodeURIComponent(scope)}&full=1`, { credentials: "same-origin" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as { chats?: Thread[]; deleted?: string[] };
+    const map = scopeMap(scope);
+    const gone = new Set([...deletedIds, ...(data.deleted ?? [])]);
+    const saved = new Set<string>();
+    for (const raw of data.chats ?? []) {
+      if (!raw || typeof raw.id !== "string") continue;
+      saved.add(raw.id);
+      if (gone.has(raw.id)) continue;
+      const norm = normalizeThread(raw, raw.site);
+      const cur = map.get(norm.id);
+      // Already changed in this window: its words are newer, but it did not know the saved name and pin.
+      map.set(norm.id, cur && cur.updatedAt >= norm.updatedAt ? { ...cur, ...keptMarks(norm) } : norm);
+    }
+    hydratedScopes.add(scope);
+    retryAt.delete(scope);
+    for (const site of localSites(scope)) {
+      for (const legacy of readSiteLocal(site, scope)) {
+        if (saved.has(legacy.id) || gone.has(legacy.id) || map.has(legacy.id)) continue;
+        const norm = normalizeThread(legacy, site);
+        map.set(norm.id, norm);
+        persistDesktopChat(scope, norm.id);
+      }
+    }
+  } catch {
+    // localStorage stands in while the local server does not answer.
+    retryAt.set(scope, Date.now() + RETRY_MS);
+  }
+  changed();
+}
+
+/** What the person set on a chat by hand, which a save of its words never undoes. */
+const keptMarks = (t?: Thread) => ({ ...(t?.renamed ? { title: t.title, renamed: true } : {}), ...(t?.pinned ? { pinned: true } : {}) });
+
+/** Writes of one chat go one after the other, so a rename never overtakes the save it belongs to. */
+const writes = new Map<string, Promise<void>>();
+function enqueueWrite(scope: string, id: string, run: () => Promise<Response | null>) {
+  if (!isDesktop()) return;
+  const next = (writes.get(id) ?? Promise.resolve())
+    .then(() => hydrateDesktopChats(scope))
+    .then(run)
+    .then((res) => {
+      if (res && !res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+    })
+    .catch(() => saveFailed())
+    .finally(() => {
+      if (writes.get(id) === next) writes.delete(id);
+    });
+  writes.set(id, next);
+}
+
+let toldSaveFailed = false;
+function saveFailed() {
+  if (toldSaveFailed) return;
+  toldSaveFailed = true;
+  void import("../lib/store").then(({ store }) => store.toast("A chat could not be saved on this computer. Studio will try again with your next message.", "error"));
+}
+
+const chatUrl = (id: string) => `/desktop-api/v1/chats/${encodeURIComponent(id)}`;
+const sendJson = (url: string, method: string, body: unknown) =>
+  fetch(url, { method, credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+function persistDesktopChat(scope: string, id: string, restore = false) {
+  enqueueWrite(scope, id, async () => {
+    // The newest state, once every earlier write is through.
+    const chat = desktopChats.get(scope)?.get(id);
+    if (!chat || deletedIds.has(id)) return null;
+    const safe = JSON.parse(redact(JSON.stringify(trimThread(chat, DESKTOP_CHAT_CAP)), [], { patterns: false })) as Thread;
+    return sendJson(chatUrl(id), "PUT", { scope, chat: safe, ...(restore ? { restore: true } : {}) });
+  });
+}
+
+/** Changes a chat's marks in the cache (once it is read) and in the database. */
+function markDesktopChat(id: string, patch: { title?: string; pinned?: boolean; renamed?: boolean }) {
+  if (!isDesktop()) return;
+  const scope = activeScopeId();
+  const apply = () => {
+    const cur = scopeMap(scope).get(id);
+    if (!cur) return;
+    const { pinned: _was, ...rest } = { ...cur, ...patch };
+    scopeMap(scope).set(id, { ...rest, ...((patch.pinned ?? cur.pinned) ? { pinned: true } : {}) });
+  };
+  apply();
+  if (!hydratedScopes.has(scope))
+    void hydrateDesktopChats(scope).then(() => {
+      apply();
+      changed();
+    });
+  enqueueWrite(scope, id, () => sendJson(chatUrl(id), "PATCH", patch));
+}
+
+function deleteDesktopChat(scope: string, id: string) {
+  enqueueWrite(scope, id, () => fetch(chatUrl(id), { method: "DELETE", credentials: "same-origin" }));
+}
+
+/** Saves an image attachment to disk on desktop and returns its local URL (null on web). */
+export async function saveChatAttachment(chatId: string, image: ToolImage): Promise<string | null> {
+  if (!isDesktop()) return null;
+  try {
+    const res = await fetch(`/desktop-api/v1/attachments/${encodeURIComponent(chatId)}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mediaType: image.mediaType, data: image.data }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as { url?: string } | null;
+    return typeof data?.url === "string" ? data.url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Full-text search across saved chats (SQLite FTS5 on desktop; substring search in browser). */
+export async function searchChats(query: string, site?: string): Promise<ChatSearchHit[]> {
+  const q = query.trim();
+  if (!q) return [];
+  if (isDesktop()) {
+    try {
+      const qs = new URLSearchParams({ scope: activeScopeId(), q });
+      if (site) qs.set("site", site);
+      const res = await fetch(`/desktop-api/v1/chats/search?${qs}`, { credentials: "same-origin" });
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as { results?: ChatSearchHit[] } | null;
+        if (Array.isArray(data?.results)) return data.results;
+      }
+    } catch {
+      // Fall through to local search.
+    }
+  }
+  const low = q.toLowerCase();
+  const hits: ChatSearchHit[] = [];
+  for (const meta of listThreads(site)) {
+    const full = loadThread(meta.id);
+    if (!full) continue;
+    if (full.title.toLowerCase().includes(low)) {
+      hits.push(meta);
+      continue;
+    }
+    for (const it of full.items) {
+      if ((it.kind === "user" || it.kind === "assistant") && it.text.toLowerCase().includes(low)) {
+        const idx = it.text.toLowerCase().indexOf(low);
+        const start = Math.max(0, idx - 32);
+        const end = Math.min(it.text.length, idx + q.length + 64);
+        const snippet = `${start > 0 ? "…" : ""}${it.text.slice(start, end).replace(/\s+/g, " ")}${end < it.text.length ? "…" : ""}`;
+        hits.push({ ...meta, snippet });
+        break;
+      }
+    }
+  }
+  return hits.slice(0, 25);
+}
+
 const local = (): Storage | null => {
   try {
     return globalThis.localStorage ?? null;
@@ -30,16 +233,11 @@ const local = (): Storage | null => {
   }
 };
 
-/** Isolates local threads per Cloud project when in Cloud mode without syncing anything to Cloud. */
-function storageKey(site: string): string {
-  const projectId = isCloudMode() ? activeCloudProject()?.id : null;
-  return projectId ? `${THREADS_PREFIX}${projectId}:${site}` : `${THREADS_PREFIX}${site}`;
+/** Isolates local chats per Cloud project when in Cloud mode without syncing anything to Cloud. */
+function scopePrefix(scope = activeScopeId()): string {
+  return scope.startsWith("cloud:") ? `${THREADS_PREFIX}${scope.slice("cloud:".length)}:` : THREADS_PREFIX;
 }
-
-function activeScopePrefix(): string {
-  const projectId = isCloudMode() ? activeCloudProject()?.id : null;
-  return projectId ? `${THREADS_PREFIX}${projectId}:` : THREADS_PREFIX;
-}
+const storageKey = (site: string, scope = activeScopeId()) => `${scopePrefix(scope)}${site}`;
 
 // Changes, for the lists that show threads -----------------------------------------------------------
 
@@ -79,25 +277,41 @@ function readKey(key: string): Thread[] {
   }
 }
 
-function readSite(site: string): Thread[] {
-  return readKey(storageKey(site));
+function readSiteLocal(site: string, scope = activeScopeId()): Thread[] {
+  return readKey(storageKey(site, scope));
 }
 
-function sitesWithThreads(): string[] {
+function readSite(site: string): Thread[] {
+  if (!isDesktop()) return readSiteLocal(site);
+  const scope = activeScopeId();
+  if (!hydratedScopes.has(scope)) void hydrateDesktopChats(scope);
+  const known = [...(desktopChats.get(scope)?.values() ?? [])].filter((t) => t.site === site);
+  // Until the database answers, what localStorage remembers stands in for the rest.
+  const rest = hydratedScopes.has(scope) ? [] : readSiteLocal(site).filter((t) => !known.some((k) => k.id === t.id));
+  return [...known, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** The sites localStorage holds chats of. */
+function localSites(scope: string): string[] {
   const s = local();
   if (!s) return [];
-  const prefix = activeScopePrefix();
-  const scopedProject = isCloudMode() && Boolean(activeCloudProject()?.id);
-  const out: string[] = [];
+  const prefix = scopePrefix(scope);
+  const sites: string[] = [];
   for (let i = 0; i < s.length; i++) {
     const k = s.key(i);
     if (!k?.startsWith(prefix)) continue;
     const rest = k.slice(prefix.length);
-    // In local Core mode, skip project-scoped Cloud keys (`<projectId>:<site>`).
-    if (!scopedProject && rest.includes(":")) continue;
-    out.push(rest);
+    // A Cloud project's chats carry its id before the site.
+    if (prefix === THREADS_PREFIX && rest.includes(":")) continue;
+    sites.push(rest);
   }
-  return out;
+  return sites;
+}
+
+function sitesWithThreads(): string[] {
+  const scope = activeScopeId();
+  const known = isDesktop() ? [...(desktopChats.get(scope)?.values() ?? [])].map((t) => t.site) : [];
+  return [...new Set([...known, ...localSites(scope)])];
 }
 
 /** Recent threads, newest first (of one site, or of all). */
@@ -122,6 +336,12 @@ function useCache() {
 }
 
 export function loadThread(id: string): Thread | null {
+  if (isDesktop()) {
+    const hit = desktopChats.get(activeScopeId())?.get(id);
+    if (hit) return normalizeThread(hit, hit.site);
+    // A chat's address may be the first thing opened: nothing else has asked for the list yet.
+    if (!hydratedScopes.has(activeScopeId())) void hydrateDesktopChats();
+  }
   for (const site of sitesWithThreads()) {
     const t = readSite(site).find((x) => x.id === id);
     if (t) return normalizeThread(t, site);
@@ -168,6 +388,10 @@ export function normalizeThread(t: Thread, site = t.site): Thread {
       case "assistant":
       case "notice":
         return [{ ...i, text: typeof x.text === "string" ? x.text : "" } as Thread["items"][number]];
+      case "divider":
+        return [{ ...i, label: typeof x.label === "string" ? x.label : "Fresh context" } as Thread["items"][number]];
+      case "diff":
+        return isObj(x.summary) ? [i as Thread["items"][number]] : [];
       case "tool": {
         const name = typeof x.name === "string" ? x.name : "tool";
         const label = typeof x.label === "string" && x.label ? x.label : typeof x.summary === "string" && x.summary ? x.summary : name;
@@ -216,7 +440,16 @@ function storable(t: Thread): Thread {
       }
       return m;
     }),
-    items: t.items.map((i) => (i.kind === "tool" && i.output && i.output.length > MAX_OUTPUT ? { ...i, output: `${i.output.slice(0, MAX_OUTPUT)}…` } : i)),
+    items: t.items.map((i) => {
+      if (i.kind === "tool" && i.output && i.output.length > MAX_OUTPUT) return { ...i, output: `${i.output.slice(0, MAX_OUTPUT)}…` };
+      if (i.kind === "user" && i.images?.some((im) => im.url.startsWith("data:"))) {
+        // Pixels that never reached the disk would fill the storage; a picture saved to a file keeps its address.
+        const { images, ...rest } = i;
+        const saved = images.filter((im) => !im.url.startsWith("data:"));
+        return saved.length ? { ...rest, images: saved } : rest;
+      }
+      return i;
+    }),
   };
 }
 
@@ -271,14 +504,20 @@ function writeSite(site: string, list: Thread[]) {
 }
 
 export function saveThread(t: Thread) {
-  if (!local()) return;
-  // A name given by hand and a pin are kept: the chat's own copy of the thread may not know them.
+  if (deletedIds.has(t.id)) return;
   const prev = readSite(t.site).find((x) => x.id === t.id);
-  const kept = { ...(prev?.renamed ? { title: prev.title, renamed: true } : {}), ...(prev?.pinned ? { pinned: true } : {}) };
-  let list = [storable({ ...t, ...kept }), ...readSite(t.site).filter((x) => x.id !== t.id)].sort((a, b) => b.updatedAt - a.updatedAt);
-  list[0] = trimThread(list[0]!, SITE_CAP);
-  while (list.length > 1 && size(list) > SITE_CAP) list = list.slice(0, -1);
-  writeSite(t.site, list);
+  const merged = storable({ ...t, ...keptMarks(prev) });
+  if (isDesktop()) {
+    const scope = activeScopeId();
+    scopeMap(scope).set(merged.id, merged);
+    persistDesktopChat(scope, merged.id);
+  }
+  if (local()) {
+    let list = [merged, ...readSiteLocal(t.site).filter((x) => x.id !== t.id)].sort((a, b) => b.updatedAt - a.updatedAt);
+    list[0] = trimThread(list[0]!, SITE_CAP);
+    while (list.length > 1 && size(list) > SITE_CAP) list = list.slice(0, -1);
+    writeSite(t.site, list);
+  }
   changed();
 }
 
@@ -308,10 +547,13 @@ export function autoTitleThread(id: string, title: string): boolean {
   if (!name) return false;
   const t = loadThread(id);
   if (!t || t.renamed || name === t.title) return false;
-  writeSite(
-    t.site,
-    readSite(t.site).map((x) => (x.id === id ? { ...x, title: name } : x)),
-  );
+  markDesktopChat(id, { title: name });
+  if (local()) {
+    writeSite(
+      t.site,
+      readSiteLocal(t.site).map((x) => (x.id === id ? { ...x, title: name } : x)),
+    );
+  }
   changed();
   return true;
 }
@@ -322,10 +564,13 @@ export function renameThread(id: string, title: string) {
   if (!name) return;
   const t = loadThread(id);
   if (!t || name === t.title) return;
-  writeSite(
-    t.site,
-    readSite(t.site).map((x) => (x.id === id ? { ...x, title: name, renamed: true } : x)),
-  );
+  markDesktopChat(id, { title: name, renamed: true });
+  if (local()) {
+    writeSite(
+      t.site,
+      readSiteLocal(t.site).map((x) => (x.id === id ? { ...x, title: name, renamed: true } : x)),
+    );
+  }
   changed();
 }
 
@@ -333,26 +578,48 @@ export function renameThread(id: string, title: string) {
 export function pinThread(id: string, pinned: boolean) {
   const t = loadThread(id);
   if (!t || Boolean(t.pinned) === pinned) return;
-  writeSite(
-    t.site,
-    readSite(t.site).map((x) => {
-      if (x.id !== id) return x;
-      const { pinned: _was, ...rest } = x;
-      return pinned ? { ...rest, pinned: true } : rest;
-    }),
-  );
+  markDesktopChat(id, { pinned });
+  if (local()) {
+    writeSite(
+      t.site,
+      readSiteLocal(t.site).map((x) => {
+        if (x.id !== id) return x;
+        const { pinned: _was, ...rest } = x;
+        return pinned ? { ...rest, pinned: true } : rest;
+      }),
+    );
+  }
   changed();
 }
 
 export function deleteThread(id: string) {
   const t = loadThread(id);
   if (!t) return;
-  writeSite(
-    t.site,
-    readSite(t.site).filter((x) => x.id !== id),
-  );
+  if (isDesktop()) {
+    const scope = activeScopeId();
+    deletedIds.add(id);
+    scopeMap(scope).delete(id);
+    deleteDesktopChat(scope, id);
+  }
+  if (local()) {
+    writeSite(
+      t.site,
+      readSiteLocal(t.site).filter((x) => x.id !== id),
+    );
+  }
   for (const fn of deleteListeners) fn(id);
   changed();
+}
+
+/** Restores a deleted chat immediately (used by the sidebar undo strip). */
+export function restoreThread(t: Thread) {
+  deletedIds.delete(t.id);
+  if (isDesktop()) {
+    const scope = activeScopeId();
+    scopeMap(scope).set(t.id, t);
+    persistDesktopChat(scope, t.id, true);
+  }
+  saveThread(t);
 }
 
 // Grouping, for the sidebar ------------------------------------------------------------------------------

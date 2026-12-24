@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.overtcms.studio",
   "build": {
-    "beforeDevCommand": "node scripts/desktop-node.mjs && node scripts/desktop-core.mjs && node scripts/desktop-templates.mjs && node scripts/desktop-admin.mjs && npm run build",
-    "beforeBuildCommand": "node scripts/desktop-node.mjs && node scripts/desktop-core.mjs && node scripts/desktop-templates.mjs && node scripts/desktop-admin.mjs && npm run build",
+    "beforeDevCommand": "node scripts/desktop-node.mjs && node scripts/desktop-speech.mjs && node scripts/desktop-core.mjs && node scripts/desktop-templates.mjs && node scripts/desktop-admin.mjs && npm run build",
+    "beforeBuildCommand": "node scripts/desktop-node.mjs && node scripts/desktop-speech.mjs && node scripts/desktop-core.mjs && node scripts/desktop-templates.mjs && node scripts/desktop-admin.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -37,7 +37,8 @@
       "resources/npm": "npm"
     },
     "macOS": {
-      "minimumSystemVersion": "13.5"
+      "minimumSystemVersion": "13.5",
+      "entitlements": "./Entitlements.plist"
     }
   },
   "plugins": {

@@ -34,6 +34,8 @@ pub struct AppState {
     pub agents: crate::server::agents::Agents,
     /// Studio's loopback MCP server for local CLI coding agents (`/__agent-mcp`).
     pub agent_mcp: crate::server::agent_mcp::AgentMcp,
+    /// SQLite-backed local chat history and disk attachment storage.
+    pub chats: Arc<crate::server::chats::ChatStore>,
     /// Built-in app auto-updater state and background check scheduler (`updates.rs`).
     pub updates: Arc<crate::updates::Updates>,
     /// A Google or GitHub sign-in to Cloud waiting for the person's browser to come back.
@@ -65,6 +67,7 @@ impl AppState {
         let (port, preview_port) = (settings.port, settings.preview_port);
         let (events, _) = tokio::sync::broadcast::channel(512);
         let updates = Arc::new(crate::updates::Updates::new(version.clone(), &config_dir, events.clone()));
+        let chats = Arc::new(crate::server::chats::ChatStore::new(&config_dir));
         Arc::new(Self {
             dev: Arc::new(crate::server::devserver::DevServer::new(events.clone())),
             local_core: Arc::new(crate::server::localcore::LocalCore::default()),
@@ -72,6 +75,7 @@ impl AppState {
             cloud_auth: std::sync::Mutex::new(None),
             agents: Default::default(),
             agent_mcp: Default::default(),
+            chats,
             updates,
             events,
             app,

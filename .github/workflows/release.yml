@@ -234,6 +234,11 @@ jobs:
         run: |
           APP_PATH="src-tauri/target/${{ matrix.target }}/release/bundle/macos/OvertCMS Studio.app"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          HELPER="$APP_PATH/Contents/Resources/bin/studio-speech"
+          codesign --verify --strict --verbose=2 "$HELPER"
+          codesign -d --entitlements - "$APP_PATH" 2>/dev/null | grep -q "com.apple.security.device.audio-input"
+          plutil -extract NSMicrophoneUsageDescription raw "$APP_PATH/Contents/Info.plist"
+          plutil -extract NSSpeechRecognitionUsageDescription raw "$APP_PATH/Contents/Info.plist"
           spctl --assess --type execute -vv "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
 

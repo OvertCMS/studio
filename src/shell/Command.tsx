@@ -3,7 +3,7 @@
  * tab or an action and go there; and the keyboard shortcuts sheet.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { listThreads } from "../ai/threads";
+import { listThreads, searchChats, type ChatSearchHit } from "../ai/threads";
 import { activeCloudProject, isCloudMode } from "../lib/cloud";
 import { allows } from "../lib/permissions";
 import { siteRoutes } from "../lib/routes";
@@ -73,10 +73,44 @@ export function CommandPalette() {
   const open = s.ui.commandOpen;
   const [q, setQ] = useState("");
   const [index, setIndex] = useState(0);
+  const [chatHits, setChatHits] = useState<ChatSearchHit[]>([]);
   const listRef = useRef<HTMLUListElement>(null);
   const all = useMemo(() => (open ? commands() : []), [open, s.getTick()]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!open || !q.trim()) {
+      setChatHits([]);
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      void searchChats(q.trim(), s.slug || undefined).then((hits) => {
+        if (alive) setChatHits(hits);
+      });
+    }, 120);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [open, q, s.slug]);
   const query = q.trim().toLowerCase();
-  const shown = (query ? all.filter((c) => `${c.label} ${c.hint ?? ""} ${c.group}`.toLowerCase().includes(query)) : all.filter((c) => !c.more)).slice(0, 80);
+  const baseShown = query ? all.filter((c) => `${c.label} ${c.hint ?? ""} ${c.group}`.toLowerCase().includes(query)) : all.filter((c) => !c.more);
+  const seenChatIds = new Set(baseShown.filter((c) => c.id.startsWith("chat:")).map((c) => c.id.slice(5)));
+  const extraChatCmds: Command[] = query
+    ? chatHits
+        .filter((h) => !seenChatIds.has(h.id))
+        .map((h) => ({
+          id: `chat:${h.id}`,
+          label: h.title,
+          hint: h.snippet ? h.snippet.slice(0, 56) : undefined,
+          icon: "sparkle",
+          group: "Chats",
+          run: () => {
+            store.setUi({ commandOpen: false });
+            navigate(`/chat/${encodeURIComponent(h.id)}`);
+          },
+        }))
+    : [];
+  const shown = [...baseShown, ...extraChatCmds].slice(0, 80);
   useEffect(() => {
     setQ("");
     setIndex(0);

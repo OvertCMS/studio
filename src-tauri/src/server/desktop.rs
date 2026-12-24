@@ -169,6 +169,37 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             }
             json_response(StatusCode::OK, json!({ "ok": true }))
         }
+        // Brings Studio's window to the front even if minimized or behind another app.
+        (Method::POST, ["reveal"]) => {
+            crate::reveal_main_window(&st.app);
+            json_response(StatusCode::OK, json!({ "ok": true }))
+        }
+        // Sets or clears the macOS Dock icon badge (ignored while window is already focused).
+        (Method::POST, ["badge"]) => {
+            let body: Value = match read_json(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let count = body.get("count").and_then(Value::as_u64).unwrap_or(0);
+            let label = body
+                .get("label")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| (count > 0).then(|| count.to_string()));
+            crate::set_dock_badge(&st.app, label.as_deref());
+            json_response(StatusCode::OK, json!({ "ok": true }))
+        }
+        // Gently bounces the Dock icon when background work finishes while Studio is unfocused.
+        (Method::POST, ["attention"]) => {
+            crate::request_attention(&st.app);
+            json_response(StatusCode::OK, json!({ "ok": true }))
+        }
+        (Method::GET, ["resources"]) => super::diagnostics::resources(st),
+        (Method::POST, ["diagnostics", "export"]) => super::diagnostics::export_bundle(st).await,
+        (_, ["chats", rest @ ..]) => super::chats::handle_chats(st, method, rest, req).await,
+        (_, ["attachments", rest @ ..]) => super::chats::handle_attachments(st, method, rest, req).await,
+        (_, ["speech", rest @ ..]) => super::speech::handle(method, rest, req).await,
         (Method::POST, ["busy"]) => {
             let body: Value = match read_json(req).await {
                 Ok(b) => b,

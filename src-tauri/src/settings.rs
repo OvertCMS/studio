@@ -121,6 +121,17 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -132,6 +143,12 @@ pub struct Settings {
     pub connections: Vec<Connection>,
     #[serde(default)]
     pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowBounds>,
+    /// True when `desktop.json` could not be read due to an IO error (not missing/corrupt).
+    /// Prevents defaults from overwriting an unreadable settings file.
+    #[serde(skip)]
+    pub persistence_blocked: bool,
 }
 
 fn default_port() -> u16 {
@@ -143,7 +160,14 @@ fn default_preview_port() -> u16 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT, preview_port: DEFAULT_PREVIEW_PORT, connections: vec![], active: None }
+        Self {
+            port: DEFAULT_PORT,
+            preview_port: DEFAULT_PREVIEW_PORT,
+            connections: vec![],
+            active: None,
+            window: None,
+            persistence_blocked: false,
+        }
     }
 }
 
@@ -153,10 +177,36 @@ impl Settings {
     }
 
     pub fn load(dir: &Path) -> Self {
-        fs::read_to_string(Self::file(dir)).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
+        let path = Self::file(dir);
+        match fs::read(&path) {
+            Ok(raw) => match serde_json::from_slice::<Settings>(&raw) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Preserve a corrupt settings file before falling back so sites/connections are never silently lost.
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = dir.join(format!("desktop.json.corrupt.{stamp}"));
+                    let _ = fs::copy(&path, &backup);
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                eprintln!("OvertCMS Studio: settings could not be read, so changes to them are not saved: {e}");
+                // Transient IO/permission error: keep defaults in memory without overwriting disk.
+                let mut s = Self::default();
+                s.persistence_blocked = true;
+                s
+            }
+        }
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        if self.persistence_blocked {
+            return Ok(());
+        }
         fs::create_dir_all(dir)?;
         let tmp = dir.join("desktop.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
@@ -180,4 +230,23 @@ pub fn new_id() -> String {
     use rand::Rng;
     let n: u32 = rand::thread_rng().gen();
     format!("{n:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_not_text_is_set_aside_and_settings_save_again() {
+        let dir = std::env::temp_dir().join(format!("studio-settings-bytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(Settings::file(&dir), [0x7b, 0xff, 0xfe]).unwrap();
+        let s = Settings::load(&dir);
+        assert!(!s.persistence_blocked);
+        s.save(&dir).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&fs::read(Settings::file(&dir)).unwrap()).is_ok());
+        assert!(fs::read_dir(&dir).unwrap().flatten().any(|f| f.file_name().to_string_lossy().contains("corrupt")));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

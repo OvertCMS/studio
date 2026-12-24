@@ -1,5 +1,5 @@
 /**
- * What a local AI account (Claude Code, Codex, OpenCode) asks before it acts. Studio's server holds
+ * What a local AI account (Claude Code, Codex, Antigravity, OpenCode) asks before it acts. Studio's server holds
  * the call (src-tauri/src/server/agent_mcp.rs) and sends its real arguments here; the card is built
  * from those and from what the store knows, never from the agent's words, as for API-key models.
  */
@@ -23,6 +23,24 @@ const STEPS: Record<string, { does: string; action: string; danger?: boolean }> 
   trash: { does: "Move to trash", action: "Move to trash", danger: true },
   restore: { does: "Restore", action: "Restore" },
 };
+
+/** What an agent asks to do outside what it may do unasked. */
+const PERMISSIONS: Record<string, string> = {
+  command: "run a command",
+  execute: "run a command",
+  read: "read outside the site folder",
+  search: "search outside the site folder",
+  edit: "edit files",
+  delete: "delete files",
+  move: "move files",
+  fetch: "open a web address",
+  permissions: "have more access",
+};
+
+const clip = (s: string) => (s.length > 300 ? `${s.slice(0, 299)}…` : s);
+
+/** A command as one line: some agents send it as its separate words. */
+const commandText = (v: unknown) => (Array.isArray(v) ? v.filter((x) => typeof x === "string").join(" ").trim() : text(v));
 
 function entryRow(store: Store, postType: string, i: Input): Row {
   const ref = text(i.idOrSlug) || text(i.id) || text(i.slug);
@@ -57,6 +75,33 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
       allowSession: true,
       sessionLabel: "Allow folder for this chat",
       sessionKey: `folder:${dir}`,
+    };
+  }
+
+  if (tool === "agent_permission") {
+    const kind = text(input.kind);
+    const command = commandText(input.command);
+    const files = Array.isArray(input.files) ? [...new Set(input.files.filter((f): f is string => typeof f === "string" && Boolean(f.trim())))] : [];
+    const said = text(input.title).replace(/\?$/, "");
+    const details = input.input && typeof input.input === "object" && Object.keys(input.input).length ? JSON.stringify(input.input) : "";
+    const does = PERMISSIONS[command ? "command" : kind];
+    // What is allowed for the chat is exactly what the card shows, not every command after it.
+    const about = command || files.join("\n") || details || said;
+    return {
+      title: `Let ${who} ${does ?? "use a tool"}`,
+      rows: [
+        ...(command ? [{ label: "Command", mono: command }] : []),
+        ...files.map((f) => ({ label: "File", mono: f })),
+        ...(!command && said ? [{ label: said }] : []),
+        ...(!command && !files.length && details ? [{ label: "Details", mono: clip(details) }] : []),
+      ],
+      facts: [
+        ...(text(input.cwd) ? ([["Folder", text(input.cwd)]] as [string, string][]) : []),
+        ...(text(input.reason) ? ([["Reason", text(input.reason)]] as [string, string][]) : []),
+      ],
+      action: "Allow once",
+      danger: kind === "delete",
+      ...(about ? { allowSession: true, sessionLabel: "Allow for this chat", sessionKey: `agent:${kind}:${text(input.cwd)}:${about}` } : {}),
     };
   }
 
@@ -123,5 +168,5 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
 
   // A tool Core gained since: its name and its arguments, as they are.
   const args = JSON.stringify(input);
-  return { title: `Let ${who} run ${tool.replace(/^cms_/, "").replace(/_/g, " ")}`, rows: [{ label: action || tool, mono: args.length > 300 ? `${args.slice(0, 299)}…` : args }], facts: [site], action: "Allow", danger: true };
+  return { title: `Let ${who} run ${tool.replace(/^cms_/, "").replace(/_/g, " ")}`, rows: [{ label: action || tool, mono: clip(args) }], facts: [site], action: "Allow", danger: true };
 }

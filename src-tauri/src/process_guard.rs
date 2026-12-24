@@ -1,0 +1,519 @@
+//! Crash-safe child process tracking, orphan reaping on startup, and lightweight host resource inspection.
+//!
+//! Records spawned long-lived children (`localcore`, `devserver`, `agent`) alongside the host boot
+//! session UUID and process start timestamp in `<config_dir>/runtime/children.json`. If Studio is
+//! force-quit or crashes, the next launch verifies that both the previous launcher is dead and the
+//! child's PID still has the exact recorded start timestamp before sending SIGTERM -> SIGKILL,
+//! eliminating PID-reuse risk.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedChild {
+    pub pid: u32,
+    pub start_sec: i64,
+    pub start_usec: i64,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeChildrenFile {
+    boot_id: String,
+    launcher_pid: u32,
+    launcher_start_sec: i64,
+    launcher_start_usec: i64,
+    children: Vec<TrackedChild>,
+}
+
+fn children_file(config_dir: &Path) -> PathBuf {
+    config_dir.join("runtime").join("children.json")
+}
+
+/// Returns the current OS boot session UUID on macOS (or a stable fallback elsewhere).
+pub fn boot_id() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(s) = sysctl_string("kern.bootsessionuuid") {
+            return s;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "local".to_string()
+}
+
+/// Reads the kernel start timestamp `(sec, usec)` of `pid`, or `None` if no such process exists.
+pub fn process_start_time(pid: u32) -> Option<(i64, i64)> {
+    #[cfg(target_os = "macos")]
+    {
+        // PROC_PIDTBSDINFO = 3, struct proc_bsdinfo size = 136 bytes on macOS arm64/x86_64.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+                size,
+            )
+        };
+        if ret == size {
+            return Some((info.pbi_start_tvsec as i64, info.pbi_start_tvusec as i64));
+        }
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(unix)]
+        {
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+            if alive {
+                return Some((0, 0));
+            }
+        }
+        None
+    }
+}
+
+/// Reaps any orphaned child processes recorded by a previous crashed Studio instance from this boot.
+pub fn reap_orphans(config_dir: &Path) -> usize {
+    let _guard = FILE_LOCK.lock().ok();
+    let path = children_file(config_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return 0;
+    };
+    let Ok(record) = serde_json::from_str::<RuntimeChildrenFile>(&raw) else {
+        let _ = fs::remove_file(&path);
+        return 0;
+    };
+    let cur_boot = boot_id();
+    if record.boot_id != cur_boot {
+        let _ = fs::remove_file(&path);
+        return 0;
+    }
+    let my_pid = std::process::id();
+    // Never reap if the recorded launcher is still alive with the same start time.
+    if record.launcher_pid != 0 && record.launcher_pid != my_pid {
+        if let Some((sec, usec)) = process_start_time(record.launcher_pid) {
+            if sec == record.launcher_start_sec && usec == record.launcher_start_usec {
+                return 0;
+            }
+        }
+    }
+
+    let mut reaped = 0usize;
+    let mut to_kill: Vec<TrackedChild> = Vec::new();
+    for ch in record.children {
+        if ch.pid == 0 || ch.pid == my_pid {
+            continue;
+        }
+        if let Some((sec, usec)) = process_start_time(ch.pid) {
+            if sec == ch.start_sec && usec == ch.start_usec {
+                #[cfg(unix)]
+                unsafe {
+                    // Signal process group first, then direct PID in case the child changed groups.
+                    libc::kill(-(ch.pid as i32), libc::SIGTERM);
+                    libc::kill(ch.pid as i32, libc::SIGTERM);
+                }
+                to_kill.push(ch);
+                reaped += 1;
+            }
+        }
+    }
+
+    if !to_kill.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            to_kill.retain(|ch| {
+                process_start_time(ch.pid)
+                    .is_some_and(|(s, u)| s == ch.start_sec && u == ch.start_usec)
+            });
+            if to_kill.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for ch in to_kill {
+            if process_start_time(ch.pid)
+                .is_some_and(|(s, u)| s == ch.start_sec && u == ch.start_usec)
+            {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(ch.pid as i32), libc::SIGKILL);
+                    libc::kill(ch.pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&path);
+    reaped
+}
+
+/// Records a spawned child PID so a future launch can safely clean it up after an unclean exit.
+pub fn register_child(config_dir: &Path, pid: u32, kind: &str) {
+    if pid == 0 {
+        return;
+    }
+    let Some((start_sec, start_usec)) = process_start_time(pid) else {
+        return;
+    };
+    let _guard = FILE_LOCK.lock().ok();
+    let path = children_file(config_dir);
+    let my_pid = std::process::id();
+    let (l_sec, l_usec) = process_start_time(my_pid).unwrap_or((0, 0));
+    let cur_boot = boot_id();
+
+    let mut data = fs::read_to_string(&path)
+        .ok()
+        .and_then(|r| serde_json::from_str::<RuntimeChildrenFile>(&r).ok())
+        .filter(|d| d.boot_id == cur_boot && d.launcher_pid == my_pid)
+        .unwrap_or_else(|| RuntimeChildrenFile {
+            boot_id: cur_boot,
+            launcher_pid: my_pid,
+            launcher_start_sec: l_sec,
+            launcher_start_usec: l_usec,
+            children: Vec::new(),
+        });
+
+    data.children.retain(|c| c.pid != pid);
+    data.children.push(TrackedChild {
+        pid,
+        start_sec,
+        start_usec,
+        kind: kind.to_string(),
+    });
+    write_children_file(&path, &data);
+}
+
+/// Removes a child PID from the crash-recovery registry once stopped normally.
+pub fn unregister_child(config_dir: &Path, pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _guard = FILE_LOCK.lock().ok();
+    let path = children_file(config_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut data) = serde_json::from_str::<RuntimeChildrenFile>(&raw) else {
+        return;
+    };
+    let before = data.children.len();
+    data.children.retain(|c| c.pid != pid);
+    if data.children.len() != before {
+        if data.children.is_empty() {
+            let _ = fs::remove_file(&path);
+        } else {
+            write_children_file(&path, &data);
+        }
+    }
+}
+
+/// Lists all currently tracked child processes from this session.
+pub fn list_tracked_children(config_dir: &Path) -> Vec<TrackedChild> {
+    let _guard = FILE_LOCK.lock().ok();
+    let path = children_file(config_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<RuntimeChildrenFile>(&raw)
+        .map(|d| d.children)
+        .unwrap_or_default()
+}
+
+fn write_children_file(path: &Path, data: &RuntimeChildrenFile) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(data) {
+        if fs::write(&tmp, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Terminates a process group: `SIGTERM`, up to `grace_ms` for every member to leave, then `SIGKILL`
+/// for whoever stayed. The leader leaving first does not end the wait: its children may still run.
+pub fn terminate_process_group(pid: u32, grace_ms: u64) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let group = -(pid as i32);
+        if libc::kill(group, libc::SIGTERM) != 0 {
+            // No such group: the child was not made a leader, or it is already gone.
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(grace_ms);
+        while Instant::now() < deadline {
+            if libc::kill(group, 0) != 0 && libc::kill(pid as i32, 0) != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        libc::kill(group, libc::SIGKILL);
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, grace_ms);
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildResourceInfo {
+    pub pid: u32,
+    pub kind: String,
+    pub memory_mb: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResources {
+    pub memory_pressure: String,
+    pub memory_pressure_level: u32,
+    pub disk_free_gb: f64,
+    pub disk_total_gb: f64,
+    pub disk_low: bool,
+    pub rosetta_translated: bool,
+    pub studio_memory_mb: u64,
+    pub children: Vec<ChildResourceInfo>,
+}
+
+/// Samples macOS VM pressure, disk free space, Rosetta status, and process memory footprints in-process.
+pub fn sample_host_resources(config_dir: &Path, sites_dir: &Path) -> HostResources {
+    let pressure_level = macos_vm_pressure_level();
+    let memory_pressure = match pressure_level {
+        4 => "critical",
+        2 => "warning",
+        _ => "normal",
+    }
+    .to_string();
+
+    let probe_dir = if sites_dir.exists() { sites_dir } else { config_dir };
+    let (disk_free_bytes, disk_total_bytes) = disk_space_bytes(probe_dir).unwrap_or((0, 0));
+    let disk_free_gb = (disk_free_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let disk_total_gb = (disk_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let disk_low = disk_total_bytes > 0 && disk_free_bytes < 5 * 1024 * 1024 * 1024;
+
+    let studio_memory_mb = process_memory_bytes(std::process::id()).unwrap_or(0) / (1024 * 1024);
+    let tracked = list_tracked_children(config_dir);
+    let mut children = Vec::new();
+    for ch in tracked {
+        if let Some((sec, usec)) = process_start_time(ch.pid) {
+            if sec == ch.start_sec && usec == ch.start_usec {
+                let mb = process_memory_bytes(ch.pid).unwrap_or(0) / (1024 * 1024);
+                children.push(ChildResourceInfo {
+                    pid: ch.pid,
+                    kind: ch.kind,
+                    memory_mb: mb,
+                });
+            }
+        }
+    }
+
+    HostResources {
+        memory_pressure,
+        memory_pressure_level: pressure_level,
+        disk_free_gb: (disk_free_gb * 10.0).round() / 10.0,
+        disk_total_gb: (disk_total_gb * 10.0).round() / 10.0,
+        disk_low,
+        rosetta_translated: is_rosetta_translated(),
+        studio_memory_mb,
+        children,
+    }
+}
+
+pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut rusage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V4,
+                &mut rusage as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t,
+            )
+        };
+        if ret == 0 {
+            return Some(rusage.ri_phys_footprint);
+        }
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn macos_vm_pressure_level() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        return sysctl_u32("kern.memorystatus_vm_pressure_level").unwrap_or(1);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        1
+    }
+}
+
+pub fn is_rosetta_translated() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return sysctl_u32("sysctl.proc_translated").unwrap_or(0) == 1;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u32(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    let ret = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            &mut val as *mut u32 as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ret == 0).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_string(name: &str) -> Option<String> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut size: usize = 0;
+    let r1 = unsafe {
+        libc::sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
+    };
+    if r1 != 0 || size == 0 || size > 256 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let r2 = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r2 != 0 {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let ret = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+        if ret != 0 {
+            return None;
+        }
+        let frsize = stat.f_frsize as u64;
+        let free = (stat.f_bavail as u64).saturating_mul(frsize);
+        let total = (stat.f_blocks as u64).saturating_mul(frsize);
+        return Some((free, total));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_current_process_and_disk() {
+        let dir = std::env::temp_dir();
+        let res = sample_host_resources(&dir, &dir);
+        assert!(res.disk_total_gb > 0.0);
+        assert!(matches!(res.memory_pressure.as_str(), "normal" | "warning" | "critical"));
+    }
+
+    #[test]
+    fn registers_and_unregisters_tracked_child() {
+        let dir = std::env::temp_dir().join(format!("studio-pg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pid = std::process::id();
+        register_child(&dir, pid, "test");
+        let list = list_tracked_children(&dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].pid, pid);
+        unregister_child(&dir, pid);
+        assert!(list_tracked_children(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_outlives_its_leader_is_stopped_too() {
+        use std::os::unix::process::CommandExt;
+        let out = std::env::temp_dir().join(format!("studio-pg-orphan-{}", std::process::id()));
+        let _ = fs::remove_file(&out);
+        // The inner shell ignores SIGTERM; the leader does not, so it leaves first.
+        let script = format!("sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 0.1; done' & wait", out.display());
+        let mut leader = std::process::Command::new("sh").args(["-c", &script]).process_group(0).spawn().unwrap();
+        let started = Instant::now();
+        let orphan: i32 = loop {
+            if let Some(pid) = fs::read_to_string(&out).ok().and_then(|s| s.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let pid = leader.id();
+        let reaper = std::thread::spawn(move || leader.wait());
+        terminate_process_group(pid, 400);
+        let _ = reaper.join();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_ne!(unsafe { libc::kill(orphan, 0) }, 0);
+        let _ = fs::remove_file(&out);
+    }
+}

@@ -10,6 +10,30 @@ export type ProviderId = "anthropic" | "openai" | "gemini" | "deepseek" | "openr
 /** Selectable reasoning / thinking effort levels supported by modern models and local CLI accounts. */
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+/** Token & context window fill reported by a provider or local AI account. */
+export interface ContextUsage {
+  usedTokens: number;
+  maxTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+}
+
+/** Subscription or provider quota window status. */
+export interface RateLimitInfo {
+  windowLabel: string;
+  usedPercent: number;
+  /** Epoch milliseconds when the window resets, if known. */
+  resetsAt?: number;
+}
+
+/** A persisted image attached to a user turn (served from disk on desktop or media API). */
+export interface UserMediaAttachment {
+  url: string;
+  label: string;
+  mediaType?: string;
+}
+
 /** Execution permission mode for Studio turns: Ask prompts before sensitive/outside actions; Full access runs smoothly without routine prompts (credential paths stay blocked). */
 export type PermissionMode = "ask" | "full";
 
@@ -157,7 +181,7 @@ export interface NativeReply {
 
 /** The conversation as the providers see it, in a form each adapter translates. */
 export type ChatMessage =
-  | { role: "user"; text: string; /** Reference or attached images (sent to vision models; never stored in localStorage). */ images?: ToolImage[] }
+  | { role: "user"; text: string; /** The transcript line this prompt was typed in; none when Studio wrote it itself. */ itemId?: string; /** Reference or attached images (sent to vision models; never stored in localStorage). */ images?: ToolImage[] }
   | {
       role: "assistant";
       text: string;
@@ -204,7 +228,9 @@ export type StreamEvent =
   | { type: "toolDone"; id: string; isError?: boolean }
   /** A local agent waits for the person: an action to approve, a question to answer, or a value to enter. */
   | { type: "ask"; tool: string; input: Record<string, unknown>; answer: (approved: boolean, result?: string, scope?: ApprovalScope) => void }
-  | { type: "toolInput"; id: string; partial: string };
+  | { type: "toolInput"; id: string; partial: string }
+  | { type: "usage"; usage: ContextUsage }
+  | { type: "rateLimit"; limit: RateLimitInfo };
 
 export interface ProviderRequest {
   system: string;
@@ -213,6 +239,7 @@ export interface ProviderRequest {
   maxTokens?: number;
   /** Optional local-agent execution metadata (native session resume, permission mode, extra folders, attached files). */
   agentOptions?: {
+    runId?: string;
     permissionMode?: PermissionMode;
     resumeSessionId?: string | null;
     extraDirs?: string[];
@@ -287,8 +314,9 @@ export interface EnvRequest {
 
 /** A line of the transcript, as the chat shows it. */
 export type TranscriptItem =
-  | { kind: "user"; id: string; text: string; context?: string[] }
+  | { kind: "user"; id: string; text: string; context?: string[]; images?: UserMediaAttachment[]; /** What was attached, to put back when the message is edited. */ sent?: SentAttachment[]; checkpointSha?: string | null }
   | { kind: "assistant"; id: string; text: string }
+  | { kind: "divider"; id: string; label: string }
   | {
       kind: "tool";
       id: string;
@@ -354,6 +382,10 @@ export interface Thread {
   renamed?: boolean;
   /** Native CLI session IDs keyed by agent id so follow-up turns resume natively. */
   providerSessions?: Record<string, { sessionId: string; permissionMode: PermissionMode; site: string }>;
+  /** Latest reported context window usage for this chat. */
+  usage?: ContextUsage;
+  /** Latest reported provider rate limit status, if approaching or reached. */
+  rateLimit?: RateLimitInfo;
 }
 
 /**
@@ -380,3 +412,6 @@ export interface Attachment {
   sizeBytes?: number;
   pastedText?: boolean;
 }
+
+/** An attachment as the chat keeps it: its picture by address instead of its pixels. */
+export type SentAttachment = Omit<Attachment, "image"> & { imageUrl?: string };

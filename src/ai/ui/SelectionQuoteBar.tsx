@@ -1,21 +1,28 @@
 /**
- * Floating "Quote" action when the user highlights text inside an assistant reply, inserting the
- * selected excerpt cleanly into the composer.
+ * Floating "Quote" and "Comment" action bar when the user highlights text inside an assistant
+ * reply, letting them quote into the composer or attach an inline comment and send immediately.
  */
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { isCommandMod } from "../../lib/shortcuts";
 import { Icon } from "../../ui/Icon";
 
 export function SelectionQuoteBar({
   containerRef,
   onQuote,
+  onSendComment,
 }: {
   containerRef: RefObject<HTMLElement | null>;
   onQuote: (snippet: string) => void;
+  onSendComment?: (snippet: string) => void;
 }) {
   const [pos, setPos] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [commenting, setCommenting] = useState(false);
+  const [comment, setComment] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const update = () => {
+      if (commenting) return;
       const container = containerRef.current;
       const sel = window.getSelection();
       if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) {
@@ -40,42 +47,114 @@ export function SelectionQuoteBar({
         return;
       }
       setPos({
-        x: Math.max(48, Math.min(window.innerWidth - 64, rect.left + rect.width / 2)),
-        y: Math.max(48, rect.top - 36),
+        x: Math.max(84, Math.min(window.innerWidth - 110, rect.left + rect.width / 2)),
+        y: Math.max(48, rect.top - 40),
         text,
       });
     };
 
-    const clear = () => setPos(null);
+    const clear = () => {
+      if (!commenting) setPos(null);
+    };
     document.addEventListener("selectionchange", update);
     window.addEventListener("scroll", clear, true);
     return () => {
       document.removeEventListener("selectionchange", update);
       window.removeEventListener("scroll", clear, true);
     };
-  }, [containerRef]);
+  }, [containerRef, commenting]);
+
+  useEffect(() => {
+    if (commenting) inputRef.current?.focus();
+  }, [commenting]);
 
   if (!pos) return null;
 
+  const formatQuote = (raw: string, note?: string) => {
+    const quoted = raw
+      .split("\n")
+      .map((l) => `> ${l}`)
+      .join("\n");
+    return note?.trim() ? `${quoted}\n\n${note.trim()}` : `${quoted}\n\n`;
+  };
+
+  const closeAll = () => {
+    window.getSelection()?.removeAllRanges();
+    setCommenting(false);
+    setComment("");
+    setPos(null);
+  };
+
+  if (commenting) {
+    return (
+      <form
+        className="quote-comment-pop"
+        style={{ left: `${Math.max(150, Math.min(window.innerWidth - 160, pos.x))}px`, top: `${pos.y}px` }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          const out = formatQuote(pos.text, comment);
+          closeAll();
+          onQuote(out);
+        }}
+        data-quote-comment=""
+      >
+        <input
+          ref={inputRef}
+          type="text"
+          className="quote-comment-input"
+          placeholder="Comment… (↵ insert · ⌘↵ send)"
+          value={comment}
+          onChange={(e) => setComment(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              closeAll();
+            } else if (isCommandMod(e) && e.key === "Enter" && onSendComment) {
+              e.preventDefault();
+              const out = formatQuote(pos.text, comment);
+              closeAll();
+              onSendComment(out);
+            }
+          }}
+        />
+        <button type="submit" className="quote-comment-btn" data-tip="Insert into composer" aria-label="Insert into composer">
+          <Icon name="check" size={12} />
+        </button>
+        <button type="button" className="quote-comment-btn" onClick={closeAll} aria-label="Cancel">
+          <Icon name="x" size={12} />
+        </button>
+      </form>
+    );
+  }
+
   return (
-    <button
-      type="button"
-      className="quote-popover"
-      style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
-      onMouseDown={(e) => {
-        e.preventDefault();
-        const quoted = pos.text
-          .split("\n")
-          .map((l) => `> ${l}`)
-          .join("\n");
-        window.getSelection()?.removeAllRanges();
-        setPos(null);
-        onQuote(`${quoted}\n\n`);
-      }}
-      data-quote-selection=""
-    >
-      <Icon name="quote" size={12} />
-      <span>Quote</span>
-    </button>
+    <div className="quote-popover" style={{ left: `${pos.x}px`, top: `${pos.y}px` }} role="toolbar" aria-label="Selection actions">
+      <button
+        type="button"
+        className="quote-pop-btn"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const out = formatQuote(pos.text);
+          closeAll();
+          onQuote(out);
+        }}
+        data-quote-selection=""
+      >
+        <Icon name="quote" size={12} />
+        <span>Quote</span>
+      </button>
+      <button
+        type="button"
+        className="quote-pop-btn"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          setCommenting(true);
+        }}
+        data-comment-selection=""
+      >
+        <Icon name="pen" size={11} />
+        <span>Comment</span>
+      </button>
+    </div>
   );
 }

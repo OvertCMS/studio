@@ -3,7 +3,9 @@ import { approvalForAsk } from "../src/ai/agentAsks";
 import { clearDraft, loadDraft, saveDraft } from "../src/ai/drafts";
 import { ChatRuntime, type LoopDeps } from "../src/ai/runtime";
 import { detectPastedSecrets, replaceSecretWithPlaceholder } from "../src/ai/secretDetect";
-import { newThread } from "../src/ai/threads";
+import { cleanSpokenTranscript, encodeWav16k } from "../src/ai/speech";
+import { MCP_CAPABLE_CLI_AGENTS } from "../src/ai/providers/agent";
+import { loadThread, newThread, saveThread, searchChats } from "../src/ai/threads";
 import { ProviderError, type AssistantTurn, type ProviderConfig, type ProviderRequest, type StreamEvent } from "../src/ai/types";
 import { Store } from "../src/lib/store";
 
@@ -288,5 +290,72 @@ describe("ChatRuntime queue, steer, coalescing, resume, and ask_user", () => {
       { ok: true, scope: "session" },
       { ok: true, scope: "session" },
     ]);
+  });
+
+  it("supports fresh context divider, turn rewind, branch chat, usage telemetry, and chat search", async () => {
+    const saved: ReturnType<typeof newThread>[] = [];
+    const s = fakeStore();
+    const thread = newThread("demo");
+    const rt = new ChatRuntime(thread, {
+      stream: async (_cfg, req, onEvent) => {
+        const txt = req.messages.at(-1)?.role === "user" ? (req.messages.at(-1) as { text: string }).text : "";
+        onEvent({ type: "usage", usage: { usedTokens: 12_000, maxTokens: 200_000 } });
+        onEvent({ type: "text", text: `Done: ${txt}` });
+        return { text: `Done: ${txt}`, toolCalls: [], stop: "end_turn" };
+      },
+      config: () => ({ provider: "openai", model: "gpt-5.4", key: "sk-test" }),
+      env: (compensate) => ({ store: s, api: {} as never, listSites: async () => [], compensate }),
+      system: () => "system",
+      schemaTier: () => "auto",
+      user: () => s.user,
+      ready: async () => true,
+      beginGroup: () => undefined,
+      endGroup: () => undefined,
+      hasStep: () => false,
+      undoStep: () => false,
+      save: (t) => {
+        saved.push(t);
+        saveThread(t);
+      },
+    });
+
+    await rt.send("Update hero headline");
+    await rt.send("Add testimonials section");
+    expect(rt.thread.usage?.usedTokens).toBe(12_000);
+
+    // Search chats finds content inside saved messages
+    const hits = await searchChats("testimonials", "demo");
+    expect(hits.some((h) => h.id === rt.thread.id)).toBe(true);
+
+    // Branch chat clones history cleanly into a new chat
+    const lastId = rt.thread.items.at(-1)!.id;
+    const copyId = rt.branchFromTurn(lastId);
+    const copy = loadThread(copyId);
+    expect(copy?.title).toContain("(copy)");
+    expect(copy?.messages.length).toBe(rt.thread.messages.length);
+
+    // Rewind to second turn removes second turn and returns its prompt
+    const secondUser = rt.thread.items.filter((i) => i.kind === "user")[1]!;
+    const rewound = await rt.rewindToTurn(secondUser.id, false);
+    expect(rewound?.text).toBe("Add testimonials section");
+    expect(rt.thread.items.filter((i) => i.kind === "user")).toHaveLength(1);
+
+    // Fresh context inserts divider and clears messages + usage
+    rt.startFreshContext();
+    expect(rt.thread.messages).toHaveLength(0);
+    expect(rt.thread.usage).toBeUndefined();
+    expect(rt.thread.items.at(-1)?.kind).toBe("divider");
+  });
+});
+
+describe("voice cleanup, WAV encoding, and Antigravity MCP parity", () => {
+  it("strips filler words and normalizes site vocabulary terms", () => {
+    expect(cleanSpokenTranscript("um, move the uh overtcms hero above pricing", ["OvertCMS"])).toBe(
+      "Move the OvertCMS hero above pricing",
+    );
+    const wav = encodeWav16k([new Float32Array(4800)], 48000);
+    expect(String.fromCharCode(...wav.slice(0, 4))).toBe("RIFF");
+    expect(wav.length).toBeGreaterThan(44);
+    expect(MCP_CAPABLE_CLI_AGENTS.has("antigravity")).toBe(true);
   });
 });
