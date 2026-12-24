@@ -41,7 +41,13 @@ export function CloudPill() {
   }, [available, dialogOpen, wsPreview.revision]);
 
   if (!available || st.phase === "unavailable") return null;
-  const open = () => s.setUi({ cloudSyncOpen: true });
+  const open = () => {
+    if (st.phase === "offline") {
+      void refreshSyncStatus();
+      return;
+    }
+    s.setUi({ cloudSyncOpen: true });
+  };
 
   const localDrafts = s.pending.length;
   const localCodeDirty = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
@@ -51,9 +57,14 @@ export function CloudPill() {
   let icon = "upload";
   let tip = "Publish this site online";
   let count: number | null = null;
-  let tone: "" | "warn" | "ok" = "";
+  let tone: "" | "warn" | "ok" | "offline" = "";
 
-  if (st.link) {
+  if (st.phase === "offline") {
+    label = "Offline";
+    icon = "cloud-off";
+    tone = "offline";
+    tip = "Offline — retrying automatically";
+  } else if (st.link) {
     const host = st.link.liveUrl?.replace(/^https?:\/\//, "") || st.link.siteName;
     if ((st.phase === "checking" || st.phase === "loading") && !st.summary && localChanges === 0) {
       label = "Checking…";
@@ -66,7 +77,7 @@ export function CloudPill() {
     } else if (st.phase === "error") {
       label = "Publish";
       count = localChanges > 0 ? localChanges : null;
-      tip = st.error ?? "Could not check live status";
+      tip = "Could not check live status";
       tone = "warn";
     } else if (st.summary) {
       const syncChanges = st.summary.toCloud + st.summary.toHere + st.summary.conflicts;
@@ -95,7 +106,7 @@ export function CloudPill() {
   }
 
   return (
-    <button type="button" className={cx("cloud-pill", tone && `cloud-pill-${tone}`)} onClick={open} data-tip={tip} data-cloud-pill={st.link ? st.phase : "unlinked"}>
+    <button type="button" className={cx("cloud-pill", tone && `cloud-pill-${tone}`)} onClick={open} data-tip={tip} data-cloud-pill={st.phase === "offline" ? "offline" : st.link ? st.phase : "unlinked"}>
       {st.phase === "checking" ? <span className="spinner" /> : <Icon name={icon} size={14} />}
       <span>{label}</span>
       {count !== null && <span className="num">· {count}</span>}

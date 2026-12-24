@@ -20,7 +20,7 @@ import { store } from "../store";
 import { getLocalSyncEnvVars } from "../siteEnv";
 import { markWorkspaceCodeDirty, refreshPreview, setWorkspacePreviewStatus } from "../workspace";
 import { call as desktopCall, DesktopError } from "../../desktop/desktop";
-import { cloudLink, cloudLinkAvailable, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
+import { cloudLink, cloudLinkAvailable, isOfflineError, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
 import {
   buildPortablePatch,
   draftEntries,
@@ -704,18 +704,72 @@ export function notReadyToPublish(r: SyncResult): string | undefined {
 
 export interface SyncStatus {
   /** "unavailable": not a site on this computer. */
-  phase: "unavailable" | "loading" | "unlinked" | "signed-out" | "checking" | "ready" | "error";
+  phase: "unavailable" | "loading" | "unlinked" | "signed-out" | "checking" | "ready" | "offline" | "error";
   link: CloudLinkRecord | null;
   summary: ReturnType<typeof summarize> | null;
   error: string | null;
   checkedAt: number | null;
 }
 
+const OFFLINE_POLL_MS = 10_000;
+
 let state: SyncStatus = { phase: "loading", link: null, summary: null, error: null, checkedAt: null };
 const listeners = new Set<() => void>();
+let offlinePollTimer: ReturnType<typeof setInterval> | null = null;
+let netListenersBound = false;
+
+function stopOfflinePoll() {
+  if (offlinePollTimer) {
+    clearInterval(offlinePollTimer);
+    offlinePollTimer = null;
+  }
+}
+
+function startOfflinePoll() {
+  if (offlinePollTimer || !cloudLinkAvailable()) return;
+  offlinePollTimer = setInterval(() => {
+    if (state.phase !== "offline") {
+      stopOfflinePoll();
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (isSyncRunning()) return;
+    void refreshSyncStatus({ silent: true });
+  }, OFFLINE_POLL_MS);
+}
+
+function ensureNetListeners() {
+  if (netListenersBound || typeof window === "undefined" || !cloudLinkAvailable()) return;
+  netListenersBound = true;
+  window.addEventListener("offline", () => {
+    if (!cloudLinkAvailable() || state.phase === "unavailable") return;
+    setState({ phase: "offline", error: null });
+  });
+  window.addEventListener("online", () => {
+    if (!cloudLinkAvailable() || isSyncRunning()) return;
+    void refreshSyncStatus({ silent: state.phase === "offline" });
+  });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.phase === "offline" && !isSyncRunning()) {
+        void refreshSyncStatus({ silent: true });
+      }
+    });
+  }
+}
+
 function setState(patch: Partial<SyncStatus>) {
   state = { ...state, ...patch };
+  if (state.phase === "offline") startOfflinePoll();
+  else stopOfflinePoll();
   for (const fn of listeners) fn();
+}
+
+/** Marks Cloud connectivity as offline and starts automatic reconnection polling. */
+export function markSyncOffline() {
+  if (!cloudLinkAvailable()) return;
+  ensureNetListeners();
+  setState({ phase: "offline", error: null });
 }
 
 /** The saved link, read once (from this computer, no Cloud call): what Settings shows before any check. */
@@ -730,6 +784,10 @@ function readLinkOnce() {
       setState(link ? { link } : { link: null, phase: "unlinked" });
     })
     .catch(() => undefined);
+}
+
+export function getSyncStatus(): SyncStatus {
+  return state;
 }
 
 export function useSyncStatus(): SyncStatus {
@@ -747,11 +805,12 @@ const checkingByKey = new Map<string, Promise<void>>();
 let syncCheckEpoch = 0;
 
 /** Looks again: the link, the Cloud session, and what would move. Keyed per site so switching sites drops stale checks. */
-export function refreshSyncStatus(): Promise<void> {
+export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void> {
   if (!cloudLinkAvailable()) {
     setState({ phase: "unavailable" });
     return Promise.resolve();
   }
+  ensureNetListeners();
   const siteKey = store.slug || "default";
   const existing = checkingByKey.get(siteKey);
   if (existing) return existing;
@@ -761,10 +820,21 @@ export function refreshSyncStatus(): Promise<void> {
     try {
       const link = await linkStore.get();
       if (epoch !== syncCheckEpoch) return;
-      if (!link) return setState({ phase: "unlinked", link: null, summary: null, error: null });
-      setState({ link, phase: "checking" });
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setState({ link, phase: "offline", error: null });
+        return;
+      }
+      if (!link) {
+        // When polling back from offline on an unlinked site, verify Cloud reachability before clearing Offline.
+        if (state.phase === "offline") {
+          await cloudLink.session();
+          if (epoch !== syncCheckEpoch) return;
+        }
+        return setState({ phase: "unlinked", link: null, summary: null, error: null });
+      }
+      if (!opts.silent) setState({ link, phase: "checking" });
       if (!(await cloudLink.session())) {
-        if (epoch === syncCheckEpoch) setState({ phase: "signed-out", summary: null, error: null });
+        if (epoch === syncCheckEpoch) setState({ link, phase: "signed-out", summary: null, error: null });
         return;
       }
       const check = await checkSync(link);
@@ -785,9 +855,11 @@ export function refreshSyncStatus(): Promise<void> {
       const toHere = codeSum.toHere + contentSum.toHere;
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
-      setState({ phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
+      setState({ link, phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
     } catch (err) {
-      if (epoch === syncCheckEpoch) setState({ phase: "error", error: reason(err) });
+      if (epoch !== syncCheckEpoch) return;
+      if (isOfflineError(err)) setState({ phase: "offline", error: null });
+      else setState({ phase: "error", error: reason(err) });
     } finally {
       if (checkingByKey.get(siteKey) === run) checkingByKey.delete(siteKey);
     }

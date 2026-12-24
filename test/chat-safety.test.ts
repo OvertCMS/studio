@@ -11,6 +11,7 @@ import { argsOf } from "../src/ai/tools/browser";
 import type { AssistantTurn, ProviderConfig, Thread, TranscriptItem } from "../src/ai/types";
 import { heldSendState, historyIndex, joinDraft, splice, triggerAt } from "../src/ai/ui/composerText";
 import { Store } from "../src/lib/store";
+import { positionTooltip } from "../src/ui/Tooltip";
 
 const memory = (): Storage => {
   const map = new Map<string, string>();
@@ -262,5 +263,27 @@ describe("voice and rapid stop safety", () => {
     await sendPromise;
     expect(streamed).toBe(false);
     expect(rt.status).toBe("idle");
+  });
+});
+
+describe("tooltip positioning around native Canvas", () => {
+  it("slides a tall top-bar tooltip left instead of hiding behind the native Canvas", () => {
+    const viewport = { width: 1280, height: 800 };
+    const canvas = [{ left: 420, right: 1280, top: 74, bottom: 800 }];
+    const pill = { left: 1180, right: 1268, top: 8, bottom: 36 };
+    const placed = positionTooltip(pill, 260, 52, viewport, canvas);
+    expect(placed.top + 52).toBeLessThanOrEqual(74);
+    expect(placed.left + 260).toBeLessThanOrEqual(pill.left);
+    expect(placed.left).toBeGreaterThanOrEqual(6);
+    expect(placed.top).toBeGreaterThanOrEqual(6);
+  });
+
+  it("flips a Row 2 toolbar tooltip above the button when the Canvas sits right underneath", () => {
+    const viewport = { width: 1280, height: 800 };
+    const canvas = [{ left: 420, right: 1280, top: 74, bottom: 800 }];
+    const reloadBtn = { left: 500, right: 528, top: 42, bottom: 70 };
+    const placed = positionTooltip(reloadBtn, 80, 28, viewport, canvas);
+    expect(placed.top + 28).toBeLessThanOrEqual(reloadBtn.top);
+    expect(placed.top).toBeGreaterThanOrEqual(6);
   });
 });

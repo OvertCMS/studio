@@ -2,8 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), desktopInfo: () => ({ cloud: { apiUrl: "https://cloud.example", appUrl: "https://app.example" } }) }));
 import { setSite } from "../src/lib/api";
+import { CloudApiError } from "../src/lib/cloud";
+import { isOfflineError } from "../src/lib/sync/cloudLink";
 import { parsePortableNDJSON, planContentSync } from "../src/lib/sync/contentPlan";
-import { checkSync, notReadyToPublish, runSync, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
+import { checkSync, getSyncStatus, notReadyToPublish, refreshSyncStatus, runSync, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
 import { planSync, type FileInfo } from "../src/lib/sync/plan";
 
 const link: CloudLinkRecord = { version: 1, projectId: "p1", projectName: "Mine", siteSlug: "live", siteName: "Live", deliveryUrl: "https://c.example/delivery/v1", linkedAt: "", base: { "src/a.astro": "old", "src/b.astro": "old" } };
@@ -179,5 +181,36 @@ describe("comparing", () => {
     const checked = await checkSync({ ...link, lastPublishAt: undefined, contentSyncedAt: undefined, contentBase: undefined });
     expect(checked.contentPlan.conflicts).toEqual([]);
     expect(checked.contentPlan.push.map((i) => i.key)).toContain("site:settings");
+  });
+});
+
+describe("offline detection", () => {
+  it("recognises proxy unreachable, gateway errors, and network failures as offline", () => {
+    expect(isOfflineError(new CloudApiError("Can't reach OvertCMS Cloud right now.", 502, "upstream_unreachable"))).toBe(true);
+    expect(isOfflineError(new CloudApiError("Offline", 0, "offline"))).toBe(true);
+    expect(isOfflineError(new TypeError("Failed to fetch"))).toBe(true);
+    expect(isOfflineError(new CloudApiError("Not found", 404, "not_found"))).toBe(false);
+    expect(isOfflineError(new CloudApiError("Unauthorized", 401, "unauthorized"))).toBe(false);
+  });
+
+  it("reports offline instead of signed-out when Cloud returns 502 during session refresh", async () => {
+    answer = (c) => {
+      if (c.url.includes("/cloud-link")) return json({ link });
+      if (c.url.includes("/v1/auth/refresh")) return json({ error: { code: "upstream_unreachable", message: "Can't reach OvertCMS Cloud right now." } }, 502);
+      return undefined;
+    };
+    await refreshSyncStatus();
+    expect(getSyncStatus().phase).toBe("offline");
+    expect(getSyncStatus().error).toBeNull();
+    // Verify a subsequent healthy refresh clears offline smoothly.
+    answer = (c) => {
+      if (c.url.includes("/cloud-link")) return json({ link: null });
+      if (c.url.includes("/v1/auth/refresh")) return json({ accessToken: "tok", user: { id: "u1", email: "a@b.com" } });
+      if (c.url.includes("/v1/auth/me")) return json({ user: { id: "u1", email: "a@b.com" } });
+      return undefined;
+    };
+    await refreshSyncStatus({ silent: true });
+    expect(getSyncStatus().phase).toBe("unlinked");
+    expect(went("/v1/auth/refresh").length).toBeGreaterThanOrEqual(2);
   });
 });

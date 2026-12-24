@@ -12,9 +12,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import { currentSite } from "../lib/api";
 import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../lib/cloud";
-import { cloudLink, cloudLinkAppUrl } from "../lib/sync/cloudLink";
+import { cloudLink, cloudLinkAppUrl, isOfflineError } from "../lib/sync/cloudLink";
 import { draftEntries, resolveContent } from "../lib/sync/contentPlan";
-import { checkSync, ensureCloudProject, linkSite, linkStore, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
+import { checkSync, ensureCloudProject, linkSite, linkStore, markSyncOffline, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
 import { resolve, type Side } from "../lib/sync/plan";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
 import { Button, FieldShell, Modal, Segmented, Switch, cx } from "../ui/controls";
@@ -85,11 +85,16 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
       setCheck(await checkSync(l, prefer));
       setStep("review");
     } catch (err) {
-      setError(
-        err instanceof CloudApiError && err.status === 404
-          ? `${l.siteName} is no longer in ${l.projectName} on Cloud. Unlink it to put this site on Cloud again; nothing here changes.`
-          : message(err, "Could not compare this site with Cloud."),
-      );
+      if (isOfflineError(err)) {
+        markSyncOffline();
+        setError("You're offline. Check your connection and try again.");
+      } else {
+        setError(
+          err instanceof CloudApiError && err.status === 404
+            ? `${l.siteName} is no longer in ${l.projectName} on Cloud. Unlink it to put this site on Cloud again; nothing here changes.`
+            : message(err, "Could not compare this site with Cloud."),
+        );
+      }
       setStep("review");
     }
   }, []);
@@ -97,12 +102,23 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
   const start = useCallback(async () => {
     setStep("loading");
     setError(null);
-    const [me, saved] = await Promise.all([cloudLink.session(), linkStore.get().catch(() => null)]);
-    setUser(me);
+    const saved = await linkStore.get().catch(() => null);
     setLink(saved);
-    if (!me) return setStep("account");
-    if (!saved) return setStep("where");
-    await compare(saved);
+    try {
+      const me = await cloudLink.session();
+      setUser(me);
+      if (!me) return setStep("account");
+      if (!saved) return setStep("where");
+      await compare(saved);
+    } catch (err) {
+      if (isOfflineError(err)) {
+        markSyncOffline();
+        setError("You're offline. Check your connection and try again.");
+      } else {
+        setError(message(err, "Could not connect right now."));
+      }
+      setStep("review");
+    }
   }, [compare]);
 
   useEffect(() => {
@@ -129,7 +145,12 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
       setStep("done");
     } catch (err) {
       if (ctrl.signal.aborted) return;
-      setError(message(err, "Could not publish this site."));
+      if (isOfflineError(err)) {
+        markSyncOffline();
+        setError("You're offline. Check your connection and try again.");
+      } else {
+        setError(message(err, "Could not publish this site."));
+      }
       setStep("review");
     } finally {
       if (syncAbort.current === ctrl) syncAbort.current = null;
@@ -213,11 +234,9 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
             <Button kind="ghost" onClick={onClose}>
               Close
             </Button>
-            {link && (
-              <Button kind="outline" icon="refresh" onClick={() => void compare(link)}>
-                Try again
-              </Button>
-            )}
+            <Button kind="outline" icon="refresh" onClick={() => void (link ? compare(link) : start())}>
+              Try again
+            </Button>
           </>
         }
       >

@@ -495,6 +495,12 @@
 .cloud-pill-warn svg {
   color: var(--amber);
 }
+.cloud-pill-offline {
+  color: var(--ink-secondary);
+}
+.cloud-pill-offline svg {
+  color: var(--ink-muted);
+}
 
 /* ------------------------------------------------------------------ A new tab */
 

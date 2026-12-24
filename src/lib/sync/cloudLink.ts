@@ -63,6 +63,21 @@ export interface ContentImportResult {
 let token: string | null = null;
 let user: CloudUser | null = null;
 let refreshing: Promise<boolean> | null = null;
+
+/** True when a Cloud call failed because the user is offline or Cloud could not be reached. */
+export function isOfflineError(err: unknown): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  if (err instanceof CloudApiError) {
+    if (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504) return true;
+    if (err.code === "offline" || err.code === "upstream_unreachable") return true;
+  }
+  if (err instanceof TypeError) return true;
+  if (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "TimeoutError") return true;
+  if (err instanceof Error && /failed to fetch|networkerror|load failed|timed out|not reachable|can't reach|you're offline/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
 const userSubs = new Set<() => void>();
 function setUser(next: CloudUser | null) {
   if (user === next || (user && next && user.id === next.id && user.email === next.email && user.name === next.name)) return;
@@ -94,7 +109,18 @@ export function useCloudLinkUser(): CloudUser | null {
 async function refresh(): Promise<boolean> {
   refreshing ??= (async () => {
     try {
-      const res = await fetch(`${base()}/v1/auth/refresh`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: "{}" });
+      const { signal, cleanup } = timeoutSignal(10_000);
+      let res: Response;
+      try {
+        res = await fetch(`${base()}/v1/auth/refresh`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: "{}", signal });
+      } catch (err) {
+        throw new CloudApiError("You're offline.", 0, isOfflineError(err) ? "offline" : "network");
+      } finally {
+        cleanup();
+      }
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        throw await parseError(res);
+      }
       if (!res.ok) {
         token = null;
         setUser(null);
@@ -104,8 +130,6 @@ async function refresh(): Promise<boolean> {
       token = data.accessToken ?? null;
       if (data.user) setUser(data.user);
       return Boolean(token);
-    } catch {
-      return false;
     } finally {
       refreshing = null;
     }
@@ -169,14 +193,15 @@ const ws = (projectId: string, site: string, sub: string, extra: Record<string, 
 };
 
 export const cloudLink = {
-  /** The signed-in OvertCMS account, or null. */
+  /** The signed-in OvertCMS account, or null. Throws when offline / Cloud is unreachable. */
   async session(): Promise<CloudUser | null> {
     if (!token && !(await refresh())) return null;
     try {
       const res = await json<{ user: CloudUser }>("/v1/auth/me");
       setUser(res.user);
       return res.user;
-    } catch {
+    } catch (err) {
+      if (isOfflineError(err)) throw err;
       return null;
     }
   },

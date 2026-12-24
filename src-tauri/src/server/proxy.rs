@@ -193,10 +193,13 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
 
     let mut res = match first_rb.send().await {
         Ok(r) => r,
-        Err(e) => {
-            let what = if up.strip.is_empty() { "Core" } else { "OvertCMS Cloud" };
-            let msg = if e.is_connect() { format!("{what} is not reachable at {}.", up.origin) } else { format!("{what} did not answer: {e}") };
-            return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &msg);
+        Err(_) => {
+            let msg = if up.strip.is_empty() {
+                "Local site service is not responding."
+            } else {
+                "Can't reach OvertCMS Cloud right now."
+            };
+            return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", msg);
         }
     };
 

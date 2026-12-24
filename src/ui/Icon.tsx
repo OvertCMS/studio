@@ -43,6 +43,7 @@ const PATHS: Record<string, string> = {
   pin: '<path d="M12 17v5"/><path d="M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   cloud: '<path d="M7 19a5 5 0 0 1-.9-9.92A6 6 0 0 1 17.6 8.6 5.2 5.2 0 0 1 17 19z"/>',
+  "cloud-off": '<path d="M2 2l20 20"/><path d="M8.5 8.5A5 5 0 0 0 7 19h10a5 5 0 0 0 1.4-.2"/><path d="M21 15.8A5.2 5.2 0 0 0 17.6 8.6 6 6 0 0 0 11.4 5"/>',
   server: '<rect x="3.5" y="4" width="17" height="7" rx="1.5"/><rect x="3.5" y="13" width="17" height="7" rx="1.5"/><path d="M7.5 7.5h.01M7.5 16.5h.01"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   upload: '<path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',

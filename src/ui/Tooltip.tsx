@@ -24,23 +24,102 @@ const INSET = 10;
 const MIN_BOUNDED = 160;
 const EDGE = 6;
 
+interface Rect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 interface Tip {
   text: string;
   kbd?: string;
-  x: number;
-  y: number;
-  above: boolean;
-  /** "start": the tip's left edge sits at `x` (a truncated label); otherwise it is centred on `x`. */
-  align: "center" | "start";
+  anchor: Rect;
+  /** Non-null for truncated labels (`data-tip-overflow`), anchoring the tip's left edge to the label's text. */
+  start: number | null;
   maxWidth?: number;
+}
+
+interface Placed {
+  left: number;
+  top: number;
 }
 
 const tipOf = (el: EventTarget | null): HTMLElement | null => (el instanceof Element ? (el.closest("[data-tip]") as HTMLElement | null) : null);
 
+function overlapArea(a: Rect, b: Rect): number {
+  const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+  const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return max < min ? min : Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Picks a position inside the viewport that never hides behind a native Canvas webview (`viewRects()`).
+ * Prefers below, then above, then left (ideal for top-right tab-bar controls like Publish), then right.
+ */
+export function positionTooltip(
+  anchor: Rect,
+  w: number,
+  h: number,
+  viewport: { width: number; height: number },
+  views: readonly Rect[],
+  start: number | null = null,
+): Placed {
+  const maxLeft = Math.max(EDGE, viewport.width - EDGE - w);
+  const maxTop = Math.max(EDGE, viewport.height - EDGE - h);
+  const baseX = clamp(start !== null ? start : anchor.left + (anchor.right - anchor.left) / 2 - w / 2, EDGE, maxLeft);
+  const midY = clamp(anchor.top + (anchor.bottom - anchor.top) / 2 - h / 2, EDGE, maxTop);
+
+  const candidates: Placed[] = [
+    { left: baseX, top: anchor.bottom + GAP },
+    { left: baseX, top: anchor.top - GAP - h },
+    { left: anchor.left - GAP - w, top: midY },
+    { left: anchor.right + GAP, top: midY },
+  ];
+
+  const fitsWindow = (p: Placed) => p.left >= EDGE && p.top >= EDGE && p.left + w <= viewport.width - EDGE + 0.5 && p.top + h <= viewport.height - EDGE + 0.5;
+  const viewOverlap = (p: Placed) => {
+    const r: Rect = { left: p.left, right: p.left + w, top: p.top, bottom: p.top + h };
+    return views.reduce((sum, v) => sum + overlapArea(r, v), 0);
+  };
+
+  for (const c of candidates) {
+    if (fitsWindow(c) && viewOverlap(c) === 0) return c;
+  }
+
+  // Try side candidates shifted vertically above any overlapping view (e.g. tall tip on a top-bar button).
+  for (const sideLeft of [anchor.left - GAP - w, anchor.right + GAP]) {
+    if (sideLeft < EDGE || sideLeft + w > viewport.width - EDGE + 0.5) continue;
+    const touching = views.filter((v) => sideLeft < v.right && sideLeft + w > v.left);
+    const ceiling = touching.length ? Math.min(...touching.map((v) => v.top)) - EDGE - h : maxTop;
+    if (ceiling >= EDGE) {
+      const p = { left: sideLeft, top: clamp(midY, EDGE, ceiling) };
+      if (viewOverlap(p) === 0) return p;
+    }
+  }
+
+  // Fallback: clamp inside viewport and pick the candidate with the smallest overlap against native views.
+  let best: Placed = { left: baseX, top: clamp(anchor.bottom + GAP, EDGE, maxTop) };
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const c of candidates) {
+    const clamped = { left: clamp(c.left, EDGE, maxLeft), top: clamp(c.top, EDGE, maxTop) };
+    const score = viewOverlap(clamped);
+    if (score < bestScore) {
+      bestScore = score;
+      best = clamped;
+    }
+  }
+  return best;
+}
+
 export function Tooltips() {
   const [tip, setTip] = useState<Tip | null>(null);
   const box = useRef<HTMLDivElement>(null);
-  const [shift, setShift] = useState(0);
+  const [placed, setPlaced] = useState<Placed | null>(null);
   useEffect(() => {
     let timer = 0;
     let current: HTMLElement | null = null;
@@ -61,11 +140,6 @@ export function Tooltips() {
         start = host.getBoundingClientRect().left + (parseFloat(getComputedStyle(host).paddingLeft) || 0) - INSET;
       }
       const r = el.getBoundingClientRect();
-      // Above when there is no room below, or when below is the Canvas's browser (nothing draws over it).
-      const cx0 = r.left + r.width / 2;
-      const under = { left: cx0 - 120, right: cx0 + 120, top: r.bottom + GAP, bottom: r.bottom + GAP + 30 };
-      const overView = viewRects().some((v) => under.left < v.right && under.right > v.left && under.top < v.bottom && under.bottom > v.top);
-      const above = r.bottom + 34 > window.innerHeight || overView;
       let maxWidth: number | undefined;
       if (start !== null) {
         const area = el.closest<HTMLElement>("[data-tip-bounds]")?.getBoundingClientRect();
@@ -73,14 +147,12 @@ export function Tooltips() {
         start = Math.max(EDGE, start);
         maxWidth = Math.max(MIN_BOUNDED, right - start);
       }
-      setShift(0);
+      setPlaced(null);
       setTip({
         text,
         kbd: el.dataset.tipKbd,
-        x: start ?? r.left + r.width / 2,
-        y: above ? r.top - GAP : r.bottom + GAP,
-        above,
-        align: start === null ? "center" : "start",
+        anchor: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+        start,
         maxWidth,
       });
     };
@@ -89,6 +161,7 @@ export function Tooltips() {
       if (current) lastHidden = Date.now();
       current = null;
       setTip(null);
+      setPlaced(null);
     };
     const show = (el: HTMLElement) => {
       if (el === current) return;
@@ -98,6 +171,7 @@ export function Tooltips() {
       if (warm) place(el);
       else {
         setTip(null);
+        setPlaced(null);
         timer = window.setTimeout(() => current === el && place(el), DELAY);
       }
     };
@@ -174,13 +248,12 @@ export function Tooltips() {
       window.removeEventListener("blur", winBlur);
     };
   }, []);
-  // Kept inside the window: nudged in from either edge once its width is known, before it is drawn.
+  // Measure the rendered tooltip and place it inside the viewport without overlapping any native Canvas view.
   useLayoutEffect(() => {
     const el = box.current;
     if (!tip || !el) return;
     const r = el.getBoundingClientRect();
-    if (r.left < EDGE) setShift(EDGE - r.left);
-    else if (r.right > window.innerWidth - EDGE) setShift(Math.max(EDGE - r.left, window.innerWidth - EDGE - r.right));
+    setPlaced(positionTooltip(tip.anchor, r.width, r.height, { width: window.innerWidth, height: window.innerHeight }, viewRects(), tip.start));
   }, [tip]);
   if (!tip) return null;
   return (
@@ -188,7 +261,12 @@ export function Tooltips() {
       ref={box}
       className="tip"
       role="tooltip"
-      style={{ left: tip.x + shift, top: tip.y, maxWidth: tip.maxWidth, transform: `translate(${tip.align === "start" ? "0" : "-50%"}, ${tip.above ? "-100%" : "0"})` }}
+      style={{
+        left: placed ? placed.left : EDGE,
+        top: placed ? placed.top : EDGE,
+        maxWidth: tip.maxWidth,
+        visibility: placed ? "visible" : "hidden",
+      }}
       data-tooltip=""
     >
       {tip.text}

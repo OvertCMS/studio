@@ -715,9 +715,12 @@ function LocalSiteDomains() {
 
   useEffect(() => {
     let live = true;
-    void cloudLink.session().finally(() => {
-      if (live) setChecked(true);
-    });
+    void cloudLink
+      .session()
+      .catch(() => null)
+      .finally(() => {
+        if (live) setChecked(true);
+      });
     return () => {
       live = false;
     };
