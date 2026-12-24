@@ -20,13 +20,14 @@ import { isWorkspaceAvailable, workspaceApi, refreshPreview } from "../lib/works
 import { BUILD_BRIEF, digestOf, systemPrompt } from "./context";
 import { approvalForAsk } from "./agentAsks";
 import { activeConfig, agentLabel, readSettings, redact } from "./keys";
+import { notifyBackground } from "./notify";
 import { fetchMediaAsToolImage } from "./providers/images";
 import { entryWords } from "./steps";
 import { autoTitleThread, cleanAutoTitle, onThreadDeleted, saveThread } from "./threads";
 import { streamReply } from "./providers";
 import { pause, repairHistory, retryDelay, shortenHistory } from "./recover";
 import { entrySubject, envFor, runTool, specsOf, subjectOf, toolNamed, toolsFor, type ToolEnv } from "./tools";
-import { ProviderError, type AgentTurnMeta, type Approval, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type EnvRequest, type NativeReply, type PreviewView, type ProviderConfig, type StreamEvent, type Thread, type ToolImage, type ToolResult, type TranscriptItem } from "./types";
+import { ProviderError, type AgentTurnMeta, type Approval, type ApprovalScope, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type EnvRequest, type NativeReply, type PermissionMode, type PreviewView, type ProviderConfig, type QueuedPrompt, type StreamEvent, type Thread, type ToolImage, type ToolResult, type TranscriptItem, type UserQuestion, type UserQuestionAnswers, type UserQuestionRequest } from "./types";
 
 export const MAX_TURNS = 48;
 /** Pictures that go with one message. */
@@ -97,6 +98,9 @@ function humanCliToolLabel(name: string): string {
     studio_browser_console: "Reading page console",
     studio_load_skill: "Reading Studio playbook",
     studio_list_skills: "Listing Studio playbooks",
+    studio_read_local_file: "Reading local file",
+    studio_list_local_dir: "Listing local folder",
+    studio_ask_user: "Asking a question",
     Read: "Reading file",
     Edit: "Editing site code",
     Write: "Writing site file",
@@ -123,6 +127,11 @@ interface Turn {
   needsVisualReview?: boolean;
   /** The turn's "Edited …" card, hidden once the turn is undone. */
   edits?: string;
+  /** The turn's file-diff summary card, hidden once the turn is undone. */
+  diffItem?: string;
+  /** Workspace commit range recorded during API-key file edits. */
+  firstWorkspacePrevCommit?: string;
+  lastWorkspaceCommit?: string;
 }
 
 type GroupChange = ReturnType<ToolEnv["store"]["groupChanges"]>[number];
@@ -145,14 +154,23 @@ export class ChatRuntime {
   status: "idle" | "running" = "idle";
   /** Secrets Core showed once (a webhook's signing secret), by transcript item: never stored. */
   secrets = new Map<string, { label: string; value: string }>();
+  /** Follow-up prompts queued while the current turn is running, drained FIFO when idle. */
+  queuedPrompts: QueuedPrompt[] = [];
   private abort: AbortController | null = null;
-  private approvals = new Map<string, (yes: boolean) => void>();
+  private approvals = new Map<string, (decision: { approved: boolean; scope: ApprovalScope }) => void>();
   private envRequests = new Map<string, (res: { saved: boolean; skipped?: boolean; key: string }) => void>();
+  private questions = new Map<string, (answers: UserQuestionAnswers | null) => void>();
+  private approvedFolders = new Set<string>();
+  private approvedSessionKeys = new Set<string>();
+  private pendingSteer: { text: string; attachments: Attachment[] } | null = null;
+  private userStopped = false;
   private lastTurn: Turn | null = null;
   private note: string | null = null;
   private listeners = new Set<() => void>();
   private version = 0;
   private rafId: number | null = null;
+  private deltaTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushDeltaFn: (() => void) | null = null;
   private disposed = false;
   private stopNotice: string | null = null;
   /**
@@ -283,14 +301,37 @@ export class ChatRuntime {
     this.touch();
   }
 
-  // Approvals -------------------------------------------------------------------------------------------
+  // Approvals, Env Requests & Structured Questions ------------------------------------------------------
 
-  /** Called by the Approval Card's buttons only. */
-  approve(itemId: string) {
-    this.approvals.get(itemId)?.(true);
+  get pendingApprovals() {
+    return this.thread.items.filter(
+      (i): i is Extract<TranscriptItem, { kind: "tool" }> => i.kind === "tool" && i.status === "awaiting" && Boolean(i.approval),
+    );
+  }
+
+  get pendingEnvRequests() {
+    return this.thread.items.filter(
+      (i): i is Extract<TranscriptItem, { kind: "tool" }> => i.kind === "tool" && i.status === "awaiting" && Boolean(i.envRequest),
+    );
+  }
+
+  get pendingQuestions() {
+    return this.thread.items.filter(
+      (i): i is Extract<TranscriptItem, { kind: "tool" }> => i.kind === "tool" && i.status === "awaiting" && Boolean(i.questionRequest),
+    );
+  }
+
+  /** Called by the Approval Banner/Card buttons. */
+  approve(itemId: string, scope: ApprovalScope = "once") {
+    this.approvals.get(itemId)?.({ approved: true, scope });
   }
   decline(itemId: string) {
-    this.approvals.get(itemId)?.(false);
+    this.approvals.get(itemId)?.({ approved: false, scope: "once" });
+  }
+
+  /** Answers a pending structured question card (`null` skips). */
+  answerQuestion(itemId: string, answers: UserQuestionAnswers | null) {
+    this.questions.get(itemId)?.(answers);
   }
 
   /** Saves a requested build-time env var directly to encrypted storage without passing its value to the AI. */
@@ -300,6 +341,60 @@ export class ChatRuntime {
   }
   skipEnvVar(itemId: string, key: string) {
     this.envRequests.get(itemId)?.({ saved: false, skipped: true, key });
+  }
+
+  // Prompt Queue & Race-Safe Interrupt / Steer ----------------------------------------------------------
+
+  /** Queues a follow-up prompt while busy (or sends immediately if idle). */
+  queuePrompt(text: string, attachments: Attachment[] = []): string {
+    const clean = text.trim();
+    if (!clean) return "";
+    if (this.status === "idle") {
+      void this.send(clean, attachments);
+      return "";
+    }
+    const id = uid();
+    this.queuedPrompts = [...this.queuedPrompts, { id, text: clean, attachments: [...attachments], createdAt: Date.now() }];
+    this.emit();
+    return id;
+  }
+
+  removeQueuedPrompt(id: string) {
+    const next = this.queuedPrompts.filter((q) => q.id !== id);
+    if (next.length !== this.queuedPrompts.length) {
+      this.queuedPrompts = next;
+      this.emit();
+    }
+  }
+
+  popQueuedPrompt(id: string): QueuedPrompt | null {
+    const found = this.queuedPrompts.find((q) => q.id === id) ?? null;
+    if (found) {
+      this.queuedPrompts = this.queuedPrompts.filter((q) => q.id !== id);
+      this.emit();
+    }
+    return found;
+  }
+
+  /**
+   * Race-safe interrupt & steer: if a turn is running, aborts it cleanly and runs this prompt
+   * the instant abort + snapshot settle; if the turn already finished in the race window, starts
+   * immediately as a normal turn so no message is ever lost.
+   */
+  steerNow(text: string, attachments: Attachment[] = [], queuedId?: string) {
+    const clean = text.trim();
+    if (!clean) return;
+    if (queuedId) {
+      this.queuedPrompts = this.queuedPrompts.filter((q) => q.id !== queuedId);
+    }
+    if (this.status === "idle") {
+      this.emit();
+      void this.send(clean, attachments);
+      return;
+    }
+    this.pendingSteer = { text: clean, attachments: [...attachments] };
+    this.stop("Interrupted to follow your new instruction.");
+    this.emit();
   }
 
   // Undo ------------------------------------------------------------------------------------------------
@@ -333,6 +428,11 @@ export class ChatRuntime {
     } else {
       this.lastTurn = null;
       if (t.edits) this.patch(t.edits, (i) => ({ ...i, undone: true }) as TranscriptItem);
+      if (t.diffItem) this.patch(t.diffItem, (i) => ({ ...i, undone: true }) as TranscriptItem);
+    }
+    // Clear native CLI resume state after an undo so the agent never assumes reverted edits still exist.
+    if (this.thread.providerSessions) {
+      this.thread = { ...this.thread, providerSessions: {} };
     }
     const keptCmsDrafts = Boolean(!t.stepId && t.contentChanged);
     this.note = failed.length
@@ -362,25 +462,55 @@ export class ChatRuntime {
   // Running ---------------------------------------------------------------------------------------------
 
   stop(reason?: string) {
+    this.userStopped = true;
     if (reason) this.stopNotice = reason;
     this.abort?.abort();
-    for (const resolve of this.approvals.values()) resolve(false);
+    for (const resolve of this.approvals.values()) resolve({ approved: false, scope: "once" });
     for (const resolve of this.envRequests.values()) resolve({ saved: false, skipped: true, key: "" });
+    for (const resolve of this.questions.values()) resolve(null);
   }
 
   /** Releases timers, pending approvals, listeners and in-memory secrets when a runtime is evicted or deleted. */
   dispose() {
     this.disposed = true;
+    this.pendingSteer = null;
+    this.queuedPrompts = [];
     this.stop();
+    if (this.deltaTimer !== null) {
+      clearTimeout(this.deltaTimer);
+      this.deltaTimer = null;
+    }
+    this.flushDeltaFn = null;
     if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
     this.approvals.clear();
     this.envRequests.clear();
+    this.questions.clear();
     this.secrets.clear();
     this.listeners.clear();
     this.lastTurn = null;
+  }
+
+  private rememberSessionApproval(approval: Approval, scope: ApprovalScope) {
+    if (scope !== "session") return;
+    if (approval.sessionKey) {
+      this.approvedSessionKeys.add(approval.sessionKey);
+      if (approval.sessionKey.startsWith("folder:")) {
+        const folder = approval.sessionKey.slice("folder:".length).trim();
+        if (folder) this.approvedFolders.add(folder);
+      }
+    }
+  }
+
+  private isLocalPathApproved(rawPath: string): boolean {
+    const clean = rawPath.replace(/\/+$/, "");
+    for (const dir of this.approvedFolders) {
+      const d = dir.replace(/\/+$/, "");
+      if (clean === d || clean.startsWith(`${d}/`)) return true;
+    }
+    return false;
   }
 
   /** Runs a prompt to the end (or to Stop). */
@@ -391,18 +521,43 @@ export class ChatRuntime {
       this.notice("Connect an AI key first.", "error");
       return;
     }
+    this.userStopped = false;
     const prompt = text.trim();
     const isFirstTurn = this.thread.messages.length === 0;
     this.push({ kind: "user", id: uid(), text: prompt, context: attachments.length ? attachments.map((a) => a.label) : undefined });
     // Immediate fallback title while the first turn runs (replaced by an AI title once it finishes).
     if (isFirstTurn) this.thread.title = short(prompt, 48);
+
+    const fileAttachments: NonNullable<NonNullable<Parameters<LoopDeps["stream"]>[1]["agentOptions"]>["fileAttachments"]> = [];
+    const inlineFileSnippets: string[] = [];
+    for (const a of attachments) {
+      if (a.kind !== "file") continue;
+      if (a.localPath) {
+        const parent = a.localPath.includes("/") ? a.localPath.slice(0, a.localPath.lastIndexOf("/")) : a.localPath;
+        if (parent) this.approvedFolders.add(parent);
+        fileAttachments.push({ filename: a.label, localPath: a.localPath, mimeType: a.mimeType });
+      } else if (a.textContent) {
+        fileAttachments.push({ filename: a.label, textContent: a.textContent, mimeType: a.mimeType });
+        // For API-key providers, inline bounded text content so the model sees dragged/pasted files immediately.
+        if (cfg.provider !== "agent") {
+          const snippet = a.textContent.length > 24_000 ? `${a.textContent.slice(0, 24_000)}\n… (truncated)` : a.textContent;
+          inlineFileSnippets.push(`<attached_file name="${a.label}">\n${snippet}\n</attached_file>`);
+        }
+      }
+    }
+
     const described = (a: Attachment) =>
       a.kind === "element"
         ? `an element picked in the Canvas, "${a.label}" on ${a.path ?? "the page"}:\n${a.detail ?? ""}`
-        : a.reference
-          ? `reference image "${a.label}" (attached for visual inspiration only — study its layout, palette, typography, and mood; it is not in Core Media)`
-          : `${a.kind} "${a.label}" (${a.path ? `entry id ${a.id}, at ${a.path}` : `id ${a.id}`})`;
+        : a.kind === "file"
+          ? a.localPath
+            ? `local file "${a.label}" at ${a.localPath} (read with ${cfg.provider === "agent" ? "studio_read_local_file" : "read_local_file"})`
+            : `attached file "${a.label}"`
+          : a.reference
+            ? `reference image "${a.label}" (attached for visual inspiration only — study its layout, palette, typography, and mood; it is not in Core Media)`
+            : `${a.kind} "${a.label}" (${a.path ? `entry id ${a.id}, at ${a.path}` : `id ${a.id}`})`;
     const context = attachments.length ? `\n\nAttached context: ${attachments.map(described).join("; ")}.` : "";
+    const inlineFilesBlock = inlineFileSnippets.length ? `\n\n${inlineFileSnippets.join("\n\n")}` : "";
     const note = this.note ? `(${this.note})\n\n` : "";
     this.note = null;
     // Resolve vision pixels for attached reference images and Media library images so models see them directly.
@@ -428,16 +583,18 @@ export class ChatRuntime {
     if (unread) this.notice(`${unread === 1 ? "1 image" : `${unread} images`} could not be shown to the model${userImages.length >= MAX_IMAGES ? ` (at most ${MAX_IMAGES} go with one message)` : ""}.`);
     this.thread.messages = [
       ...this.thread.messages,
-      { role: "user", text: `${note}${prompt}${context}`, ...(userImages.length ? { images: userImages } : {}) },
+      { role: "user", text: `${note}${prompt}${context}${inlineFilesBlock}`, ...(userImages.length ? { images: userImages } : {}) },
     ];
     this.status = "running";
     this.abort = new AbortController();
     const signal = this.abort.signal;
+    if (isDesktop()) void desktop.setBusy(true).catch(() => undefined);
     this.touch();
 
     if (!(await this.deps.ready(this.thread.site))) {
       this.notice("This site could not be opened.", "error");
       this.status = "idle";
+      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
       this.touch();
       return;
     }
@@ -446,14 +603,28 @@ export class ChatRuntime {
     const env = this.deps.env((label, undo) => turn.compensations.push({ label, undo }));
     this.deps.beginGroup(`AI: ${short(prompt, 40)}`, turnId);
     try {
-      await this.loop(cfg, signal, turn, env, prompt);
+      await this.loop(cfg, signal, turn, env, prompt, fileAttachments);
     } finally {
+      if (this.deltaTimer !== null) {
+        clearTimeout(this.deltaTimer);
+        this.deltaTimer = null;
+      }
+      this.flushDeltaFn?.();
+      this.flushDeltaFn = null;
       const changed = safely(() => env.store.groupChanges(), []);
       turn.stepId = this.deps.endGroup();
       const entries = turn.stepId ? safely(() => editedEntries(env, changed), []) : [];
       if (entries.length) {
         turn.edits = uid();
         this.push({ kind: "edits", id: turn.edits, entries });
+      }
+      // For API-key turns that edited workspace files, compute a compact turn diff summary.
+      if (!turn.diffItem && turn.firstWorkspacePrevCommit && turn.lastWorkspaceCommit && isWorkspaceAvailable()) {
+        const summary = await workspaceApi.diffSummary(turn.firstWorkspacePrevCommit, turn.lastWorkspaceCommit).catch(() => null);
+        if (summary && summary.fileCount > 0) {
+          turn.diffItem = uid();
+          this.push({ kind: "diff", id: turn.diffItem, summary });
+        }
       }
       if (turn.stepId || turn.compensations.length) this.lastTurn = turn;
       // Keep the static live canvas immediately synced whenever CMS content or code changed without a rebuild.
@@ -462,8 +633,33 @@ export class ChatRuntime {
       }
       this.abort = null;
       this.approvals.clear();
+      this.questions.clear();
       this.status = "idle";
+      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
       this.touch();
+
+      const steer = this.pendingSteer;
+      this.pendingSteer = null;
+      const stoppedManually = this.userStopped;
+      this.userStopped = false;
+
+      if (!this.disposed && steer) {
+        queueMicrotask(() => {
+          if (!this.disposed) void this.send(steer.text, steer.attachments);
+        });
+      } else if (!this.disposed && !stoppedManually && this.queuedPrompts.length > 0) {
+        const [next, ...rest] = this.queuedPrompts;
+        this.queuedPrompts = rest;
+        this.emit();
+        if (next) {
+          queueMicrotask(() => {
+            if (!this.disposed) void this.send(next.text, next.attachments);
+          });
+        }
+      } else if (!signal.aborted) {
+        notifyBackground("OvertCMS Studio", "Your reply is ready.", "done");
+      }
+
       if (isFirstTurn && !signal.aborted && !this.thread.renamed && this.deps.generateTitle) {
         const lastReply = [...this.thread.items].reverse().find((i): i is Extract<TranscriptItem, { kind: "assistant" }> => i.kind === "assistant" && Boolean(i.text.trim()))?.text ?? "";
         if (lastReply) void this.retitlize(cfg, prompt, lastReply);
@@ -487,7 +683,14 @@ export class ChatRuntime {
     }
   }
 
-  private async loop(cfg: ProviderConfig, signal: AbortSignal, turn: Turn, env: ToolEnv, latestPrompt = "") {
+  private async loop(
+    cfg: ProviderConfig,
+    signal: AbortSignal,
+    turn: Turn,
+    env: ToolEnv,
+    latestPrompt = "",
+    fileAttachments: NonNullable<NonNullable<Parameters<LoopDeps["stream"]>[1]["agentOptions"]>["fileAttachments"]> = [],
+  ) {
     // Freeze the system prompt for the duration of one user turn so provider prompt caches
     // (especially Anthropic's ephemeral cache) hit cleanly across every tool step.
     const frozenSystem = await this.deps.system(latestPrompt);
@@ -499,16 +702,40 @@ export class ChatRuntime {
     let retryNote: string | null = null;
     let askedAgain = false;
     let reviewRounds = 0;
+    let retriedStaleSession = false;
     for (let step = 0; step < MAX_TURNS; step++) {
+      if (signal.aborted) {
+        const msg = this.stopNotice ?? "Stopped.";
+        this.stopNotice = null;
+        this.notice(msg);
+        return;
+      }
       if (step === 24) {
         this.notice("Still working through a multi-step build…");
       }
       let item: string | null = null;
       let segmentText = "";
+      let pendingDelta = "";
       let streamed = "";
       let activeCliToolItem: string | null = null;
       const cliTools = new Map<string, string>();
       const asks = new Set<string>();
+      const flushDelta = () => {
+        if (this.deltaTimer !== null) {
+          clearTimeout(this.deltaTimer);
+          this.deltaTimer = null;
+        }
+        if (!pendingDelta) return;
+        segmentText += pendingDelta;
+        pendingDelta = "";
+        if (!item) {
+          item = uid();
+          this.push({ kind: "assistant", id: item, text: segmentText });
+        } else {
+          this.patch(item, (i) => ({ ...i, text: segmentText }) as TranscriptItem, false);
+        }
+      };
+      this.flushDeltaFn = flushDelta;
       const finishCliTool = (targetId?: string, isError = false) => {
         const tid = targetId ? (cliTools.get(targetId) ?? null) : activeCliToolItem;
         if (!tid) return;
@@ -530,6 +757,7 @@ export class ChatRuntime {
       };
       const onEvent = (e: StreamEvent) => {
         if (e.type === "tool" && cfg.provider === "agent") {
+          flushDelta();
           const existing = cliTools.get(e.id);
           if (existing) {
             if (e.input && Object.keys(e.input).length > 0) {
@@ -557,39 +785,86 @@ export class ChatRuntime {
           return;
         }
         if (e.type === "toolDone" && cfg.provider === "agent") {
+          flushDelta();
           finishCliTool(e.id, Boolean(e.isError));
           return;
         }
         if (e.type === "ask") {
+          flushDelta();
           item = null;
           segmentText = "";
           void this.askFor(cfg, e, env, asks);
           return;
         }
         if (e.type === "notice") {
+          flushDelta();
           this.notice(e.text);
           return;
         }
         if (e.type !== "text") return;
         finishAllCliTools();
         streamed += e.text;
-        segmentText += e.text;
+        pendingDelta += e.text;
         if (!item) {
-          item = uid();
-          this.push({ kind: "assistant", id: item, text: segmentText });
-        } else this.patch(item, (i) => ({ ...i, text: segmentText }) as TranscriptItem, true);
+          // Render the very first token immediately for crisp perceived latency.
+          flushDelta();
+        } else if (this.deltaTimer === null) {
+          this.deltaTimer = setTimeout(flushDelta, 40);
+        }
       };
+      const settings = readSettings();
+      const permissionMode: PermissionMode = settings.permissionMode ?? "ask";
+      const agentId = cfg.provider === "agent" ? (cfg.agentId?.trim() || cfg.model) : "";
+      const savedSess = agentId ? this.thread.providerSessions?.[agentId] : undefined;
+      const canResume =
+        Boolean(savedSess?.sessionId) &&
+        savedSess!.permissionMode === permissionMode &&
+        savedSess!.site === this.thread.site &&
+        this.thread.messages.length > 1 &&
+        !retriedStaleSession;
       let reply;
       try {
-        reply = await this.deps.stream(cfg, { system: frozenSystem, messages: this.thread.messages, tools: availableTools }, onEvent, signal);
+        reply = await this.deps.stream(
+          cfg,
+          {
+            system: frozenSystem,
+            messages: this.thread.messages,
+            tools: availableTools,
+            ...(cfg.provider === "agent"
+              ? {
+                  agentOptions: {
+                    permissionMode,
+                    resumeSessionId: canResume ? savedSess!.sessionId : null,
+                    extraDirs: [...this.approvedFolders],
+                    ...(step === 0 && fileAttachments.length ? { fileAttachments } : {}),
+                  },
+                }
+              : {}),
+          },
+          onEvent,
+          signal,
+        );
+        flushDelta();
         if (retryNote) this.drop(retryNote);
         retryNote = null;
         retries = 0;
       } catch (err) {
+        flushDelta();
         finishAllCliTools();
         this.dropAsks(asks);
         let e = err instanceof ProviderError ? err : new ProviderError(redact(err instanceof Error ? err.message : String(err)));
         const abortedMeta = (err as { agentMeta?: AgentTurnMeta } | null)?.agentMeta;
+        // Self-healing native session resume: if the provider rejected a stale session ID, clear it and retry once with full history.
+        if (cfg.provider === "agent" && canResume && abortedMeta?.sessionInvalid && !retriedStaleSession && !streamed && !signal.aborted) {
+          retriedStaleSession = true;
+          if (this.thread.providerSessions && agentId) {
+            const next = { ...this.thread.providerSessions };
+            delete next[agentId];
+            this.thread = { ...this.thread, providerSessions: next };
+          }
+          step--;
+          continue;
+        }
         if (abortedMeta?.workspaceChanged && abortedMeta.prevCommit) {
           const sha = abortedMeta.prevCommit;
           const afterSha = abortedMeta.commit ?? null;
@@ -601,6 +876,10 @@ export class ChatRuntime {
               await refreshPreview();
             },
           });
+          if (abortedMeta.diffSummary && abortedMeta.diffSummary.fileCount > 0) {
+            turn.diffItem = uid();
+            this.push({ kind: "diff", id: turn.diffItem, summary: abortedMeta.diffSummary });
+          }
         }
         if (abortedMeta?.coreChanged) {
           turn.contentChanged = true;
@@ -640,6 +919,15 @@ export class ChatRuntime {
       }
       finishAllCliTools();
       this.dropAsks(asks);
+      if (cfg.provider === "agent" && agentId && reply.agentMeta?.sessionId) {
+        this.thread = {
+          ...this.thread,
+          providerSessions: {
+            ...(this.thread.providerSessions ?? {}),
+            [agentId]: { sessionId: reply.agentMeta.sessionId, permissionMode, site: this.thread.site },
+          },
+        };
+      }
       if (reply.agentMeta?.workspaceChanged && reply.agentMeta.prevCommit) {
         const sha = reply.agentMeta.prevCommit;
         const afterSha = reply.agentMeta.commit ?? null;
@@ -651,6 +939,10 @@ export class ChatRuntime {
             await refreshPreview();
           },
         });
+        if (reply.agentMeta.diffSummary && reply.agentMeta.diffSummary.fileCount > 0) {
+          turn.diffItem = uid();
+          this.push({ kind: "diff", id: turn.diffItem, summary: reply.agentMeta.diffSummary });
+        }
       }
       if (reply.agentMeta?.changedDocs?.length) {
         const docPath = reply.agentMeta.changedDocs[0]!;
@@ -746,22 +1038,79 @@ export class ChatRuntime {
       e.answer(!out.isError, out.content);
       return;
     }
+    if (e.tool === "ask_user") {
+      const rawQs = Array.isArray(e.input.questions) ? e.input.questions : [];
+      const questions: UserQuestion[] = rawQs
+        .slice(0, 4)
+        .map((q, idx) => {
+          const rec = (q && typeof q === "object" ? q : {}) as Record<string, unknown>;
+          const opts = Array.isArray(rec.options)
+            ? rec.options
+                .map((o) => {
+                  const orec = (o && typeof o === "object" ? o : {}) as Record<string, unknown>;
+                  const label = typeof orec.label === "string" ? orec.label.trim() : "";
+                  const description = typeof orec.description === "string" ? orec.description.trim() : "";
+                  return label ? { label, ...(description ? { description } : {}) } : null;
+                })
+                .filter((x): x is { label: string; description?: string } => Boolean(x))
+            : undefined;
+          return {
+            id: typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `q${idx + 1}`,
+            question: typeof rec.question === "string" ? rec.question.trim() : "",
+            ...(rec.multiSelect === true ? { multiSelect: true } : {}),
+            ...(opts?.length ? { options: opts } : {}),
+          };
+        })
+        .filter((q) => Boolean(q.question));
+      const title = typeof e.input.title === "string" && e.input.title.trim() ? e.input.title.trim() : "Question";
+      const questionRequest: UserQuestionRequest = { title, questions };
+      asks.add(id);
+      this.push({ kind: "tool", id, name: "ask_user", tier: "read", status: "awaiting", label: title, input: e.input, questionRequest, startedAt: Date.now() });
+      this.touch();
+      notifyBackground("OvertCMS Studio", title, "input");
+      const answers = await new Promise<UserQuestionAnswers | null>((resolve) => this.questions.set(id, resolve));
+      this.questions.delete(id);
+      asks.delete(id);
+      this.patch(
+        id,
+        (i) =>
+          ({
+            ...i,
+            status: answers ? "done" : "cancelled",
+            label: answers ? `Answered: ${title}` : `Skipped: ${title}`,
+            endedAt: Date.now(),
+          }) as TranscriptItem,
+      );
+      e.answer(Boolean(answers), answers ? JSON.stringify({ answers }) : undefined);
+      return;
+    }
     const approval = approvalForAsk(env.store, who, e.tool, e.input);
+    if (approval.sessionKey && this.approvedSessionKeys.has(approval.sessionKey)) {
+      e.answer(true, undefined, "session");
+      return;
+    }
     asks.add(id);
     this.push({ kind: "tool", id, name: e.tool, tier: "high", status: "awaiting", label: approval.title, input: e.input, approval, startedAt: Date.now() });
     this.touch();
-    const yes = await new Promise<boolean>((resolve) => this.approvals.set(id, resolve));
+    notifyBackground("OvertCMS Studio", approval.title, "input");
+    const decision = await new Promise<{ approved: boolean; scope: ApprovalScope }>((resolve) => this.approvals.set(id, resolve));
     this.approvals.delete(id);
     asks.delete(id);
-    this.patch(id, (i) => ({ ...i, status: yes ? "done" : "cancelled", label: yes ? `Approved: ${approval.title}` : approval.title, endedAt: Date.now() }) as TranscriptItem);
-    e.answer(yes);
+    if (decision.approved) this.rememberSessionApproval(approval, decision.scope);
+    this.patch(
+      id,
+      (i) => ({ ...i, status: decision.approved ? "done" : "cancelled", label: decision.approved ? `Approved: ${approval.title}` : approval.title, endedAt: Date.now() }) as TranscriptItem,
+    );
+    if (decision.approved && decision.scope === "session") e.answer(true, undefined, "session");
+    else e.answer(decision.approved);
   }
 
   /** The agent is gone: cards it still waited on are over. */
   private dropAsks(asks: Set<string>) {
     for (const id of asks) {
-      this.approvals.get(id)?.(false);
+      this.approvals.get(id)?.({ approved: false, scope: "once" });
       this.envRequests.get(id)?.({ saved: false, skipped: true, key: "" });
+      this.questions.get(id)?.(null);
     }
     asks.clear();
   }
@@ -779,8 +1128,45 @@ export class ChatRuntime {
     }
     // The entries as they were before this call, to count the words it adds and removes.
     const prior = new Map(safely(() => env.store.groupChanges(), []).map((g) => [g.id, g.after]));
+    const permissionMode = readSettings().permissionMode ?? "ask";
     const toolEnv: ToolEnv = {
       ...env,
+      permissionMode,
+      isLocalPathApproved: (p: string) => this.isLocalPathApproved(p),
+      noteWorkspaceCommit: (prevCommit?: string, commit?: string) => {
+        if (prevCommit && !turn.firstWorkspacePrevCommit) turn.firstWorkspacePrevCommit = prevCommit;
+        if (commit) turn.lastWorkspaceCommit = commit;
+      },
+      approveAction: (approval: Approval) => {
+        if (approval.sessionKey && this.approvedSessionKeys.has(approval.sessionKey)) {
+          return Promise.resolve(true);
+        }
+        return new Promise<boolean>((resolve) => {
+          this.patch(id, (i) => ({ ...i, status: "awaiting", approval }) as TranscriptItem);
+          this.approvals.set(id, (decision) => {
+            this.approvals.delete(id);
+            if (decision.approved) this.rememberSessionApproval(approval, decision.scope);
+            this.patch(id, (i) => ({ ...i, status: decision.approved ? "running" : "cancelled", ...(decision.approved ? {} : { label: approval.title }) }) as TranscriptItem);
+            resolve(decision.approved);
+          });
+          this.touch();
+          notifyBackground("OvertCMS Studio", approval.title, "input");
+        });
+      },
+      askUser: (req: UserQuestionRequest) =>
+        new Promise<UserQuestionAnswers | null>((resolve) => {
+          this.patch(id, (i) => ({ ...i, status: "awaiting", questionRequest: req }) as TranscriptItem);
+          this.questions.set(id, (answers) => {
+            this.questions.delete(id);
+            this.patch(
+              id,
+              (i) => ({ ...i, status: answers ? "running" : "cancelled", label: answers ? "Answered" : "Skipped questions" }) as TranscriptItem,
+            );
+            resolve(answers);
+          });
+          this.touch();
+          notifyBackground("OvertCMS Studio", req.title || "Input needed to continue.", "input");
+        }),
       requestEnv: (req: EnvRequest) =>
         new Promise<{ saved: boolean; skipped?: boolean; key: string }>((resolve) => {
           this.patch(id, (i) => ({ ...i, status: "awaiting", envRequest: req }) as TranscriptItem);
@@ -790,23 +1176,31 @@ export class ChatRuntime {
             resolve({ ...res, key: req.key });
           });
           this.touch();
+          notifyBackground("OvertCMS Studio", req.label || `Enter ${req.key}`, "input");
         }),
     };
+    const effectiveSchemaTier = permissionMode === "full" ? "auto" : this.deps.schemaTier();
     const outcome = await runTool(c.name, c.input, toolEnv, {
-      schemaTier: this.deps.schemaTier(),
+      schemaTier: effectiveSchemaTier,
       user: this.deps.user(),
-      approve: (approval: Approval, tab?: ArtifactTab) =>
-        new Promise<boolean>((resolve) => {
+      approve: (approval: Approval, tab?: ArtifactTab) => {
+        if (approval.sessionKey && this.approvedSessionKeys.has(approval.sessionKey)) {
+          return Promise.resolve(true);
+        }
+        return new Promise<boolean>((resolve) => {
           if (tab) this.openTab(tab);
           this.patch(id, (i) => ({ ...i, status: "awaiting", approval, ...(tab ? { tab: tab.id } : {}) }) as TranscriptItem);
-          this.approvals.set(id, (yes) => {
+          this.approvals.set(id, (decision) => {
             this.approvals.delete(id);
+            if (decision.approved) this.rememberSessionApproval(approval, decision.scope);
             // Declined, the row names what was not done ("Publish 1 change"), not a result.
-            this.patch(id, (i) => ({ ...i, status: yes ? "running" : "cancelled", ...(yes ? {} : { label: approval.title }) }) as TranscriptItem);
-            resolve(yes);
+            this.patch(id, (i) => ({ ...i, status: decision.approved ? "running" : "cancelled", ...(decision.approved ? {} : { label: approval.title }) }) as TranscriptItem);
+            resolve(decision.approved);
           });
           this.touch();
-        }),
+          notifyBackground("OvertCMS Studio", approval.title, "input");
+        });
+      },
     });
     if (outcome.ok) {
       const o = outcome.outcome;

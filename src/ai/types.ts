@@ -10,6 +10,56 @@ export type ProviderId = "anthropic" | "openai" | "gemini" | "deepseek" | "openr
 /** Selectable reasoning / thinking effort levels supported by modern models and local CLI accounts. */
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+/** Execution permission mode for Studio turns: Ask prompts before sensitive/outside actions; Full access runs smoothly without routine prompts (credential paths stay blocked). */
+export type PermissionMode = "ask" | "full";
+
+/** Scope of a user's approval decision. */
+export type ApprovalScope = "once" | "session";
+
+/** Per-file diff count returned for a completed turn snapshot. */
+export interface TurnDiffFile {
+  path: string;
+  added: number;
+  removed: number;
+  binary?: boolean;
+}
+
+/** Compact summary of code changes made in a single turn. */
+export interface TurnDiffSummary {
+  fromCommit: string;
+  toCommit: string;
+  fileCount: number;
+  totalAdded: number;
+  totalRemoved: number;
+  files: TurnDiffFile[];
+}
+
+export interface UserQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface UserQuestion {
+  id: string;
+  question: string;
+  multiSelect?: boolean;
+  options?: UserQuestionOption[];
+}
+
+export interface UserQuestionRequest {
+  title?: string;
+  questions: UserQuestion[];
+}
+
+export type UserQuestionAnswers = Record<string, string | string[]>;
+
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  attachments: Attachment[];
+  createdAt: number;
+}
+
 /** One selectable model returned by a connected provider or local AI account. */
 export interface ModelOption {
   id: string;
@@ -127,6 +177,12 @@ export interface AgentTurnMeta {
   commit?: string | null;
   /** Files someone else changed while the turn ran: its Undo leaves them. */
   keptFiles?: string[];
+  /** Provider-native session/thread identifier for resuming multi-turn chats without re-flattening history. */
+  sessionId?: string | null;
+  /** True when the provider rejected a stale resume session ID so Studio retries cleanly with full history. */
+  sessionInvalid?: boolean;
+  /** Per-file line stats for changes made during this turn. */
+  diffSummary?: TurnDiffSummary | null;
 }
 
 /** One model reply, as a provider adapter assembled it from the stream. */
@@ -146,8 +202,8 @@ export type StreamEvent =
   | { type: "notice"; text: string }
   | { type: "tool"; id: string; name: string; input?: Record<string, unknown> }
   | { type: "toolDone"; id: string; isError?: boolean }
-  /** A local agent waits for the person: an action to approve, or a value to enter. */
-  | { type: "ask"; tool: string; input: Record<string, unknown>; answer: (approved: boolean, result?: string) => void }
+  /** A local agent waits for the person: an action to approve, a question to answer, or a value to enter. */
+  | { type: "ask"; tool: string; input: Record<string, unknown>; answer: (approved: boolean, result?: string, scope?: ApprovalScope) => void }
   | { type: "toolInput"; id: string; partial: string };
 
 export interface ProviderRequest {
@@ -155,6 +211,18 @@ export interface ProviderRequest {
   messages: ChatMessage[];
   tools: ToolSpec[];
   maxTokens?: number;
+  /** Optional local-agent execution metadata (native session resume, permission mode, extra folders, attached files). */
+  agentOptions?: {
+    permissionMode?: PermissionMode;
+    resumeSessionId?: string | null;
+    extraDirs?: string[];
+    fileAttachments?: Array<{
+      filename: string;
+      localPath?: string;
+      textContent?: string;
+      mimeType?: string;
+    }>;
+  };
 }
 
 /** A provider's answer that is not a reply: short, plain, and redacted (keys.ts). */
@@ -198,6 +266,12 @@ export interface Approval {
   facts?: [string, string][];
   action: string;
   danger?: boolean;
+  /** When true, the banner offers an "Allow for this chat" action alongside single approval. */
+  allowSession?: boolean;
+  /** Optional custom label for the session-scoped approval button. */
+  sessionLabel?: string;
+  /** Optional key used to remember session-scoped approvals (e.g. folder path or tool category). */
+  sessionKey?: string;
 }
 
 /** Inline environment-variable request card: Studio stores the entered value encrypted without showing it to the AI. */
@@ -227,6 +301,7 @@ export type TranscriptItem =
       output?: string;
       approval?: Approval;
       envRequest?: EnvRequest;
+      questionRequest?: UserQuestionRequest;
       tab?: string;
       /** What the step was about, for the run's line: "Updated Home" (ai/steps.ts). */
       subject?: StepSubject;
@@ -238,7 +313,9 @@ export type TranscriptItem =
     }
   | { kind: "notice"; id: string; text: string; tone?: "error" | "info" }
   /** The end of a turn that changed entries: each one, with the words added and removed. Hidden once undone. */
-  | { kind: "edits"; id: string; entries: EditedEntry[]; undone?: boolean };
+  | { kind: "edits"; id: string; entries: EditedEntry[]; undone?: boolean }
+  /** Per-turn file diff summary for workspace code edits, with expandable unified diff preview. */
+  | { kind: "diff"; id: string; summary: TurnDiffSummary; undone?: boolean };
 
 /** What a step was about: "Home" (a page), "A week of small fixes" (a post), a block on a page. */
 export interface StepSubject {
@@ -275,15 +352,17 @@ export interface Thread {
   pinned?: boolean;
   /** Named by hand: the name stays when the chat saves itself. */
   renamed?: boolean;
+  /** Native CLI session IDs keyed by agent id so follow-up turns resume natively. */
+  providerSessions?: Record<string, { sessionId: string; permissionMode: PermissionMode; site: string }>;
 }
 
 /**
- * The context attached to a prompt: a page, an entry, a component or a file (Attach context), or
+ * The context attached to a prompt: a page, an entry, a component, a file, or
  * a block or item of a page picked on the preview (Point to ask: `id` is its entry, `path` where
  * it is in that entry, "blocks.2").
  */
 export interface Attachment {
-  kind: "entry" | "component" | "media" | "block" | "element";
+  kind: "entry" | "component" | "media" | "block" | "element" | "file";
   id: string;
   label: string;
   path?: string;
@@ -293,4 +372,11 @@ export interface Attachment {
   reference?: boolean;
   /** Downscaled base64 pixels for reference or freshly attached images. */
   image?: ToolImage;
+  /** Absolute local path on disk when attached via native file picker. */
+  localPath?: string;
+  /** Inline text content for dragged text/code/markdown files or auto-folded long pastes. */
+  textContent?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  pastedText?: boolean;
 }

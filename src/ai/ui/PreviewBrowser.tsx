@@ -45,6 +45,7 @@ import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isVie
 import type { ChatRuntime } from "../runtime";
 import type { Attachment } from "../types";
 import { ChangesView } from "./Changes";
+import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { Markdown, splitFrontmatter } from "./Markdown";
 import { NativeCanvas } from "./NativeCanvas";
 import { CloudPill } from "../../desktop/CloudPill";
@@ -1809,6 +1810,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const devOn = native && hasDevServer() && !isCloudMode();
   const dev = useDevServer(devOn);
   const [built, setBuilt] = useState(false);
+  const [annotateShot, setAnnotateShot] = useState<string | null>(null);
   useEffect(() => setBuilt(false), [site, dev.generation]);
   const viewIdOf = (tabId: string) => `${site.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 18) || "site"}-${tabId}`;
   const frontView = viewIdOf(front);
@@ -2205,9 +2207,28 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
         <div className="chrome-tools">
           {onCanvas && !isMdTab && <LanguageSwitch view={view} onShow={show} />}
           {nativeFront && onCanvas && (
-            <button type="button" className={cx("chrome-btn", point && "on")} aria-pressed={point} aria-label="Point to ask" data-tip={point ? "Stop pointing" : "Point to ask"} data-tip-kbd={point ? "Esc" : undefined} onClick={() => setPoint((p) => !p)} data-point-to-ask="">
-              <Icon name="crosshair" size={16} />
-            </button>
+            <>
+              <button type="button" className={cx("chrome-btn", point && "on")} aria-pressed={point} aria-label="Point to ask" data-tip={point ? "Stop pointing" : "Point to ask"} data-tip-kbd={point ? "Esc" : undefined} onClick={() => setPoint((p) => !p)} data-point-to-ask="">
+                <Icon name="crosshair" size={16} />
+              </button>
+              <button
+                type="button"
+                className="chrome-btn"
+                aria-label="Annotate screenshot"
+                data-tip="Annotate screenshot"
+                onClick={() => {
+                  void canvasApi
+                    .screenshot(frontView, 1280, 0.85)
+                    .then((shot) => {
+                      if (shot?.data) setAnnotateShot(`data:${shot.mediaType || "image/jpeg"};base64,${shot.data}`);
+                    })
+                    .catch(() => store.toast("Could not capture Canvas screenshot.", "error"));
+                }}
+                data-annotate-canvas=""
+              >
+                <Icon name="pen" size={15} />
+              </button>
+            </>
           )}
           <DeviceMenu mobile={mobile} onChange={setMobile} />
           <MoreMenu
@@ -2334,6 +2355,23 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
             const f = fileOf(v);
             if (f) showFile(f);
             else openTab(v);
+          }}
+        />
+      )}
+      {annotateShot && (
+        <ImageAnnotatorModal
+          src={annotateShot}
+          filename="canvas-screenshot.jpg"
+          onClose={() => setAnnotateShot(null)}
+          onSave={(image, name) => {
+            setAnnotateShot(null);
+            _onPoint({
+              kind: "media",
+              id: `ref:${Date.now().toString(36)}`,
+              label: name,
+              reference: true,
+              image,
+            });
           }}
         />
       )}

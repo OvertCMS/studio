@@ -45,6 +45,30 @@ export interface PickedFolder {
   folder: { name: string | null; isSite: boolean; packageName: string | null; installed: boolean } | null;
 }
 
+export interface PickedLocalFile {
+  path: string;
+  name: string;
+  bytes: number;
+  mimeType: string;
+}
+
+export interface LocalFileReadResult {
+  path: string;
+  kind: "text" | "pdf";
+  bytes: number;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface LocalDirListResult {
+  path: string;
+  entries: Array<{ name: string; path: string; kind: "file" | "dir"; bytes: number }>;
+  truncated: boolean;
+}
+
 let info: DesktopInfo | null = null;
 
 /** Reads `desktop` from Studio's config: set when the app serves Studio. */
@@ -97,6 +121,18 @@ export const desktop = {
   activate: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}/activate`, { method: "POST" }),
   forget: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   pickFolder: () => call<PickedFolder>("/pick-folder", { method: "POST" }),
+  pickFiles: () => call<{ files: PickedLocalFile[]; skippedSecrets?: number }>("/pick-files", { method: "POST" }),
+  readLocalFile: (path: string, startLine?: number, endLine?: number) =>
+    call<LocalFileReadResult>("/local-file/read", {
+      method: "POST",
+      body: JSON.stringify({ path, ...(startLine ? { startLine } : {}), ...(endLine ? { endLine } : {}) }),
+    }),
+  listLocalDir: (path: string, limit?: number) =>
+    call<LocalDirListResult>("/local-file/list", {
+      method: "POST",
+      body: JSON.stringify({ path, ...(limit ? { limit } : {}) }),
+    }),
+  setBusy: (busy: boolean) => call<{ ok: boolean; busy: boolean }>("/busy", { method: "POST", body: JSON.stringify({ busy }) }),
   openExternal: (url: string) => call<{ ok: boolean }>("/open-external", { method: "POST", body: JSON.stringify({ url }) }),
   templates: () =>
     call<{

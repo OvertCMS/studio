@@ -6,9 +6,11 @@
  * alongside SSRF-safe `web_fetch` so the agent can design, edit, and debug entire static websites
  * seamlessly with OvertCMS Core.
  */
+import { desktop, desktopInfo, isDesktop } from "../../desktop/desktop";
 import { allows } from "../../lib/permissions";
 import { isWorkspaceAvailable, workspaceApi, type WorkspaceFileEdit, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
+import type { UserQuestion } from "../types";
 import { int, obj, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
 
 const noWorkspace = () => (isWorkspaceAvailable() ? null : "No managed site codebase is attached to this Studio session.");
@@ -162,6 +164,7 @@ export const writeFileTool: ToolDef = {
     const content = input.content;
     const res = await runWorkspace(() => workspaceApi.writeFile(path, content));
     if (res.prevCommit) {
+      env.noteWorkspaceCommit?.(res.prevCommit, res.commit);
       const sha = res.prevCommit;
       const after = res.commit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
@@ -232,6 +235,7 @@ export const editFileTool: ToolDef = {
       res = await runWorkspace(() => workspaceApi.editFile(path, target, replacement, replaceAll));
     }
     if (res.prevCommit) {
+      env.noteWorkspaceCommit?.(res.prevCommit, res.commit);
       const sha = res.prevCommit;
       const after = res.commit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
@@ -262,6 +266,7 @@ export const deleteFileTool: ToolDef = {
     const path = requirePath(input);
     const res = await runWorkspace(() => workspaceApi.deleteFile(path));
     if (res.prevCommit) {
+      env.noteWorkspaceCommit?.(res.prevCommit, res.commit);
       const sha = res.prevCommit;
       const after = res.commit;
       env.compensate(`Restore ${humanArea(res.path)}`, async () => {
@@ -331,12 +336,201 @@ export const webFetchTool: ToolDef = {
   },
 };
 
+function parentFolderOf(p: string): string {
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx > 0 ? clean.slice(0, idx) : clean;
+}
+
+function isInsideWorkspacePath(rawPath: string): boolean {
+  const ws = desktopInfo()?.connection?.workspaceDir?.replace(/\/+$/, "");
+  if (!ws) return false;
+  const clean = rawPath.replace(/\/+$/, "");
+  return clean === ws || clean.startsWith(`${ws}/`);
+}
+
+export const readLocalFileTool: ToolDef = {
+  name: "read_local_file",
+  tier: "read",
+  description: "Read a local file on this computer (PDF, Markdown, text, JSON, CSV, or source code) as read-only reference material. Credential and secret files are always blocked. Outside the site folder, asks the user once in Ask mode.",
+  input_schema: obj(
+    {
+      path: str("Absolute path on this computer (supports ~/, e.g. ~/Documents/brand-brief.pdf)."),
+      startLine: int("Optional 1-based start line."),
+      endLine: int("Optional 1-based end line (inclusive)."),
+    },
+    ["path"],
+  ),
+  allowed: (u) => allows(u, "entries.read"),
+  unfit: () => (isDesktop() ? null : "Local file reading is only available in OvertCMS Studio Desktop."),
+  describe: (_env, input) => {
+    const p = text(input.path).trim();
+    const name = p.split("/").pop() || "local file";
+    return `Reading ${name}`;
+  },
+  async run(env, input) {
+    const rawPath = text(input.path).trim();
+    if (!rawPath) throw new ToolError("Provide an absolute path to a local file (e.g. ~/Documents/brief.pdf).");
+    const preApproved = env.permissionMode === "full" || isInsideWorkspacePath(rawPath) || Boolean(env.isLocalPathApproved?.(rawPath));
+    if (!preApproved && env.approveAction) {
+      const folder = parentFolderOf(rawPath);
+      const ok = await env.approveAction({
+        title: "Read a local file",
+        rows: [
+          { label: "File", mono: rawPath },
+          ...(folder && folder !== rawPath ? [{ label: "Folder", mono: folder }] : []),
+        ],
+        facts: [["Access", "Read-only"]],
+        action: "Allow once",
+        allowSession: true,
+        sessionLabel: "Allow folder for this chat",
+        sessionKey: `folder:${folder}`,
+      });
+      if (!ok) throw new ToolError("The person declined reading that local file. Continue without it.");
+    }
+    const startLine = typeof input.startLine === "number" ? input.startLine : undefined;
+    const endLine = typeof input.endLine === "number" ? input.endLine : undefined;
+    const res = await runWorkspace(() => desktop.readLocalFile(rawPath, startLine, endLine));
+    const name = res.path.split("/").pop() || res.path;
+    return {
+      output: res,
+      summary: `Read ${name}`,
+    };
+  },
+};
+
+export const listLocalDirTool: ToolDef = {
+  name: "list_local_dir",
+  tier: "read",
+  description: "List files and folders inside a local folder on this computer (read-only). Secret files are excluded. Outside the site folder, asks the user once in Ask mode.",
+  input_schema: obj(
+    {
+      path: str("Absolute folder path on this computer (supports ~/)."),
+      limit: int("Maximum entries to return (default 100)."),
+    },
+    ["path"],
+  ),
+  allowed: (u) => allows(u, "entries.read"),
+  unfit: () => (isDesktop() ? null : "Local folder listing is only available in OvertCMS Studio Desktop."),
+  describe: (_env, input) => {
+    const p = text(input.path).trim();
+    const name = p.replace(/\/+$/, "").split("/").pop() || "local folder";
+    return `Listing ${name}`;
+  },
+  async run(env, input) {
+    const rawPath = text(input.path).trim();
+    if (!rawPath) throw new ToolError("Provide an absolute folder path (e.g. ~/Documents).");
+    const preApproved = env.permissionMode === "full" || isInsideWorkspacePath(rawPath) || Boolean(env.isLocalPathApproved?.(rawPath));
+    if (!preApproved && env.approveAction) {
+      const ok = await env.approveAction({
+        title: "List a local folder",
+        rows: [{ label: "Folder", mono: rawPath }],
+        facts: [["Access", "Read-only"]],
+        action: "Allow once",
+        allowSession: true,
+        sessionLabel: "Allow folder for this chat",
+        sessionKey: `folder:${rawPath.replace(/\/+$/, "")}`,
+      });
+      if (!ok) throw new ToolError("The person declined listing that local folder. Continue without it.");
+    }
+    const limit = typeof input.limit === "number" ? input.limit : undefined;
+    const res = await runWorkspace(() => desktop.listLocalDir(rawPath, limit));
+    const name = res.path.split("/").pop() || res.path;
+    return {
+      output: res,
+      summary: `Listed ${name}`,
+    };
+  },
+};
+
+export const askUserTool: ToolDef = {
+  name: "ask_user",
+  tier: "read",
+  description: "Ask the user 1 to 4 concise structured questions (single-choice, multi-select, or free text) when an important design, content, or configuration choice is genuinely ambiguous. Pauses until the user responds.",
+  input_schema: obj(
+    {
+      title: str("Short heading for the question card."),
+      questions: {
+        type: "array",
+        description: "1 to 4 structured questions for the user.",
+        minItems: 1,
+        maxItems: 4,
+        items: {
+          type: "object",
+          properties: {
+            id: str("Unique key for this question."),
+            question: str("Clear question text."),
+            multiSelect: { type: "boolean", description: "Allow selecting multiple options." },
+            options: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  label: str("Option label."),
+                  description: str("Optional short explanation."),
+                },
+                required: ["label"],
+              },
+            },
+          },
+          required: ["id", "question"],
+        },
+      },
+    },
+    ["questions"],
+  ),
+  allowed: (u) => allows(u, "entries.read"),
+  describe: (_env, input) => text(input.title).trim() || "Waiting for your answer",
+  async run(env, input) {
+    if (!env.askUser) throw new ToolError("Interactive questions are unavailable in this session; ask in your reply instead.");
+    const rawList = Array.isArray(input.questions) ? input.questions : [];
+    const questions: UserQuestion[] = rawList
+      .slice(0, 4)
+      .map((item, idx) => {
+        const rec = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        const opts = Array.isArray(rec.options)
+          ? rec.options
+              .map((o) => {
+                const orec = (o && typeof o === "object" ? o : {}) as Record<string, unknown>;
+                const label = text(orec.label).trim();
+                const description = text(orec.description).trim();
+                return label ? { label, ...(description ? { description } : {}) } : null;
+              })
+              .filter((x): x is { label: string; description?: string } => Boolean(x))
+          : undefined;
+        return {
+          id: text(rec.id).trim() || `q${idx + 1}`,
+          question: text(rec.question).trim(),
+          ...(rec.multiSelect === true ? { multiSelect: true } : {}),
+          ...(opts?.length ? { options: opts } : {}),
+        };
+      })
+      .filter((q) => Boolean(q.question));
+    if (!questions.length) throw new ToolError("Provide at least one question with text.");
+    const title = text(input.title).trim() || undefined;
+    const answers = await env.askUser({ title, questions });
+    if (!answers) {
+      return {
+        output: { skipped: true, answers: {} },
+        summary: "Skipped questions",
+      };
+    }
+    return {
+      output: { skipped: false, answers },
+      summary: `Answered ${questions.length === 1 ? "1 question" : `${questions.length} questions`}`,
+    };
+  },
+};
+
 export const WORKSPACE_TOOLS: ToolDef[] = [
   listFilesTool,
   readFileTool,
   searchFilesTool,
   getBuildStatusTool,
   webFetchTool,
+  readLocalFileTool,
+  listLocalDirTool,
+  askUserTool,
   writeFileTool,
   editFileTool,
   deleteFileTool,

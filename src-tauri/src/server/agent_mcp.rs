@@ -21,9 +21,9 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -35,6 +35,12 @@ pub struct AgentMcpSession {
     pub core_mcp_url: Option<String>,
     /// Schema changes ask first (Settings → AI & models → Schema changes).
     pub ask_schema: bool,
+    /// Full access mode: auto-approves routine edits and non-secret local file reads.
+    pub full_access: bool,
+    /// Extra folders pre-approved by the user for this turn/session (e.g. attached files or "Allow folder for this chat").
+    pub approved_folders: Arc<Mutex<Vec<PathBuf>>>,
+    /// Repeatable tool categories approved by the user for the rest of this chat turn/session.
+    pub approved_tools: Arc<Mutex<HashSet<String>>>,
     /// The chat's event stream: questions for the person go out here.
     pub chat: tokio::sync::mpsc::Sender<Value>,
 }
@@ -53,6 +59,9 @@ pub struct Answer {
     /// What to tell the agent, when there is more to say than yes or no.
     #[serde(default)]
     pub result: Option<String>,
+    /// Optional approval persistence scope: `"once"` or `"session"`.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Shorter than the time after which a silent agent is stopped, and than the MCP timeouts Studio sets.
@@ -104,7 +113,11 @@ impl AgentMcp {
         match tokio::time::timeout(ASK_TIMEOUT, rx).await {
             Ok(Ok(a)) => a,
             Ok(Err(_)) => Answer::default(),
-            Err(_) => Answer { approved: false, result: Some("The person has not answered yet, so nothing was changed. Say what you need approved and end your turn.".into()) },
+            Err(_) => Answer {
+                approved: false,
+                result: Some("The person has not answered yet, so nothing was changed. Say what you need approved and end your turn.".into()),
+                scope: None,
+            },
         }
     }
 
@@ -120,6 +133,8 @@ impl AgentMcp {
         site_slug: String,
         core_mcp_url: Option<String>,
         ask_schema: bool,
+        full_access: bool,
+        approved_folders: Vec<PathBuf>,
         chat: tokio::sync::mpsc::Sender<Value>,
     ) -> AgentMcpGuard {
         let token = {
@@ -139,6 +154,9 @@ impl AgentMcp {
                     created_at: Instant::now(),
                     core_mcp_url,
                     ask_schema,
+                    full_access,
+                    approved_folders: Arc::new(Mutex::new(approved_folders)),
+                    approved_tools: Arc::new(Mutex::new(HashSet::new())),
                     chat,
                 },
             );
@@ -274,6 +292,65 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "name": "studio_read_local_file",
+            "description": "Read a local file on this computer (PDF, Markdown, text, JSON, CSV, or source code) as read-only reference material. Credential and secret files are always blocked. Outside the site folder, asks the user once in Ask mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path on this computer (supports ~/, e.g. ~/Documents/brand-brief.pdf)." },
+                    "startLine": { "type": "integer", "description": "Optional 1-based start line." },
+                    "endLine": { "type": "integer", "description": "Optional 1-based end line." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "studio_list_local_dir",
+            "description": "List files and subfolders inside a local folder on this computer (read-only). Secret files are excluded. Outside the site folder, asks the user once in Ask mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute folder path on this computer (supports ~/)." },
+                    "limit": { "type": "integer", "description": "Maximum entries to return (default 100)." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "studio_ask_user",
+            "description": "Ask the user 1 to 4 concise structured questions (single-choice, multi-select, or free text) when an important design, content, or configuration decision is genuinely ambiguous. Pauses until the user answers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short heading for the prompt card." },
+                    "questions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "question": { "type": "string" },
+                                "multiSelect": { "type": "boolean" },
+                                "options": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "description": { "type": "string" }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                }
+                            },
+                            "required": ["id", "question"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }
         }
     ])
 }
@@ -407,14 +484,23 @@ pub async fn handle_core(st: &Shared, req: Request<Body>) -> Response {
     let params = call.get("params").cloned().unwrap_or(Value::Null);
     let tool = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    let gate = gate_of(&tool, &args, session.ask_schema);
+    let gate = gate_of(&tool, &args, session.ask_schema && !session.full_access);
+    let session_approved = gate == Gate::Ask
+        && tool == "cms_manage_schema"
+        && session.approved_tools.lock().ok().is_some_and(|m| m.contains(&tool));
+    let needs_prompt = gate == Gate::Ask && !session_approved;
     let call = resend(Some(json!({ "name": tool, "arguments": args })));
     let st = st.clone();
-    answer_slowly(streams && gate == Gate::Ask, async move {
-        if gate == Gate::Ask {
+    answer_slowly(streams && needs_prompt, async move {
+        if needs_prompt {
             let a = st.agent_mcp.ask(&session.chat, &tool, &args).await;
             if !a.approved {
                 return json!({ "jsonrpc": "2.0", "id": id, "result": tool_text(a.result.unwrap_or_else(|| DECLINED.into()), true) });
+            }
+            if a.scope.as_deref() == Some("session") && tool == "cms_manage_schema" {
+                if let Ok(mut m) = session.approved_tools.lock() {
+                    m.insert(tool.clone());
+                }
             }
             if let Err(out) = same_site(&st, &session, &tool) {
                 return json!({ "jsonrpc": "2.0", "id": id, "result": out });
@@ -523,7 +609,16 @@ pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let slow = matches!(name.as_str(), "studio_build_preview" | "studio_request_env_var" | "studio_review_page" | "studio_dev_server_logs");
+            let slow = matches!(
+                name.as_str(),
+                "studio_build_preview"
+                    | "studio_request_env_var"
+                    | "studio_review_page"
+                    | "studio_dev_server_logs"
+                    | "studio_read_local_file"
+                    | "studio_list_local_dir"
+                    | "studio_ask_user"
+            );
             let st = st.clone();
             answer_slowly(streams && slow, async move {
                 let res = call_tool(&st, &session, &name, args).await;
@@ -549,6 +644,23 @@ fn is_allowed_review_target(target: &str, allowed_origins: &[String]) -> bool {
     })
 }
 
+fn local_path_preapproved(session: &AgentMcpSession, target: &Path) -> bool {
+    if session.full_access {
+        return true;
+    }
+    if let Some(root) = &session.workspace_root {
+        if super::local_files::is_inside_dir(target, root) {
+            return true;
+        }
+    }
+    if let Ok(folders) = session.approved_folders.lock() {
+        if folders.iter().any(|dir| super::local_files::is_inside_dir(target, dir)) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Value) -> Value {
     let active_conn = match same_site(st, session, name) {
         Ok(c) => c,
@@ -558,6 +670,73 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
         "studio_request_env_var" => {
             let a = st.agent_mcp.ask(&session.chat, "request_env_var", &args).await;
             tool_text(a.result.unwrap_or_else(|| "The person did not enter it. Keep the feature gated so the site works without it.".into()), !a.approved)
+        }
+        "studio_ask_user" => {
+            let a = st.agent_mcp.ask(&session.chat, "ask_user", &args).await;
+            if !a.approved {
+                return tool_text(a.result.unwrap_or_else(|| "The person skipped these questions. Make a sensible default choice or ask in chat.".into()), true);
+            }
+            tool_text(a.result.unwrap_or_else(|| "{}".into()), false)
+        }
+        "studio_read_local_file" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let canonical = match super::local_files::resolve_safe_local_path(raw_path) {
+                Ok(p) => p,
+                Err((_, _, msg)) => return tool_text(msg, true),
+            };
+            if !local_path_preapproved(session, &canonical) {
+                let folder = canonical.parent().unwrap_or(&canonical).to_path_buf();
+                let ask_input = json!({
+                    "path": canonical.to_string_lossy(),
+                    "dir": folder.to_string_lossy(),
+                });
+                let a = st.agent_mcp.ask(&session.chat, "read_local_file", &ask_input).await;
+                if !a.approved {
+                    return tool_text(a.result.unwrap_or_else(|| DECLINED.into()), true);
+                }
+                if a.scope.as_deref() == Some("session") {
+                    if let Ok(mut folders) = session.approved_folders.lock() {
+                        if !folders.contains(&folder) {
+                            folders.push(folder);
+                        }
+                    }
+                }
+            }
+            let start = args.get("startLine").and_then(Value::as_u64).map(|v| v as usize);
+            let end = args.get("endLine").and_then(Value::as_u64).map(|v| v as usize);
+            match super::local_files::read_local_file(&canonical.to_string_lossy(), start, end).await {
+                Ok(v) => tool_text(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                Err((_, _, msg)) => tool_text(msg, true),
+            }
+        }
+        "studio_list_local_dir" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let canonical = match super::local_files::resolve_safe_local_path(raw_path) {
+                Ok(p) => p,
+                Err((_, _, msg)) => return tool_text(msg, true),
+            };
+            if !local_path_preapproved(session, &canonical) {
+                let ask_input = json!({
+                    "path": canonical.to_string_lossy(),
+                    "dir": canonical.to_string_lossy(),
+                });
+                let a = st.agent_mcp.ask(&session.chat, "list_local_dir", &ask_input).await;
+                if !a.approved {
+                    return tool_text(a.result.unwrap_or_else(|| DECLINED.into()), true);
+                }
+                if a.scope.as_deref() == Some("session") {
+                    if let Ok(mut folders) = session.approved_folders.lock() {
+                        if !folders.contains(&canonical) {
+                            folders.push(canonical.clone());
+                        }
+                    }
+                }
+            }
+            let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            match super::local_files::list_local_dir(&canonical.to_string_lossy(), limit) {
+                Ok(v) => tool_text(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                Err((_, _, msg)) => tool_text(msg, true),
+            }
         }
         "studio_build_preview" => {
             let Some(root) = &session.workspace_root else {
@@ -798,6 +977,9 @@ mod tests {
         assert!(names.contains(&"studio_review_page"));
         assert!(names.contains(&"studio_load_skill"));
         assert!(names.contains(&"studio_request_env_var"));
+        assert!(names.contains(&"studio_read_local_file"));
+        assert!(names.contains(&"studio_list_local_dir"));
+        assert!(names.contains(&"studio_ask_user"));
         // Publish and delete are Core's tools, behind the approval gate below: never Studio's own.
         assert!(!names.iter().any(|n| n.contains("publish") || n.contains("delete")));
     }
@@ -852,10 +1034,11 @@ mod tests {
         let (answer, _) = tokio::join!(mcp.ask(&tx, "cms_manage_forms", &args), async {
             let ev = rx.recv().await.unwrap();
             assert_eq!(ev["tool"], "cms_manage_forms");
-            assert!(!mcp.answer("other", Answer { approved: true, result: None }));
-            assert!(mcp.answer(ev["id"].as_str().unwrap(), Answer { approved: true, result: None }));
+            assert!(!mcp.answer("other", Answer { approved: true, result: None, scope: None }));
+            assert!(mcp.answer(ev["id"].as_str().unwrap(), Answer { approved: true, result: None, scope: Some("session".into()) }));
         });
         assert!(answer.approved);
+        assert_eq!(answer.scope.as_deref(), Some("session"));
         drop(rx);
         assert!(!mcp.ask(&tx, "cms_manage_forms", &args).await.approved);
         assert!(mcp.asks.lock().unwrap().is_empty());

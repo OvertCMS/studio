@@ -1,0 +1,397 @@
+//! Read-only access to local files on this computer (code, Markdown, text, JSON, CSV, PDF),
+//! guarded by an always-on secret path deny-list.
+
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+const MAX_DISK_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_TEXT_DISK_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 120 * 1024;
+const MAX_READ_LINES: usize = 800;
+
+pub type LocalFileErr = (StatusCode, &'static str, String);
+
+fn err(status: StatusCode, code: &'static str, msg: impl Into<String>) -> LocalFileErr {
+    (status, code, msg.into())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Expands `~` and validates that the path is absolute and free of NUL bytes.
+pub fn expand_user_path(raw: &str) -> Result<PathBuf, LocalFileErr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid_path", "Enter a valid file or folder path."));
+    }
+    let expanded = if trimmed == "~" {
+        home_dir().ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid_path", "Could not resolve home directory."))?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home_dir()
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid_path", "Could not resolve home directory."))?
+            .join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !expanded.is_absolute() {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid_path", "Local file path must be absolute (e.g. ~/Documents/brief.pdf)."));
+    }
+    Ok(expanded)
+}
+
+/// Hardcoded deny-list for credential, keychain, and secret paths that Studio never reads,
+/// regardless of permission mode.
+pub fn is_denied_secret_path(path: &Path) -> bool {
+    let lower_full = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let components: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    // Sensitive home-relative directories and files
+    if let Some(home) = home_dir() {
+        let home_lower = home.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let home_prefix = home_lower.trim_end_matches('/');
+        for rel in [
+            "/.ssh",
+            "/.aws",
+            "/.gnupg",
+            "/.kube",
+            "/.docker",
+            "/.config/gh",
+            "/.config/overtcms",
+            "/.config/gcloud",
+            "/.codex/auth.json",
+            "/.local/share/opencode/auth.json",
+            "/.gemini/oauth_creds.json",
+            "/library/keychains",
+        ] {
+            let blocked = format!("{home_prefix}{rel}");
+            if lower_full == blocked || lower_full.starts_with(&format!("{blocked}/")) {
+                return true;
+            }
+        }
+    }
+
+    // Check any component for sensitive directories anywhere on disk
+    for comp in &components {
+        if matches!(comp.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | "keychains") {
+            return true;
+        }
+    }
+
+    // Check filename patterns
+    if let Some(name) = components.last() {
+        if name == ".env" || (name.starts_with(".env.") && !matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template")) {
+            return true;
+        }
+        if matches!(
+            name.as_str(),
+            ".netrc" | ".npmrc" | ".pypirc" | "credentials.json" | "service-account.json" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+        ) {
+            return true;
+        }
+        if name.starts_with("id_rsa.") || name.starts_with("id_ed25519.") || name.starts_with("setup_credentials") {
+            return true;
+        }
+        if name.ends_with(".pem") || name.ends_with(".p12") || name.ends_with(".pfx") || name.ends_with(".key") || name.ends_with(".keystore") {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Checks both the raw path and its canonical target against the secret deny-list.
+pub fn resolve_safe_local_path(raw: &str) -> Result<PathBuf, LocalFileErr> {
+    let expanded = expand_user_path(raw)?;
+    if is_denied_secret_path(&expanded) {
+        return Err(err(StatusCode::FORBIDDEN, "secret_path_blocked", "Access to credential and secret files is blocked for your safety."));
+    }
+    let canonical = fs::canonicalize(&expanded)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "not_found", format!("Path \"{}\" was not found.", expanded.display())))?;
+    if is_denied_secret_path(&canonical) {
+        return Err(err(StatusCode::FORBIDDEN, "secret_path_blocked", "Access to credential and secret files is blocked for your safety."));
+    }
+    Ok(canonical)
+}
+
+/// True when `target` resolves inside `dir` (after canonicalization).
+pub fn is_inside_dir(target: &Path, dir: &Path) -> bool {
+    let Ok(ct) = fs::canonicalize(target) else { return false };
+    let Ok(cd) = fs::canonicalize(dir) else { return false };
+    ct.starts_with(&cd)
+}
+
+/// Reads a local text, code, Markdown, JSON, CSV, or PDF file with line numbers and safe size caps.
+pub async fn read_local_file(raw_path: &str, start_line: Option<usize>, end_line: Option<usize>) -> Result<Value, LocalFileErr> {
+    let canonical = resolve_safe_local_path(raw_path)?;
+    let meta = fs::metadata(&canonical).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string()))?;
+    if !meta.is_file() {
+        return Err(err(StatusCode::BAD_REQUEST, "not_a_file", "Path is a folder, not a file. Use list_local_dir instead."));
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (full_text, kind) = if ext == "pdf" {
+        if meta.len() > MAX_DISK_BYTES {
+            return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large", "PDF exceeds the 20 MiB read limit."));
+        }
+        let text = extract_pdf_text(&canonical).await?;
+        (text, "pdf")
+    } else {
+        if meta.len() > MAX_TEXT_DISK_BYTES {
+            return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large", "Text file exceeds the 2 MiB read limit."));
+        }
+        let bytes = fs::read(&canonical).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string()))?;
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            return Err(err(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "binary_file",
+                "This file appears to be binary. Attach images directly or pass a text, code, or PDF file.",
+            ));
+        }
+        (String::from_utf8_lossy(&bytes).into_owned(), "text")
+    };
+
+    let lines: Vec<&str> = full_text.split('\n').collect();
+    let total_lines = lines.len();
+    let start = start_line.filter(|&v| v >= 1).unwrap_or(1).min(total_lines.max(1));
+    let req_end = end_line.filter(|&v| v >= 1).unwrap_or(total_lines);
+    let end = total_lines.min(start.max(req_end.min(start + MAX_READ_LINES - 1)));
+
+    let mut out = String::new();
+    let mut actual_end = start.saturating_sub(1);
+    let mut truncated = end < total_lines;
+    for (idx, line) in lines.iter().enumerate().skip(start - 1).take(end.saturating_sub(start - 1)) {
+        let formatted = format!("{}: {}\n", idx + 1, line);
+        if out.len() + formatted.len() > MAX_OUTPUT_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(&formatted);
+        actual_end = idx + 1;
+    }
+
+    Ok(json!({
+        "path": canonical.to_string_lossy(),
+        "kind": kind,
+        "bytes": meta.len(),
+        "startLine": start,
+        "endLine": actual_end.max(start),
+        "totalLines": total_lines,
+        "truncated": truncated,
+        "content": out.trim_end_matches('\n'),
+    }))
+}
+
+/// Lists non-secret entries in a local directory (skipping `.git` and `node_modules`).
+pub fn list_local_dir(raw_path: &str, limit: Option<usize>) -> Result<Value, LocalFileErr> {
+    let canonical = resolve_safe_local_path(raw_path)?;
+    if !canonical.is_dir() {
+        return Err(err(StatusCode::BAD_REQUEST, "not_a_dir", "Path is not a folder."));
+    }
+    let cap = limit.unwrap_or(100).clamp(1, 200);
+    let rd = fs::read_dir(&canonical).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string()))?;
+    let mut entries: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut raw_items: Vec<_> = rd.flatten().collect();
+    raw_items.sort_by_key(|e| e.file_name().to_string_lossy().to_ascii_lowercase());
+
+    for ent in raw_items {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), ".git" | "node_modules" | ".DS_Store") {
+            continue;
+        }
+        let full = ent.path();
+        if is_denied_secret_path(&full) {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        let kind = if meta.is_dir() { "dir" } else if meta.is_file() { "file" } else { continue };
+        if entries.len() >= cap {
+            truncated = true;
+            break;
+        }
+        entries.push(json!({
+            "name": name,
+            "path": full.to_string_lossy(),
+            "kind": kind,
+            "bytes": if kind == "file" { meta.len() } else { 0 },
+        }));
+    }
+
+    Ok(json!({
+        "path": canonical.to_string_lossy(),
+        "entries": entries,
+        "truncated": truncated,
+    }))
+}
+
+async fn extract_pdf_text(path: &Path) -> Result<String, LocalFileErr> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+ObjC.import('Foundation');
+ObjC.import('PDFKit');
+const p = $.NSProcessInfo.processInfo.environment.objectForKey('STUDIO_PDF_PATH');
+const url = $.NSURL.fileURLWithPath(p);
+const doc = $.PDFDocument.alloc.initWithURL(url);
+if (!doc || doc.isNil()) {
+    throw new Error('Could not open PDF document.');
+}
+const count = doc.pageCount;
+const parts = [];
+for (let i = 0; i < count; i++) {
+    const page = doc.pageAtIndex(i);
+    const s = page ? page.string : null;
+    const text = s ? ObjC.unwrap(s) : '';
+    if (text && text.trim().length > 0) {
+        parts.push('--- Page ' + (i + 1) + ' ---\n' + text.trim());
+    }
+}
+parts.join('\n\n');
+"#;
+        let mut cmd = tokio::process::Command::new("/usr/bin/osascript");
+        cmd.args(["-l", "JavaScript", "-e", script])
+            .env("STUDIO_PDF_PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+                return Ok("(PDF opened cleanly, but contains no selectable text — it may be a scanned image.)".into());
+            }
+        }
+    }
+
+    // Pure-Rust fallback for simple uncompressed text PDFs
+    let bytes = fs::read(path).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string()))?;
+    let fallback = extract_uncompressed_pdf_literals(&bytes);
+    if !fallback.trim().is_empty() {
+        return Ok(fallback);
+    }
+    Err(err(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "pdf_extract_failed",
+        "Could not extract text from this PDF.",
+    ))
+}
+
+fn extract_uncompressed_pdf_literals(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let mut parts: Vec<String> = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            let mut depth = 1usize;
+            let mut buf = String::new();
+            i += 1;
+            while i < chars.len() && depth > 0 {
+                let c = chars[i];
+                if c == '\\' && i + 1 < chars.len() {
+                    buf.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == '(' {
+                    depth += 1;
+                    buf.push(c);
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        buf.push(c);
+                    }
+                } else {
+                    buf.push(c);
+                }
+                i += 1;
+            }
+            let cleaned = buf.trim();
+            if cleaned.len() >= 2 && cleaned.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
+                parts.push(cleaned.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_sensitive_secret_paths_and_allows_env_example() {
+        assert!(is_denied_secret_path(Path::new("/Users/test/.ssh/id_rsa")));
+        assert!(is_denied_secret_path(Path::new("/Users/test/.aws/credentials")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/.env")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/.env.local")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/server.key")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/cert.pem")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/SETUP_CREDENTIALS.txt")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/credentials.json")));
+
+        assert!(!is_denied_secret_path(Path::new("/tmp/project/.env.example")));
+        assert!(!is_denied_secret_path(Path::new("/tmp/project/README.md")));
+        assert!(!is_denied_secret_path(Path::new("/tmp/project/brand-guidelines.pdf")));
+    }
+
+    #[tokio::test]
+    async fn reads_text_file_with_line_ranges_and_blocks_symlink_to_secret() {
+        let base = std::env::temp_dir().join(format!("overtcms-local-files-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let brief = base.join("brief.md");
+        fs::write(&brief, "Line 1\nLine 2\nLine 3\nLine 4").unwrap();
+        let secret = base.join(".env");
+        fs::write(&secret, "SECRET_KEY=topsecret").unwrap();
+
+        let read_ok = read_local_file(&brief.to_string_lossy(), Some(2), Some(3)).await.expect("read brief");
+        assert_eq!(read_ok["startLine"], 2);
+        assert_eq!(read_ok["endLine"], 3);
+        assert_eq!(read_ok["totalLines"], 4);
+        assert_eq!(read_ok["content"], "2: Line 2\n3: Line 3");
+
+        let denied = read_local_file(&secret.to_string_lossy(), None, None).await.expect_err("must block .env");
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        #[cfg(unix)]
+        {
+            let link = base.join("innocent.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let sym_denied = read_local_file(&link.to_string_lossy(), None, None).await.expect_err("must block symlink to .env");
+            assert_eq!(sym_denied.0, StatusCode::FORBIDDEN);
+        }
+
+        let listed = list_local_dir(&base.to_string_lossy(), None).expect("list dir");
+        let names: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"brief.md"));
+        assert!(!names.contains(&".env"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

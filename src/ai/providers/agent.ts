@@ -128,12 +128,12 @@ export function buildAgentSystem(baseSystem: string, agentId: string): string {
       ? [
           `Connected MCP servers for this turn (${conn?.coreUrl}, site slug in $OVERTCMS_SITE):`,
           "- `overtcms` (Core MCP): use `cms_get_context`, `cms_manage_schema`, `cms_create_entry`, `cms_update_entry`, `cms_upload_media`, `cms_manage_site`, `cms_manage_visibility`, `cms_manage_redirects`, and `cms_manage_forms`. Drafts, schema, media uploads, SEO/AEO Visibility, redirects and forms run directly. Publishing (`cms_transition_entry`), taking entries down, and deleting a form, model, component or redirect show the user an approval card and wait for their click: call them only when the user asked for that, and say it is waiting for them if it comes back unanswered.",
-          "- `studio` (Studio loopback MCP): use `studio_build_preview` to verify the Astro static build, `studio_dev_server_logs` for dev server errors, `studio_review_page` / `studio_browser_screenshot` / `studio_browser_console` to inspect the live Canvas, and `studio_load_skill` to read playbooks. When the site needs a key or token, `studio_list_env_vars` shows the names already set and `studio_request_env_var` asks the user for it in a secure card (never ask for a secret in the chat).",
+          "- `studio` (Studio loopback MCP): use `studio_build_preview` to verify the Astro static build, `studio_dev_server_logs` for dev server errors, `studio_review_page` / `studio_browser_screenshot` / `studio_browser_console` to inspect the live Canvas, `studio_load_skill` to read playbooks, `studio_read_local_file` / `studio_list_local_dir` to read reference files on this computer (PDFs, Markdown, text, code), and `studio_ask_user` to ask concise structured questions when an important choice is ambiguous. When the site needs a key or token, `studio_list_env_vars` shows the names already set and `studio_request_env_var` asks the user for it in a secure card (never ask for a secret in the chat).",
           "Tool name mapping from Studio skills to your MCP tools: `load_skill` -> `studio_load_skill` (or read `.overtcms/skills/<id>.md`); `build_preview` -> `studio_build_preview`; `dev_server_logs` -> `studio_dev_server_logs`; `review_page` -> `studio_review_page`; `browser_screenshot` -> `studio_browser_screenshot`; `create_form`/`update_form`/`list_forms` -> `cms_manage_forms`; `create_entry`/`create_page` -> `cms_create_entry`; `update_entry_draft`/`update_singleton_draft` -> `cms_update_entry`; `create_post_type`/`create_component` -> `cms_manage_schema`; `update_visibility` -> `cms_manage_visibility`; `create_redirect` -> `cms_manage_redirects`; `update_site_details` -> `cms_manage_site`; `publish_entries` -> `cms_transition_entry`; `list_env_vars` -> `studio_list_env_vars`; `request_env_var` -> `studio_request_env_var`.",
         ].join("\n")
       : hasMcp
         ? [
-            "Studio loopback MCP (`studio`) is connected (`studio_build_preview`, `studio_dev_server_logs`, `studio_review_page`, `studio_browser_screenshot`, `studio_browser_console`, `studio_load_skill`).",
+            "Studio loopback MCP (`studio`) is connected (`studio_build_preview`, `studio_dev_server_logs`, `studio_review_page`, `studio_browser_screenshot`, `studio_browser_console`, `studio_load_skill`, `studio_read_local_file`, `studio_list_local_dir`, `studio_ask_user`).",
             "Note: Core MCP tools (`overtcms`) are not connected for this external/non-local connection in this turn. Do not claim to have edited OvertCMS Core entries or schemas unless you actually called a live Core tool; focus on site code edits in `src/` and `public/` or ask the user to switch to a local Core site or API-key model for CMS writes.",
           ].join("\n")
         : [
@@ -154,11 +154,12 @@ export async function streamLocalAgent(
   const agentId = (cfg.agentId && cfg.agentId.trim()) || (isAgentId(cfg.model) ? cfg.model.trim() : "claude");
   const selectedModel = cfg.model && !isAgentId(cfg.model) ? cfg.model.trim() : "";
   const label = selectedModel ? `${agentLabel(agentId)} · ${modelLabel(selectedModel)}` : agentLabel(agentId);
-  const prompt = formatHistory(req.messages).trim();
+  const latestUser = [...req.messages].reverse().find((m): m is Extract<ChatMessage, { role: "user" }> => m.role === "user");
+  const resumeSessionId = req.agentOptions?.resumeSessionId?.trim() || "";
+  const prompt = resumeSessionId && latestUser ? latestUser.text.trim() : formatHistory(req.messages).trim();
   if (!prompt) throw new ProviderError("Enter a message first.", 400, "bad");
 
   // Forward attached reference/media images from the latest user message so the CLI can inspect pixels on disk.
-  const latestUser = [...req.messages].reverse().find((m): m is Extract<ChatMessage, { role: "user" }> => m.role === "user");
   const userImgs = latestUser ? userImagesToSend(req.messages)(latestUser) : [];
   const attachments = userImgs.map((img, idx) => ({
     filename: `reference-${idx + 1}`,
@@ -169,13 +170,21 @@ export async function streamLocalAgent(
   const activeSkills = skillsFor(store.manifest).map(({ id, title, summary, body }) => ({ id, title, summary, body }));
   const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const activeSiteSlug = (store.slug || "").trim();
+  const settings = readSettings();
+  const permissionMode = req.agentOptions?.permissionMode ?? settings.permissionMode ?? "ask";
+  const extraDirs = req.agentOptions?.extraDirs ?? [];
+  const fileAttachments = req.agentOptions?.fileAttachments ?? [];
   const payload: Record<string, unknown> = {
     runId,
     ...(activeSiteSlug ? { site: activeSiteSlug } : {}),
     system: buildAgentSystem(req.system, agentId),
     prompt,
     skills: activeSkills,
-    schemaTier: readSettings().schemaTier,
+    schemaTier: settings.schemaTier,
+    permissionMode,
+    ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(extraDirs.length ? { extraDirs } : {}),
+    ...(fileAttachments.length ? { fileAttachments } : {}),
     ...(attachments.length ? { attachments } : {}),
     ...(selectedModel && selectedModel !== "default" ? { model: selectedModel } : {}),
     ...(cfg.thinkingLevel && cfg.thinkingLevel !== "off" ? { thinkingLevel: cfg.thinkingLevel } : {}),
@@ -225,6 +234,9 @@ export async function streamLocalAgent(
           prevCommit?: string | null;
           commit?: string | null;
           keptFiles?: string[];
+          sessionId?: string | null;
+          sessionInvalid?: boolean;
+          diffSummary?: AgentTurnMeta["diffSummary"];
           tool?: string;
           exitCode?: number | null;
           stderrTail?: string | null;
@@ -253,7 +265,12 @@ export async function streamLocalAgent(
           onEvent({ type: "notice", text: parsed.message });
         } else if (parsed.type === "ask" && parsed.id && parsed.tool) {
           const ask = parsed.id;
-          onEvent({ type: "ask", tool: parsed.tool, input: parsed.input ?? {}, answer: (yes, result) => void answerAgentAsk(agentId, ask, yes, result) });
+          onEvent({
+            type: "ask",
+            tool: parsed.tool,
+            input: parsed.input ?? {},
+            answer: (yes, result, scope) => void answerAgentAsk(agentId, ask, yes, result, scope),
+          });
         } else if (parsed.type === "error") {
           streamError = parsed.message || `${label} returned an error.`;
         } else if (parsed.type === "done") {
@@ -264,6 +281,9 @@ export async function streamLocalAgent(
           if (parsed.prevCommit) agentMeta.prevCommit = parsed.prevCommit;
           if (parsed.commit) agentMeta.commit = parsed.commit;
           if (parsed.keptFiles?.length) agentMeta.keptFiles = parsed.keptFiles;
+          if (parsed.sessionId) agentMeta.sessionId = parsed.sessionId;
+          if (parsed.sessionInvalid) agentMeta.sessionInvalid = true;
+          if (parsed.diffSummary) agentMeta.diffSummary = parsed.diffSummary;
           if (typeof parsed.exitCode === "number" && parsed.exitCode !== 0 && !streamError) {
             streamError = parsed.stderrTail || `${label} exited with code ${parsed.exitCode}.`;
           }

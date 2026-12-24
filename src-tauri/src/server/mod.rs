@@ -23,6 +23,7 @@ mod assets;
 mod canvas_api;
 pub mod desktop;
 pub mod devserver;
+pub mod local_files;
 pub mod localadmin;
 pub mod localcore;
 mod preview;

@@ -11,7 +11,7 @@
  */
 import { cloudDeleteProvider, cloudSaveProvider, cloudUpdatePrefs, cloudWipeProviders, isCloudMode, type CloudProvidersView } from "../lib/cloud";
 import { isDesktop, keychainStorage } from "../desktop/desktop";
-import type { ModelOption, ProviderConfig, ProviderId, ThinkingLevel } from "./types";
+import type { ModelOption, PermissionMode, ProviderConfig, ProviderId, ThinkingLevel } from "./types";
 
 export const KEYS_KEY = "overtcms.studio.ai.keys";
 export const SETTINGS_KEY = "overtcms.studio.ai.settings";
@@ -96,11 +96,15 @@ export interface AiSettings {
   providers: Partial<Record<ProviderId, ProviderSettings>>;
   /** Schema tools: run at once (default) or ask first. High-Impact tools always ask. */
   schemaTier: "confirm" | "auto";
+  /** Permission mode for chat runs: "ask" (default) or "full". */
+  permissionMode: PermissionMode;
+  /** Play subtle sound/notification when a turn finishes or asks for input while unfocused. */
+  notifications: boolean;
   /** Enable native provider web search where supported (Anthropic, OpenRouter). */
   webSearch: boolean;
 }
 
-const DEFAULTS: AiSettings = { session: false, active: null, providers: {}, schemaTier: "auto", webSearch: true };
+const DEFAULTS: AiSettings = { session: false, active: null, providers: {}, schemaTier: "auto", permissionMode: "ask", notifications: true, webSearch: true };
 
 type KeyMap = Partial<Record<ProviderId, string>>;
 
@@ -193,6 +197,8 @@ export function readSettings(): AiSettings {
     active: isProviderId(raw.active) ? raw.active : null,
     providers: raw.providers && typeof raw.providers === "object" ? raw.providers : {},
     schemaTier: raw.schemaTier === "confirm" ? "confirm" : raw.schemaTier === "auto" ? "auto" : DEFAULTS.schemaTier,
+    permissionMode: raw.permissionMode === "full" ? "full" : "ask",
+    notifications: raw.notifications !== false,
     webSearch: raw.webSearch !== false,
   };
 }

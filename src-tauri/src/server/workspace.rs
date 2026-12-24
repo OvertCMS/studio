@@ -299,6 +299,71 @@ impl Snapshots {
             .collect())
     }
 
+    /// Computes per-file line addition/deletion statistics between two snapshot commits.
+    pub(super) fn diff_summary(&self, from_sha: &str, to_sha: &str) -> Result<Value, String> {
+        let raw = self.git_bytes(&["diff", "--no-renames", "--numstat", "-z", from_sha, to_sha])?;
+        let mut files: Vec<Value> = Vec::new();
+        let mut total_added: u64 = 0;
+        let mut total_removed: u64 = 0;
+        let mut file_count: usize = 0;
+        for record in raw.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let line = String::from_utf8_lossy(record);
+            let mut parts = line.splitn(3, '\t');
+            let (Some(a_raw), Some(r_raw), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            if path.is_empty() {
+                continue;
+            }
+            let binary = a_raw == "-" || r_raw == "-";
+            let added = if binary { 0 } else { a_raw.parse::<u64>().unwrap_or(0) };
+            let removed = if binary { 0 } else { r_raw.parse::<u64>().unwrap_or(0) };
+            total_added += added;
+            total_removed += removed;
+            file_count += 1;
+            if files.len() < 100 {
+                files.push(json!({
+                    "path": path,
+                    "added": added,
+                    "removed": removed,
+                    "binary": binary,
+                }));
+            }
+        }
+        Ok(json!({
+            "fromCommit": from_sha,
+            "toCommit": to_sha,
+            "fileCount": file_count,
+            "totalAdded": total_added,
+            "totalRemoved": total_removed,
+            "files": files,
+        }))
+    }
+
+    /// Returns a bounded unified diff for a single file between two snapshot commits.
+    pub(super) fn file_diff(&self, from_sha: &str, to_sha: &str, rel_path: &str) -> Result<Value, String> {
+        let raw = self.git_bytes(&["diff", "--no-renames", "-U3", from_sha, to_sha, "--", rel_path])?;
+        let text = String::from_utf8_lossy(&raw);
+        const MAX_DIFF_BYTES: usize = 64 * 1024;
+        let truncated = text.len() > MAX_DIFF_BYTES;
+        let diff = if truncated {
+            let mut end = MAX_DIFF_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        } else {
+            text.into_owned()
+        };
+        Ok(json!({
+            "fromCommit": from_sha,
+            "toCommit": to_sha,
+            "path": rel_path,
+            "diff": diff,
+            "truncated": truncated,
+        }))
+    }
+
     fn git(&self, args: &[&str]) -> String {
         self.git_result(args).unwrap_or_default()
     }
@@ -695,6 +760,29 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                 }
             }
             Ok(json_response(StatusCode::OK, json!({ "hits": hits })))
+        }
+
+        (Method::GET, "/diff") => {
+            let from = q.get("from").map(String::as_str).unwrap_or("").trim();
+            let to = q.get("to").map(String::as_str).unwrap_or("").trim();
+            let valid_sha = |s: &str| (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit());
+            if !valid_sha(from) || !valid_sha(to) {
+                return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", "valid from and to commit SHAs are required"));
+            }
+            if !repo.commit_exists(from) || !repo.commit_exists(to) {
+                return Err(fail(StatusCode::NOT_FOUND, "commit_not_found", "Requested snapshot commit was not found."));
+            }
+            if let Some(raw_path) = q.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let (_, clean) = safe_path(&root, raw_path)?;
+                let out = repo
+                    .file_diff(from, to, &clean)
+                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "diff_failed", e))?;
+                return Ok(json_response(StatusCode::OK, out));
+            }
+            let out = repo
+                .diff_summary(from, to)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "diff_failed", e))?;
+            Ok(json_response(StatusCode::OK, out))
         }
 
         (Method::POST, "/revert") => {
@@ -1435,6 +1523,17 @@ mod tests {
 
         // Case-insensitive hidden directory check on macOS APFS (P3).
         assert!(safe_path(&root, "NODE_MODULES/evil/index.js").is_err());
+
+        // Turn diff summary and unified per-file diff.
+        let before_diff = repo.head();
+        fs::write(root.join("src/index.astro"), "<h1>Diff A</h1>\n<p>Line 2</p>\n").unwrap();
+        fs::write(root.join("src/added.astro"), "<p>Added</p>\n").unwrap();
+        let (_, after_diff) = repo.commit("studio: diff test");
+        let summary = repo.diff_summary(&before_diff, &after_diff).expect("diff summary");
+        assert_eq!(summary["fileCount"], 2);
+        assert!(summary["totalAdded"].as_u64().unwrap() >= 3);
+        let patch = repo.file_diff(&before_diff, &after_diff, "src/index.astro").expect("file diff");
+        assert!(patch["diff"].as_str().unwrap().contains("+<h1>Diff A</h1>"));
 
         let _ = fs::remove_dir_all(&base);
     }

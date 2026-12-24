@@ -19,7 +19,7 @@ const SPEC: Record<ToolTier, string[]> = {
     ...["list_translations"],
     ...["list_forms", "get_form", "list_form_submissions"],
     ...["list_env_vars"],
-    ...["list_files", "read_file", "search_files", "get_build_status", "web_fetch"],
+    ...["list_files", "read_file", "search_files", "get_build_status", "web_fetch", "read_local_file", "list_local_dir", "ask_user"],
     ...["review_page", "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs"],
   ],
   draft: [
@@ -304,8 +304,11 @@ describe("rights", () => {
   });
 
   it("an owner gets every tool (but the language tools on a one-language site, workspace tools when no workspace is attached and the browser's tools outside the desktop app); nobody signed in gets none; an unknown role gets none", () => {
-    expect(names(user("owner")).length).toBe(ALL_TOOLS.length - 11 - 15 - 2);
+    expect(names(user("owner")).length).toBe(ALL_TOOLS.length - 11 - 15 - 2 - 2);
     expect(names(user("owner"))).not.toContain("browser_screenshot");
+    expect(names(user("owner"))).not.toContain("read_local_file");
+    expect(names(user("owner"))).not.toContain("list_local_dir");
+    expect(names(user("owner"))).toContain("ask_user");
     expect(names(user("owner"))).not.toContain("translate_entry");
     expect(names(user("owner"))).not.toContain("write_file");
     expect(names(user("owner"))).not.toContain("request_env_var");

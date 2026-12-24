@@ -11,7 +11,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { call, isDesktop } from "../desktop/desktop";
 import { onDesktopEvent } from "../desktop/browser";
-import type { AgentTurnMeta, ModelOption } from "./types";
+import type { AgentTurnMeta, ApprovalScope, ModelOption } from "./types";
 
 export type AgentAuth = "signed-in" | "signed-out" | "unknown";
 
@@ -110,9 +110,12 @@ export async function fetchAgentLastRun(
 }
 
 /** Tells the server what the person decided about a call an agent waits on. */
-export async function answerAgentAsk(agentId: string, ask: string, approved: boolean, result?: string): Promise<void> {
+export async function answerAgentAsk(agentId: string, ask: string, approved: boolean, result?: string, scope?: ApprovalScope): Promise<void> {
   // Gone when the agent stopped waiting: there is nobody left to tell.
-  await call(`/agents/${encodeURIComponent(agentId)}/answer`, { method: "POST", body: JSON.stringify({ ask, approved, ...(result ? { result } : {}) }) }).catch(() => undefined);
+  await call(`/agents/${encodeURIComponent(agentId)}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ ask, approved, ...(result ? { result } : {}), ...(scope ? { scope } : {}) }),
+  }).catch(() => undefined);
 }
 
 /**

@@ -47,6 +47,23 @@ export interface WorkspaceWriteResult {
   prevCommit?: string;
 }
 
+export interface WorkspaceFileDiffResult {
+  fromCommit: string;
+  toCommit: string;
+  path: string;
+  diff: string;
+  truncated: boolean;
+}
+
+export interface WorkspaceDiffSummaryResult {
+  fromCommit: string;
+  toCommit: string;
+  fileCount: number;
+  totalAdded: number;
+  totalRemoved: number;
+  files: Array<{ path: string; added: number; removed: number; binary?: boolean }>;
+}
+
 export interface WorkspaceBuildResult {
   ok: boolean;
   mode: string;
@@ -367,6 +384,14 @@ export const workspaceApi = {
         ...(options?.contextLines ? { contextLines: options.contextLines } : {}),
       }),
     }).then((r) => r.hits ?? []),
+  diffSummary: (fromCommit: string, toCommit: string) => {
+    const q = new URLSearchParams({ from: fromCommit, to: toCommit });
+    return wsRequest<WorkspaceDiffSummaryResult>(`/diff?${q.toString()}`);
+  },
+  fileDiff: (fromCommit: string, toCommit: string, path: string) => {
+    const q = new URLSearchParams({ from: fromCommit, to: toCommit, path });
+    return wsRequest<WorkspaceFileDiffResult>(`/diff?${q.toString()}`);
+  },
   revert: (commit: string, afterCommit?: string | null, force = false, keep: string[] = []) =>
     wsRequest<WorkspaceStatus>("/revert", {
       method: "POST",

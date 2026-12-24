@@ -2,7 +2,7 @@
 
 use crate::settings::{Connection, Settings};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub type Shared = Arc<AppState>;
@@ -41,6 +41,8 @@ pub struct AppState {
     port: AtomicU16,
     preview_port: AtomicU16,
     admin_port: AtomicU16,
+    /// True while an in-window API-key chat turn is actively running.
+    frontend_busy: AtomicBool,
 }
 
 impl AppState {
@@ -84,6 +86,7 @@ impl AppState {
             port: AtomicU16::new(port),
             preview_port: AtomicU16::new(preview_port),
             admin_port: AtomicU16::new(0),
+            frontend_busy: AtomicBool::new(false),
         })
     }
 
@@ -124,9 +127,13 @@ impl AppState {
         self.settings.read().ok().and_then(|s| s.active_connection().cloned())
     }
 
-    /// True when any CLI chat, CLI install, or site build is currently running (N6/N23).
+    pub fn set_frontend_busy(&self, busy: bool) {
+        self.frontend_busy.store(busy, Ordering::SeqCst);
+    }
+
+    /// True when any chat turn (CLI or API-key), CLI install, or site build is currently running.
     pub fn has_active_work(&self) -> bool {
-        self.agents.has_active_work() || self.build_lock.try_lock().is_err()
+        self.frontend_busy.load(Ordering::SeqCst) || self.agents.has_active_work() || self.build_lock.try_lock().is_err()
     }
 
     /// Default directory where local Studio sites live (`~/OvertCMS Studio`).

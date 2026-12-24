@@ -169,6 +169,98 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             }
             json_response(StatusCode::OK, json!({ "ok": true }))
         }
+        (Method::POST, ["busy"]) => {
+            let body: Value = match read_json(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let busy = body.get("busy").and_then(Value::as_bool).unwrap_or(false);
+            st.set_frontend_busy(busy);
+            json_response(StatusCode::OK, json!({ "ok": true, "busy": busy }))
+        }
+        (Method::POST, ["local-file", "read"]) => {
+            let body: Value = match read_json(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            let start_line = body.get("startLine").and_then(Value::as_u64).map(|v| v as usize);
+            let end_line = body.get("endLine").and_then(Value::as_u64).map(|v| v as usize);
+            match super::local_files::read_local_file(path, start_line, end_line).await {
+                Ok(v) => json_response(StatusCode::OK, v),
+                Err((status, code, msg)) => error(status, code, &msg),
+            }
+        }
+        (Method::POST, ["local-file", "list"]) => {
+            let body: Value = match read_json(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            let limit = body.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            match super::local_files::list_local_dir(path, limit) {
+                Ok(v) => json_response(StatusCode::OK, v),
+                Err((status, code, msg)) => error(status, code, &msg),
+            }
+        }
+        (Method::POST, ["pick-files"]) => {
+            let app = st.app.clone();
+            let picked = tokio::task::spawn_blocking(move || {
+                app.dialog()
+                    .file()
+                    .set_title("Share files with OvertCMS Studio")
+                    .blocking_pick_files()
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            let mut files: Vec<Value> = Vec::new();
+            let mut skipped_secrets: usize = 0;
+            for item in picked {
+                let Ok(path) = item.into_path() else { continue };
+                if super::local_files::is_denied_secret_path(&path) {
+                    skipped_secrets += 1;
+                    continue;
+                }
+                let Ok(canon) = std::fs::canonicalize(&path) else { continue };
+                if super::local_files::is_denied_secret_path(&canon) {
+                    skipped_secrets += 1;
+                    continue;
+                }
+                let meta = std::fs::metadata(&canon).ok();
+                let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let name = canon
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into());
+                let ext = canon
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mime = match ext.as_str() {
+                    "pdf" => "application/pdf",
+                    "md" | "markdown" => "text/markdown",
+                    "txt" => "text/plain",
+                    "json" => "application/json",
+                    "csv" => "text/csv",
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    "svg" => "image/svg+xml",
+                    _ => "text/plain",
+                };
+                files.push(json!({
+                    "path": canon.to_string_lossy(),
+                    "name": name,
+                    "bytes": bytes,
+                    "mimeType": mime,
+                }));
+            }
+            json_response(StatusCode::OK, json!({ "files": files, "skippedSecrets": skipped_secrets }))
+        }
         (_, ["canvas", rest @ ..]) => super::canvas_api::handle(st, &method, rest, req).await,
         (m, ["agents", rest @ ..]) => super::agents::handle(st, &m, rest, req).await,
         (m, ["site-env", rest @ ..]) => super::site_env::handle(st, &m, rest, req).await,

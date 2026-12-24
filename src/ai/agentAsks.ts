@@ -41,6 +41,25 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
   const action = stepOf(input);
   const slug = text(input.slug) || text(input.id);
 
+  if (tool === "read_local_file" || tool === "list_local_dir") {
+    const filePath = text(input.path).replace(/\/+$/, "");
+    const dir =
+      text(input.dir).replace(/\/+$/, "") ||
+      (tool === "list_local_dir" ? filePath : filePath.includes("/") ? filePath.slice(0, filePath.lastIndexOf("/")) : filePath);
+    return {
+      title: tool === "list_local_dir" ? `Let ${who} list a local folder` : `Let ${who} read a local file`,
+      rows: [
+        { label: tool === "list_local_dir" ? "Folder" : "File", mono: filePath || dir },
+        ...(tool === "read_local_file" && dir && dir !== filePath ? [{ label: "Folder", mono: dir }] : []),
+      ],
+      facts: [["Access", "Read-only"]],
+      action: "Allow once",
+      allowSession: true,
+      sessionLabel: "Allow folder for this chat",
+      sessionKey: `folder:${dir}`,
+    };
+  }
+
   if (tool === "opencode_permission") {
     const patterns = Array.isArray(input.patterns) ? input.patterns.filter((p): p is string => typeof p === "string") : [];
     const outside = input.permission === "external_directory";
@@ -48,6 +67,9 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
       title: outside ? `Let ${who} work outside the site folder` : `Let ${who} use ${text(input.permission).replace(/_/g, " ") || "this"}`,
       rows: patterns.map((p) => ({ label: outside ? "Folder" : "For", mono: p })),
       action: "Allow once",
+      allowSession: true,
+      sessionLabel: "Allow for this chat",
+      sessionKey: `opencode:${text(input.permission)}`,
       danger: outside,
     };
   }
@@ -88,6 +110,7 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
       facts: [site],
       action: deletes ? `Delete ${noun}` : "Apply",
       danger: deletes || breaking,
+      ...(!deletes && !breaking ? { allowSession: true, sessionLabel: "Allow schema edits for this chat", sessionKey: "tool:cms_manage_schema" } : {}),
     };
   }
 

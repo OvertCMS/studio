@@ -802,6 +802,12 @@ pub struct LastRunMeta {
     /// Files that changed during the turn by someone else's hand.
     pub kept_files: Vec<String>,
     pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_invalid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<Value>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, PartialEq)]
@@ -2419,6 +2425,17 @@ struct ChatAttachment {
     data_base64: String,
 }
 
+#[derive(Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ChatFileAttachment {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    local_path: Option<String>,
+    #[serde(default)]
+    text_content: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ChatBody {
@@ -2438,9 +2455,20 @@ struct ChatBody {
     skills: Vec<SkillFile>,
     #[serde(default)]
     attachments: Vec<ChatAttachment>,
+    #[serde(default)]
+    file_attachments: Vec<ChatFileAttachment>,
     /// "auto" runs schema changes at once; anything else asks first, as in Settings.
     #[serde(default)]
     schema_tier: String,
+    /// "ask" (default) or "full" (auto-approves routine workspace edits and non-secret local file reads).
+    #[serde(default)]
+    permission_mode: String,
+    /// Native provider session/thread ID to resume cleanly across turns.
+    #[serde(default)]
+    resume_session_id: Option<String>,
+    /// Additional non-secret local directories pre-approved by the user for this session.
+    #[serde(default)]
+    extra_dirs: Vec<String>,
 }
 
 fn sanitize_skill_id(raw: &str) -> Option<String> {
@@ -2753,12 +2781,80 @@ fn fit_cli_payload(system: &str, prompt: &str, max: usize) -> String {
     }
 }
 
+fn sanitize_session_id(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.len() > 160 || s.starts_with('-') {
+        return None;
+    }
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn materialize_file_attachments(workspace: &Path, files: &[ChatFileAttachment]) -> (Vec<String>, Vec<PathBuf>) {
+    let mut notes: Vec<String> = Vec::new();
+    let mut approved_dirs: Vec<PathBuf> = Vec::new();
+    if files.is_empty() {
+        return (notes, approved_dirs);
+    }
+    let dir = workspace.join(".overtcms").join("attachments");
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    for (idx, att) in files.iter().take(12).enumerate() {
+        if let Some(raw_local) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(canon) = super::local_files::resolve_safe_local_path(raw_local) {
+                if let Some(parent) = canon.parent() {
+                    let parent_buf = parent.to_path_buf();
+                    if !approved_dirs.contains(&parent_buf) {
+                        approved_dirs.push(parent_buf);
+                    }
+                }
+                notes.push(format!(
+                    "- Local file: {} (read with studio_read_local_file if needed)",
+                    canon.to_string_lossy()
+                ));
+            }
+            continue;
+        }
+        if let Some(text) = att.text_content.as_deref().filter(|t| !t.is_empty()) {
+            if !workspace.is_dir() || text.len() > 1024 * 1024 {
+                continue;
+            }
+            if std::fs::create_dir_all(&dir).is_err() {
+                continue;
+            }
+            let safe_name: String = Path::new(&att.filename)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment.txt")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                .take(48)
+                .collect();
+            let safe_name = if safe_name.is_empty() || safe_name.starts_with('.') {
+                "attachment.txt".to_string()
+            } else {
+                safe_name
+            };
+            let rel = format!(".overtcms/attachments/{stamp}-{idx}-{safe_name}");
+            let full = workspace.join(&rel);
+            if std::fs::write(&full, text).is_ok() {
+                notes.push(format!("- Attached file saved in workspace: {rel}"));
+            }
+        }
+    }
+    (notes, approved_dirs)
+}
+
 #[derive(Default)]
 struct StreamAcc {
     streamed_chars: usize,
     streamed_in_msg: bool,
     saw_error: bool,
     core_changed: bool,
+    session_id: Option<String>,
+    session_invalid: bool,
     codex_seen: HashMap<String, usize>,
     seen_tools: HashSet<String>,
     seen_tools_with_input: HashSet<String>,
@@ -2840,8 +2936,16 @@ fn note_tool_name(acc: &mut StreamAcc, name: &str) {
 
 fn parse_claude_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    if let Some(sid) = v.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        acc.session_id = Some(sid.to_string());
+    }
     let mut out = vec![];
     match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "system" => {
+            if let Some(sid) = v.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                acc.session_id = Some(sid.to_string());
+            }
+        }
         "stream_event" => {
             let Some(ev) = v.get("event") else { return out };
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -2937,6 +3041,9 @@ fn parse_claude_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
             let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let text = v.get("result").and_then(Value::as_str).unwrap_or("").trim();
             if is_err {
+                if text.to_ascii_lowercase().contains("no conversation found with session id") {
+                    acc.session_invalid = true;
+                }
                 acc.saw_error = true;
                 out.push(json!({ "type": "error", "message": if text.is_empty() { "Claude Code returned an error." } else { text } }));
             } else if acc.streamed_chars == 0 && !text.is_empty() {
@@ -2953,6 +3060,11 @@ fn parse_codex_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
     let mut out = vec![];
     match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "thread.started" => {
+            if let Some(tid) = v.get("thread_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                acc.session_id = Some(tid.to_string());
+            }
+        }
         "item.started" | "item.updated" | "item.completed" => {
             if let Some(item) = v.get("item") {
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3124,6 +3236,15 @@ fn parse_opencode_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
 
 fn parse_antigravity_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+    if let Some(cid) = v
+        .get("conversation_id")
+        .or_else(|| v.get("session_id"))
+        .or_else(|| v.get("result").and_then(|r| r.get("conversation_id")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        acc.session_id = Some(cid.to_string());
+    }
     let mut out = vec![];
     match v.get("event").and_then(Value::as_str).unwrap_or("") {
         "step_update" => {
@@ -3586,19 +3707,20 @@ fn finalize_workspace_snapshot(
     before_commit: Option<String>,
     before_stamp: Option<Vec<(String, u64, Option<std::time::SystemTime>)>>,
     agent_name: &str,
-) -> (bool, bool, Vec<String>, Option<String>, Option<String>) {
+) -> (bool, bool, Vec<String>, Option<String>, Option<String>, Option<Value>) {
     if let (Some(root), Some(before)) = (workspace_root, before_stamp) {
         // No Git, so no Undo; that the site changed is still known, for Publish and the Canvas.
         let after = files_stamp(root);
         let changed: Vec<&String> = after.iter().filter(|f| !before.contains(f)).map(|f| &f.0).chain(before.iter().filter(|b| !after.iter().any(|a| a.0 == b.0)).map(|b| &b.0)).collect();
         let docs: Vec<String> = changed.iter().filter(|p| super::workspace::is_local_doc_path(p)).map(|p| p.to_string()).collect();
-        return (!changed.is_empty(), changed.len() > docs.len(), docs, None, None);
+        return (!changed.is_empty(), changed.len() > docs.len(), docs, None, None, None);
     }
     let mut workspace_changed = false;
     let mut site_code_changed = false;
     let mut changed_docs: Vec<String> = vec![];
     let mut commit_after: Option<String> = None;
     let mut commit_prev: Option<String> = before_commit;
+    let mut diff_summary: Option<Value> = None;
     if let Some(root) = workspace_root {
         let repo = super::workspace::Snapshots::of(st, root);
         let (prev, next) = repo.commit(&format!("studio: {agent_name} edit"));
@@ -3616,11 +3738,12 @@ fn finalize_workspace_snapshot(
             if paths.is_empty() {
                 site_code_changed = true;
             }
+            diff_summary = repo.diff_summary(&effective_prev, &next).ok();
             commit_prev = Some(effective_prev);
             commit_after = Some(next);
         }
     }
-    (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after)
+    (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary)
 }
 
 async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
@@ -3692,6 +3815,16 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         }
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(128);
+    let full_access = body.permission_mode.eq_ignore_ascii_case("full");
+    let resume_session_id = sanitize_session_id(body.resume_session_id.as_deref());
+    let mut approved_folders: Vec<PathBuf> = Vec::new();
+    for raw_dir in body.extra_dirs.iter().take(12) {
+        if let Ok(canon) = super::local_files::resolve_safe_local_path(raw_dir) {
+            if canon.is_dir() && !approved_folders.contains(&canon) {
+                approved_folders.push(canon);
+            }
+        }
+    }
     // With no site folder they go into the agent's own temporary one.
     if !body.attachments.is_empty() {
         let saved = materialize_chat_attachments(&cwd, &body.attachments);
@@ -3702,6 +3835,17 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         let lost = body.attachments.len() - saved.len();
         if lost > 0 {
             let _ = tx.try_send(json!({ "type": "notice", "message": format!("{lost} attached image(s) could not be handed to {} (at most 12, up to 6 MB each).", a.name) }));
+        }
+    }
+    if !body.file_attachments.is_empty() {
+        let (file_notes, file_dirs) = materialize_file_attachments(&cwd, &body.file_attachments);
+        for d in file_dirs {
+            if !approved_folders.contains(&d) {
+                approved_folders.push(d);
+            }
+        }
+        if !file_notes.is_empty() {
+            prompt.push_str(&format!("\n\n[Attached reference file(s):\n{}]", file_notes.join("\n")));
         }
     }
     let combined = if system.is_empty() { prompt.clone() } else { format!("{system}\n\n{prompt}") };
@@ -3745,6 +3889,8 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         active_site_slug.clone(),
         core_mcp_url,
         body.schema_tier != "auto",
+        full_access,
+        approved_folders.clone(),
         tx.clone(),
     );
     let studio_mcp_url = format!("{}/__agent-mcp", st.origin());
@@ -3930,13 +4076,19 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                                                 let url = format!("{}/permission/{}/reply?directory={}", oc_run.base_url, perm_id, oc_run.dir_query);
                                                 let auth = oc_run.auth_header.clone();
                                                 let (st3, tx3) = (st2.clone(), tx.clone());
+                                                let auto_allow = full_access;
                                                 tokio::spawn(async move {
-                                                    let ok = st3.agent_mcp.ask(&tx3, "opencode_permission", &about).await.approved;
-                                                    drop(tx3);
-                                                    let reply = if ok {
-                                                        json!({ "reply": "once" })
+                                                    let reply = if auto_allow {
+                                                        json!({ "reply": "always" })
                                                     } else {
-                                                        json!({ "reply": "reject", "message": "The person did not allow this. Continue without it, inside the site folder." })
+                                                        let ans = st3.agent_mcp.ask(&tx3, "opencode_permission", &about).await;
+                                                        drop(tx3);
+                                                        if ans.approved {
+                                                            let mode = if ans.scope.as_deref() == Some("session") { "always" } else { "once" };
+                                                            json!({ "reply": mode })
+                                                        } else {
+                                                            json!({ "reply": "reject", "message": "The person did not allow this. Continue without it, inside the site folder." })
+                                                        }
                                                     };
                                                     let _ = c
                                                         .post(&url)
@@ -3989,7 +4141,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                     Some(h) => tokio::time::timeout(Duration::from_secs(1), h).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
                     None => String::new(),
                 };
-                let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after) =
+                let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary) =
                     finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, agent_name);
                 let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
                 let exit_code = if run_res.is_ok() && !acc.saw_error { Some(0) } else { Some(1) };
@@ -4007,8 +4159,11 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                                 core_changed: acc.core_changed,
                                 prev_commit: commit_prev.clone(),
                                 commit: commit_after.clone(),
-                        kept_files: kept_files.clone(),
+                                kept_files: kept_files.clone(),
                                 exit_code,
+                                session_id: session_id.clone(),
+                                session_invalid: false,
+                                diff_summary: diff_summary.clone(),
                             },
                         );
                     }
@@ -4036,6 +4191,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                         "commit": commit_after,
                         "keptFiles": kept_files,
                         "exitCode": exit_code,
+                        "sessionId": session_id,
+                        "sessionInvalid": false,
+                        "diffSummary": diff_summary,
                         "stderrTail": (!stderr_clean.is_empty()).then_some(stderr_clean),
                     }))
                     .await;
@@ -4053,7 +4211,18 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let stdin_payload: Option<String>;
     match a.id {
         "claude" => {
-            cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "acceptEdits", "--strict-mcp-config"]);
+            cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config"]);
+            if full_access {
+                cmd.arg("--dangerously-skip-permissions");
+            } else {
+                cmd.args(["--permission-mode", "acceptEdits"]);
+            }
+            if let Some(ref sid) = resume_session_id {
+                cmd.args(["--resume", sid]);
+            }
+            for dir in approved_folders.iter().take(6) {
+                cmd.args(["--add-dir", &dir.to_string_lossy()]);
+            }
             if let Some(guard) = write_ephemeral_claude_mcp_config(&mcp_endpoints) {
                 if let Some(p) = &guard.0 {
                     cmd.args(["--mcp-config", &p.to_string_lossy()]);
@@ -4082,7 +4251,16 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             stdin_payload = Some(prompt);
         }
         "codex" => {
-            cmd.args(["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"]);
+            if let Some(ref tid) = resume_session_id {
+                cmd.args(["exec", "resume", tid, "--json", "--skip-git-repo-check"]);
+            } else {
+                cmd.args(["exec", "--json", "--skip-git-repo-check"]);
+            }
+            if full_access {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            } else {
+                cmd.args(["--sandbox", "workspace-write"]);
+            }
             if let Some(mcp_url) = &local_mcp_url {
                 cmd.args(["-c", &format!("mcp_servers.overtcms.url=\"{mcp_url}\"")]);
                 cmd.args(["-c", "mcp_servers.overtcms.bearer_token_env_var=\"OVERTCMS_STUDIO_MCP_TOKEN\""]);
@@ -4103,12 +4281,22 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             }
             cmd.arg("-");
             cmd.stdin(Stdio::piped());
-            stdin_payload = Some(combined);
+            stdin_payload = Some(if resume_session_id.is_some() { prompt } else { combined });
         }
         "antigravity" => {
             // Antigravity is site-code-only (its `--settings` flag does not read `mcpServers`).
-            let msg = fit_cli_payload(&system, &prompt, 48_000);
-            cmd.args(["-p", &msg, "--output-format", "stream-json", "--mode", "accept-edits"]);
+            let msg = if resume_session_id.is_some() {
+                fit_cli_payload("", &prompt, 48_000)
+            } else {
+                fit_cli_payload(&system, &prompt, 48_000)
+            };
+            cmd.args(["-p", &msg, "--output-format", "stream-json", "--mode", if full_access { "auto" } else { "accept-edits" }]);
+            if full_access {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+            if let Some(ref cid) = resume_session_id {
+                cmd.args(["--resume", cid]);
+            }
             if let Some(m) = &selected_model {
                 let resolved = resolve_antigravity_model_for_effort(m, thinking_level.as_deref());
                 cmd.args(["--model", &resolved]);
@@ -4141,6 +4329,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                 cmd.env("OPENCODE_CONFIG_CONTENT", cfg_json);
             }
             cmd.args(["run", "--format", "json", "--dir", &cwd.to_string_lossy()]);
+            if full_access {
+                cmd.arg("--auto");
+            }
             if let Some(m) = &selected_model {
                 let resolved = resolve_antigravity_model_for_effort(m, thinking_level.as_deref());
                 cmd.args(["--model", &resolved]);
@@ -4304,9 +4495,21 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         let exit_code = status.and_then(|s| s.code());
         let exited_ok = status.is_some_and(|s| s.success());
 
-        let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after) =
+        let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary) =
             finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, agent_name);
         let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
+        let stderr_clean = truncate_chars(stderr_text.trim(), 400);
+        let stderr_low = stderr_clean.to_ascii_lowercase();
+        if !exited_ok
+            && resume_session_id.is_some()
+            && (stderr_low.contains("no conversation found with session id")
+                || stderr_low.contains("session not found")
+                || stderr_low.contains("thread not found")
+                || stderr_low.contains("no rollout found")
+                || stderr_low.contains("conversation not found"))
+        {
+            acc.session_invalid = true;
+        }
         // Always record the turn's snapshot metadata (even when aborted) so the frontend can
         // offer Undo after Stop.
         if let Some(ref rid) = run_id {
@@ -4325,6 +4528,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                         commit: commit_after.clone(),
                         kept_files: kept_files.clone(),
                         exit_code,
+                        session_id: acc.session_id.clone(),
+                        session_invalid: acc.session_invalid,
+                        diff_summary: diff_summary.clone(),
                     },
                 );
             }
@@ -4333,15 +4539,13 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             return;
         }
 
-        let stderr_clean = truncate_chars(stderr_text.trim(), 400);
         // Surface stderr warnings or silent empty exit-0 runs for EVERY CLI so failures are never hidden.
         if !stderr_clean.is_empty() && exited_ok && !acc.saw_error {
-            let low = stderr_clean.to_ascii_lowercase();
             if acc.streamed_chars == 0
-                || low.contains("denied")
-                || low.contains("permission")
-                || low.contains("not allowed")
-                || low.contains("rejected")
+                || stderr_low.contains("denied")
+                || stderr_low.contains("permission")
+                || stderr_low.contains("not allowed")
+                || stderr_low.contains("rejected")
             {
                 let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name}: {stderr_clean}") })).await;
             }
@@ -4351,7 +4555,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
 
         // Always report non-zero exits honestly, even if partial text was streamed earlier.
         if !exited_ok && !acc.saw_error {
-            let msg = if stderr_clean.is_empty() {
+            let msg = if stderr_low.contains("cannot be used with root/sudo") {
+                format!("{agent_name} refuses Full access mode when running as root/sudo. Switch back to Ask mode.")
+            } else if stderr_clean.is_empty() {
                 match exit_code {
                     Some(c) => format!("{agent_name} exited with code {c}. Check your {agent_name} sign-in or try again."),
                     None => format!("{agent_name} stopped unexpectedly. Make sure you are signed in to {agent_name}."),
@@ -4370,8 +4576,11 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                 "coreChanged": acc.core_changed,
                 "prevCommit": commit_prev,
                 "commit": commit_after,
-                        "keptFiles": kept_files,
+                "keptFiles": kept_files,
                 "exitCode": exit_code,
+                "sessionId": acc.session_id,
+                "sessionInvalid": acc.session_invalid,
+                "diffSummary": diff_summary,
                 "stderrTail": (!stderr_clean.is_empty()).then_some(stderr_clean),
             }))
             .await;
@@ -4982,5 +5191,23 @@ claude-opus-5-5-high          Claude Opus 5.5 (High)\n";
         assert!(!super::super::workspace::is_local_doc_path("src/content/blog/post.md"));
         assert!(super::super::workspace::validate_writable("docs/site-ideas.md").is_none());
         assert!(super::super::workspace::validate_writable("docs/evil.js").is_some());
+    }
+
+    #[test]
+    fn captures_claude_and_codex_session_ids_and_detects_invalid_session() {
+        let mut claude_acc = StreamAcc::default();
+        let _ = parse_claude_line(r#"{"type":"system","subtype":"init","session_id":"ses-abc-123"}"#, &mut claude_acc);
+        assert_eq!(claude_acc.session_id.as_deref(), Some("ses-abc-123"));
+        assert!(!claude_acc.session_invalid);
+        let _ = parse_claude_line(r#"{"type":"result","is_error":true,"result":"No conversation found with session ID: ses-old"}"#, &mut claude_acc);
+        assert!(claude_acc.session_invalid);
+
+        let mut codex_acc = StreamAcc::default();
+        let _ = parse_codex_line(r#"{"type":"thread.started","thread_id":"thr_9876"}"#, &mut codex_acc);
+        assert_eq!(codex_acc.session_id.as_deref(), Some("thr_9876"));
+
+        assert_eq!(sanitize_session_id(Some("ses_123-abc")).as_deref(), Some("ses_123-abc"));
+        assert_eq!(sanitize_session_id(Some("--evil")), None);
+        assert_eq!(sanitize_session_id(Some("bad id with spaces")), None);
     }
 }

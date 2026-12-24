@@ -23,17 +23,21 @@ import { follow, navigate } from "../../router";
 import { setSplitOpen } from "../../shell/split";
 import { switchSite } from "../../shell/site";
 import { CodeViewer } from "../../ui/CodeViewer";
-import { Badge, Button, Empty, Popover, Segmented, cx } from "../../ui/controls";
+import { Empty, Popover, Segmented, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
+import { clearDraft, loadDraft, saveDraft } from "../drafts";
 import { activeConfig } from "../keys";
 import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
 import { deleteThread, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
 import { activeLabel, editedTitle, formatWorkedDuration, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
-import type { Approval, ArtifactTab, Attachment, EnvRequest, TranscriptItem } from "../types";
+import type { ArtifactTab, Attachment, QueuedPrompt, TranscriptItem } from "../types";
 import { Composer, withAttachment } from "./Composer";
+import { ComposerBanners } from "./ComposerBanners";
 import { Markdown } from "./Markdown";
 import { PreviewBrowser } from "./PreviewBrowser";
+import { SelectionQuoteBar } from "./SelectionQuoteBar";
+import { TurnDiffDrawer } from "./TurnDiffDrawer";
 import { useRuntime } from "./useRuntime";
 import { CanvasToggle, startChat } from "./WorkspaceView";
 import "../../styles/browser.css";
@@ -41,210 +45,6 @@ import "../../styles/browser.css";
 const KeySetupModal = lazy(() => import("./KeySetupModal").then((m) => ({ default: m.KeySetupModal })));
 
 type ToolItem = Extract<TranscriptItem, { kind: "tool" }>;
-
-// Approval cards ------------------------------------------------------------------------------------
-
-const MAX_APPROVAL_ROWS = 4;
-
-/** Compact 1-line summary of field changes on an approval row (avoids sprawling multi-line diff tables). */
-function compactChanges(changes: NonNullable<Approval["rows"][number]["changes"]>): string {
-  if (changes.length === 1) {
-    const c = changes[0]!;
-    if (c.before.length <= 28 && c.after.length <= 28) return `${c.label}: ${c.before} → ${c.after}`;
-    return `Updated ${c.label}`;
-  }
-  const names = changes.slice(0, 3).map((c) => c.label);
-  const extra = changes.length - names.length;
-  return `Updated ${names.join(", ")}${extra > 0 ? ` +${extra}` : ""}`;
-}
-
-function ApprovalCard({ approval, tab, onApprove, onDecline }: { approval: Approval; tab?: ArtifactTab; onApprove: () => void; onDecline: () => void }) {
-  const [expanded, setExpanded] = useState(false);
-  const isImport = tab?.kind === "import";
-  const rows = isImport ? [] : approval.rows;
-  const shownRows = expanded ? rows : rows.slice(0, MAX_APPROVAL_ROWS);
-  const hiddenCount = rows.length - shownRows.length;
-  const facts = (approval.facts ?? []).filter(([, v]) => Boolean(v && v.trim()));
-
-  return (
-    <div className={cx("approval", approval.danger && "danger")} role="group" aria-label={approval.title} data-approval="">
-      <div className="approval-head">
-        <p className="approval-title">
-          <Icon name={approval.danger ? "warning" : "shield"} size={14} />
-          <span>{approval.title}</span>
-        </p>
-        {rows.length > 1 && <span className="approval-count num">{rows.length}</span>}
-      </div>
-      {shownRows.length > 0 && (
-        <ul className="approval-rows">
-          {shownRows.map((r, i) => (
-            <li key={i} data-approval-row={r.mono ?? r.label}>
-              <div className="approval-row-head">
-                <div className="approval-row-main">
-                  <strong>{r.label}</strong>
-                  {r.detail && <span className="approval-row-detail">{r.detail}</span>}
-                </div>
-                {r.tone && r.tone !== "danger" && (
-                  <Badge tone={r.tone === "new" ? "draft" : r.tone === "deleted" ? "danger" : "changed"}>{r.tone === "new" ? "New" : r.tone === "deleted" ? "Deleted" : "Changed"}</Badge>
-                )}
-              </div>
-              {r.mono && <p className="approval-row-mono mono">{r.mono}</p>}
-              {r.changes && r.changes.length > 0 && <p className="approval-diff-summary">{compactChanges(r.changes)}</p>}
-            </li>
-          ))}
-        </ul>
-      )}
-      {hiddenCount > 0 && (
-        <button type="button" className="approval-more" onClick={() => setExpanded(true)}>
-          Show {hiddenCount} more
-        </button>
-      )}
-      {expanded && rows.length > MAX_APPROVAL_ROWS && (
-        <button type="button" className="approval-more" onClick={() => setExpanded(false)}>
-          Show fewer
-        </button>
-      )}
-      {isImport && (
-        <div className="approval-import" data-approval-import="">
-          <div className="approval-import-head">
-            <span className="approval-import-status">
-              <Icon name={tab.valid ? "check" : "warning"} size={13} />
-              {tab.valid ? "Ready to import" : "Cannot import"}
-            </span>
-            <span className="mono muted">{tab.lines} {tab.lines === 1 ? "line" : "lines"}</span>
-          </div>
-          <div className="approval-import-grid">
-            {(
-              [
-                ["Models", tab.summary.postTypes],
-                ["Components", tab.summary.components],
-                ["Entries", tab.summary.entries],
-                ["Media", tab.summary.media],
-                ["Redirects", tab.summary.redirects],
-              ] as const
-            ).map(([label, n]) => (
-              <div key={label} className={cx("approval-import-stat", n === 0 && "zero")}>
-                <span>{label}</span>
-                <strong className="num">{n}</strong>
-              </div>
-            ))}
-            <div className={cx("approval-import-stat", !tab.summary.siteUpdated && "zero")}>
-              <span>Site</span>
-              <strong>{tab.summary.siteUpdated ? "Updated" : "Same"}</strong>
-            </div>
-          </div>
-          {(tab.summary.warnings?.length ?? 0) > 0 && (
-            <p className="approval-import-warn">
-              {tab.summary.warnings!.length} {tab.summary.warnings!.length === 1 ? "warning" : "warnings"}: {tab.summary.warnings![0]}
-            </p>
-          )}
-        </div>
-      )}
-      {facts.length > 0 && (
-        <dl className="approval-facts">
-          {facts.map(([k, v]) => (
-            <div key={k}>
-              <dt>{k}</dt>
-              <dd>{v}</dd>
-            </div>
-          ))}
-        </dl>
-      )}
-      <div className="approval-actions">
-        <Button kind="ghost" onClick={onDecline} data-decline="">
-          Cancel
-        </Button>
-        <Button kind={approval.danger ? "danger" : "primary"} onClick={onApprove} data-approve="">
-          {approval.action}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/** Inline encrypted input card when the AI needs a build-time API key or embed variable. */
-function EnvRequestCard({
-  req,
-  onSubmit,
-  onSkip,
-}: {
-  req: EnvRequest;
-  onSubmit: (value: string) => Promise<void>;
-  onSkip: () => void;
-}) {
-  const [value, setValue] = useState("");
-  const [show, setShow] = useState(!req.secret);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!value.trim() || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onSubmit(value.trim());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save environment variable.");
-      setBusy(false);
-    }
-  };
-
-  return (
-    <form className="approval env-req" role="group" aria-label={req.label} onSubmit={(e) => void save(e)} data-env-request={req.key}>
-      <div className="approval-head">
-        <p className="approval-title">
-          <Icon name="key" size={14} />
-          <span>{req.label}</span>
-        </p>
-        <span className={cx("env-req-scope", req.isPublic && "public")}>{req.isPublic ? "Public" : "Build-only"}</span>
-      </div>
-      <p className="env-req-reason small muted">
-        {req.reason}{" "}
-        {req.docsUrl && (
-          <a href={req.docsUrl} target="_blank" rel="noreferrer" className="link-btn">
-            Where to find this
-          </a>
-        )}
-      </p>
-      <div className="env-req-keyline">
-        <code className="mono small">{req.key}</code>
-        <span className="small muted">Saved encrypted · never shown to the AI</span>
-      </div>
-      <div className="env-req-field">
-        <input
-          type={show ? "text" : "password"}
-          className="input mono"
-          placeholder={req.placeholder ?? "Paste value…"}
-          aria-label={req.label}
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          disabled={busy}
-          autoFocus
-          autoComplete="off"
-          spellCheck={false}
-          data-env-request-input={req.key}
-        />
-        <Button type="button" size="sm" kind="ghost" onClick={() => setShow((v) => !v)} disabled={busy}>
-          {show ? "Hide" : "Show"}
-        </Button>
-      </div>
-      {error && (
-        <p className="field-error small" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="approval-actions">
-        <Button type="button" kind="ghost" onClick={onSkip} disabled={busy} data-env-request-skip={req.key}>
-          Skip
-        </Button>
-        <Button type="submit" kind="primary" disabled={busy || !value.trim()} data-env-request-save={req.key}>
-          {busy ? "Saving…" : "Save & continue"}
-        </Button>
-      </div>
-    </form>
-  );
-}
 
 // Steps ---------------------------------------------------------------------------------------------
 
@@ -383,8 +183,6 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
   const activeText = (running && activeLabel(items)) || "Working…";
   const label = busy ? (elapsed ? `${activeText} · ${elapsed}` : activeText) : workedLabel(items);
   const words = wordsOf(items.filter((i) => i.status === "done"));
-  const waiting = items.filter((i) => i.status === "awaiting" && i.approval);
-  const envWaiting = items.filter((i) => i.status === "awaiting" && i.envRequest);
   const receipts = !busy ? items.filter((i) => i.status === "done" && RECEIPT_TOOLS.has(i.name)) : [];
   const secrets = items.flatMap((i) => {
     const secret = rt.secrets.get(i.id);
@@ -408,18 +206,6 @@ function Steps({ items, rt, onPill, working = false }: { items: ToolItem[]; rt: 
           ))}
         </ul>
       )}
-      {waiting.map((i) => {
-        const tab = i.tab ? rt.thread.tabs.find((t) => t.id === i.tab) : undefined;
-        return <ApprovalCard key={i.id} approval={i.approval!} tab={tab} onApprove={() => rt.approve(i.id)} onDecline={() => rt.decline(i.id)} />;
-      })}
-      {envWaiting.map((i) => (
-        <EnvRequestCard
-          key={i.id}
-          req={i.envRequest!}
-          onSubmit={(val) => rt.submitEnvVar(i.id, i.envRequest!.key, val)}
-          onSkip={() => rt.skipEnvVar(i.id, i.envRequest!.key)}
-        />
-      ))}
       {secrets.map((x) => (
         <OneTimeSecret key={x.id} label={x.label} value={x.value} />
       ))}
@@ -551,6 +337,8 @@ function Line({ item, rt, onPill, onChanges }: { item: TranscriptItem; rt: ChatR
       return <Steps items={[item]} rt={rt} onPill={onPill} />;
     case "edits":
       return <EditedCard item={item} onChanges={onChanges} />;
+    case "diff":
+      return <TurnDiffDrawer summary={item.summary} undone={item.undone} />;
     case "notice":
       return (
         <p className={cx("msg-notice", item.tone === "error" && "error")} data-notice={item.tone ?? "info"}>
@@ -761,7 +549,24 @@ function ChatPane({
   onToggleCanvas?: () => void;
 }) {
   const s = useStore();
-  const [text, setText] = useState("");
+  const threadKey = rt?.thread.id ?? "new";
+  const [text, setText] = useState(() => loadDraft(site, threadKey).text);
+  const loadedDraftKey = useRef(`${site}:${threadKey}`);
+  useEffect(() => {
+    const nextKey = `${site}:${threadKey}`;
+    if (loadedDraftKey.current === nextKey) return;
+    loadedDraftKey.current = nextKey;
+    const saved = loadDraft(site, threadKey);
+    setText(saved.text);
+    if (saved.attachments.length) {
+      onAttachments((cur) => (cur.length ? cur : saved.attachments));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [site, threadKey]);
+  useEffect(() => {
+    const timer = setTimeout(() => saveDraft(site, threadKey, text, attachments), 200);
+    return () => clearTimeout(timer);
+  }, [site, threadKey, text, attachments]);
   useEffect(() => {
     if (!ask) return;
     setText(ask.text);
@@ -795,18 +600,43 @@ function ChatPane({
     const el = list.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [version]);
+  const consumeComposer = (prompt = text) => {
+    setText("");
+    clearDraft(site, threadKey);
+    const a = attachments;
+    onAttachments(() => []);
+    return { prompt: prompt.trim(), a };
+  };
   const send = (prompt = text) => {
     if (!prompt.trim() || running) return;
     if (!activeConfig()) {
       setKeyModal(prompt);
       return;
     }
-    setText("");
-    const a = attachments;
-    onAttachments(() => []);
+    const { prompt: clean, a } = consumeComposer(prompt);
     stick.current = true;
-    if (rt) void rt.send(prompt, a);
-    else startChat(site, prompt, a);
+    if (rt) void rt.send(clean, a);
+    else startChat(site, clean, a);
+  };
+  const queue = () => {
+    if (!text.trim() || !rt) return;
+    const { prompt: clean, a } = consumeComposer();
+    rt.queuePrompt(clean, a);
+  };
+  const steer = () => {
+    if (!text.trim() || !rt) return;
+    const { prompt: clean, a } = consumeComposer();
+    stick.current = true;
+    rt.steerNow(clean, a);
+  };
+  const onEditQueued = (q: QueuedPrompt) => {
+    setText(q.text);
+    if (q.attachments.length) onAttachments(() => q.attachments);
+    textareaRef.current?.focus();
+  };
+  const onQuote = (snippet: string) => {
+    setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
+    textareaRef.current?.focus();
   };
   return (
     <section className="chat-pane" aria-label="Chat" data-chat-pane="">
@@ -824,12 +654,16 @@ function ChatPane({
       >
         {rt && rt.thread.items.length > 0 ? <Transcript rt={rt} onPill={onPill} /> : <Welcome />}
       </div>
+      <SelectionQuoteBar containerRef={list} onQuote={onQuote} />
       <div className="chat-compose">
+        <ComposerBanners rt={rt} onEditQueued={onEditQueued} />
         <Composer
           site={site}
           value={text}
           onChange={setText}
           onSend={() => send()}
+          onQueue={rt ? queue : undefined}
+          onSteer={rt ? steer : undefined}
           onStop={() => rt?.stop()}
           running={running}
           autoFocus

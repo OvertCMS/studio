@@ -10,7 +10,7 @@ import { clone, isObject, looseEqual } from "../../lib/patch";
 import { allows, can, type Action } from "../../lib/permissions";
 import type { Entry, Store } from "../../lib/store";
 import type { AdminEntry, Data, PostType, SiteInfo, User } from "../../lib/types";
-import type { Approval, ArtifactTab, EnvRequest, JsonSchema, PreviewView, ToolTier } from "../types";
+import type { Approval, ArtifactTab, EnvRequest, JsonSchema, PermissionMode, PreviewView, ToolTier, UserQuestionAnswers, UserQuestionRequest } from "../types";
 
 // What a tool works with ------------------------------------------------------------------------
 
@@ -27,6 +27,16 @@ export interface ToolEnv {
   compensate: (label: string, undo: () => Promise<void>) => void;
   /** Pauses for an inline chat card asking the user to enter a build-time env var (value never goes to AI). */
   requestEnv?: (req: EnvRequest) => Promise<{ saved: boolean; skipped?: boolean; key: string }>;
+  /** Pauses for a structured question card above the composer and returns the user's answers (or null if skipped). */
+  askUser?: (req: UserQuestionRequest) => Promise<UserQuestionAnswers | null>;
+  /** Current execution permission mode ("ask" or "full"). */
+  permissionMode?: PermissionMode;
+  /** True when a local path is already inside the workspace or a folder approved for this chat. */
+  isLocalPathApproved?: (path: string) => boolean;
+  /** Prompts the user to approve an on-demand action (such as reading a local file outside the workspace). */
+  approveAction?: (approval: Approval) => Promise<boolean>;
+  /** Records a workspace commit pair so API-key turns can build a per-turn diff summary. */
+  noteWorkspaceCommit?: (prevCommit?: string, commit?: string) => void;
 }
 
 export interface ToolOutcome {

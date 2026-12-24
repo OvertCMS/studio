@@ -99,7 +99,7 @@ export const TOOL_TABLE: Record<ToolTier, readonly string[]> = {
     "list_translations",
     "list_forms", "get_form", "list_form_submissions",
     "list_env_vars",
-    "list_files", "read_file", "search_files", "get_build_status", "web_fetch",
+    "list_files", "read_file", "search_files", "get_build_status", "web_fetch", "read_local_file", "list_local_dir", "ask_user",
     "review_page", "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs",
   ],
   draft: [

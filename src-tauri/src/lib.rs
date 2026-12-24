@@ -5,6 +5,7 @@
 //! OvertCMS Cloud.
 
 mod canvas;
+mod keep_awake;
 mod menu;
 mod secrets;
 mod server;
@@ -109,6 +110,7 @@ pub fn run() {
             let st = state::AppState::new(app.handle().clone(), config_dir, settings, version);
             let (port, _preview_port) = tauri::async_runtime::block_on(server::start(st.clone()))?;
             tauri::async_runtime::spawn(canvas::Canvas::watch(st.clone()));
+            keep_awake::spawn(st.clone());
             updates::spawn_background_checks(st.clone());
             app.manage(st.clone());
             let origin = format!("http://127.0.0.1:{port}");

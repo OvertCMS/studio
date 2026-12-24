@@ -12,6 +12,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "../../lib/store";
 import { navigate } from "../../router";
 import { Icon } from "../../ui/Icon";
+import { clearDraft, loadDraft, saveDraft } from "../drafts";
 import { activeConfig } from "../keys";
 import { setPending, takeAttachments } from "../pending";
 import { newThread, saveThread } from "../threads";
@@ -39,24 +40,38 @@ export function startChat(site: string, prompt: string, attachments: Attachment[
 
 function NewChat() {
   const s = useStore();
-  const [text, setText] = useState("");
   const site = s.slug;
+  const [text, setText] = useState(() => (site ? loadDraft(site, "new").text : ""));
   // Media's "Use in chat" may have handed this composer a file.
-  const [attachments, setAttachments] = useState<Attachment[]>(() => takeAttachments(site));
+  const [attachments, setAttachments] = useState<Attachment[]>(() => {
+    const picked = takeAttachments(site);
+    return picked.length ? picked : site ? loadDraft(site, "new").attachments : [];
+  });
   const [keyModal, setKeyModal] = useState<null | { run: boolean }>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   const shownSite = useRef(site);
-  // A switch of site starts the new chat afresh.
+  // A switch of site loads that site's draft or starts fresh.
   useEffect(() => {
     if (shownSite.current === site) return;
     shownSite.current = site;
-    setAttachments(takeAttachments(site));
+    const saved = site ? loadDraft(site, "new") : { text: "", attachments: [] };
+    setText(saved.text);
+    const picked = takeAttachments(site);
+    setAttachments(picked.length ? picked : saved.attachments);
   }, [site]);
+  useEffect(() => {
+    if (!site) return;
+    const timer = setTimeout(() => saveDraft(site, "new", text, attachments), 200);
+    return () => clearTimeout(timer);
+  }, [site, text, attachments]);
 
   const send = () => {
     if (!text.trim() || !site) return;
     if (!activeConfig()) setKeyModal({ run: true });
-    else startChat(site, text, attachments);
+    else {
+      clearDraft(site, "new");
+      startChat(site, text, attachments);
+    }
   };
   const preload = () => void loadSplit();
 
@@ -85,7 +100,15 @@ function NewChat() {
       </section>
       {keyModal && (
         <Suspense fallback={null}>
-          <KeySetupModal onClose={() => setKeyModal(null)} onSaved={() => keyModal.run && site && startChat(site, text, attachments)} />
+          <KeySetupModal
+            onClose={() => setKeyModal(null)}
+            onSaved={() => {
+              if (keyModal.run && site) {
+                clearDraft(site, "new");
+                startChat(site, text, attachments);
+              }
+            }}
+          />
         </Suspense>
       )}
     </div>
