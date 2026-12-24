@@ -253,7 +253,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
   }, [id]);
 
   // Track mount lifecycle per view id so a URL change never aborts an in-flight open (B6)
-  // and a view that finishes opening after unmount is closed immediately instead of leaking (P2-19).
+  // and a view that finishes opening after unmount is closed immediately instead of leaking.
   const mountedId = useRef<string | null>(null);
   useEffect(() => {
     mountedId.current = id;
@@ -288,7 +288,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         const res = await canvasApi.open(id, openUrl, b, false);
         if (mountedId.current !== id) {
           L.opening = false;
-          // Close views that finished opening after the tab/page unmounted so they never hit the 8-view cap (P2-19).
+          // Close views that finished opening after the tab/page unmounted so they never hit the 8-view cap.
           void canvasApi.close(id).catch(() => undefined);
           return;
         }

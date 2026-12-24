@@ -1646,7 +1646,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     else if ("ask" in a) setAskAdmin(true);
     else store.toast(a.error, "error");
   };
-  // ⌘T / ⌘W + native desktop menu actions for Canvas tabs, zoom, and history (P1-13).
+  // ⌘T / ⌘W + native desktop menu actions for Canvas tabs, zoom, and history.
   const canvasMenuRef = useRef({
     newTab: openBlank,
     closeActive: () => closeTab(front),
@@ -1748,7 +1748,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   };
 
   // Tools drive the main canvas: each tab a tool opens (or a pill focuses) once, brought to the front.
-  // Start at seq=0 for an already-queued document focus so a doc opened while Canvas was closed still appears (P2-20).
+  // Start at seq=0 for an already-queued document focus so a doc opened while Canvas was closed still appears.
   const initialFocusIsDoc = Boolean(rt?.focus && rt.thread.tabs.some((x) => x.id === rt.focus!.id && x.kind === "document"));
   const seen = useRef<{ rt: ChatRuntime | null; seq: number }>({ rt, seq: initialFocusIsDoc ? 0 : (rt?.focus?.seq ?? 0) });
   const seq = rt?.focus?.seq ?? 0;

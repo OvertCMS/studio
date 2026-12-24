@@ -327,7 +327,7 @@ export class ChatRuntime {
         remaining.unshift(c);
       }
     }
-    // Keep remaining failed compensations available for retry instead of silently dropping Undo (P2-9).
+    // Keep remaining failed compensations available for retry instead of silently dropping Undo.
     if (remaining.length) {
       this.lastTurn = { ...t, stepId: undefined, compensations: remaining };
     } else {

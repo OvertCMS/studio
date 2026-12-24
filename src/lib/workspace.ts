@@ -219,7 +219,7 @@ export function markWorkspaceCodeDirty(changedPath?: { add?: string; remove?: st
   if (affectsPublishedSite && touched && !nextChanged.includes(touched)) {
     nextChanged = [...nextChanged, touched].sort();
   }
-  // Always bump revision so open Canvas Markdown tabs auto-refresh after CLI or tool edits (P2-21),
+  // Always bump revision so open Canvas Markdown tabs auto-refresh after CLI or tool edits,
   // but only flip `hasUnpublishedCode` when actual publishable site code changed (not local .md docs).
   previewState = {
     ...previewState,

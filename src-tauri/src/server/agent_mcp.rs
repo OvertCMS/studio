@@ -466,7 +466,7 @@ async fn forward_core(
     Err("OvertCMS Core refused Studio's key.".into())
 }
 
-/// A turn works on the site it started on (P2-8): switching sites mid-run never moves it to another.
+/// A turn works on the site it started on: switching sites mid-run never moves it to another.
 fn same_site(st: &Shared, session: &AgentMcpSession, name: &str) -> Result<crate::settings::Connection, Value> {
     let Some(conn) = st.active() else {
         return Err(tool_text("No active Studio connection.".into(), true));
@@ -535,7 +535,7 @@ pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
     }
 }
 
-/// Checks that a `studio_review_page` navigation target stays strictly on the active dev or preview origin (P2-9).
+/// Checks that a `studio_review_page` navigation target stays strictly on the active dev or preview origin.
 fn is_allowed_review_target(target: &str, allowed_origins: &[String]) -> bool {
     let Ok(u) = url::Url::parse(target) else { return false };
     if !matches!(u.scheme(), "http" | "https") {
@@ -646,7 +646,7 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
                 let path = dir.join(format!("{clean}.md"));
                 match std::fs::read_to_string(&path) {
                     Ok(body) => {
-                        // Label third-party custom skills honestly and neutralize closing tags (P2-3).
+                        // Label third-party custom skills honestly and neutralize closing tags.
                         let source = if clean.starts_with("custom-") { "custom" } else { "studio" };
                         let safe_body = body.replace("</skill>", "&lt;/skill&gt;");
                         parts.push(format!("<skill source=\"{source}\" id=\"{clean}\">\n{safe_body}\n</skill>"));

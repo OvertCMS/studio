@@ -739,7 +739,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
             candidate
         }
     };
-    // Rollback helper so a failed template/schema/seed import never leaves an orphaned Core site or folder (P2-12).
+    // Rollback helper so a failed template/schema/seed import never leaves an orphaned Core site or folder.
     let rollback_created = |core_url: String, slug: String, dest: std::path::PathBuf, builtin: bool| {
         let http = st.http.clone();
         let st2 = st.clone();
@@ -1054,7 +1054,7 @@ async fn restore_local_site(st: &Shared, slug: &str) -> Response {
     let trash_src = st.sites_root_dir().join(".trash").join(slug);
     let mut restored_dest: Option<std::path::PathBuf> = None;
     if trash_src.exists() {
-        // Restore to a free folder name; never silently adopt an unrelated existing folder (P2-7).
+        // Restore to a free folder name; never silently adopt an unrelated existing folder.
         let mut dest = st.sites_root_dir().join(slug);
         if dest.exists() {
             let mut n = 1u32;

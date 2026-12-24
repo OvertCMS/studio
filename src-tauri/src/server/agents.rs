@@ -1,7 +1,7 @@
 //! `/desktop-api/v1/agents/…`: the AI a person is already signed in to on this computer.
 //!
 //! Coding agents (Claude Code, Codex, Gemini CLI…) keep their own sign-in, usually a subscription.
-//! Studio drives the agent rather than asking for an API key, as T3 Code does: it finds the
+//! Studio drives the agent CLI directly rather than asking for an API key: it finds the
 //! agent's program, asks it whether someone is signed in (passively: no session, no login), and
 //! starts its own sign-in when asked. The sign-in stays the agent's; Studio never reads or stores
 //! a token.
@@ -71,7 +71,7 @@ struct Agent {
     maker: &'static str,
     /// Plain one-line description so similar tools (e.g. Antigravity vs. Gemini CLI) are never confused.
     description: &'static str,
-    /// True for the 4 core coding agents shown first (matching T3 Code: Claude, Codex, Antigravity, OpenCode).
+    /// True for the 4 core coding agents shown first (Claude Code, Codex, Antigravity, OpenCode).
     primary: bool,
     bins: &'static [&'static str],
     status: Status,
@@ -84,7 +84,7 @@ struct Agent {
     app: Option<&'static str>,
 }
 
-/// Core providers supported in Studio v0.1 (Claude Code, Codex, Antigravity, OpenCode 1.x).
+/// Core coding agent providers (Claude Code, Codex, Antigravity, OpenCode 1.x).
 /// Gemini CLI, Copilot CLI, and Kiro are intentionally hidden until full ACP/tool support lands.
 const AGENTS: &[Agent] = &[
     Agent {
@@ -119,7 +119,7 @@ const AGENTS: &[Agent] = &[
         id: "antigravity",
         name: "Antigravity",
         maker: "Google",
-        description: "Edits site code only in v0.1 (Google OAuth; no CMS/browser tools yet)",
+        description: "Edits site code only (Google OAuth; no CMS or browser tools yet)",
         primary: true,
         bins: &["agy", "antigravity"],
         status: Status::AgyStatus,
@@ -292,7 +292,7 @@ pub(super) fn find_bin(names: &[&str]) -> Option<PathBuf> {
 }
 
 /// Probes every matching candidate binary on PATH with `--version` so one broken/stale executable
-/// earlier on PATH never hides a working installation later on PATH (P2-22).
+/// earlier on PATH never hides a working installation later on PATH.
 async fn find_working_agent_bin(config_dir: &Path, a: &'static Agent) -> Option<(PathBuf, Option<String>)> {
     let mut candidates = Vec::new();
     if a.id == "antigravity" {
@@ -386,7 +386,7 @@ fn studio_antigravity_profile_dir(config_dir: &Path) -> PathBuf {
 }
 
 /// Discovers Studio's own managed Antigravity CLI binary under `<config_dir>/tools/antigravity`.
-/// Studio never reaches into another app's directories (such as `~/.t3`).
+/// Studio uses only its own isolated configuration directory and never reads other apps' state.
 fn find_studio_antigravity_bin(config_dir: &Path) -> Option<PathBuf> {
     let root = studio_antigravity_tools_dir(config_dir);
     if let Ok(raw) = std::fs::read_to_string(root.join("active.json")) {
@@ -474,7 +474,7 @@ fn apply_agent_env(cmd: &mut tokio::process::Command, config_dir: &Path, agent_i
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 }
 
-/// Validates that an auto-opened sign-in URL belongs strictly to the provider's official auth hosts (P2-25).
+/// Validates that an auto-opened sign-in URL belongs strictly to the provider's official auth hosts.
 fn is_allowed_sign_in_url(agent_id: &str, raw_url: &str) -> bool {
     let Ok(u) = url::Url::parse(raw_url) else { return false };
     if u.scheme() != "https" {
@@ -491,7 +491,7 @@ fn is_allowed_sign_in_url(agent_id: &str, raw_url: &str) -> bool {
     allowed.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-/// Parses `claude auth status --json` strictly from `loggedIn` (never inferring signed-in from `apiProvider`, P1-1).
+/// Parses `claude auth status --json` strictly from `loggedIn` (never inferring signed-in from `apiProvider`).
 fn parse_claude_auth_status(raw: &str) -> (&'static str, Option<String>, Option<String>) {
     let v = parse_first_json_object(raw);
     if v.is_null() {
@@ -709,7 +709,7 @@ async fn describe(config_dir: &Path, a: &'static Agent) -> Value {
         Status::OpenCodeAuth => {
             if version.as_deref().and_then(parse_major_version).is_some_and(|maj| maj >= 2) {
                 unsupported = true;
-                ("unknown", None, Some("OpenCode 2.x is not supported yet in Studio v0.1 (use OpenCode 1.x).".into()))
+                ("unknown", None, Some("OpenCode 2.x is not supported yet (use OpenCode 1.x).".into()))
             } else {
                 let provs = opencode_authenticated_providers();
                 if !provs.is_empty() {
@@ -739,7 +739,7 @@ async fn describe(config_dir: &Path, a: &'static Agent) -> Value {
         },
         Status::Unknown => ("unknown", None, None),
     };
-    // Surface when a shell-inherited provider API key is active so billing is never a surprise (P2-15).
+    // Surface when a shell-inherited provider API key is active so billing is never a surprise.
     let env_key_active = match a.id {
         "claude" => std::env::var("ANTHROPIC_API_KEY").ok().is_some_and(|s| !s.trim().is_empty()),
         "codex" => std::env::var("OPENAI_API_KEY").ok().is_some_and(|s| !s.trim().is_empty()),
@@ -854,7 +854,7 @@ fn pgid_alive(_pid: u32) -> bool {
 }
 
 impl Agents {
-    /// True when any agent chat turn or CLI installation is currently running (P1-15).
+    /// True when any agent chat turn or CLI installation is currently running.
     pub fn has_active_work(&self) -> bool {
         let chats = self.active_chats.lock().map(|c| !c.is_empty()).unwrap_or(false);
         let installs = self
@@ -866,7 +866,7 @@ impl Agents {
     }
 
     /// Stops all in-flight sign-in, install, and chat child process groups, waiting up to 2 seconds
-    /// after SIGTERM before escalating to SIGKILL so no orphan CLI keeps editing after Studio quits (P1-15).
+    /// after SIGTERM before escalating to SIGKILL so no orphan CLI keeps editing after Studio quits.
     pub fn stop_all(&self) {
         let mut pids: Vec<u32> = Vec::new();
         if let Ok(mut runs) = self.runs.lock() {
@@ -1119,7 +1119,7 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
                 let _ = std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755));
             }
 
-            // Smoke-test `--version` before activating so a corrupt/incompatible binary never replaces a working one (P2-24).
+            // Smoke-test `--version` before activating so a corrupt/incompatible binary never replaces a working one.
             push_install_line(&st2, &id, "Verifying Antigravity binary…");
             let verified = run_for(&st2.config_dir, "antigravity", &staged_bin, &["--version"], Duration::from_secs(12))
                 .await
@@ -2365,7 +2365,7 @@ async fn list_agent_models(st: &Shared, a: &'static Agent, refresh: bool) -> Vec
         }
     }
     let models = discover_agent_models(&st.config_dir, a).await;
-    // Never cache empty failed results for 60s (P3-7).
+    // Never cache empty failed results for 60s.
     if !models.is_empty() {
         if let Ok(mut cache) = st.agents.models.lock() {
             cache.insert(a.id.to_string(), (std::time::Instant::now(), models.clone()));
@@ -2586,7 +2586,7 @@ fn build_opencode_mcp_config_json(ep: &McpEndpoints<'_>) -> Option<String> {
 }
 
 /// Merges Studio's `overtcms` and `studio` MCP servers into any existing `OPENCODE_CONFIG_CONTENT`
-/// without discarding the user's other OpenCode settings or MCP servers (P2-16).
+/// without discarding the user's other OpenCode settings or MCP servers.
 fn build_opencode_mcp_config_json_merged(ep: &McpEndpoints<'_>, existing: Option<&str>) -> Option<String> {
     let mut root = existing
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -3024,7 +3024,7 @@ fn parse_codex_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
         }
         "error" => {
             // Codex emits top-level `{"type":"error","message":"Reconnecting... 1/5"}` notices before
-            // recovering; treat them as non-fatal notices until `turn.failed` or a non-zero exit (P2-11).
+            // recovering; treat them as non-fatal notices until `turn.failed` or a non-zero exit.
             let msg = v
                 .get("message")
                 .or_else(|| v.get("error").and_then(|e| e.get("message")))
@@ -3040,7 +3040,7 @@ fn parse_codex_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
 }
 
 fn parse_gemini_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
-    // Ignore non-JSON warning/diagnostic lines rather than printing them as assistant prose (P2-13).
+    // Ignore non-JSON warning/diagnostic lines rather than printing them as assistant prose.
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
     };
@@ -3631,7 +3631,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         return error(
             StatusCode::BAD_REQUEST,
             "unsupported_version",
-            "OpenCode 2.x is not supported yet in Studio v0.1. Install OpenCode 1.x or switch to another AI provider.",
+            "OpenCode 2.x is not supported yet. Install OpenCode 1.x or switch to another AI provider.",
         );
     }
     let bytes = match axum::body::to_bytes(req.into_body(), MAX_CHAT_BODY).await {
@@ -3668,7 +3668,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         .filter(|p| p.is_dir());
 
     // Snapshot any uncommitted user edits BEFORE spawning the CLI so Undo only reverts the CLI's
-    // own changes and never wipes out edits the user made right before the turn (P1-6).
+    // own changes and never wipes out edits the user made right before the turn.
     let started = std::time::Instant::now();
     let before_stamp = workspace_root.as_ref().filter(|_| !super::workspace::git_available()).map(|r| files_stamp(r));
     let before_commit: Option<String> = workspace_root.as_ref().map(|root| {
@@ -3729,7 +3729,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         if let Some(u) = &c.core_url {
             let clean_url = u.trim().trim_end_matches('/');
             cmd.env("OVERTCMS_URL", clean_url);
-            // Only wire Core MCP keys into MCP-capable CLIs; Antigravity v0.1 is site-code-only (P1-9).
+            // Only wire Core MCP keys into MCP-capable CLIs; Antigravity is site-code-only.
             // The agent talks to Studio's own endpoint (`agent_mcp.rs`), which holds the key and asks the
             // person before anything is published or deleted.
             if c.builtin && mcp_capable && st.local_core.ensure_agent_api_key(&st.http, &active_site_slug, false).await.is_some() {
@@ -3765,7 +3765,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let thinking_level = sanitize_thinking_level(body.thinking_level.as_deref());
     let mut _mcp_guard = TempFileGuard(None);
 
-    // OpenCode real-time streaming via `opencode serve` + SSE `/event` (matches T3 Code: true
+    // OpenCode real-time streaming via `opencode serve` + SSE `/event` (true
     // token-by-token deltas instead of `opencode run --format json`'s buffered post-part output).
     // Falls back cleanly to `opencode run --format json` if `opencode serve` fails to bind.
     if a.id == "opencode" {
@@ -4071,7 +4071,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                 cmd.args(["--model", &resolved]);
             }
             if let Some(level) = &thinking_level {
-                // Pass `xhigh` straight through rather than promoting it to `max` (P1-12).
+                // Pass `xhigh` straight through rather than promoting it to `max`.
                 let eff = if level == "minimal" { "low" } else { level.as_str() };
                 cmd.args(["--effort", eff]);
             }
@@ -4106,7 +4106,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             stdin_payload = Some(combined);
         }
         "antigravity" => {
-            // Antigravity v0.1 is site-code-only (its `--settings` flag does not read `mcpServers`, P1-9).
+            // Antigravity is site-code-only (its `--settings` flag does not read `mcpServers`).
             let msg = fit_cli_payload(&system, &prompt, 48_000);
             cmd.args(["-p", &msg, "--output-format", "stream-json", "--mode", "accept-edits"]);
             if let Some(m) = &selected_model {
@@ -4212,7 +4212,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         let _studio_mcp_guard = studio_mcp_guard;
         let _pid_guard = ChatPidGuard { st: st2.clone(), pid: child_pid };
         // Write prompt to stdin concurrently so a CLI that prints immediately cannot deadlock
-        // and Stop/abort stays responsive during large prompt writes (P2-17).
+        // and Stop/abort stays responsive during large prompt writes.
         let stdin_handle = match (child.stdin.take(), stdin_payload) {
             (Some(mut stdin), Some(payload)) => Some(tokio::spawn(async move {
                 let _ = stdin.write_all(payload.as_bytes()).await;
@@ -4308,7 +4308,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, agent_name);
         let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
         // Always record the turn's snapshot metadata (even when aborted) so the frontend can
-        // offer Undo after Stop (P1-7).
+        // offer Undo after Stop.
         if let Some(ref rid) = run_id {
             if let Ok(mut map) = st2.agents.last_runs.lock() {
                 if map.len() >= 32 {
@@ -4334,7 +4334,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         }
 
         let stderr_clean = truncate_chars(stderr_text.trim(), 400);
-        // Surface stderr warnings or silent empty exit-0 runs for EVERY CLI so failures are never hidden (P1-8 / N14).
+        // Surface stderr warnings or silent empty exit-0 runs for EVERY CLI so failures are never hidden.
         if !stderr_clean.is_empty() && exited_ok && !acc.saw_error {
             let low = stderr_clean.to_ascii_lowercase();
             if acc.streamed_chars == 0
@@ -4349,7 +4349,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name} finished without returning a reply.") })).await;
         }
 
-        // Always report non-zero exits honestly, even if partial text was streamed earlier (P1-8).
+        // Always report non-zero exits honestly, even if partial text was streamed earlier.
         if !exited_ok && !acc.saw_error {
             let msg = if stderr_clean.is_empty() {
                 match exit_code {
@@ -4750,7 +4750,7 @@ opencode/old-model
 
     #[test]
     fn claude_auth_status_trusts_logged_in_only() {
-        // Real payload from signed-out Claude Code v2.1.x (P1-1): must report signed-out, never signed-in.
+        // Real payload from signed-out Claude Code v2.1.x: must report signed-out, never signed-in.
         let (auth, who, plan) = parse_claude_auth_status(r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#);
         assert_eq!(auth, "signed-out");
         assert!(who.is_none());

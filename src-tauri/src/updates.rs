@@ -390,7 +390,7 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
     });
     record_pending_update(&st.config_dir, &target_ver);
 
-    // Stop child services cleanly before replacing the bundle (P1-15 + Section 5).
+    // Stop child services cleanly before replacing the bundle.
     st.agents.stop_all();
     st.dev.stop_now();
     st.local_core.stop_now();

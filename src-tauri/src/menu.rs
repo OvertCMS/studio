@@ -42,7 +42,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
     let publish = MenuItemBuilder::with_id("open-publish", "Publish…")
         .accelerator("CmdOrCtrl+P")
         .build(handle)?;
-    // Deliberately no Cmd+W accelerator so Cmd+W closes the active Canvas tab (P1-13).
+    // Deliberately no Cmd+W accelerator so Cmd+W closes the active Canvas tab.
     let close_window = MenuItemBuilder::with_id("close-window", "Close Window")
         .accelerator("CmdOrCtrl+Shift+W")
         .build(handle)?;
@@ -218,7 +218,7 @@ pub fn handle_event(app: &AppHandle, event: MenuEvent) {
             let _ = app.opener().open_url(DOCS_URL, None::<&str>);
         }
         "close-window" => {
-            // Use `get_window` (not `get_webview_window`), which works even when Canvas child webviews are attached (P1-14).
+            // Use `get_window` (not `get_webview_window`), which works even when Canvas child webviews are attached.
             if let Some(win) = app.get_window("main") {
                 let _ = win.close();
             }

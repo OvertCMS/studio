@@ -16,7 +16,7 @@ pub struct AppState {
     /// The bundled local Admin UI session token: isolated from Studio's main session cookie.
     pub admin_token: String,
     /// Per-launch secret embedded in `/__site-draft/{secret}/{siteSlug}/delivery/...` so other local
-    /// processes cannot read unpublished drafts from Studio's loopback proxy (P2-7).
+    /// processes cannot read unpublished drafts from Studio's loopback proxy.
     pub draft_secret: String,
     pub http: reqwest::Client,
     /// One build at a time.
@@ -94,7 +94,7 @@ impl AppState {
         self.settings.read().map(|s| s.preview_port).unwrap_or(crate::settings::DEFAULT_PREVIEW_PORT)
     }
 
-    /// Records the active runtime ports without overwriting saved defaults on a one-time port conflict (P2-16).
+    /// Records the active runtime ports without overwriting saved defaults on a one-time port conflict.
     /// Persisting a fallback port permanently shifts Studio's origin and strands localStorage chats/skills.
     pub fn set_ports(&self, port: u16, preview_port: u16) {
         self.port.store(port, Ordering::SeqCst);

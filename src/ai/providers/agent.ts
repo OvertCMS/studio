@@ -137,7 +137,7 @@ export function buildAgentSystem(baseSystem: string, agentId: string): string {
             "Note: Core MCP tools (`overtcms`) are not connected for this external/non-local connection in this turn. Do not claim to have edited OvertCMS Core entries or schemas unless you actually called a live Core tool; focus on site code edits in `src/` and `public/` or ask the user to switch to a local Core site or API-key model for CMS writes.",
           ].join("\n")
         : [
-            `Note: ${agentLabel(agentId)} is configured for site code edits only in Studio v0.1 (no Core CMS or Studio browser MCP tools). You can edit site files directly in \`src/\` and \`public/\` and read Studio playbooks in \`.overtcms/skills/*.md\`.`,
+            `Note: ${agentLabel(agentId)} is configured for site code edits only (no Core CMS or Studio browser MCP tools). You can edit site files directly in \`src/\` and \`public/\` and read Studio playbooks in \`.overtcms/skills/*.md\`.`,
             "Do not claim to have created or modified OvertCMS Core schemas, entries, forms, or visibility settings in this turn — tell the user to switch to Claude Code, Codex, OpenCode, or an API key for CMS edits.",
           ].join("\n"),
     "Respond concisely in clean Markdown. Never fabricate edits or tool checks you did not actually run.",
@@ -272,7 +272,7 @@ export async function streamLocalAgent(
       signal,
     );
   } catch (err) {
-    // On Stop/abort OR dropped stream, check Rust's recorded last-run snapshot so Undo still works (P1-7 / B3).
+    // On Stop/abort OR dropped stream, check Rust's recorded last-run snapshot so Undo still works.
     const delays = signal?.aborted ? [150, 300, 500, 750, 1000, 1300] : [150, 400];
     for (const delay of delays) {
       await new Promise((r) => setTimeout(r, delay));

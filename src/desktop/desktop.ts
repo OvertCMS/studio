@@ -194,7 +194,7 @@ let keychainValue: string | null = null;
 let keychainUnreadable = false;
 let keychainWrite: Promise<unknown> = Promise.resolve();
 
-/** True when the initial macOS Keychain read was refused or failed, so writes must not overwrite existing keys (P2-5). */
+/** True when the initial macOS Keychain read was refused or failed, so writes must not overwrite existing keys. */
 export const isKeychainUnreadable = () => keychainUnreadable;
 
 async function loadKeychain() {
@@ -216,7 +216,7 @@ function persistKeychain() {
   );
 }
 
-/** A Storage for the saved AI keys, kept in the keychain. Refuses writes when the keychain could not be read (P2-5). */
+/** A Storage for the saved AI keys, kept in the keychain. Refuses writes when the keychain could not be read. */
 export const keychainStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
   getItem: () => keychainValue,
   setItem: (_key, value) => {

@@ -363,7 +363,7 @@ describe("GitHub requests (fetch mocked)", () => {
     expect(filterSkillCandidates(list, "nonexistent")).toEqual([]);
   });
 
-  it("surfaces network errors when raw SKILL.md fetches all fail instead of showing empty library (P2-26)", async () => {
+  it("surfaces network errors when raw SKILL.md fetches all fail instead of showing empty library", async () => {
     const f = vi.fn(async (url: string) => {
       if (url.includes("api.github.com")) {
         return new Response(JSON.stringify([{ name: "seo", type: "dir", path: "skills/seo" }]), { status: 200 });

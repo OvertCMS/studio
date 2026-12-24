@@ -89,14 +89,14 @@ const subscribe = (fn: () => void) => {
 
 export const agentsAvailable = () => isDesktop();
 
-/** Authoritative MCP capability flag from Rust (`agents.rs`), with a safe fallback before load (P3-9). */
+/** Authoritative MCP capability flag from Rust (`agents.rs`), with a safe fallback before load. */
 export function agentMcpSupport(agentId: string): boolean {
   const found = state.agents.find((a) => a.id === agentId);
   if (found && typeof found.mcpSupport === "boolean") return found.mcpSupport;
   return agentId === "claude" || agentId === "codex" || agentId === "opencode";
 }
 
-/** Fetches snapshot metadata recorded for a completed or aborted CLI turn so Undo survives Stop (P1-7). */
+/** Fetches snapshot metadata recorded for a completed or aborted CLI turn so Undo survives Stop. */
 export async function fetchAgentLastRun(
   agentId: string,
   runId: string,

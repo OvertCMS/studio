@@ -372,7 +372,7 @@ impl Snapshots {
             let _ = fs::create_dir_all(&self.git_dir);
             self.git(&["init", "-q"]);
         } else {
-            // Clear stale index.lock left behind by a crashed process so Undo never silently stops working (P2-8).
+            // Clear stale index.lock left behind by a crashed process so Undo never silently stops working.
             let lock = self.git_dir.join("index.lock");
             if let Ok(meta) = fs::metadata(&lock) {
                 if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() >= 60) {

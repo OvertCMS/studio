@@ -1,5 +1,5 @@
 /**
- * End-to-end regression suite for STUDIO_HARNESS_AUDIT.md:
+ * End-to-end regression suite for the Studio AI harness:
  * - T1: JSON-LD escaping prevents </script> injection in built HTML.
  * - T3: Starter getCollection() follows hasMore + nextCursor past 20 items (45 items -> 45 returned).
  * - T4: Publish build throws when Core is unreachable; dev fallback sets allowIndexing: false.
@@ -202,7 +202,7 @@ describe("Digest Core status & CLI truthfulness (F3, §8)", () => {
 
   it("F3: buildAgentSystem is truthful for non-MCP CLIs and fitAgentSystem preserves Core status when trimming", () => {
     const agySys = buildAgentSystem("BASE", "antigravity");
-    expect(agySys).toContain("site code edits only in Studio v0.1");
+    expect(agySys).toContain("site code edits only");
     expect(agySys).not.toContain("OVERTCMS_API_KEY");
 
     const hugeModels = Array.from({ length: 400 }, (_, i) => `model_${i} "Model ${i}"\n title* — Long instruction for model ${i}`).join("\n");

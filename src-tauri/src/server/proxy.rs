@@ -325,7 +325,7 @@ async fn delivery_for_site_inner(st: &Shared, req: Request<Body>, up: Upstream, 
         Err(e) => return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &format!("Local Core delivery error: {e}")),
     };
     // Verify Core actually honored authenticated draft preview on content reads rather than
-    // silently falling back to published-only data (P0-2).
+    // silently falling back to published-only data.
     if attach_draft && res.status().is_success() && is_draft_preview_content_path(target_path) {
         let echoed = res
             .headers()

@@ -213,7 +213,7 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     // Quitting stops active AI agent subprocesses (with 2s SIGTERM -> SIGKILL wait),
-                    // the site's dev server, and bundled local Core (P1-15).
+                    // the site's dev server, and bundled local Core.
                     if let Some(st) = app.try_state::<state::Shared>() {
                         st.agents.stop_all();
                         st.dev.stop_now();

@@ -249,7 +249,7 @@ impl DevServer {
             if let Some(r) = running.take() {
                 if let Some(pid) = r.pid {
                     kill_group(pid, false);
-                    // Follow SIGTERM with SIGKILL so a wedged Node loop cannot peg CPU after quit (P2-14).
+                    // Follow SIGTERM with SIGKILL so a wedged Node loop cannot peg CPU after quit.
                     std::thread::sleep(Duration::from_millis(250));
                     kill_group(pid, true);
                 }

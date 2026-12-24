@@ -299,7 +299,7 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             let slug = st.active().map(|c| c.active_site_slug()).unwrap_or_else(|| "default".into());
             let safe_slug: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
             let prefix = if safe_slug.is_empty() { "default".to_string() } else { safe_slug };
-            // Isolate backups per connection + site folder so `default` never prunes `default-shop` (P2-6).
+            // Isolate backups per connection + site folder so `default` never prunes `default-shop`.
             let dir = st.config_dir.join("backups").join(&conn_id).join(&prefix);
             fs::create_dir_all(&dir).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", e.to_string()))?;
             let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
