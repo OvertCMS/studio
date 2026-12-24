@@ -9,6 +9,7 @@ import { useEffect } from "react";
 import { useStore } from "../lib/store";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { refreshSyncStatus, useSyncStatus } from "../lib/sync/engine";
+import { isWorkspaceAvailable, useWorkspacePreview } from "../lib/workspace";
 import { cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 
@@ -17,6 +18,7 @@ let lookedSite: string | null = null;
 export function CloudPill() {
   const s = useStore();
   const st = useSyncStatus();
+  const wsPreview = useWorkspacePreview();
   const available = cloudLinkAvailable();
   const dialogOpen = s.ui.cloudSyncOpen;
   const activeSlug = s.slug || "default";
@@ -34,6 +36,10 @@ export function CloudPill() {
   if (!available || st.phase === "unavailable") return null;
   const open = () => s.setUi({ cloudSyncOpen: true });
 
+  const localDrafts = s.pending.length;
+  const localCodeDirty = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const localChanges = localDrafts + (localCodeDirty ? 1 : 0);
+
   let label = "Publish";
   let icon = "upload";
   let tip = "Publish this site online";
@@ -47,14 +53,17 @@ export function CloudPill() {
       tip = `Checking ${host}`;
     } else if (st.phase === "signed-out") {
       label = "Publish";
+      count = localChanges > 0 ? localChanges : null;
       tip = "Sign in to publish updates";
       tone = "warn";
     } else if (st.phase === "error") {
       label = "Publish";
+      count = localChanges > 0 ? localChanges : null;
       tip = st.error ?? "Could not check live status";
       tone = "warn";
     } else if (st.summary) {
-      const n = st.summary.toCloud + st.summary.toHere + st.summary.conflicts;
+      const syncChanges = st.summary.toCloud + st.summary.toHere + st.summary.conflicts;
+      const n = Math.max(syncChanges, localChanges);
       if (n === 0 && st.link.lastPublishAt) {
         label = "Live";
         icon = "check";
@@ -66,11 +75,15 @@ export function CloudPill() {
         tone = st.summary.conflicts ? "warn" : "";
         tip = n > 0 ? `${n} ${n === 1 ? "change" : "changes"} ready to publish to ${host}` : `Publish ${st.link.siteName}`;
       }
-    } else if (st.link.lastPublishAt) {
+    } else if (st.link.lastPublishAt && localChanges === 0) {
       label = "Live";
       icon = "check";
       tone = "ok";
       tip = `Live at ${host}`;
+    } else {
+      label = "Publish";
+      count = localChanges > 0 ? localChanges : null;
+      tip = localChanges > 0 ? `${localChanges} ${localChanges === 1 ? "change" : "changes"} ready to publish to ${host}` : `Publish ${st.link.siteName}`;
     }
   }
 

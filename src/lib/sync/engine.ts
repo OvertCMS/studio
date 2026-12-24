@@ -18,7 +18,7 @@ import { content as contentApi, currentSite, media, mediaSrc, portable, sites as
 import type { CloudProject } from "../cloud";
 import { store } from "../store";
 import { getLocalSyncEnvVars } from "../siteEnv";
-import { markWorkspaceCodeDirty, refreshPreview } from "../workspace";
+import { markWorkspaceCodeDirty, refreshPreview, setWorkspacePreviewStatus } from "../workspace";
 import { call as desktopCall, DesktopError } from "../../desktop/desktop";
 import { cloudLink, cloudLinkAvailable, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
 import {
@@ -308,7 +308,7 @@ export async function runSync(
     contentChoices?: Record<string, Side>;
     content?: boolean;
     publish?: boolean;
-    publishDrafts?: boolean;
+    publishDrafts?: boolean | string[];
     signal?: AbortSignal;
     onProgress?: (p: SyncProgress) => void;
   },
@@ -328,7 +328,7 @@ async function runSyncInner(
     contentChoices?: Record<string, Side>;
     content?: boolean;
     publish?: boolean;
-    publishDrafts?: boolean;
+    publishDrafts?: boolean | string[];
     signal?: AbortSignal;
     onProgress?: (p: SyncProgress) => void;
   },
@@ -405,9 +405,10 @@ async function runSyncInner(
     const pushedContentKeys: string[] = [];
     const pulledContentKeys: string[] = [];
 
-    // 0. Optionally publish local drafts before syncing so they appear on the public Delivery API.
-    if (opts.publishDrafts) {
-      const drafts = draftEntries(localContent);
+    // 0. Optionally publish selected local drafts before syncing so they appear on the public Delivery API.
+    if (opts.publishDrafts === true || (Array.isArray(opts.publishDrafts) && opts.publishDrafts.length > 0)) {
+      const selected = Array.isArray(opts.publishDrafts) ? new Set(opts.publishDrafts) : null;
+      const drafts = draftEntries(localContent).filter((d) => !selected || selected.has(d.id));
       if (drafts.length > 0) {
         opts.onProgress?.({
           step: "content",
@@ -420,8 +421,8 @@ async function runSyncInner(
           for (const d of drafts) {
             if (opts.signal?.aborted) break;
             const current = await contentApi.get(d.postType, d.id, d.locale);
-            if (current.status === "draft") {
-              await contentApi.publish(d.postType, d.id, current.version, { commitMessage: "Publish draft with site" }, d.locale);
+            if (current.status === "draft" || current.status === "published") {
+              await contentApi.publish(d.postType, d.id, current.version, { commitMessage: "Publish entry with site" }, d.locale);
               publishedNow++;
             }
           }
@@ -653,6 +654,7 @@ async function runSyncInner(
             result.liveUrl = res.liveUrl?.replace(/\/+$/, "") || link.liveUrl;
             saved.liveUrl = result.liveUrl;
             saved.lastPublishAt = new Date().toISOString();
+            setWorkspacePreviewStatus(check.site, { liveUrl: result.liveUrl, published: true, hasUnpublishedCode: false });
             // Auto-populate local site's baseUrl on first publish so Search & AI (sitemap/robots/llms.txt)
             // immediately uses the real live address.
             if (result.liveUrl && currentSite() === check.site && store.site && !store.site.baseUrl) {
@@ -769,7 +771,9 @@ export function refreshSyncStatus(): Promise<void> {
       if (epoch !== syncCheckEpoch) return;
       const codeSum = summarize(check.plan);
       const contentSum = summarizeContent(check.contentPlan);
-      const toCloud = codeSum.toCloud + contentSum.toCloud;
+      const pushContentKeys = new Set(check.contentPlan.push.map((i) => i.key));
+      const unpublishedDrafts = draftEntries(check.localContent).filter((d) => !pushContentKeys.has(d.key)).length;
+      const toCloud = codeSum.toCloud + contentSum.toCloud + unpublishedDrafts;
       const toHere = codeSum.toHere + contentSum.toHere;
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";

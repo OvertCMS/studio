@@ -633,16 +633,27 @@ export interface DraftEntryInfo {
   locale: string;
   label: string;
   detail?: string;
+  kind: "draft" | "changed";
 }
 
-/** Returns all unpublished draft entries in a ContentSnapshot (excluding trashed/archived). */
+/** Returns all entries with unpublished content (new drafts or published entries with modified draftData). */
 export function draftEntries(snap: ContentSnapshot): DraftEntryInfo[] {
   const out: DraftEntryInfo[] = [];
   for (const rec of Object.values(snap.records)) {
     if (rec.kind !== "entry") continue;
     const d = rec.raw.data;
     const status = str(d.status) || "draft";
-    if (status !== "draft") continue;
+    if (status === "trashed" || status === "archived" || status === "scheduled") continue;
+    let kind: "draft" | "changed" | null = null;
+    if (status === "draft") {
+      kind = "draft";
+    } else if (status === "published") {
+      const hasPublished = d.publishedData !== undefined && d.publishedData !== null;
+      if (!hasPublished || stableStringify(d.draftData ?? {}) !== stableStringify(d.publishedData)) {
+        kind = "changed";
+      }
+    }
+    if (!kind) continue;
     const id = str(d.id);
     const postType = str(d.postTypeSlug);
     if (!id || !postType) continue;
@@ -654,6 +665,7 @@ export function draftEntries(snap: ContentSnapshot): DraftEntryInfo[] {
       locale: str(d.locale) || "en",
       label: rec.label,
       detail: rec.detail,
+      kind,
     });
   }
   return out.sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));

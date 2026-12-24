@@ -13,7 +13,7 @@ import { useStore } from "../lib/store";
 import { currentSite } from "../lib/api";
 import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../lib/cloud";
 import { cloudLink, cloudLinkAppUrl } from "../lib/sync/cloudLink";
-import { draftEntries, publishedEntryCount, resolveContent } from "../lib/sync/contentPlan";
+import { draftEntries, resolveContent } from "../lib/sync/contentPlan";
 import { checkSync, ensureCloudProject, linkSite, linkStore, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
 import { resolve, type Side } from "../lib/sync/plan";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
@@ -122,8 +122,7 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
       const checked = await checkSync(l, "here");
       if (ctrl.signal.aborted) return;
       setCheck(checked);
-      const autoPublishDrafts = publishedEntryCount(checked.localContent) === 0 && draftEntries(checked.localContent).length > 0;
-      const res = await runSync(checked, { choices: {}, content: true, publish: true, publishDrafts: autoPublishDrafts, signal: ctrl.signal, onProgress: setProgress });
+      const res = await runSync(checked, { choices: {}, content: true, publish: true, publishDrafts: true, signal: ctrl.signal, onProgress: setProgress });
       if (ctrl.signal.aborted) return;
       setLink((await linkStore.get().catch(() => null)) ?? l);
       setResult(res);
@@ -237,13 +236,13 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
         s.toast("This site is no longer linked to Cloud. Nothing on Cloud was changed.", "success");
         onClose();
       }}
-      onRun={async (choices, contentChoices, content, publish, publishDrafts) => {
+      onRun={async (choices, contentChoices, content, publish, publishDraftIds) => {
         const ctrl = new AbortController();
         syncAbort.current = ctrl;
         setStep("running");
         setProgress(null);
         try {
-          const res = await runSync(check, { choices, contentChoices, content, publish, publishDrafts, signal: ctrl.signal, onProgress: setProgress });
+          const res = await runSync(check, { choices, contentChoices, content, publish, publishDrafts: publishDraftIds, signal: ctrl.signal, onProgress: setProgress });
           if (ctrl.signal.aborted) return;
           setLink((await linkStore.get().catch(() => null)) ?? link);
           setResult(res);
@@ -575,21 +574,25 @@ function ReviewStep({
   check: SyncCheck;
   onClose: () => void;
   onUnlink: () => Promise<void>;
-  onRun: (choices: Record<string, Side>, contentChoices: Record<string, Side>, content: boolean, publish: boolean, publishDrafts: boolean) => Promise<void>;
+  onRun: (choices: Record<string, Side>, contentChoices: Record<string, Side>, content: boolean, publish: boolean, publishDraftIds: string[]) => Promise<void>;
 }) {
   const { link } = check;
   const [choices, setChoices] = useState<Record<string, Side>>({});
   const [contentChoices, setContentChoices] = useState<Record<string, Side>>({});
   const drafts = useMemo(() => draftEntries(check.localContent), [check.localContent]);
-  const publishedCount = useMemo(() => publishedEntryCount(check.localContent), [check.localContent]);
-  const [publishDrafts, setPublishDrafts] = useState(() => drafts.length > 0 && publishedCount === 0);
+  // All drafts are ON by default so publishing puts everything live unless toggled off to stay a draft.
+  const [keepAsDraft, setKeepAsDraft] = useState<Record<string, boolean>>({});
+  const selectedDraftIds = useMemo(() => drafts.filter((d) => !keepAsDraft[d.id]).map((d) => d.id), [drafts, keepAsDraft]);
+  const allDraftsOn = drafts.length > 0 && selectedDraftIds.length === drafts.length;
   const plan = useMemo(() => resolve(check.plan, choices, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload }), [check, choices]);
   const contentPlan = useMemo(() => resolveContent(check.contentPlan, contentChoices, check.localContent, check.cloudContent), [check, contentChoices]);
   const held = plan.blocked.filter((b) => !b.config);
   const open = plan.conflicts.length + contentPlan.conflicts.length;
   const hasPull = plan.pull.length > 0 || contentPlan.pull.length > 0;
-  const hasDraftPublish = publishDrafts && drafts.length > 0;
-  const nothing = !plan.push.length && !plan.pull.length && !contentPlan.push.length && !contentPlan.pull.length && !open && !hasDraftPublish;
+  const pushKeys = useMemo(() => new Set(contentPlan.push.map((i) => i.key)), [contentPlan.push]);
+  const extraDraftPublishes = selectedDraftIds.filter((id) => !pushKeys.has(`entry:${id}`)).length;
+  const totalContentPublish = contentPlan.push.length + extraDraftPublishes;
+  const nothing = !plan.push.length && !plan.pull.length && !totalContentPublish && !contentPlan.pull.length && !open;
   const blockedHint = open > 0 ? "Choose Local or Live for each conflict above to continue" : undefined;
 
   return (
@@ -608,11 +611,11 @@ function ReviewStep({
             Cancel
           </Button>
           {hasPull && (
-            <Button kind="outline" onClick={() => void onRun(choices, contentChoices, true, false, publishDrafts)} disabled={open > 0} data-tip={blockedHint} data-cloud-sync-run="">
+            <Button kind="outline" onClick={() => void onRun(choices, contentChoices, true, false, selectedDraftIds)} disabled={open > 0} data-tip={blockedHint} data-cloud-sync-run="">
               Sync only
             </Button>
           )}
-          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true, publishDrafts)} disabled={open > 0} data-tip={blockedHint} data-cloud-sync-live="">
+          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true, selectedDraftIds)} disabled={open > 0} data-tip={blockedHint} data-cloud-sync-live="">
             {link.lastPublishAt ? "Publish updates" : "Publish now"}
           </Button>
         </>
@@ -635,9 +638,8 @@ function ReviewStep({
             : [
                 plan.push.length && `${plural(plan.push.length, "file")} to publish`,
                 plan.pull.length && `${plural(plan.pull.length, "file")} to pull`,
-                contentPlan.push.length && `${plural(contentPlan.push.length, "content update")} to publish`,
+                totalContentPublish && `${plural(totalContentPublish, "content update")} to publish`,
                 contentPlan.pull.length && `${plural(contentPlan.pull.length, "live update")} to bring here`,
-                hasDraftPublish && `${plural(drafts.length, "draft")} to publish live`,
                 open && `${plural(open, "conflict")} to choose`,
               ]
                 .filter(Boolean)
@@ -645,27 +647,41 @@ function ReviewStep({
         </p>
 
         {drafts.length > 0 && (
-          <div className="sync-option" data-cloud-sync-drafts="">
-            <div>
-              <div className="sync-option-title">
-                {publishedCount === 0
-                  ? `Publish ${plural(drafts.length, "draft entry", "draft entries")}`
-                  : `Also publish ${plural(drafts.length, "draft entry", "draft entries")}`}
-              </div>
-              <p className="muted small">
-                {publishDrafts
-                  ? drafts.length === 1
-                    ? `"${drafts[0]!.label}" will be published so it appears on your live site.`
-                    : `${drafts.length} drafts will be published so they appear on your live site.`
-                  : "Drafts only appear in Studio preview, not on your live site."}
-              </p>
+          <section className="sync-group" data-cloud-sync-drafts="">
+            <div className="sync-group-head static">
+              <Icon name="pages" size={14} />
+              <span>Entries</span>
+              <span className="sync-count">
+                {selectedDraftIds.length}/{drafts.length}
+              </span>
+              <span className="sync-draft-all">
+                <span className="muted small">All</span>
+                <Switch
+                  checked={allDraftsOn}
+                  onChange={(on) => setKeepAsDraft(on ? {} : Object.fromEntries(drafts.map((d) => [d.id, true])))}
+                  label="Publish all entries"
+                />
+              </span>
             </div>
-            <Switch
-              checked={publishDrafts}
-              onChange={setPublishDrafts}
-              label={publishedCount === 0 ? "Publish draft entries live" : "Also publish draft entries"}
-            />
-          </div>
+            <ul className="sync-paths sync-draft-list">
+              {drafts.map((d) => {
+                const on = !keepAsDraft[d.id];
+                return (
+                  <li key={d.id}>
+                    <span className="sync-draft-label ellipsis" data-tip={d.detail ? `${d.label} (${d.detail})` : d.label} data-tip-overflow="">
+                      {d.label}
+                      {!on && <span className="muted small"> · Draft</span>}
+                    </span>
+                    <Switch
+                      checked={on}
+                      onChange={(checked) => setKeepAsDraft((prev) => ({ ...prev, [d.id]: !checked }))}
+                      label={`Publish ${d.label}`}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         )}
 
         {check.contentPlan.conflicts.length > 0 && (

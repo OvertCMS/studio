@@ -2424,6 +2424,21 @@ button.sync-group-head:hover {
 .sync-choices li {
   min-height: 39px;
 }
+.sync-draft-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+.sync-draft-list li {
+  justify-content: space-between;
+  min-height: 36px;
+  padding: 0 10px 0 32px;
+}
+.sync-draft-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .sync-option {
   display: flex;
   align-items: flex-start;
