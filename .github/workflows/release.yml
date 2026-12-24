@@ -149,11 +149,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Checkout OvertCMS Core (pinned v0.4.1)
+      - name: Checkout OvertCMS Core (pinned v0.4.2)
         uses: actions/checkout@v4
         with:
           repository: OvertCMS/overt-cms-core
-          ref: v0.4.1
+          ref: v0.4.2
           path: _overt-cms-core
 
       - name: Checkout OvertCMS Templates

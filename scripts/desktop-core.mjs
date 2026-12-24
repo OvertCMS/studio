@@ -12,7 +12,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync } from "no
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const REQUIRED_CORE_TAG = "v0.4.1";
+const REQUIRED_CORE_TAG = "v0.4.2";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const triple =

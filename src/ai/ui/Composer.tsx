@@ -441,7 +441,7 @@ function PermissionPill() {
         aria-expanded={Boolean(at)}
         aria-label={`Permissions: ${mode === "full" ? "Full access" : "Ask"}`}
         data-permission-pill={mode}
-        data-tip={mode === "full" ? "Full access: routine edits and non-secret file reads run without prompts" : "Ask: prompts before sensitive actions or reading folders outside this site"}
+        data-tip={mode === "full" ? "Full access: runs without approval prompts; connected CLIs also bypass their permission checks" : "Ask: prompts before sensitive actions or reading folders outside this site"}
       >
         <Icon name={mode === "full" ? "bolt" : "shield"} size={12} />
         <span>{mode === "full" ? "Full access" : "Ask"}</span>
@@ -463,7 +463,7 @@ function PermissionPill() {
             <Icon name="bolt" size={14} />
             <span className="perm-opt-text">
               <strong>Full access</strong>
-              <span className="muted small">Auto-approve routine actions; secret files stay blocked</span>
+              <span className="muted small">Auto-approve actions and bypass CLI permission checks</span>
             </span>
             <span className="menu-check" aria-hidden="true">
               {mode === "full" && <Icon name="check" size={14} />}
