@@ -14,7 +14,7 @@
  * The base is saved after every sync, so the next one only moves what changed since.
  */
 import { useSyncExternalStore } from "react";
-import { currentSite, media, mediaSrc, portable, sites as sitesApi } from "../api";
+import { content as contentApi, currentSite, media, mediaSrc, portable, sites as sitesApi } from "../api";
 import type { CloudProject } from "../cloud";
 import { store } from "../store";
 import { getLocalSyncEnvVars } from "../siteEnv";
@@ -23,6 +23,7 @@ import { call as desktopCall, DesktopError } from "../../desktop/desktop";
 import { cloudLink, cloudLinkAvailable, type CloudCapabilities, type ContentImportResult } from "./cloudLink";
 import {
   buildPortablePatch,
+  draftEntries,
   nextContentBase,
   importedKeys,
   parsePortableNDJSON,
@@ -81,6 +82,7 @@ export interface SyncResult {
   content?: ContentImportResult;
   contentPushed?: number;
   contentPulled?: number;
+  draftsPublished?: number;
   contentPullError?: string;
   contentPullWarnings?: string[];
   mediaUploaded?: number;
@@ -306,6 +308,7 @@ export async function runSync(
     contentChoices?: Record<string, Side>;
     content?: boolean;
     publish?: boolean;
+    publishDrafts?: boolean;
     signal?: AbortSignal;
     onProgress?: (p: SyncProgress) => void;
   },
@@ -325,6 +328,7 @@ async function runSyncInner(
     contentChoices?: Record<string, Side>;
     content?: boolean;
     publish?: boolean;
+    publishDrafts?: boolean;
     signal?: AbortSignal;
     onProgress?: (p: SyncProgress) => void;
   },
@@ -333,7 +337,9 @@ async function runSyncInner(
   const here = hereFor(check.site);
   const syncContent = !check.contentExportError && (opts.content ?? Boolean(opts.publish));
   const plan = resolve(check.plan, opts.choices ?? {}, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload });
-  const contentPlan = resolveContent(check.contentPlan, opts.contentChoices ?? {}, check.localContent, check.cloudContent);
+  let localContent = check.localContent;
+  let localContentRaw = check.localContentRaw;
+  let contentPlan = resolveContent(check.contentPlan, opts.contentChoices ?? {}, localContent, check.cloudContent);
   const result: SyncResult = { pushed: [], pulled: [], failed: [] };
   if (check.contentExportError && (opts.content ?? Boolean(opts.publish))) {
     result.contentPullError = check.contentExportError;
@@ -399,12 +405,51 @@ async function runSyncInner(
     const pushedContentKeys: string[] = [];
     const pulledContentKeys: string[] = [];
 
+    // 0. Optionally publish local drafts before syncing so they appear on the public Delivery API.
+    if (opts.publishDrafts) {
+      const drafts = draftEntries(localContent);
+      if (drafts.length > 0) {
+        opts.onProgress?.({
+          step: "content",
+          done: 0,
+          total: drafts.length,
+          label: `Publishing ${drafts.length === 1 ? "1 draft entry" : `${drafts.length} draft entries`}…`,
+        });
+        try {
+          let publishedNow = 0;
+          for (const d of drafts) {
+            if (opts.signal?.aborted) break;
+            const current = await contentApi.get(d.postType, d.id, d.locale);
+            if (current.status === "draft") {
+              await contentApi.publish(d.postType, d.id, current.version, { commitMessage: "Publish draft with site" }, d.locale);
+              publishedNow++;
+            }
+          }
+          if (publishedNow > 0 && !opts.signal?.aborted) {
+            result.draftsPublished = publishedNow;
+            localContentRaw = await (await portable.export()).blob.text();
+            localContent = parsePortableNDJSON(localContentRaw);
+            const contentPrefer = !link.lastPublishAt && !link.contentSyncedAt ? "here" : undefined;
+            contentPlan = resolveContent(
+              planContentSync(localContent, check.cloudContent, link.contentBase, { prefer: contentPrefer }),
+              opts.contentChoices ?? {},
+              localContent,
+              check.cloudContent,
+            );
+            if (store.slug) void store.openSite(store.slug).catch(() => undefined);
+          }
+        } catch (err) {
+          result.content = { dryRun: true, siteSlug: link.siteSlug, components: 0, postTypes: 0, media: 0, entries: 0, redirects: 0, forms: 0, errors: [`Could not publish local drafts: ${reason(err)}`] };
+        }
+      }
+    }
+
     // 1. Push Local -> Cloud.
-    if (contentPlan.push.length > 0) {
+    if (contentPlan.push.length > 0 && !result.content?.errors?.length && !opts.signal?.aborted) {
       opts.onProgress?.({ step: "content", done: 0, total: 2, label: "Syncing content and media to live…" });
       try {
         const pushKeys = contentPlan.push.map((i) => i.key);
-        const patch = buildPortablePatch(check.localContent, pushKeys);
+        const patch = buildPortablePatch(localContent, pushKeys);
 
         // Upload missing local media binaries BEFORE NDJSON import so Core deduplicates by SHA-256 and remaps URLs.
         if (check.caps.mediaSync) {
@@ -424,12 +469,12 @@ async function runSyncInner(
             const candidates = contentPlan.firstSync
               ? localAssets
               : localAssets.filter((a) => {
-                  const sha = shaOf(a as { id: string; sha256?: string }, check.localContent);
+                  const sha = shaOf(a as { id: string; sha256?: string }, localContent);
                   return neededIds.has(a.id) || !sha || !cloudBySha.has(sha);
                 });
             const missing = candidates.filter((a) => {
               if (!a.filename) return false;
-              const sha = shaOf(a as { id: string; sha256?: string }, check.localContent);
+              const sha = shaOf(a as { id: string; sha256?: string }, localContent);
               if (sha && cloudBySha.has(sha)) return false;
               return !cloudByNameSize.has(`${a.filename}|${a.byteSize ?? 0}`);
             });
@@ -491,14 +536,14 @@ async function runSyncInner(
     if (contentPlan.pull.length > 0 && !opts.signal?.aborted) {
       opts.onProgress?.({ step: "content", done: 0, total: 2, label: "Bringing live content updates here…" });
       try {
-        if (check.localContentRaw.trim()) {
-          await here.backupContent(check.localContentRaw);
+        if (localContentRaw.trim()) {
+          await here.backupContent(localContentRaw);
         }
         const pullKeys = contentPlan.pull.map((i) => i.key);
         const patch = buildPortablePatch(check.cloudContent, pullKeys);
 
         // Download any Cloud media referenced by pulled entries BEFORE importing NDJSON into local Core.
-        const missingLocalMedia = patch.mediaNeeded.filter((m) => !(m.sha256 && check.localContent.mediaBySha256[m.sha256]) && !check.localContent.mediaById[m.id]);
+        const missingLocalMedia = patch.mediaNeeded.filter((m) => !(m.sha256 && localContent.mediaBySha256[m.sha256]) && !localContent.mediaById[m.id]);
         if (missingLocalMedia.length > 0) {
           let pulledMedia = 0;
           await pool(missingLocalMedia, 3, async (asset) => {
@@ -537,7 +582,7 @@ async function runSyncInner(
       }
     }
 
-    saved.contentBase = nextContentBase(link.contentBase, check.localContent, check.cloudContent, pushedContentKeys, pulledContentKeys);
+    saved.contentBase = nextContentBase(link.contentBase, localContent, check.cloudContent, pushedContentKeys, pulledContentKeys);
   }
 
   // Live on Cloud: sync encrypted user env vars first (including deleting keys removed locally)

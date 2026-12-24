@@ -115,6 +115,40 @@ describe("publishing", () => {
     expect(went("/cloud-link").find((c) => c.method === "PUT")?.headers.get("X-OvertCMS-Site")).toBe("shop");
   });
 
+  it("publishes local draft entries before syncing when publishDrafts is enabled", async () => {
+    const draftEntry = '{"type":"entry","data":{"id":"e1","postTypeSlug":"posts","locale":"en","status":"draft","slug":"hi","draftData":{"title":"Hi"}}}\n';
+    const publishedEntry = '{"type":"entry","data":{"id":"e1","postTypeSlug":"posts","locale":"en","status":"published","slug":"hi","draftData":{"title":"Hi"},"publishedData":{"title":"Hi"}}}\n';
+    const localContent = parsePortableNDJSON(header + draftEntry);
+    const cloudContent = parsePortableNDJSON(header + draftEntry);
+    const check = mkCheck({
+      localContent,
+      cloudContent,
+      localContentRaw: header + draftEntry,
+      contentPlan: planContentSync(localContent, cloudContent, localContent.hashes),
+      link: { ...link, contentBase: localContent.hashes, contentSyncedAt: "2026-12-24T00:00:00Z", lastPublishAt: "2026-12-24T00:00:00Z" },
+    });
+    let published = false;
+    answer = (c) => {
+      if (c.url.includes("/posts/entries/e1/publish")) {
+        published = true;
+        return json({ entry: { id: "e1", status: "published", version: 2 } });
+      }
+      if (c.url.includes("/posts/entries/e1")) {
+        return json({ entry: { id: "e1", status: "draft", version: 1 } });
+      }
+      if (/\/sites\/[^/]+\/export/.test(c.url)) {
+        return new Response(header + (published ? publishedEntry : draftEntry));
+      }
+      return undefined;
+    };
+    const r = await runSync(check, { publish: true, publishDrafts: true });
+    expect(r.draftsPublished).toBe(1);
+    expect(r.contentPushed).toBeGreaterThan(0);
+    expect(r.liveUrl).toBe("https://live.example");
+    expect(went("/posts/entries/e1/publish")).toHaveLength(1);
+    expect(went("/import").length).toBeGreaterThanOrEqual(2); // dry-run + live import
+  });
+
   it("says nothing is wrong when nothing failed", () => {
     expect(notReadyToPublish({ pushed: [], pulled: [], failed: [] })).toBeUndefined();
   });

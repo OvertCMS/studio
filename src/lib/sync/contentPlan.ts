@@ -625,6 +625,50 @@ export function nextContentBase(prev: ContentBase | null | undefined, here: Cont
   return out;
 }
 
+export interface DraftEntryInfo {
+  key: string;
+  id: string;
+  postType: string;
+  slug: string;
+  locale: string;
+  label: string;
+  detail?: string;
+}
+
+/** Returns all unpublished draft entries in a ContentSnapshot (excluding trashed/archived). */
+export function draftEntries(snap: ContentSnapshot): DraftEntryInfo[] {
+  const out: DraftEntryInfo[] = [];
+  for (const rec of Object.values(snap.records)) {
+    if (rec.kind !== "entry") continue;
+    const d = rec.raw.data;
+    const status = str(d.status) || "draft";
+    if (status !== "draft") continue;
+    const id = str(d.id);
+    const postType = str(d.postTypeSlug);
+    if (!id || !postType) continue;
+    out.push({
+      key: rec.key,
+      id,
+      postType,
+      slug: str(d.slug),
+      locale: str(d.locale) || "en",
+      label: rec.label,
+      detail: rec.detail,
+    });
+  }
+  return out.sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+}
+
+/** Count of entries currently published in a ContentSnapshot. */
+export function publishedEntryCount(snap: ContentSnapshot): number {
+  let n = 0;
+  for (const rec of Object.values(snap.records)) {
+    if (rec.kind !== "entry") continue;
+    if (str(rec.raw.data.status) === "published") n++;
+  }
+  return n;
+}
+
 export function summarizeContent(plan: ContentSyncPlan): { toCloud: number; toHere: number; conflicts: number; state: "in-sync" | "ahead" | "behind" | "diverged" } {
   const toCloud = plan.push.length;
   const toHere = plan.pull.length;
