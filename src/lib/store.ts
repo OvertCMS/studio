@@ -432,6 +432,52 @@ export class Store {
   }
 
   /**
+   * Reloads the open site's schema, metadata, media, and entries from Core in place without
+   * resetting modals, tabs, or open dialogs (used after sync publishes drafts or pulls content).
+   */
+  async refreshInPlace(): Promise<void> {
+    const slug = this.slug;
+    if (!slug) return;
+    const api = this.api;
+    const [schema, site, visibility, assets] = await Promise.all([
+      api.content.schema(),
+      api.site.get(),
+      delivery.visibility(),
+      this.can("media:read") ? api.media.list().catch(() => []) : Promise.resolve([] as MediaAsset[]),
+    ]);
+    if (this.slug !== slug) return;
+    const collections = schema.postTypes.filter((p) => p.kind !== "singleton");
+    const singletons = schema.postTypes.filter((p) => p.kind === "singleton");
+    const [lists, singles] = await Promise.all([
+      Promise.all(collections.map((pt) => api.content.list(pt.slug).catch((err: unknown) => this.unreadableOr(pt.slug, err, [] as AdminEntry[])))),
+      Promise.all(singletons.map((pt) => this.loadSingleton(api, pt.slug))),
+    ]);
+    if (this.slug !== slug) return;
+    this.schema = schema;
+    this.site = site;
+    this.visibility = visibility;
+    this.assets = assets;
+    rememberAssetUrls(assets);
+    this.model = buildSiteModel(schema, this.manifest);
+    this.entries.clear();
+    this.order.clear();
+    this.unreadable.clear();
+    const removed = new Set(readJSON<string[]>("removed", []));
+    collections.forEach((pt, i) => {
+      const list = [...lists[i]!].filter((a) => a.status !== "trashed" && a.status !== "archived" && !a.trashedAt).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      this.order.set(pt.slug, list.map((a) => a.id));
+      for (const a of list) this.entries.set(a.id, { ...this.ingest(a, false), removed: removed.has(a.id) });
+    });
+    singletons.forEach((pt, i) => {
+      const found = singles[i] ?? [];
+      if (!found.length) return;
+      this.order.set(pt.slug, found.map((a) => a.id));
+      for (const a of found) this.entries.set(a.id, this.ingest(a, true));
+    });
+    this.emit();
+  }
+
+  /**
    * Schema Studio changed the schema: fetch it again and rebuild the site model in place (canvas,
    * content and inspector follow at once), loading the entries of new models and dropping those of
    * removed ones. Working copies of everything else stay.

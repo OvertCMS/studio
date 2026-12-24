@@ -437,7 +437,7 @@ async function runSyncInner(
               localContent,
               check.cloudContent,
             );
-            if (store.slug) void store.openSite(store.slug).catch(() => undefined);
+            if (store.slug === check.site) await store.refreshInPlace().catch(() => undefined);
           }
         } catch (err) {
           result.content = { dryRun: true, siteSlug: link.siteSlug, components: 0, postTypes: 0, media: 0, entries: 0, redirects: 0, forms: 0, errors: [`Could not publish local drafts: ${reason(err)}`] };
@@ -575,7 +575,7 @@ async function runSyncInner(
             result.contentPulled = taken.length;
             result.contentPullWarnings = liveRes.summary?.warnings ?? [];
             saved.contentSyncedAt = new Date().toISOString();
-            if (store.slug) void store.openSite(store.slug).catch(() => undefined);
+            if (store.slug === check.site) await store.refreshInPlace().catch(() => undefined);
           }
         }
       } catch (err) {
