@@ -125,4 +125,23 @@ describe("comparing", () => {
     answer = (c) => (c.url.includes("/capabilities") ? json({ error: { message: "Cloud is busy" } }, 503) : c.url.includes("/manifest") ? json({ files: [] }) : c.url.includes("/remote") ? json({ snapshot: "s", files: [] }) : undefined);
     await expect(checkSync(link)).rejects.toThrow(/busy/);
   });
+
+  it("prefers local content on an unpublished site so retrying a first publish never conflicts on site settings", async () => {
+    const localSite = '{"type":"site","data":{"name":"Bytenary","defaultLocale":"en","locales":["en"]}}\n';
+    const cloudSite = '{"type":"site","data":{"name":"Default","defaultLocale":"en","locales":["en"]}}\n';
+    answer = (c) => {
+      if (c.url.includes("/capabilities")) return json({ workspaceRawUpload: true, mediaSync: true, staticPublish: true, siteEnvVars: false });
+      if (c.url.includes("/manifest")) return json({ files: [] });
+      if (c.url.includes("/export.zip") || c.url.includes("/workspace/export")) return new Response("zip");
+      if (c.url.includes("/remote")) return json({ snapshot: "s", files: [] });
+      if (/\/sites\/[^/]+\/export/.test(c.url)) {
+        const isCloud = c.url.includes("/core/") || c.url.includes("cloud-proxy") || c.url.includes("cloud.example");
+        return new Response(header + (isCloud ? cloudSite : localSite));
+      }
+      return undefined;
+    };
+    const checked = await checkSync({ ...link, lastPublishAt: undefined, contentSyncedAt: undefined, contentBase: undefined });
+    expect(checked.contentPlan.conflicts).toEqual([]);
+    expect(checked.contentPlan.push.map((i) => i.key)).toContain("site:settings");
+  });
 });

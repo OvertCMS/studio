@@ -67,10 +67,12 @@ export interface PlanOptions {
 
 const changeOf = (now: string | undefined, base: string | undefined): Change => (now === undefined ? "removed" : base === undefined ? "added" : "changed");
 
+const isConfigPath = (path: string) => (!path.startsWith("src/") && !path.startsWith("public/")) || path === "public/_headers" || path === "public/_redirects";
+
 /** Why a file cannot go to Cloud, or null. */
 function pushProblem(f: FileInfo | undefined, path: string, opts: PlanOptions): { reason: string; config: boolean } | null {
   const w = writableProblem(path);
-  if (w) return { reason: w, config: !path.startsWith("src/") && !path.startsWith("public/") };
+  if (w) return { reason: w, config: isConfigPath(path) };
   if (!f) return null; // a removal
   if (f.binary && !opts.binaryUpload) return { reason: "Images, fonts and other binary files go to Cloud once it accepts them from the app.", config: false };
   if (!f.binary && f.bytes > MAX_FILE_BYTES) return { reason: "Larger than 256 KB, Cloud's limit for a source file.", config: false };
@@ -80,7 +82,7 @@ function pushProblem(f: FileInfo | undefined, path: string, opts: PlanOptions): 
 /** Why a file cannot come here from Cloud, or null. */
 function pullProblem(path: string): { reason: string; config: boolean } | null {
   const w = writableProblem(path);
-  return w ? { reason: w, config: !path.startsWith("src/") && !path.startsWith("public/") } : null;
+  return w ? { reason: w, config: isConfigPath(path) } : null;
 }
 
 export function planSync(here: Manifest, cloud: Manifest, base: Base | null, opts: PlanOptions = {}): SyncPlan {

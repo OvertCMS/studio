@@ -524,8 +524,20 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
 
 // 3. What will move ---------------------------------------------------------------------------------
 
-function PathList({ title, items, tone, icon }: { title: string; items: { path: string; note?: string }[]; tone?: "muted"; icon: string }) {
-  const [open, setOpen] = useState(items.length <= 6);
+function PathList({
+  title,
+  items,
+  tone,
+  icon,
+  defaultOpen = false,
+}: {
+  title: string;
+  items: { path: string; note?: string }[];
+  tone?: "muted";
+  icon: string;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   if (!items.length) return null;
   return (
     <section className={cx("sync-group", tone === "muted" && "muted")}>
@@ -569,17 +581,17 @@ function ReviewStep({
   const [contentChoices, setContentChoices] = useState<Record<string, Side>>({});
   const plan = useMemo(() => resolve(check.plan, choices, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload }), [check, choices]);
   const contentPlan = useMemo(() => resolveContent(check.contentPlan, contentChoices, check.localContent, check.cloudContent), [check, contentChoices]);
-  const config = plan.blocked.filter((b) => b.config);
   const held = plan.blocked.filter((b) => !b.config);
   const open = plan.conflicts.length + contentPlan.conflicts.length;
   const hasPull = plan.pull.length > 0 || contentPlan.pull.length > 0;
   const nothing = !plan.push.length && !plan.pull.length && !contentPlan.push.length && !contentPlan.pull.length && !open;
+  const blockedHint = open > 0 ? "Choose Local or Live for each conflict above to continue" : undefined;
 
   return (
     <Modal
       title={`Publish ${link.siteName}`}
       onClose={onClose}
-      width={580}
+      width={500}
       footer={
         <>
           <span className="modal-foot-note">
@@ -591,11 +603,11 @@ function ReviewStep({
             Cancel
           </Button>
           {hasPull && (
-            <Button kind="outline" onClick={() => void onRun(choices, contentChoices, true, false)} disabled={open > 0} data-cloud-sync-run="">
+            <Button kind="outline" onClick={() => void onRun(choices, contentChoices, true, false)} disabled={open > 0} title={blockedHint} data-cloud-sync-run="">
               Sync only
             </Button>
           )}
-          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true)} disabled={open > 0} data-cloud-sync-live="">
+          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true)} disabled={open > 0} title={blockedHint} data-cloud-sync-live="">
             {link.lastPublishAt ? "Publish updates" : "Publish now"}
           </Button>
         </>
@@ -614,13 +626,13 @@ function ReviewStep({
 
         <p className="sync-summary" data-cloud-sync-summary="">
           {nothing
-            ? "Code and content match your live site. Publish again anytime to rebuild."
+            ? "Everything matches your live site. Publish anytime to rebuild."
             : [
                 plan.push.length && `${plural(plan.push.length, "file")} to publish`,
                 plan.pull.length && `${plural(plan.pull.length, "file")} to pull`,
                 contentPlan.push.length && `${plural(contentPlan.push.length, "content update")} to publish`,
-                contentPlan.pull.length && `${plural(contentPlan.pull.length, "live content update")} to bring here`,
-                open && `${open} to choose`,
+                contentPlan.pull.length && `${plural(contentPlan.pull.length, "live update")} to bring here`,
+                open && `${plural(open, "conflict")} to choose`,
               ]
                 .filter(Boolean)
                 .join(" · ")}
@@ -630,8 +642,8 @@ function ReviewStep({
           <section className="sync-group" data-cloud-sync-content-conflicts="">
             <div className="sync-group-head static">
               <Icon name="warning" size={14} />
-              <span>Content edited in both places</span>
-              {contentPlan.conflicts.length > 0 && <span className="muted small">Choose the version to keep</span>}
+              <span>Edited in both places</span>
+              {contentPlan.conflicts.length > 0 && <span className="muted small">Pick Local or Live</span>}
               <span className="sync-count">{check.contentPlan.conflicts.length}</span>
             </div>
             <ul className="sync-paths sync-choices">
@@ -662,7 +674,7 @@ function ReviewStep({
             <div className="sync-group-head static">
               <Icon name="warning" size={14} />
               <span>Files changed in both places</span>
-              {plan.conflicts.length > 0 && <span className="muted small">Choose the version to keep</span>}
+              {plan.conflicts.length > 0 && <span className="muted small">Pick Local or Live</span>}
               <span className="sync-count">{check.plan.conflicts.length}</span>
             </div>
             <ul className="sync-paths sync-choices">
@@ -691,8 +703,7 @@ function ReviewStep({
         <PathList title="Live content to bring here" icon="download" items={contentPlan.pull.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
         <PathList title="Files to publish" icon="upload" items={plan.push.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
         <PathList title="Files to bring here" icon="download" items={plan.pull.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
-        <PathList title="Not sent" icon="clock" items={held.map((b) => ({ path: b.path, note: b.reason }))} />
-        <PathList title="Config files (kept separate)" icon="settings" tone="muted" items={config.map((b) => ({ path: b.path }))} />
+        <PathList title="Skipped files" icon="clock" tone="muted" items={held.map((b) => ({ path: b.path, note: b.reason }))} />
 
         {plan.warnings.map((w) => (
           <p key={w} className="form-error">
@@ -700,7 +711,7 @@ function ReviewStep({
           </p>
         ))}
 
-        <p className="muted small">Only changed items move. Before pulling any live content locally, Studio saves an automatic backup on this computer.</p>
+        {hasPull && <p className="muted small">Before pulling live content, Studio saves an automatic local backup.</p>}
       </div>
     </Modal>
   );

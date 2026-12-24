@@ -250,7 +250,9 @@ export async function checkSync(link: CloudLinkRecord, prefer?: Side): Promise<S
   ]);
   const remote = await here.remote(zip);
   const cloud = toManifest(remote.files);
-  const plan = planSync(mine, cloud, link.base, { prefer, binaryUpload: caps.workspaceRawUpload });
+  const codePrefer = prefer ?? (!link.lastPublishAt && !link.lastSyncAt ? "here" : undefined);
+  const contentPrefer = prefer ?? (!link.lastPublishAt && !link.contentSyncedAt ? "here" : undefined);
+  const plan = planSync(mine, cloud, link.base, { prefer: codePrefer, binaryUpload: caps.workspaceRawUpload });
   if (!localExportRes.ok || !cloudExportRes.ok) {
     const which = !localExportRes.ok && !cloudExportRes.ok ? "this Mac and Cloud" : !localExportRes.ok ? "this Mac" : "Cloud";
     const empty = parsePortableNDJSON("");
@@ -278,7 +280,7 @@ export async function checkSync(link: CloudLinkRecord, prefer?: Side): Promise<S
   }
   const localContent = parsePortableNDJSON(localExportRes.text);
   const cloudContent = parsePortableNDJSON(cloudExportRes.text);
-  const contentPlan = planContentSync(localContent, cloudContent, link.contentBase, { prefer });
+  const contentPlan = planContentSync(localContent, cloudContent, link.contentBase, { prefer: contentPrefer });
   return { site, link, here: mine, cloud, snapshot: remote.snapshot, plan, caps, localContent, cloudContent, localContentRaw: localExportRes.text, contentPlan };
 }
 

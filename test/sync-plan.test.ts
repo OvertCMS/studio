@@ -63,9 +63,14 @@ describe("planSync", () => {
   });
 
   it("never syncs configuration, and says so without calling it a conflict", () => {
-    const plan = planSync(m(f("package.json", "a"), f("astro.config.mjs", "a")), m(f("package.json", "b"), f("astro.config.mjs", "b")), { "package.json": "z", "astro.config.mjs": "z" });
+    const plan = planSync(
+      m(f("package.json", "a"), f("astro.config.mjs", "a"), f("public/_headers", "a")),
+      m(f("package.json", "b"), f("astro.config.mjs", "b")),
+      { "package.json": "z", "astro.config.mjs": "z" },
+    );
     expect(plan.conflicts).toEqual([]);
     expect(plan.blocked.map((b) => [b.path, b.config])).toEqual([
+      ["public/_headers", true],
       ["astro.config.mjs", true],
       ["package.json", true],
     ]);
