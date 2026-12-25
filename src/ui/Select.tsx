@@ -284,7 +284,7 @@ export function Select<T extends string>(props: SelectProps<T>) {
         ref={trigger}
         type="button"
         id={id}
-        className={cx("select-trigger", look === "inline" ? "select-inline" : "select-field", size === "sm" && "select-sm", !chosen && display === undefined && "empty", className)}
+        className={cx("select-trigger", look === "inline" ? "select-inline" : "select-field", size === "sm" && "select-sm", !chosen && display === undefined && "unset", className)}
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}

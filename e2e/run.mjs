@@ -37,9 +37,9 @@
  *           adapter (routed to the mock): Publish stops at an Approval Card, Cancel then Approve;
  *           tools drive the browser; a guarded tool asks for a step-up code; Wipe all keys; the
  *           test keys never reach Core, the console or thread storage. Screenshots in $E2E_AI_SHOTS.
- *   audit   Dock and Ledger at https://dock.example.com and https://ledger.example.com, Anthropic
+ *   screens  Dock and Ledger at https://dock.example.com and https://ledger.example.com, Anthropic
  *           through the mock: a new chat, a chat with the preview browser, Media, Search & AI, AI
- *           models, Connect external AI and Team, light and dark at 1440×900 in $E2E_AUDIT_SHOTS,
+ *           models, Connect external AI and Team, light and dark at 1440×900 in $E2E_SCREENS_SHOTS,
  *           scanned for contrast and names; keyboard-only runs (the shell, the composer, the
  *           browser's chrome, the Approval Card, Media, the modals, ⌘K) with a ring on every stop
  *           and no trap; reduced motion. With $E2E_IMAGES set, it also writes preview.png and
@@ -60,7 +60,7 @@
  * EMPTY_CORE_PORT 8193, EMPTY_STUDIO_PORT 5191, SETTINGS_CORE_PORT 8291, SETTINGS_HOOK_PORT 8292
  * (the webhook receiver), SETTINGS_STUDIO_PORT 5191, AI_CORE_PORT 8193, AI_SITE_PORT 4491,
  * AI_STUDIO_PORT 5193, AI_MODEL_PORT 8293 (the mock model), LEDGER_CORE_PORT 8191, LEDGER_SITE_PORT 4491,
- * LEDGER_STUDIO_PORT 5191 (the audit runs Dock on the DOCK_* ports), LANG_CORE_PORT 8194, LANG_SITE_PORT 4494,
+ * LEDGER_STUDIO_PORT 5191 (screens runs Dock on the DOCK_* ports), LANG_CORE_PORT 8194, LANG_SITE_PORT 4494,
  * LANG_STUDIO_PORT 5194.
  * Output: $E2E_OUT (default e2e/out): results.json, logs, site builds; screenshots in $E2E_SHOTS
  * (default $E2E_OUT/shots), the shell's in $E2E_SHELL_SHOTS (default $E2E_SHOTS/shell), the
@@ -87,7 +87,7 @@ const TEMPLATES = resolve(
 const CLIENTS = join(TEMPLATES, "clients");
 const OUT = resolve(process.env.E2E_OUT ?? join(STUDIO, "e2e", "out"));
 const SHOTS = resolve(process.env.E2E_SHOTS ?? join(OUT, "shots"));
-const SUITES = new Set((process.env.E2E_SUITES ?? "shell,xss,empty,auth,settings,ai,audit,languages").split(",").map((s) => s.trim()).filter(Boolean));
+const SUITES = new Set((process.env.E2E_SUITES ?? "shell,xss,empty,auth,settings,ai,screens,languages").split(",").map((s) => s.trim()).filter(Boolean));
 const BIN = process.env.OVERTCMS_BIN ?? "overtcms";
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const port = (name, fallback) => Number(process.env[name] ?? fallback);
@@ -115,7 +115,7 @@ const PORTS = {
 const TOUR = resolve(process.env.E2E_TOUR_SHOTS ?? join(SHOTS, "tour"));
 const AI_SHOTS = resolve(process.env.E2E_AI_SHOTS ?? join(SHOTS, "ai"));
 const SHELL_SHOTS = resolve(process.env.E2E_SHELL_SHOTS ?? join(SHOTS, "shell"));
-const AUDIT = resolve(process.env.E2E_AUDIT_SHOTS ?? join(SHOTS, "audit"));
+const SCREEN_SHOTS = resolve(process.env.E2E_SCREENS_SHOTS ?? join(SHOTS, "screens"));
 const IMAGES = process.env.E2E_IMAGES ? resolve(process.env.E2E_IMAGES) : "";
 const SITE_API = "/admin-api/v1/sites/default";
 
@@ -1988,12 +1988,12 @@ async function settingsSuite(browser) {
       return `invited and revoked; ${rows} audit rows (${actions.join(", ")}…)`;
     });
 
-    await check(8, "Screenshots: Media and every settings screen, light and dark, 1440 and 800 wide", async () => {
+    await check(8, "Screenshots: Media and every settings screen, light and dark, 1440, 800 and 390 wide, with nothing past the edge", async () => {
       const state = await context.storageState();
       let count = 0;
       const problems = [];
       for (const scheme of ["light", "dark"]) {
-        for (const width of [1440, 800]) {
+        for (const width of [1440, 800, 390]) {
           const ctx = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: scheme, deviceScaleFactor: 1, storageState: state });
           const p = await ctx.newPage();
           const snap = async (name) => {
@@ -2010,6 +2010,12 @@ async function settingsSuite(browser) {
             try {
               await fn();
               await snap(name);
+              const past = await p.evaluate(() =>
+                [document.documentElement, ...document.querySelectorAll(".set-page, .set-nav, .modal-body")]
+                  .filter((el) => el.checkVisibility() && el.scrollWidth > el.clientWidth + 1)
+                  .map((el) => `${el.className || "the page"} is ${el.scrollWidth}px in ${el.clientWidth}px`),
+              );
+              expect(past.length === 0, past.join(", "));
             } catch (err) {
               problems.push(`${name}-${scheme}-${width}: ${err instanceof Error ? err.message.split("\n")[0] : err}`);
               await p.screenshot({ path: join(TOUR, `fail-${name}-${scheme}-${width}.png`) }).catch(() => undefined);
@@ -2492,6 +2498,51 @@ async function aiSuite(browser) {
       return `${count} screenshots in ${AI_SHOTS}`;
     });
 
+    await check(9, "What is attached stays with its chat, there and back; a menu's own button closes it", async () => {
+      // A second chat to go to.
+      await page.goto(`${APP}/`);
+      await page.fill("[data-prompt]", "Thanks");
+      await page.click("[data-send]");
+      await page.waitForURL(/\/chat\/t[a-z0-9]+$/);
+      await page.waitForSelector('[data-chat-status="idle"]');
+      await page.goto(`${APP}${threadUrl}`);
+      await page.waitForSelector('[data-chat-status="idle"]');
+      const here = decodeURIComponent(new URL(page.url()).pathname.split("/").pop());
+      await page.waitForSelector("[data-thread-link] >> nth=1");
+      const ids = await page.$$eval("[data-thread-link]", (els) => els.map((e) => e.getAttribute("data-thread-link")));
+      const other = ids.find((id) => id !== here);
+      expect(other, "another chat in the sidebar");
+      const chips = () => page.$$eval("[data-attached]", (els) => els.length);
+      const go = async (id) => {
+        await page.click(`[data-thread-link="${id}"]`);
+        await page.waitForURL(`**/chat/${encodeURIComponent(id)}`);
+        await page.waitForSelector("[data-prompt]");
+        await sleep(500);
+      };
+      const before = await chips();
+      await page.fill("[data-prompt]", "");
+      await page.locator("[data-prompt]").pressSequentially("@home");
+      await page.locator(".composer-cmd-row").first().dispatchEvent("mousedown");
+      await waitFor(async () => (await chips()) === before + 1);
+      expect((await chips()) === before + 1, "the page is attached");
+      await sleep(500);
+      await go(other);
+      expect((await chips()) === 0, "nothing of the first chat is attached to the second");
+      await go(here);
+      expect((await chips()) === before + 1, "back in the first chat, it is attached still");
+      await page.click("[data-nav=media]");
+      await page.waitForURL("**/media");
+      await go(here);
+      expect((await chips()) === before + 1, "and after another page");
+      for (const button of ["[data-site-switcher]", "[data-chat-menu]", "[data-attach]", "[data-account]"]) {
+        await page.click(button);
+        await page.waitForSelector(".popover");
+        await page.click(button);
+        await sleep(200);
+        expect((await page.$(".popover")) === null, `${button} closes the menu it opened`);
+      }
+    });
+
     await check(9, "Wipe all keys empties both storages; Home asks for a key again", async () => {
       await page.goto(`${APP}/settings/ai`);
       await page.waitForSelector("[data-wipe-keys]");
@@ -2528,22 +2579,22 @@ async function aiSuite(browser) {
   }
 }
 
-// 10. The audit: Dock and Ledger at their own addresses, the v2 screens, light and dark -----------
+// 10. Screens: Dock and Ledger at their own addresses, light and dark ------------------------------
 
 /**
  * Dock and Ledger, each with its own Core, its site build at a realistic address
  * (https://dock.example.com, https://ledger.example.com, routed to the local builds) and Studio,
- * with Anthropic as the model (routed to the mock). The v2 screens (a new chat, a chat with the
+ * with Anthropic as the model (routed to the mock). The screens (a new chat, a chat with the
  * preview browser, Media, Settings › Search & AI, AI models, Connect external AI and Team) are
- * saved in light and dark at 1440×900 to $E2E_AUDIT_SHOTS and scanned for text below its WCAG
+ * saved in light and dark at 1440×900 to $E2E_SCREENS_SHOTS and scanned for text below its WCAG
  * contrast minimum and for controls with no name. Then keyboard-only runs (the shell, the
  * composer, the browser's chrome, the Approval Card, Media and the modals) with a visible focus
  * ring and no trap, reduced motion, and (with $E2E_IMAGES) the template's images.
  */
-async function auditSuite(browser) {
-  suite = "audit";
-  console.log("Audit: starting Dock and Ledger (Core, the site, Studio) and a mock model…");
-  mkdirSync(AUDIT, { recursive: true });
+async function screensSuite(browser) {
+  suite = "screens";
+  console.log("Screens: starting Dock and Ledger (Core, the site, Studio) and a mock model…");
+  mkdirSync(SCREEN_SHOTS, { recursive: true });
   if (IMAGES) mkdirSync(join(IMAGES, "screenshots"), { recursive: true });
   const llm = mockLlm(PORTS.aiModel);
   await llm.listen();
@@ -2602,11 +2653,11 @@ async function auditSuite(browser) {
       ["ledger", "Ledger", PORTS.ledgerCore, PORTS.ledgerSite, PORTS.ledgerStudio],
     ]) {
       const host = `https://${name}.example.com`;
-      const core = await startCore(`audit-${name}`, corePort, { template: name, siteName: title, baseUrl: host, email: "alex@example.com" });
+      const core = await startCore(`screens-${name}`, corePort, { template: name, siteName: title, baseUrl: host, email: "alex@example.com" });
       const site = staticServer(sitePort);
-      site.root = await buildSite(name, core.url, `audit-${name}-site`);
+      site.root = await buildSite(name, core.url, `screens-${name}-site`);
       await site.listen();
-      const studio = await startStudio(`audit-${name}`, studioPort, core.url);
+      const studio = await startStudio(`screens-${name}`, studioPort, core.url);
       stacks.push({ name, title, host, core, site, studio });
     }
 
@@ -2738,7 +2789,7 @@ async function auditSuite(browser) {
       await p.waitForTimeout(500);
     };
 
-    await check(10, "The v2 screens of Dock and Ledger, light and dark at 1440×900: saved, contrast and names scanned", async () => {
+    await check(10, "The screens of Dock and Ledger, light and dark at 1440×900: saved, contrast and names scanned", async () => {
       for (const st of stacks) {
         for (const scheme of ["light", "dark"]) {
           const ctx = await context(st, { scheme });
@@ -2752,7 +2803,7 @@ async function auditSuite(browser) {
               try {
                 await open(p, st);
                 await settle(p);
-                await p.screenshot({ path: join(AUDIT, `${id}.png`) });
+                await p.screenshot({ path: join(SCREEN_SHOTS, `${id}.png`) });
                 count++;
                 for (const f of await contrastScan(p)) {
                   const key = `${f.where} ${f.fg} on ${f.bg}`;
@@ -2763,7 +2814,7 @@ async function auditSuite(browser) {
                 for (const u of await nameScan(p)) unnamed.set(u, [...(unnamed.get(u) ?? []), id]);
               } catch (err) {
                 problems.push(`${id}: ${err instanceof Error ? err.message.split("\n")[0] : err}`);
-                await p.screenshot({ path: join(AUDIT, `fail-${id}.png`) }).catch(() => undefined);
+                await p.screenshot({ path: join(SCREEN_SHOTS, `fail-${id}.png`) }).catch(() => undefined);
               }
             }
             if (errors.length) problems.push(`console ${st.name}-${scheme}: ${errors.slice(0, 3).join(" | ")}`);
@@ -2772,10 +2823,10 @@ async function auditSuite(browser) {
           }
         }
       }
-      writeFileSync(join(AUDIT, "contrast.json"), JSON.stringify([...contrast.values()], null, 2));
-      writeFileSync(join(AUDIT, "names.json"), JSON.stringify(Object.fromEntries(unnamed), null, 2));
+      writeFileSync(join(SCREEN_SHOTS, "contrast.json"), JSON.stringify([...contrast.values()], null, 2));
+      writeFileSync(join(SCREEN_SHOTS, "names.json"), JSON.stringify(Object.fromEntries(unnamed), null, 2));
       expect(problems.length === 0, `${problems.length} problems: ${problems.slice(0, 4).join(" | ")}`);
-      return `${count} screenshots in ${AUDIT}`;
+      return `${count} screenshots in ${SCREEN_SHOTS}`;
     });
 
     const dock = stacks[0];
@@ -2799,7 +2850,7 @@ async function auditSuite(browser) {
           ])) {
             await open(p, dock);
             await settle(p, 390, 844);
-            await p.screenshot({ path: join(AUDIT, `dock-${label}-${scheme}-390.png`) });
+            await p.screenshot({ path: join(SCREEN_SHOTS, `dock-${label}-${scheme}-390.png`) });
             const wide = await p.evaluate(() => document.documentElement.scrollWidth);
             expect(wide <= 390, `${label} (${scheme}) is ${wide}px wide`);
             for (const f of await contrastScan(p)) {
@@ -2815,7 +2866,7 @@ async function auditSuite(browser) {
           await ctx.close();
         }
       }
-      return `${seen.length} screens at 390 in ${AUDIT}`;
+      return `${seen.length} screens at 390 in ${SCREEN_SHOTS}`;
     });
 
     await check(10, "Contrast: every visible text node meets WCAG AA (4.5:1, large text 3:1) on every screen, both themes", async () => {
@@ -2834,7 +2885,7 @@ async function auditSuite(browser) {
 
     // The images, before the keyboard runs publish Dock's drafts.
     if (IMAGES)
-      await check(10, "The template's images: preview.png and the v2 screenshots, light and dark", async () => {
+      await check(10, "The template's images: preview.png and the screenshots, light and dark", async () => {
         const ledger = stacks[1];
         const take = async (st, scheme, file, open, { studioHost = false, scale = 1 } = {}) => {
           // At the example address Studio keeps what this browser stored for it (chats, the model).
@@ -2851,7 +2902,7 @@ async function auditSuite(browser) {
             await settle(p);
             await p.screenshot({ path: join(IMAGES, file) });
           } catch (err) {
-            await p.screenshot({ path: join(AUDIT, `fail-image-${file.replace(/\W+/g, "-")}.png`) }).catch(() => undefined);
+            await p.screenshot({ path: join(SCREEN_SHOTS, `fail-image-${file.replace(/\W+/g, "-")}.png`) }).catch(() => undefined);
             throw new Error(`${file}: ${err instanceof Error ? err.message.split("\n")[0] : err}`);
           } finally {
             await ctx.close();
@@ -2886,7 +2937,7 @@ async function auditSuite(browser) {
       try {
         return await fn(page);
       } catch (err) {
-        await page.screenshot({ path: join(AUDIT, `fail-keyboard-${Date.now()}.png`) }).catch(() => undefined);
+        await page.screenshot({ path: join(SCREEN_SHOTS, `fail-keyboard-${Date.now()}.png`) }).catch(() => undefined);
         throw err;
       } finally {
         await ctx.close();
@@ -3314,7 +3365,7 @@ async function main() {
     if (SUITES.has("empty") || SUITES.has("auth")) await emptySuite(browser);
     if (SUITES.has("settings")) await settingsSuite(browser);
     if (SUITES.has("ai")) await aiSuite(browser);
-    if (SUITES.has("audit")) await auditSuite(browser);
+    if (SUITES.has("screens")) await screensSuite(browser);
     if (SUITES.has("languages")) await languagesSuite(browser);
   } finally {
     await browser.close();

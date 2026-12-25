@@ -6,6 +6,7 @@
  * admin invitations, the two-step policy).
  */
 import { useEffect, useState } from "react";
+import { desktopInfo } from "../../desktop/desktop";
 import { org as orgApi, people } from "../../lib/api";
 import { ROLES } from "../../lib/permissions";
 import { store, useStore } from "../../lib/store";
@@ -273,7 +274,7 @@ function InviteDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
       if (r.emailSent) {
         store.toast(`Invitation sent to ${email.trim()}.`, "success");
         onDone();
-      } else setLink(`${location.origin}/accept-invite?token=${encodeURIComponent(r.inviteToken)}`);
+      } else setLink(`${desktopInfo()?.connection?.coreUrl || location.origin}/accept-invite?token=${encodeURIComponent(r.inviteToken)}`);
     } catch (err) {
       if (!cancelled(err)) store.toast(errorText(err), "error");
     } finally {
@@ -313,7 +314,7 @@ function InviteDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
           className="set-form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (/\S+@\S+\.\S+/.test(email)) void submit();
+            if (!busy && /\S+@\S+\.\S+/.test(email)) void submit();
           }}
         >
           <FieldShell label="Email" htmlFor="invite-email">
@@ -428,7 +429,8 @@ function PeopleSection() {
           onClose={() => setOpen(null)}
           onChanged={() => {
             reload();
-            void people.get(open.id).then(setOpen, () => undefined);
+            // Closed meanwhile, it stays closed.
+            void people.get(open.id).then((u) => setOpen((cur) => (cur?.id === u.id ? u : cur)), () => undefined);
           }}
         />
       )}

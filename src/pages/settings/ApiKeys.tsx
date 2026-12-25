@@ -238,7 +238,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
         className="set-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (name.trim()) void submit();
+          if (!busy && name.trim() && scopes.length > 0) void submit();
         }}
         data-key-form
       >

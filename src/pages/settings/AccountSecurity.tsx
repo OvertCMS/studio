@@ -13,7 +13,7 @@ import { cloudLink, cloudLinkAppUrl, useCloudLinkUser } from "../../lib/sync/clo
 import type { User } from "../../lib/types";
 import { useUnsaved } from "../../lib/unsaved";
 import { ChangePasswordForm, SecurityKeysBody, displayName, signOut, signOutEverywhere } from "../../shell/Account";
-import { EnrollTotp } from "../../shell/Auth";
+import { EnrollTotpOverlay } from "../../shell/Auth";
 import { Avatar } from "../../ui/Avatar";
 import { Badge, Button, Modal, Popover } from "../../ui/controls";
 import { TimeZoneSelect } from "../../ui/TimeZoneSelect";
@@ -274,17 +274,15 @@ export function AccountSettings() {
         </Modal>
       )}
       {enrolling && (
-        <div className="auth-overlay" role="dialog" aria-modal="true" aria-label="Two-step sign-in">
-          <EnrollTotp
-            siteName={s.site?.name ?? "Studio"}
-            onCancel={() => setEnrolling(false)}
-            onDone={() => {
-              setEnrolling(false);
-              store.toast("Two-step sign-in is on.", "success");
-              void refreshMe();
-            }}
-          />
-        </div>
+        <EnrollTotpOverlay
+          siteName={s.site?.name ?? "Studio"}
+          onCancel={() => setEnrolling(false)}
+          onDone={() => {
+            setEnrolling(false);
+            store.toast("Two-step sign-in is on.", "success");
+            void refreshMe();
+          }}
+        />
       )}
       {everywhere && (
         <Confirm title="Sign out of all devices?" action="Sign out" onClose={() => setEverywhere(false)} onConfirm={() => signOutEverywhere()}>

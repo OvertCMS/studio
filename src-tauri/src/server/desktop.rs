@@ -12,6 +12,7 @@
 //! - `POST /cloud-auth/start`           Google or GitHub sign-in to Cloud, in the person's browser
 //! - `GET  /cloud-auth/result`          …its one-time code, once the browser is back (`DELETE /cloud-auth` cancels)
 //! - `GET|PUT|DELETE /cloud-link`       the Cloud site a site on this computer syncs with (sync.rs)
+//! - `GET /published-sites`             which sites on this computer are online, and where (sync.rs)
 //! - `/dev/…`                           the site's dev server (devserver.rs)
 //! - `/canvas/…`                        the Canvas's browser views (canvas_api.rs)
 //! - `/agents/…`                        AI agents signed in on this computer (agents.rs)
@@ -355,6 +356,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             json_response(StatusCode::OK, json!({ "ok": true }))
         }
         (m, ["cloud-link"]) => super::sync::link(st, &m, req).await,
+        (Method::GET, ["published-sites"]) => super::sync::published(st),
         (Method::POST, ["clone-site"]) => clone_site(st, req).await,
         (Method::DELETE, ["clone-site", slug]) => discard_clone(st, slug).await,
         (Method::GET, ["templates"]) => json_response(StatusCode::OK, json!({ "templates": super::templates::list_live(&st.http).await })),
@@ -1023,7 +1025,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
         }
     };
 
-    // 3. Apply starter schema (`schema/schema.json`) FIRST, then import `schema/seed.ndjson` (N5).
+    // 3. Apply starter schema (`schema/schema.json`) FIRST, then import `schema/seed.ndjson`.
     // Check every Core response so a broken template never silently creates an empty site.
     if unpacked.schema_json.is_some() || unpacked.seed_ndjson.is_some() {
         let fresh_cookie = if conn.builtin { st.local_core.ensure_fresh_auth(&st.http).await } else { None };
@@ -1103,7 +1105,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
 }
 
 /// Applies an `overtcms-schema` v1 document (`components` in dependency order, then `postTypes`)
-/// to a newly created site before importing its starter `seed.ndjson` (N5).
+/// to a newly created site before importing its starter `seed.ndjson`.
 async fn apply_starter_schema(
     http: &reqwest::Client,
     core_url: &str,

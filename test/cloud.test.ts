@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { KEYS_KEY, configuredProviders, getKey, hasKey, hydrateCloudProviders, keyHintOf, resetCloudProviders, saveKey } from "../src/ai/keys";
+import { KEYS_KEY, configuredProviders, getKey, hasKey, hydrateCloudProviders, keyHintOf, removeKey, resetCloudProviders, saveKey, wipeKeys } from "../src/ai/keys";
 import { listThreads, loadThread, newThread, notifyThreadsChanged, saveThread } from "../src/ai/threads";
 import { ApiError, configureApiTransport, content, mediaSrc, sites } from "../src/lib/api";
 import { configureCloud, isCloudMode, setActiveCloudProject } from "../src/lib/cloud";
@@ -93,6 +93,19 @@ describe("OvertCMS Cloud mode", () => {
       "https://api.overtcms.com/v1/studio/providers/anthropic",
       expect.objectContaining({ method: "PUT", credentials: "include" }),
     );
+  });
+
+  it("a key Cloud does not take is not shown as saved, nor one it does not remove as removed", async () => {
+    configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
+    setActiveCloudProject("proj_1");
+    hydrateCloudProviders({ activeProvider: "anthropic", schemaTier: "confirm", providers: [{ provider: "anthropic", configured: true, keyHint: "••••1234", model: "claude-sonnet-5-5" }], customSkills: [] });
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
+    expect(await saveKey("openai", "not-a-real-key-0001")).toBeTruthy();
+    expect(hasKey("openai")).toBe(false);
+    expect(await removeKey("anthropic")).toBeTruthy();
+    expect(keyHintOf("anthropic")).toBe("••••1234");
+    expect(await wipeKeys()).toBeTruthy();
+    expect(hasKey("anthropic")).toBe(true);
   });
 
   it("keeps chat threads 100% local without syncing them to Cloud API", () => {

@@ -253,40 +253,47 @@ export const hasKey = (id: ProviderId) => (useCloudVault() ? Boolean(cloudProvid
 /** Masked hint for a saved key (works in both browser-local and Cloud encrypted-vault modes). */
 export const keyHintOf = (id: ProviderId): string => (useCloudVault() ? cloudProviders[id]?.keyHint || (cloudProviders[id]?.configured ? "••••" : "") : mask(getKey(id)));
 
-export function saveKey(id: ProviderId, key: string) {
+/** Resolves to null, or to why Cloud did not take it (the key is then as it was before). */
+export async function saveKey(id: ProviderId, key: string): Promise<string | null> {
   const trimmed = key.trim();
   if (useCloudVault()) {
-    if (id === "demo" || id === "agent") return;
+    if (id === "demo" || id === "agent") return null;
+    const before = cloudProviders[id];
+    const undo = (err: unknown) => {
+      cloudProviders = { ...cloudProviders };
+      if (before) cloudProviders[id] = before;
+      else delete cloudProviders[id];
+      changed();
+      return err instanceof Error && err.message ? err.message : "OvertCMS Cloud is not reachable.";
+    };
     if (!trimmed) {
       delete cloudProviders[id];
       changed();
-      void cloudDeleteProvider(id).catch(() => undefined);
-      return;
+      return cloudDeleteProvider(id).then(() => null, undo);
     }
     cloudProviders = { ...cloudProviders, [id]: { configured: true, keyHint: mask(trimmed) } };
     changed();
     const cur = readSettings().providers[id];
-    void cloudSaveProvider(id, {
+    return cloudSaveProvider(id, {
       apiKey: trimmed,
       ...(cur?.model ? { model: cur.model } : {}),
       ...(cur?.baseUrl ? { baseUrl: cur.baseUrl } : {}),
-    })
-      .then((summary) => {
-        cloudProviders = { ...cloudProviders, [id]: { configured: summary.configured, keyHint: summary.keyHint ?? mask(trimmed) } };
-        changed();
-      })
-      .catch(() => undefined);
-    return;
+    }).then((summary) => {
+      cloudProviders = { ...cloudProviders, [id]: { configured: summary.configured, keyHint: summary.keyHint ?? mask(trimmed) } };
+      changed();
+      return null;
+    }, undo);
   }
   const keys = readKeys();
   if (trimmed) keys[id] = trimmed;
   else delete keys[id];
   write(keyStorage(), KEYS_KEY, Object.keys(keys).length ? keys : null);
   changed();
+  return null;
 }
 
 export function removeKey(id: ProviderId) {
-  saveKey(id, "");
+  return saveKey(id, "");
 }
 
 /** Switches between localStorage and sessionStorage, moving the saved keys across. */
@@ -301,15 +308,25 @@ export function setSessionOnly(session: boolean) {
   writeSettings({ session });
 }
 
-/** Removes every saved key, from both storages. Settings (models, base URLs) stay. */
-export function wipeKeys() {
+/** Removes every saved key, from both storages. Settings (models, base URLs) stay. Resolves to null, or to why Cloud kept its keys. */
+export async function wipeKeys(): Promise<string | null> {
   write(savedKeys(), KEYS_KEY, null);
   write(storage("session"), KEYS_KEY, null);
-  if (useCloudVault()) {
-    cloudProviders = {};
-    void cloudWipeProviders().catch(() => undefined);
+  if (!useCloudVault()) {
+    changed();
+    return null;
   }
+  const before = cloudProviders;
+  cloudProviders = {};
   changed();
+  return cloudWipeProviders().then(
+    () => null,
+    (err: unknown) => {
+      cloudProviders = before;
+      changed();
+      return err instanceof Error && err.message ? err.message : "OvertCMS Cloud is not reachable.";
+    },
+  );
 }
 
 /** A key as the interface may show it: its last four characters at most. */

@@ -82,6 +82,15 @@ describe("secret detection", () => {
 });
 
 describe("composer draft persistence", () => {
+  it("keeps a large image whole while Studio runs, though storage does not hold it", () => {
+    const image = { mediaType: "image/png" as const, data: "A".repeat(200_000) };
+    saveDraft("site-a", "shot", "", [{ kind: "media", id: "ref:1", label: "shot.png", reference: true, image }]);
+    expect(loadDraft("site-a", "shot").attachments[0]!.image).toEqual(image);
+    expect(JSON.stringify(Object.values(localStorage)).length).toBeLessThan(120_000);
+    clearDraft("site-a", "shot");
+    expect(loadDraft("site-a", "shot").attachments).toEqual([]);
+  });
+
   it("isolates drafts per site and thread and clears on send", () => {
     saveDraft("site-a", "t1", "Update the hero copy", [{ kind: "file", id: "f1", label: "brief.md", localPath: "/tmp/brief.md" }]);
     saveDraft("site-b", "t1", "Different site text", []);

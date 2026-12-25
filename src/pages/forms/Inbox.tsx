@@ -5,7 +5,7 @@
  * to a request as Core takes them. Exports hold every match, not only what is loaded.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, forms as api, saveFile } from "../../lib/api";
+import { ApiError, forms as api, saveFile, siteApi } from "../../lib/api";
 import { MAX_BULK, SUBMISSION_STATUSES, columnsOf, valueText } from "../../lib/forms";
 import { store, useStore } from "../../lib/store";
 import { allows } from "../../lib/permissions";
@@ -104,9 +104,13 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
       if (before.starred !== after.starred) counts.starred = Math.max(0, counts.starred + (after.starred ? 1 : -1));
       return { ...cur, counts, rows: cur.rows.map((r) => (r.id === after.id ? after : r)) };
     });
+  // Notes typed are also saved as the panel closes: on their own site (another may be open by then), and not to what was deleted.
+  const site = store.slug;
+  const deleted = useRef<ReadonlySet<string>>(new Set());
   const update = async (sub: FormSubmission, input: { status?: SubmissionStatus; starred?: boolean; notes?: string }) => {
+    if (deleted.current.has(sub.id)) return false;
     try {
-      replace(sub, await api.updateSubmission(slug, sub.id, input));
+      replace(sub, await (site ? siteApi(site).forms : api).updateSubmission(slug, sub.id, input));
       return true;
     } catch (err) {
       if (!cancelled(err)) store.toast(errorText(err), "error");
@@ -123,6 +127,7 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
       let n = 0;
       for (let i = 0; i < ids.length; i += MAX_BULK) n += (await api.bulk(slug, action, ids.slice(i, i + MAX_BULK))).affected;
       if (action === "delete") {
+        deleted.current = new Set([...deleted.current, ...ids]);
         if (openId && ids.includes(openId)) setOpenId(null);
         store.toast(`Deleted ${NOUN(n)}.`, "success");
       }
@@ -416,7 +421,10 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
           }}
         />
       )}
-      {dialog === "delete" && <DeleteForm form={form} onClose={() => setDialog(null)} onDeleted={() => navigate("/forms", { replace: true })} />}
+      {dialog === "delete" && <DeleteForm form={form} onClose={() => setDialog(null)} onDeleted={() => {
+            if (openId) deleted.current = new Set([openId]);
+            navigate("/forms", { replace: true });
+          }} />}
       {removing && (
         <Confirm title={removing.length === 1 ? "Delete this submission?" : `Delete ${NOUN(removing.length)}?`} action="Delete for good" onConfirm={() => bulk("delete", removing)} onClose={() => setRemoving(null)}>
           It cannot be undone.

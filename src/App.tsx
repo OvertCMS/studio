@@ -29,7 +29,7 @@ import { NewSiteDialog } from "./shell/NewSite";
 import { PublishDialog } from "./shell/Publish";
 import { Sidebar } from "./shell/Sidebar";
 import { useSplitOpen } from "./shell/split";
-import { preferSite, useActiveSite } from "./shell/site";
+import { canCreateSites, preferSite, useActiveSite } from "./shell/site";
 import { StepUpModal } from "./shell/StepUpModal";
 import { Toasts } from "./shell/Toasts";
 import { AccountSignInDialog, CloudSyncDialog } from "./desktop/CloudSync";
@@ -173,6 +173,8 @@ function Shell() {
   const view = pageUnder(route);
   const cloud = useCloud();
   const noCloudProject = isCloudMode() && !cloud.activeProject;
+  // With every site in Trash, Trash still opens: it is where they come back from.
+  const trashOnly = noCloudProject && route.name === "settings" && route.tab === "trash";
   useSiteAccent();
   const { sites, loaded } = useActiveSite();
   useLanding(loaded, sites.length);
@@ -273,7 +275,7 @@ function Shell() {
     was.current = view.name;
   }, [view.name]);
   const s = useStore();
-  // Surface once if a previous auto-update did not take effect after restart (N24).
+  // Surface once if a previous auto-update did not take effect after restart.
   const appUpdate = useAppUpdate();
   const warnedUpdate = useRef(false);
   useEffect(() => {
@@ -298,7 +300,9 @@ function Shell() {
           requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-prompt]")?.focus());
           break;
         case "new-site":
-          store.setUi({ newSiteOpen: true });
+          // Where Studio cannot make one, the Sites page says why.
+          if (canCreateSites()) store.setUi({ newSiteOpen: true });
+          else navigate("/sites");
           break;
         case "open-media":
           navigate("/media");
@@ -322,7 +326,8 @@ function Shell() {
           toggle();
           break;
         case "toggle-preview":
-          store.setUi({ preview: !store.ui.preview });
+          // Beside an open chat, the chat itself shows or hides its Canvas (ai/ui/ChatPane.tsx).
+          if (was.current === "home") store.setUi({ preview: !store.ui.preview });
           break;
         case "reload-preview":
           reloadCanvases();
@@ -335,8 +340,8 @@ function Shell() {
   }, [toggle]);
 
   useEffect(() => {
-    if (noCloudProject && route.name !== "sites") navigate("/sites", { replace: true });
-  }, [noCloudProject, route.name]);
+    if (noCloudProject && route.name !== "sites" && !trashOnly) navigate("/sites", { replace: true });
+  }, [noCloudProject, route.name, trashOnly]);
 
   let page: React.ReactNode;
   if (noCloudProject) {
@@ -399,7 +404,7 @@ function Shell() {
         )}
         <Suspense fallback={<Spinner />}>{page}</Suspense>
       </main>
-      {route.name === "settings" && !noCloudProject && (
+      {route.name === "settings" && (!noCloudProject || trashOnly) && (
         <Suspense fallback={null}>
           <SettingsPage tab={route.tab} />
         </Suspense>
@@ -446,6 +451,13 @@ export function App() {
   });
   const [status, setStatus] = useState<AuthStatus | null>(null);
 
+  // Whose site is open (the account, and in Cloud the project). Signing in as someone else starts over.
+  const openedAs = useRef<string | null>(null);
+  const as = useCallback((who: string) => {
+    if (openedAs.current !== null && openedAs.current !== who) store.startOver();
+    openedAs.current = who;
+  }, []);
+
   const enter = useCallback(async (user?: User, res?: AuthResult) => {
     leaveAuthPage();
     if (res?.mfaEnrollmentRequired) {
@@ -463,9 +475,15 @@ export function App() {
               throw err;
             },
           );
+    if (!isCloudMode()) as(store.user.id);
     store.emit();
     setPhase({ kind: "ready" });
-  }, []);
+    // Signed in again after the session ended: the site that was open loads once more.
+    if (store.slug && !store.ready) {
+      void store.loadSites().catch(() => undefined);
+      void store.openSite(store.slug);
+    }
+  }, [as]);
 
   const boot = useCallback(async () => {
     setPhase({ kind: "boot" });
@@ -507,6 +525,7 @@ export function App() {
           setPhase({ kind: "ready" });
           return;
         }
+        as(`${cloudState().user?.id ?? ""}:${picked.project.id}`);
         preferSite(picked.siteSlug);
         bindCloudProjectTransport(picked.project);
         notifyThreadsChanged();
@@ -549,7 +568,12 @@ export function App() {
       else if (err instanceof ApiError && (err.status === 401 || err.status === 403)) setPhase(pre ?? { kind: "signin" });
       else setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS is not reachable." });
     }
-  }, [enter]);
+  }, [enter, as]);
+  // Another project opened since signing in is the one to compare with.
+  const openProject = isCloudMode() && phase.kind === "ready" ? cloudState().activeProjectId : null;
+  useEffect(() => {
+    if (openProject) openedAs.current = `${cloudState().user?.id ?? ""}:${openProject}`;
+  }, [openProject]);
 
   /** "Try again": the built-in Core is started afresh first. If it still can't, boot shows the new reason. */
   const retry = async () => {

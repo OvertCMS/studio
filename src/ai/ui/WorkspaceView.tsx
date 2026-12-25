@@ -11,6 +11,7 @@ import { isDesktop } from "../../desktop/desktop";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "../../lib/store";
 import { navigate } from "../../router";
+import { openPublish } from "../../shell/openPublish";
 import { Icon } from "../../ui/Icon";
 import { clearDraft, loadDraft, saveDraft } from "../drafts";
 import { activeConfig } from "../keys";
@@ -86,6 +87,7 @@ function NewChat() {
       )}
       <section className="home-hero" aria-label="New chat">
         <Composer
+          key={site ?? ""}
           site={site}
           value={text}
           onChange={setText}
@@ -96,6 +98,7 @@ function NewChat() {
           onAttachments={setAttachments}
           onConnect={() => setKeyModal({ run: false })}
           onIntent={preload}
+          onOpenPublish={openPublish}
         />
       </section>
       {keyModal && (

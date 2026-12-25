@@ -22,6 +22,7 @@ function Value({ value }: { value: unknown }) {
 }
 
 export function SubmissionPanel({ sub, columns, editable, onClose, onStep, actions }: { sub: FormSubmission; columns: Column[]; editable: boolean; onClose: () => void; onStep: (by: number) => (() => void) | null; actions: PanelActions }) {
+  const latest = useRef<(() => void) | null>(null);
   const body = useRef<HTMLDivElement>(null);
   const [notes, setNotes] = useState(sub.notes ?? "");
   const [saving, setSaving] = useState(false);
@@ -30,8 +31,14 @@ export function SubmissionPanel({ sub, columns, editable, onClose, onStep, actio
   useEffect(() => {
     setNotes(sub.notes ?? "");
     body.current?.scrollTo(0, 0);
+    // Moving on or closing keeps what was typed.
+    return () => latest.current?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sub.id]);
+  // After the effect above, so that its clean-up still finds the notes of the submission left.
+  useEffect(() => {
+    latest.current = editable && notes !== (sub.notes ?? "") ? () => void actions.update(sub, { notes }) : null;
+  });
   const labels = new Map(columns.map((c) => [c.key, c.label]));
   const order = [...columns.map((c) => c.key).filter((k) => k in sub.data), ...Object.keys(sub.data).filter((k) => !labels.has(k))];
   const m = sub.meta ?? {};

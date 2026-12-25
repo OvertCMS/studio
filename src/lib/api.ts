@@ -93,6 +93,12 @@ export function setSite(slug: string) {
 }
 export const currentSite = () => siteSlug;
 
+/** For a list drawn from several collections: one this person may not read (or that is gone) adds nothing; any other failure is one. */
+export const noneIfRefused = (err: unknown): never[] => {
+  if (err instanceof ApiError && (err.status === 403 || err.status === 404)) return [];
+  throw err;
+};
+
 export class ApiError extends Error {
   constructor(
     message: string,

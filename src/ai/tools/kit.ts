@@ -340,7 +340,7 @@ export const LEAD_MS = 30_000;
 /** A time at least 30 seconds ahead (and after `after`, when given), as ISO 8601; else a ToolError naming `what`. */
 export function futureTime(value: unknown, what: string, after?: string): string {
   const d = new Date(text(value));
-  if (!text(value) || Number.isNaN(d.getTime())) throw new ToolError(`${what} must be a time in ISO 8601, e.g. 2027-01-15T09:00:00Z.`);
+  if (!text(value) || Number.isNaN(d.getTime())) throw new ToolError(`${what} must be a time in ISO 8601, e.g. 2030-01-15T09:00:00Z.`);
   if (d.getTime() < Date.now() + LEAD_MS) throw new ToolError(`${what} must be in the future (at least 30 seconds ahead).`);
   if (after && d.getTime() <= new Date(after).getTime()) throw new ToolError(`${what} must come after ${whenText(after)}.`);
   return d.toISOString();

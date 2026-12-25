@@ -80,6 +80,11 @@
   padding-left: 76px;
 }
 
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .page-center {
   display: flex;
   align-items: center;
@@ -305,7 +310,7 @@
   flex: 0 1 auto;
 }
 .menu-item.site-row > .site-row-host {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   color: var(--ink-menu);
   font-size: var(--fs-small);
@@ -736,20 +741,12 @@
   padding: 0 9px;
   font-size: var(--fs-small);
 }
-.btn-lg {
-  height: var(--control-lg);
-  padding: 0 16px;
-  font-size: var(--fs-ui);
-}
 .btn-icon {
   width: var(--control-md);
   padding: 0;
 }
 .btn-sm.btn-icon {
   width: var(--control-sm);
-}
-.btn-lg.btn-icon {
-  width: var(--control-lg);
 }
 .btn-primary {
   background: var(--ink);
@@ -846,12 +843,6 @@
 }
 .input:disabled {
   opacity: 0.6;
-}
-.input-sm {
-  min-height: var(--control-sm);
-  padding-top: 3px;
-  padding-bottom: 3px;
-  font-size: var(--fs-small);
 }
 .textarea,
 textarea.input {
@@ -994,11 +985,6 @@ textarea.input {
   background: var(--bg-seg-on);
   color: var(--ink);
   box-shadow: var(--seg-shadow);
-}
-.segmented-sm button {
-  height: 22px;
-  padding: 0 8px;
-  font-size: var(--fs-small);
 }
 
 .check-line {
@@ -1266,7 +1252,7 @@ textarea.input {
   color: var(--ink-muted);
   font-size: var(--fs-small);
 }
-.select-trigger.empty > .select-value {
+.select-trigger.unset > .select-value {
   color: var(--ink-muted);
 }
 .select-trigger:disabled {
@@ -1310,7 +1296,7 @@ textarea.input {
 .select-inline > .select-chevron {
   color: currentColor;
 }
-.select-inline.empty > .select-value {
+.select-inline.unset > .select-value {
   color: inherit;
 }
 .select-sm {
@@ -1411,7 +1397,7 @@ textarea.input {
 
 .date-trigger {
   width: auto;
-  min-width: 180px;
+  min-width: min(180px, 100%);
 }
 .date-trigger > svg {
   color: var(--ink-secondary);
@@ -1618,6 +1604,9 @@ textarea.input {
   border-bottom: 1px solid var(--border-modal);
 }
 .modal-head h2 {
+  min-width: 0;
+  padding-block: 8px;
+  overflow-wrap: anywhere;
   font-size: 15px;
   font-weight: 500;
 }
@@ -1627,6 +1616,7 @@ textarea.input {
 }
 .modal-foot {
   display: flex;
+  flex-wrap: wrap;
   flex-shrink: 0;
   justify-content: flex-end;
   gap: 8px;
@@ -2034,6 +2024,8 @@ textarea.input {
   /* Over the chat, beside the Canvas's browser view when there is room (ai/ui/NativeCanvas.tsx). */
   left: var(--toasts-left, 50%);
   z-index: 95;
+  width: max-content;
+  max-width: calc(100vw - 32px);
   display: grid;
   justify-items: center;
   gap: 8px;
@@ -2044,7 +2036,7 @@ textarea.input {
   display: inline-flex;
   align-items: center;
   gap: 12px;
-  max-width: 560px;
+  max-width: min(560px, var(--toasts-max, 560px));
   min-height: 37px;
   padding: 4px 4px 4px 12px;
   border: 1px solid var(--border-menu);
@@ -2337,11 +2329,6 @@ textarea.input {
   display: grid;
   gap: 4px;
 }
-.sync-empty {
-  display: grid;
-  justify-items: start;
-  gap: 10px;
-}
 .sync-review,
 .sync-done {
   display: grid;
@@ -2438,22 +2425,6 @@ button.sync-group-head:hover {
 .sync-draft-label {
   flex: 1 1 auto;
   min-width: 0;
-}
-.sync-option {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding-top: 4px;
-}
-.sync-option-title {
-  font-size: var(--fs-ui);
-  font-weight: 500;
-}
-.sync-option p {
-  margin: 2px 0 0;
-  max-width: 440px;
-  text-wrap: pretty;
 }
 .sync-running {
   display: grid;

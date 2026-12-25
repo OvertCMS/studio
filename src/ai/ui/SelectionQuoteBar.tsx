@@ -2,6 +2,7 @@
  * Floating "Quote" and "Comment" action bar when the user highlights text inside an assistant
  * reply, letting them quote into the composer or attach an inline comment and send immediately.
  */
+import { createPortal } from "react-dom";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { isCommandMod } from "../../lib/shortcuts";
 import { Icon } from "../../ui/Icon";
@@ -78,6 +79,9 @@ export function SelectionQuoteBar({
     return note?.trim() ? `${quoted}\n\n${note.trim()}` : `${quoted}\n\n`;
   };
 
+  /** A press on a button would end the selection it acts on. */
+  const keepSelection = (e: React.MouseEvent) => e.preventDefault();
+
   const closeAll = () => {
     window.getSelection()?.removeAllRanges();
     setCommenting(false);
@@ -86,7 +90,7 @@ export function SelectionQuoteBar({
   };
 
   if (commenting) {
-    return (
+    return createPortal(
       <form
         className="quote-comment-pop"
         style={{ left: `${Math.max(150, Math.min(window.innerWidth - 160, pos.x))}px`, top: `${pos.y}px` }}
@@ -123,17 +127,18 @@ export function SelectionQuoteBar({
         <button type="button" className="quote-comment-btn" onClick={closeAll} aria-label="Cancel">
           <Icon name="x" size={12} />
         </button>
-      </form>
+      </form>,
+      document.body,
     );
   }
 
-  return (
+  return createPortal(
     <div className="quote-popover" style={{ left: `${pos.x}px`, top: `${pos.y}px` }} role="toolbar" aria-label="Selection actions">
       <button
         type="button"
         className="quote-pop-btn"
-        onMouseDown={(e) => {
-          e.preventDefault();
+        onMouseDown={keepSelection}
+        onClick={() => {
           const out = formatQuote(pos.text);
           closeAll();
           onQuote(out);
@@ -146,15 +151,14 @@ export function SelectionQuoteBar({
       <button
         type="button"
         className="quote-pop-btn"
-        onMouseDown={(e) => {
-          e.preventDefault();
-          setCommenting(true);
-        }}
+        onMouseDown={keepSelection}
+        onClick={() => setCommenting(true)}
         data-comment-selection=""
       >
         <Icon name="pen" size={11} />
         <span>Comment</span>
       </button>
-    </div>
+    </div>,
+    document.body,
   );
 }

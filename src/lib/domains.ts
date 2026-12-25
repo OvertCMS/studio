@@ -43,6 +43,9 @@ export const runningSite = (clients: readonly CloudProjectClientSummary[]) => cl
  */
 export const canRouteAdmin = (role: string | undefined) => !role || role === "owner" || role === "admin";
 
+/** Whether someone may change or remove an address that serves this: whoever may not route Admin has the ones for the site alone. */
+export const canChangeAddress = (role: string | undefined, target: string | undefined) => canRouteAdmin(role) || routeOf(target) === "client";
+
 /** What a new domain serves unless changed. */
 export const defaultRoute = (role: string | undefined): RouteTarget => (canRouteAdmin(role) ? "client_with_admin" : "client");
 

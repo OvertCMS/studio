@@ -18,6 +18,9 @@
 }
 .fm-bar h1 {
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .fm-bar > .btn,
 .fm-bar > .icon-btn,

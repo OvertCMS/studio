@@ -223,20 +223,33 @@ const hereFor = (site: string) => ({
   },
 });
 
+/** The sites on this computer that are online, by slug, each with its live address when it is known. */
+export type PublishedSites = Record<string, string | null>;
+
+let publishedAsked = 0;
+let publishedTaken = 0;
+/** Asks the app; every answer says which sites are online. One that a later answer overtook is dropped. */
+async function askPublished<T>(path: string, init?: RequestInit): Promise<T> {
+  const nth = ++publishedAsked;
+  const res = await desktopCall<T & { published?: PublishedSites }>(path, init);
+  if (res.published && nth > publishedTaken) {
+    publishedTaken = nth;
+    const same = (a: PublishedSites, b: PublishedSites) => Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([slug, url]) => slug in b && b[slug] === url);
+    if (!same(res.published, state.published)) setState({ published: res.published });
+  }
+  return res;
+}
+
+/** Looks again which sites on this computer are online (from this computer, no Cloud call). */
+export async function refreshPublishedSites(): Promise<void> {
+  if (cloudLinkAvailable()) await askPublished("/published-sites").catch(() => undefined);
+}
+
 export const linkStore = {
-  get: () =>
-    desktopCall<{ link: CloudLinkRecord | null; published?: string[] }>("/cloud-link").then((r) => {
-      const published = [...new Set(r.published ?? [])].sort();
-      if (published.join() !== state.published.join()) {
-        setState({ published });
-        // The site lists show it, and follow the store.
-        store.emit();
-      }
-      return r.link;
-    }),
+  get: () => askPublished<{ link: CloudLinkRecord | null }>("/cloud-link").then((r) => r.link),
   /** `site`: the site here the link belongs to. */
-  save: (link: CloudLinkRecord, site: string) => desktopCall<{ link: CloudLinkRecord }>("/cloud-link", { method: "PUT", headers: forSite(site), body: JSON.stringify(link) }).then((r) => r.link),
-  remove: (site: string) => desktopCall<{ link: null }>("/cloud-link", { method: "DELETE", headers: forSite(site) }),
+  save: (link: CloudLinkRecord, site: string) => askPublished<{ link: CloudLinkRecord }>("/cloud-link", { method: "PUT", headers: forSite(site), body: JSON.stringify(link) }).then((r) => r.link),
+  remove: (site: string) => askPublished<{ link: null }>("/cloud-link", { method: "DELETE", headers: forSite(site) }),
 };
 
 let pendingProjectId: string | null = null;
@@ -294,7 +307,6 @@ const ownIds = (link: CloudLinkRecord, site: string) =>
 /** Compares this folder and local Core with the linked Cloud site (files + 3-way content). */
 export async function checkSync(link: CloudLinkRecord): Promise<SyncCheck> {
   const site = currentSite();
-  const here = hereFor(site);
   const [{ mine, cloud, snapshot }, caps, localExportRes, cloudExportRes] = await Promise.all([
     readCode(link, site),
     cloudLink.capabilities(),
@@ -803,7 +815,7 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
           saved.syncedEnvKeys = [...synced].sort();
           saved.envDigests = digests;
         };
-        // Delete removed keys FIRST so renaming a variable at the 50-variable limit succeeds (N12).
+        // Delete removed keys FIRST so renaming a variable at the 50-variable limit succeeds.
         for (const key of removed) {
           await cloudLink.deleteSiteEnvVar(link.projectId, link.siteSlug, key, signal);
           synced.delete(key);
@@ -1013,8 +1025,8 @@ export interface SyncStatus {
   /** "unavailable": not a site on this computer. */
   phase: "unavailable" | "loading" | "unlinked" | "signed-out" | "checking" | "ready" | "offline" | "error";
   link: CloudLinkRecord | null;
-  /** The sites on this computer that were put online. */
-  published: string[];
+  /** The sites on this computer that are online, whichever is open. */
+  published: PublishedSites;
   summary: ReturnType<typeof summarize> | null;
   error: string | null;
   checkedAt: number | null;
@@ -1022,7 +1034,7 @@ export interface SyncStatus {
 
 const OFFLINE_POLL_MS = 10_000;
 
-let state: SyncStatus = { phase: "loading", link: null, published: [], summary: null, error: null, checkedAt: null };
+let state: SyncStatus = { phase: "loading", link: null, published: {}, summary: null, error: null, checkedAt: null };
 const listeners = new Set<() => void>();
 let offlinePollTimer: ReturnType<typeof setInterval> | null = null;
 let netListenersBound = false;
@@ -1099,15 +1111,15 @@ export function getSyncStatus(): SyncStatus {
   return state;
 }
 
+/** Calls `fn` when the status changes; answers with how to stop. */
+export function onSyncStatus(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => void listeners.delete(fn);
+}
+
 export function useSyncStatus(): SyncStatus {
   readLinkOnce();
-  return useSyncExternalStore(
-    (fn) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-    () => state,
-  );
+  return useSyncExternalStore(onSyncStatus, () => state);
 }
 
 const checkingByKey = new Map<string, Promise<void>>();

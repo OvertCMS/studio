@@ -18,7 +18,7 @@ vi.mock("../src/lib/cloud", async (importOriginal) => {
   };
 });
 vi.mock("../src/ai/runtime", () => ({ stopRuntimesElsewhere: (site: string | null) => void server.log.push(`chats only on ${site}`) }));
-vi.mock("../src/lib/sync/engine", () => ({ isSyncRunning: () => server.syncing, refreshSyncStatus: async () => undefined, getSyncStatus: () => ({ published: [] }) }));
+vi.mock("../src/lib/sync/engine", () => ({ isSyncRunning: () => server.syncing, refreshSyncStatus: async () => undefined, getSyncStatus: () => ({ published: {} }) }));
 
 import { store } from "../src/lib/store";
 import { switchSite, trashOpenSite } from "../src/shell/site";

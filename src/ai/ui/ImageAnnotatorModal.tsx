@@ -76,6 +76,12 @@ function drawShapes(ctx: CanvasRenderingContext2D, img: HTMLImageElement, shapes
   }
 }
 
+/** The shapes with the label being typed, when it says something. */
+export function withLabel(shapes: Shape[], label: { x: number; y: number; value: string } | null, color: string): Shape[] {
+  const text = label?.value.trim();
+  return label && text ? [...shapes, { kind: "text", color, x: label.x, y: label.y, text }] : shapes;
+}
+
 export function ImageAnnotatorModal({
   src,
   filename,
@@ -137,6 +143,8 @@ export function ImageAnnotatorModal({
   const onDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!loaded) return;
     const pt = pointOf(e);
+    // A label still being typed stays where it was put.
+    if (textInput) commitText();
     if (tool === "text") {
       setTextInput({ x: pt.x, y: pt.y, value: "" });
       return;
@@ -166,16 +174,16 @@ export function ImageAnnotatorModal({
   };
 
   const commitText = () => {
-    if (!textInput) return;
-    if (textInput.value.trim()) {
-      setShapes((prev) => [...prev, { kind: "text", color, x: textInput.x, y: textInput.y, text: textInput.value.trim() }]);
-    }
+    setShapes((prev) => withLabel(prev, textInput, color));
     setTextInput(null);
   };
 
   const save = () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    const img = imgRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !img || !ctx) return;
+    drawShapes(ctx, img, withLabel(shapes, textInput, color), Math.max(1, canvas.width / 1000));
     const dataUrl = canvas.toDataURL("image/jpeg", 0.86);
     const data = dataUrl.split(",")[1] ?? "";
     if (!data) return;

@@ -222,19 +222,19 @@ describe("Domains: loading the overview", () => {
       overview({
         clients: [],
         domains: [],
-        liveSiteUrl: "https://bytenary-field-notes.overtcms.app",
-        adminUrl: "https://field-notes.overtcms.app/admin?site=bytenary",
-        deliveryUrl: "https://field-notes.overtcms.app/delivery/v1/sites/bytenary",
+        liveSiteUrl: "https://journal-field-notes.overtcms.app",
+        adminUrl: "https://field-notes.overtcms.app/admin?site=journal",
+        deliveryUrl: "https://field-notes.overtcms.app/delivery/v1/sites/journal",
       }),
     );
-    const c = new DomainsController(PID, "bytenary");
+    const c = new DomainsController(PID, "journal");
     await c.load();
-    const html = renderToStaticMarkup(createElement(DomainsView, { state: c.state, appUrl: APP, orgId: "org_1", siteSlug: "bytenary", actions: noop }));
+    const html = renderToStaticMarkup(createElement(DomainsView, { state: c.state, appUrl: APP, orgId: "org_1", siteSlug: "journal", actions: noop }));
     expect(text(html)).toContain("Not deployed yet");
-    expect(text(html)).toContain("Publishes to bytenary-field-notes.overtcms.app once deployed");
-    expect(html).toContain('href="https://field-notes.overtcms.app/admin?site=bytenary"');
-    expect(text(html)).toContain("opens bytenary");
-    expect(html).toContain("https://field-notes.overtcms.app/delivery/v1/sites/bytenary");
+    expect(text(html)).toContain("Publishes to journal-field-notes.overtcms.app once deployed");
+    expect(html).toContain('href="https://field-notes.overtcms.app/admin?site=journal"');
+    expect(text(html)).toContain("opens journal");
+    expect(html).toContain("https://field-notes.overtcms.app/delivery/v1/sites/journal");
     expect(html).not.toContain("data-primary-route");
   });
 
@@ -390,6 +390,21 @@ describe("Domains: what a new domain serves, by role", () => {
   it("a member can choose nothing Cloud would refuse, and is not locked out of Site only before the site is deployed", () => {
     for (const current of ["client", "client_with_admin"] as const) expect(routeOptions([], current, false, "member").filter((o) => !o.disabled).map((o) => o.value), current).toEqual(["client"]);
     expect(routeOptions([], "client_with_admin", false, "owner").filter((o) => !o.disabled).map((o) => o.value)).toEqual(["client_with_admin", "admin"]);
+  });
+
+  it("a member sees what existing addresses serve, and can change only what Cloud lets them", async () => {
+    const drawn = async (role: string) => {
+      const { c } = await asRole(role);
+      c.state = { ...c.state, overview: { ...c.state.overview!, domains: [domain("shop.example.com", { target: "client" }), domain("www.example.com")] } };
+      return page(c.state);
+    };
+    const off = (html: string, mark: string) => / disabled=""/.test(new RegExp(`<button[^>]*${mark}[^>]*>`).exec(html)![0]);
+    const marks = ["data-primary-route", 'data-domain-route="shop.example.com"', 'data-domain-route="www.example.com"', 'data-domain-remove="shop.example.com"', 'data-domain-remove="www.example.com"'];
+    const [member, owner] = [await drawn("member"), await drawn("owner")];
+    expect(marks.map((m) => off(member, m))).toEqual([true, true, true, false, true]);
+    expect(text(member)).toContain("Only an organization owner or admin can change");
+    expect(marks.map((m) => off(owner, m))).toEqual([false, false, false, false, false]);
+    expect(text(owner)).not.toContain("Only an organization owner");
   });
 
   it("says who can route Admin when Cloud refuses it", async () => {

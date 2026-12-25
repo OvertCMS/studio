@@ -44,7 +44,7 @@ import { Icon } from "../../ui/Icon";
 import { languageOption } from "../../ui/languages";
 import { Select } from "../../ui/Select";
 import { languageLabel } from "../../shell/LocaleTag";
-import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, keepViews, onDesktopEvent, onReloadCanvases, registerCanvasController, reloadCanvases, useCanvasState, useDevServer, type DevStatus, type PickedElement } from "../../desktop/browser";
+import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, keepViews, onDesktopEvent, onReloadCanvases, registerCanvasController, reloadCanvases, useCanvasState, useDevServer, viewFailure, type DevStatus, type PickedElement } from "../../desktop/browser";
 import type { ChatRuntime } from "../runtime";
 import type { ToolImage, Attachment } from "../types";
 import { ChangesView } from "./Changes";
@@ -271,7 +271,7 @@ export function resolveMarkdownPath(typed: string, workspaceFiles: string[]): st
   const exact = mdFiles.find((f) => f === clean || f.toLowerCase() === clean.toLowerCase());
   if (exact) return exact;
   if (isMarkdownDocPath(clean)) {
-    // Only fall back to basename matching when the user typed a bare filename (no subfolder) (P3).
+    // Only fall back to basename matching when the user typed a bare filename (no subfolder).
     if (!clean.includes("/")) {
       const base = clean.toLowerCase();
       const byBase = mdFiles.find((f) => f.split("/").pop()?.toLowerCase() === base);
@@ -315,7 +315,7 @@ function MarkdownFileView({ path, reloadKey, zoom, active = true }: { path: stri
     };
   }, [path, reloadKey, retry]);
 
-  // Support ⌘R / Ctrl+R while reading a Markdown document even when focus is inside the article (P3).
+  // Support ⌘R / Ctrl+R while reading a Markdown document even when focus is inside the article.
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
@@ -872,17 +872,18 @@ function Presence({ view }: { view: View }) {
 /** Desktop or Mobile: one button showing which, and a small menu to change it. */
 function DeviceMenu({ mobile, onChange }: { mobile: boolean; onChange: (mobile: boolean) => void }) {
   const [at, setAt] = useState<DOMRect | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
   const options = [
     { id: "desktop", mobile: false, label: "Desktop", meta: "Fills the pane", icon: "desktop" },
     { id: "mobile", mobile: true, label: "Mobile", meta: `${PHONE.w} × ${PHONE.h}`, icon: "phone" },
   ];
   return (
     <>
-      <button type="button" className={cx("chrome-btn", at && "on")} aria-haspopup="menu" aria-expanded={Boolean(at)} aria-label={`Viewport: ${mobile ? "Mobile" : "Desktop"}`} data-tip="Viewport" onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} data-device-menu={mobile ? "mobile" : "desktop"}>
+      <button ref={btn} type="button" className={cx("chrome-btn", at && "on")} aria-haspopup="menu" aria-expanded={Boolean(at)} aria-label={`Viewport: ${mobile ? "Mobile" : "Desktop"}`} data-tip="Viewport" onClick={(e) => setAt(at ? null : e.currentTarget.getBoundingClientRect())} data-device-menu={mobile ? "mobile" : "desktop"}>
         <Icon name={mobile ? "phone" : "desktop"} size={16} />
       </button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} placement="bottom-end" className="menu" width={scaled(220)} label="Viewport">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} within={btn} placement="bottom-end" className="menu" width={scaled(220)} label="Viewport">
           <div role="menu" aria-label="Viewport">
             {options.map((o, i) => (
               <button
@@ -914,14 +915,15 @@ function DeviceMenu({ mobile, onChange }: { mobile: boolean; onChange: (mobile: 
 /** ⋯: zoom (−, the % that resets, +), the site's Light or Dark, Copy link, Open live, Reload. */
 function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, onInspect, onRestartDev }: { zoom: number; onZoom: (z: number) => void; dark: boolean; onTheme: (dark: boolean) => void; liveHref: string | null; onReload: () => void; onExport?: () => void; onInspect?: () => void; onRestartDev?: () => void }) {
   const [at, setAt] = useState<DOMRect | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
   const close = () => setAt(null);
   return (
     <>
-      <button type="button" className={cx("chrome-btn", at && "on")} aria-haspopup="menu" aria-expanded={Boolean(at)} aria-label="More" data-tip="More" onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} data-browser-more="">
+      <button ref={btn} type="button" className={cx("chrome-btn", at && "on")} aria-haspopup="menu" aria-expanded={Boolean(at)} aria-label="More" data-tip="More" onClick={(e) => setAt(at ? null : e.currentTarget.getBoundingClientRect())} data-browser-more="">
         <Icon name="more" size={16} />
       </button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={close} placement="bottom-end" className="menu browser-menu" width={scaled(240)} label="Canvas">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={close} within={btn} placement="bottom-end" className="menu browser-menu" width={scaled(240)} label="Canvas">
           <div className="menu-zoom" role="group" aria-label="Zoom" data-zoom={Math.round(zoom * 100)}>
             <Icon name="zoom" size={16} />
             <span>Zoom</span>
@@ -1907,6 +1909,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [native, liveKey]);
 
+  // A tab opened or picked out of sight scrolls into view.
+  const strip = useRef<HTMLDivElement>(null);
+  useEffect(() => void strip.current?.querySelector(".canvas-tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" }), [front, mode, tabs.length]);
+
   if (!ready)
     return (
       <section className="browser" aria-label="Canvas" data-browser="">
@@ -2012,7 +2018,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     },
     reveal: () => {
       setMode("browser");
-      // Browser tools need a website Canvas view: if a Markdown or blank tab is in front, switch back to the site tab (B7).
+      // Browser tools need a website Canvas view: if a Markdown or blank tab is in front, switch back to the site tab.
       if (tab?.markdownPath || tab?.blank) {
         const webTab = tabs.find((x) => !x.markdownPath && !x.blank);
         pick(mainOpen ? MAIN : (webTab?.id ?? MAIN));
@@ -2049,7 +2055,10 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     const onSite = sitePathOf(full);
     if (nativeOn) {
       // A new tab or Markdown tab switches to the requested page; an open web tab navigates directly.
-      if (tab?.blank || tab?.markdownPath) {
+      if (tab && viewFailure(frontView)) {
+        // The last address did not open: the tab moves on from it, so Try again asks for this one.
+        setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, url: tabUrl(full!, siteBase), view: onSite !== null ? viewForPath(s, onSite) : x.view, reload: x.reload + 1 } : x)));
+      } else if (tab?.blank || tab?.markdownPath) {
         setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, blank: false, markdownPath: undefined, url: tabUrl(full!, siteBase), view: onSite !== null ? viewForPath(s, onSite) : x.view } : x)));
       } else {
         void canvasApi.navigate(frontView, full).catch((err) => store.toast(err instanceof Error ? err.message : "Could not open that address.", "error"));
@@ -2097,7 +2106,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     <section className={cx("browser", expanded && "expanded")} aria-label="Canvas" data-browser={mode} data-preview-mode={live ? "canvas" : "fallback"} data-canvases={canvases.length} onKeyDown={onKeys}>
       {/* Row one, level with the chat's head: the canvases (and Files) at the left; who else is here, Expand, Changes and Publish at the right. */}
       <div className="browser-tabs" data-tauri-drag-region="deep">
-        <div className="view-switch canvas-tabs" role="tablist" aria-label="Tabs">
+        <div ref={strip} className="view-switch canvas-tabs" role="tablist" aria-label="Tabs">
           {canvases.map((t, i) => {
             const on = onCanvas && t.id === front;
             const title = t.blank ? "New tab" : t.markdownPath ? mdTitleOf(t.markdownPath) : tabTitle(s, t.view);

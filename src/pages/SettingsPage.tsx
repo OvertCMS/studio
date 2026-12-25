@@ -14,7 +14,8 @@ import { createPortal } from "react-dom";
 import { isLocalCore } from "../desktop/desktop";
 import { useStore } from "../lib/store";
 import { useLeaveGuard } from "../lib/unsaved";
-import { SETTINGS_ALIASES, aiSettingsFor, globalSettingsFor, isSiteSetting, searchSettings, siteSettingsFor, type Surface } from "../lib/surfaces";
+import { isCloudMode, useCloud } from "../lib/cloud";
+import { SETTINGS_ALIASES, aiSettingsFor, globalSettingsFor, isSiteSetting, searchSettings, settingsWithoutSite, siteSettingsFor, type Surface } from "../lib/surfaces";
 import { closeSettings, follow, navigate } from "../router";
 import { DOCS_URL } from "../shell/Account";
 import { Button, Empty, cx, useDismiss, useFocusTrap } from "../ui/controls";
@@ -45,10 +46,13 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
   const s = useStore();
   const localCore = isLocalCore();
   const [q, setQ] = useState("");
-  const site = siteSettingsFor(s.user, localCore);
-  const ai = aiSettingsFor(s.user);
-  const workspace = globalSettingsFor(s.user, localCore);
+  const cloud = useCloud();
+  const noSite = isCloudMode() && !cloud.activeProject;
+  const site = noSite ? [] : siteSettingsFor(s.user, localCore);
+  const ai = noSite ? [] : aiSettingsFor(s.user);
+  const workspace = noSite ? settingsWithoutSite() : globalSettingsFor(s.user, localCore);
   const all = [...site, ...ai, ...workspace];
+  const box = useRef<HTMLDivElement>(null);
   const alias = tab ? SETTINGS_ALIASES[tab] : undefined;
   const wanted = alias?.tab ?? tab;
   // No tab named: General site settings first, else the first available tab.
@@ -60,10 +64,11 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
   useEffect(() => {
     if (alias && current?.id === alias.tab) scrollToSection(alias.section);
   }, [alias, current?.id]);
+  // On a narrow window the list of tabs scrolls: the open one stays in sight.
+  useEffect(() => void box.current?.querySelector(".set-nav-link.on")?.scrollIntoView({ block: "nearest" }), [current?.id]);
   const results = q.trim() ? searchSettings(q, all) : null;
   const [leave, setLeave] = useState<{ go: () => void } | null>(null);
   useLeaveGuard((go) => setLeave({ go }));
-  const box = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   useFocusTrap(box);
   // Opened, the search field has the focus: ⌘, then typing finds a setting.

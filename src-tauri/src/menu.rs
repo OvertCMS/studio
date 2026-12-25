@@ -50,7 +50,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
     let close_window = MenuItemBuilder::with_id("close-window", "Close Window")
         .accelerator("CmdOrCtrl+Shift+W")
         .build(handle)?;
-    // Custom Quit item so Cmd+Q routes through Rust's busy-work confirmation instead of macOS `terminate:` (N6).
+    // Custom Quit item so Cmd+Q routes through Rust's busy-work confirmation instead of macOS `terminate:`.
     let quit_app = MenuItemBuilder::with_id("quit-app", "Quit OvertCMS Studio")
         .accelerator("CmdOrCtrl+Q")
         .build(handle)?;

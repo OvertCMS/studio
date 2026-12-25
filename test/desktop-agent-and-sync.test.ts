@@ -208,7 +208,7 @@ describe("Desktop local AI agent adapter", () => {
     expect(events.join("")).toContain("Timed out waiting for response");
   });
 
-  it("preserves agentMeta through cleanProviderError on failed and stopped CLI turns (B3)", () => {
+  it("preserves agentMeta through cleanProviderError on failed and stopped CLI turns", () => {
     const raw = new ProviderError("CLI crashed", 502, "bad") as ProviderError & { agentMeta?: unknown };
     raw.agentMeta = { workspaceChanged: true, prevCommit: "aaa111", commit: "bbb222" };
     const cleaned = cleanProviderError(raw, { provider: "agent", agentId: "claude", model: "claude" }) as ProviderError & { agentMeta?: unknown };

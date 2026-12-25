@@ -148,10 +148,6 @@
 .chrome-btn:disabled {
   opacity: 0.35;
 }
-.chrome-seg {
-  display: inline-flex;
-  gap: 1px;
-}
 
 /* The address: an input as a browser's, the whole width (#222, radius 8, 26px): the page's path
    (or another site's address) centred; to the left as it is typed. Open live ↗ sits inside it at
@@ -585,34 +581,6 @@
 /* Changes and Files lie over the page; the page stays loaded underneath. */
 .browser-page.behind {
   visibility: hidden;
-}
-.point-hint {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0;
-  padding: 5px 6px 5px 12px;
-  border: 1px solid var(--border-menu);
-  border-radius: var(--r-field);
-  background: var(--bg-elevated);
-  color: var(--ink);
-  font-size: var(--fs-small);
-  white-space: nowrap;
-  box-shadow: var(--shadow-pop);
-  transform: translateX(-50%);
-  pointer-events: none;
-  animation: fade 200ms var(--ease) both;
-}
-.point-hint kbd {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--bg-btn);
-  color: var(--ink);
-  font-size: var(--fs-label);
 }
 
 /* The site's own canvas (Canvas Protocol v1): edge to edge on Desktop. */

@@ -302,7 +302,7 @@ pub fn error(status: StatusCode, code: &str, message: &str) -> Response {
     json_response(status, json!({ "error": { "code": code, "message": message } }))
 }
 
-/// Rejects path-traversal segments (`..`, `%2e%2e`, `.%2e`, `%2e.`, backslashes, NUL) across delivery proxies (P3).
+/// Rejects path-traversal segments (`..`, `%2e%2e`, `.%2e`, `%2e.`, backslashes, NUL) across delivery proxies.
 fn has_traversal(path: &str) -> bool {
     if path.contains('\\') || path.contains('\0') {
         return true;

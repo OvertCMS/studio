@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const where = vi.hoisted(() => ({ cloud: null as object | null, localCore: false }));
 vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), desktopInfo: () => ({ cloud: where.cloud }), isLocalCore: () => where.localCore, isDesktop: () => where.localCore }));
-// Rendered to a string: the store as it is, without subscribing.
+// Rendered to a string: every store as it is, without subscribing.
+vi.mock("react", async (orig) => ({ ...(await orig<object>()), useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get() }));
 vi.mock("../src/lib/store", async (orig) => {
   const real = await orig<typeof import("../src/lib/store")>();
   return { ...real, useStore: () => real.store };
@@ -13,11 +14,13 @@ vi.mock("../src/lib/store", async (orig) => {
 import { syncTitle } from "../src/desktop/CloudSync";
 import { onKeyDown } from "../src/lib/shortcuts";
 import { Store, store, type Entry, type PublishItem, type PublishResult } from "../src/lib/store";
-import { linkStore } from "../src/lib/sync/engine";
+import { linkStore, onSyncStatus, refreshPublishedSites, type CloudLinkRecord } from "../src/lib/sync/engine";
 import type { SiteInfo } from "../src/lib/types";
 import { offer, QueueResultView } from "../src/pages/PublishQueue";
 import { commands } from "../src/shell/Command";
 import { openPublish } from "../src/shell/openPublish";
+import SitesPage from "../src/pages/SitesPage";
+import { Sidebar } from "../src/shell/Sidebar";
 import { siteState } from "../src/shell/site";
 
 const cloud = { apiUrl: "https://cloud.example", appUrl: "https://app.example", connected: true };
@@ -117,9 +120,74 @@ describe("what is said about being online", () => {
     const site = { slug: "shop", name: "Shop", baseUrl: "https://shop.example" } as SiteInfo;
     const s = { slug: "other", ready: true, changes: [] } as unknown as typeof store;
     expect(siteState(site, s)).toEqual({ tone: "none", text: "Not published yet" });
-    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ link: null, published: ["shop"] }), { headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ link: null, published: { shop: "https://shop.example" } }), { headers: { "Content-Type": "application/json" } }));
     await linkStore.get();
     expect(siteState(site, s)).toEqual({ tone: "live", text: "Live" });
+  });
+
+  describe("every site on this computer", () => {
+    const names: Record<string, string> = { shop: "Shop", blog: "Blog", open: "Open" };
+    let online: Record<string, string | null>;
+    const answer = () => Promise.resolve(new Response(JSON.stringify({ link: null, published: online }), { headers: { "Content-Type": "application/json" } }));
+    beforeEach(() => {
+      Object.assign(where, { cloud, localCore: true });
+      online = { shop: "https://shop.example", blog: null };
+      vi.stubGlobal("fetch", answer);
+      vi.stubGlobal("location", { pathname: "/sites", search: "" });
+      store.sites = Object.entries(names).map(([slug, name]) => ({ slug, name }) as SiteInfo);
+      store.sitesLoaded = true;
+      store.slug = "open";
+    });
+    afterEach(() => {
+      Object.assign(store, { sites: [], sitesLoaded: false, slug: null });
+    });
+    const cards = () => Object.fromEntries([...renderToStaticMarkup(createElement(SitesPage)).matchAll(/data-site-card="(\w+)".*?site-card-host[^>]*>([^<]*)<.*?data-site-card-state="(\w+)"[^>]*>([^<]*)</g)].map((m) => [m[1], m.slice(2)]));
+    const switcher = (slug: string) => {
+      store.slug = slug;
+      return /data-site-state="(\w+)"/.exec(renderToStaticMarkup(createElement(Sidebar, { route: { name: "sites" }, sites: store.sites, open: true, onClose: () => undefined, onCollapse: () => undefined })))?.[1];
+    };
+
+    it("shows whether it is online on All sites and in the switcher, not only the open one", async () => {
+      await refreshPublishedSites();
+      expect(cards()).toEqual({ shop: ["shop.example", "live", "Live"], blog: ["blog", "live", "Live"], open: ["open", "none", "Not published yet"] });
+      expect(["shop", "blog", "open"].map(switcher)).toEqual(["live", "live", "none"]);
+    });
+
+    it("follows a publish and an unlink at once, and tells whoever is showing it", async () => {
+      await refreshPublishedSites();
+      const drawn = vi.fn();
+      const stop = onSyncStatus(drawn);
+      online = { ...online, open: "https://open.example" };
+      await linkStore.save({} as CloudLinkRecord, "open");
+      expect(cards().open).toEqual(["open.example", "live", "Live"]);
+      expect(drawn).toHaveBeenCalledTimes(1);
+      online = { blog: null };
+      await linkStore.remove("shop");
+      expect([cards().shop, cards().open].map((c) => c![2])).toEqual(["Not published yet", "Not published yet"]);
+      expect(drawn).toHaveBeenCalledTimes(2);
+      await refreshPublishedSites();
+      expect(drawn, "nothing changed").toHaveBeenCalledTimes(2);
+      stop();
+    });
+
+    it("an answer from before a publish does not undo it", async () => {
+      const late: ((r: Response) => void)[] = [];
+      const old = await answer();
+      vi.stubGlobal("fetch", (url: string) => (url.endsWith("/published-sites") ? new Promise((r) => late.push(r)) : answer()));
+      const asked = refreshPublishedSites();
+      online = { ...online, open: "https://open.example" };
+      await linkStore.save({} as CloudLinkRecord, "open");
+      late[0]!(old);
+      await asked;
+      expect(cards().open![2]).toBe("Live");
+    });
+
+    it("stays Live while drafts wait to follow", async () => {
+      await refreshPublishedSites();
+      const s = (slug: string) => ({ slug, ready: true, changes: [{}, {}] }) as unknown as typeof store;
+      expect(siteState(store.sites[0]!, s("shop"))).toEqual({ tone: "live", text: "Live · 2 drafts" });
+      expect(siteState(store.sites[2]!, s("open"))).toEqual({ tone: "draft", text: "2 drafts" });
+    });
   });
 
   it("a stopped publish says what is known", () => {

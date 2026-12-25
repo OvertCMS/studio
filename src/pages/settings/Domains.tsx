@@ -24,6 +24,8 @@ import { Select, type SelectOption } from "../../ui/Select";
 import {
   DomainsController,
   billingUrl,
+  canChangeAddress,
+  canRouteAdmin,
   cloudDashboardUrl,
   defaultRoute,
   dnsRecordsOf,
@@ -214,7 +216,7 @@ function DnsSetup({ d, dns, id }: { d: CloudCustomDomain; dns: DnsState | undefi
   );
 }
 
-function DomainItem({ d, clients, hasPublishedSite, row, dns, open, actions }: { d: CloudCustomDomain; clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; row: RowState | undefined; dns: DnsState | undefined; open: boolean; actions: DomainsActions }) {
+function DomainItem({ d, clients, hasPublishedSite, role, row, dns, open, actions }: { d: CloudCustomDomain; clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; role?: string; row: RowState | undefined; dns: DnsState | undefined; open: boolean; actions: DomainsActions }) {
   const st = domainStatus(d);
   const route = routeOf(d.target);
   const busy = Boolean(row?.busy);
@@ -237,13 +239,13 @@ function DomainItem({ d, clients, hasPublishedSite, row, dns, open, actions }: {
           value={route}
           options={routeOptions(clients, route, hasPublishedSite)}
           onChange={(v) => v !== route && actions.setDomainRoute(d.id, v, d.targetClientId)}
-          disabled={busy}
+          disabled={busy || !canRouteAdmin(role)}
           data-domain-route={d.hostname}
         />
         <Button size="sm" kind="outline" icon="refresh" disabled={busy} onClick={() => actions.verify(d.id)} data-domain-verify={d.hostname}>
           {row?.busy === "verify" ? "Checking…" : "Verify DNS"}
         </Button>
-        <Button size="sm" kind="quiet" icon="trash" title={`Remove ${d.hostname}`} disabled={busy} onClick={() => actions.askRemove(d)} data-domain-remove={d.hostname} />
+        <Button size="sm" kind="quiet" icon="trash" title={`Remove ${d.hostname}`} disabled={busy || !canChangeAddress(role, d.target)} onClick={() => actions.askRemove(d)} data-domain-remove={d.hostname} />
       </div>
       <div className="domain-msg" role="status" aria-live="polite">
         {row?.error ? (
@@ -289,6 +291,7 @@ export function DomainsView({
       <Loading />
     );
   const clients = o.clients ?? [];
+  const locked = !canRouteAdmin(state.role);
   const primaryRoute = routeOf(o.primaryDomainTarget);
   const limit = planLimit(o);
   const billing = billingUrl(appUrl, orgId);
@@ -335,14 +338,14 @@ export function DomainsView({
             <CopyValue value={o.deliveryUrl} label="Delivery API address" />
           </Row>
           {!isSecondarySite && (
-            <Row label="Routing" desc={routeSummary(primaryRoute, clients, liveDeployed)} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
+            <Row label="Routing" desc={`${routeSummary(primaryRoute, clients, liveDeployed)}${locked ? " Only an organization owner or admin can change this." : ""}`} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
               <Select<RouteTarget>
                 id="domain-primary-route"
                 look="inline"
                 value={primaryRoute}
                 options={routeOptions(clients, primaryRoute, liveDeployed)}
                 onChange={(v) => v !== primaryRoute && actions.setPrimaryRoute(v, o.primaryDomainTargetClientId)}
-                disabled={state.primary.busy}
+                disabled={state.primary.busy || locked}
                 data-primary-route=""
               />
             </Row>
@@ -355,7 +358,7 @@ export function DomainsView({
                 value={o.primaryDomainTargetClientId || defaultClientId(clients)}
                 options={clientOptions(clients)}
                 onChange={(id) => id !== o.primaryDomainTargetClientId && actions.setPrimaryRoute(primaryRoute, id)}
-                disabled={state.primary.busy}
+                disabled={state.primary.busy || !canChangeAddress(state.role, primaryRoute)}
                 data-primary-client=""
               />
             </Row>
@@ -384,6 +387,11 @@ export function DomainsView({
             </a>
           </p>
         )}
+        {locked && o.domains.length > 0 && (
+          <p className="muted set-empty" data-domains-locked="">
+            Only an organization owner or admin can change what a domain serves, or remove one that serves Admin.
+          </p>
+        )}
         {o.domains.length === 0 ? (
           !limit && (
             <p className="muted set-empty" data-domains-empty="">
@@ -393,7 +401,7 @@ export function DomainsView({
         ) : (
           <ul className="domain-list" data-domains={o.domains.length}>
             {o.domains.map((d) => (
-              <DomainItem key={d.id} d={d} clients={clients} hasPublishedSite={liveDeployed} row={state.rows[d.id]} dns={state.dns[d.id]} open={state.open.includes(d.id)} actions={actions} />
+              <DomainItem key={d.id} d={d} clients={clients} hasPublishedSite={liveDeployed} role={state.role} row={state.rows[d.id]} dns={state.dns[d.id]} open={state.open.includes(d.id)} actions={actions} />
             ))}
           </ul>
         )}

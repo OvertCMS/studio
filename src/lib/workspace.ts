@@ -9,7 +9,7 @@ import { hasDevServer, reloadCanvases } from "../desktop/browser";
 import { isDesktop, saveDownload } from "../desktop/desktop";
 import { useSyncExternalStore } from "react";
 import { currentSite } from "./api";
-import { activeCloudProject, cloudJson, cloudRequest, isCloudMode } from "./cloud";
+import { activeCloudProject, cloudJson, cloudRequest, isCloudMode, loadCloudStudioSites } from "./cloud";
 import { store } from "./store";
 import { isLocalDocPath } from "./workspaceRules";
 
@@ -342,7 +342,7 @@ export const workspaceApi = {
     if (endLine) q.set("endLine", String(endLine));
     return wsRequest<WorkspaceReadResult>(`/file?${q.toString()}`);
   },
-  /** Reads raw, unnumbered file text (no 600-line AI cap) for Canvas document previews (B5). */
+  /** Reads raw, unnumbered file text (no 600-line AI cap) for Canvas document previews. */
   readFileRaw: (path: string) => {
     const q = new URLSearchParams({ path, raw: "1" });
     return wsRequest<WorkspaceReadResult>(`/file?${q.toString()}`);
@@ -441,6 +441,8 @@ export const workspaceApi = {
         lastError: res.ok ? null : res.output || res.error || "Build failed",
       };
       emit();
+      // The site lists show whether it is live, and where.
+      if (mode === "publish" && res.ok && isCloudMode()) void loadCloudStudioSites().catch(() => undefined);
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

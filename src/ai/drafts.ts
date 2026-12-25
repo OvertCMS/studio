@@ -17,6 +17,9 @@ export interface ComposerDraft {
 
 type DraftMap = Record<string, ComposerDraft>;
 
+/** What each draft has attached, whole: storage keeps no large image, so only a restart loses one. */
+const whole = new Map<string, { updatedAt: number; attachments: Attachment[] }>();
+
 const draftKey = (site: string, threadId: string) => `${site || "default"}:${threadId || "new"}`;
 
 function readMap(): DraftMap {
@@ -64,9 +67,10 @@ export function loadDraft(site: string, threadId: string): ComposerDraft {
   const map = readMap();
   const entry = map[draftKey(site, threadId)];
   if (!entry) return { text: "", attachments: [], updatedAt: 0 };
+  const kept = whole.get(draftKey(site, threadId));
   return {
     text: typeof entry.text === "string" ? entry.text : "",
-    attachments: Array.isArray(entry.attachments) ? entry.attachments : [],
+    attachments: kept && kept.updatedAt === entry.updatedAt ? kept.attachments : Array.isArray(entry.attachments) ? entry.attachments : [],
     updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : 0,
   };
 }
@@ -75,22 +79,22 @@ export function saveDraft(site: string, threadId: string, text: string, attachme
   const key = draftKey(site, threadId);
   const map = readMap();
   if (!text.trim() && attachments.length === 0) {
+    whole.delete(key);
     if (key in map) {
       delete map[key];
       writeMap(map);
     }
     return;
   }
-  map[key] = {
-    text,
-    attachments: attachments.map(slimAttachment),
-    updatedAt: Date.now(),
-  };
+  const updatedAt = Date.now();
+  map[key] = { text, attachments: attachments.map(slimAttachment), updatedAt };
+  whole.set(key, { updatedAt, attachments });
   writeMap(map);
 }
 
 export function clearDraft(site: string, threadId: string) {
   const key = draftKey(site, threadId);
+  whole.delete(key);
   const map = readMap();
   if (key in map) {
     delete map[key];

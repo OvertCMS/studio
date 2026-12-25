@@ -130,7 +130,7 @@ pub fn mask_env_value(val: &str) -> String {
 
 /// Scrubs known site env variable values (>= 6 chars) from dev server and build logs so accidental
 /// `console.log` or stack traces don't leak build-only secrets back into the AI's context.
-/// Scrubs longest-first and covers raw, JSON-escaped, and percent-encoded forms (N15).
+/// Scrubs longest-first and covers raw, JSON-escaped, and percent-encoded forms.
 pub fn scrub_known_secrets(text: &str, vars: &[(String, String)]) -> String {
     if text.is_empty() || vars.is_empty() {
         return text.to_string();
@@ -468,7 +468,7 @@ struct PutEnvBody {
 }
 
 /// Spawns dev server restart in its own task and only times out waiting for it (never cancels the
-/// restart mid-flight, which would leave state stuck on `"starting"`, N10).
+/// restart mid-flight, which would leave state stuck on `"starting"`).
 async fn restart_dev_if_active(st: &Shared, conn: &crate::settings::Connection, site_slug: &str) {
     if conn.active_site_slug() == site_slug && matches!(st.dev.status().state, "starting" | "ready" | "error") {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();

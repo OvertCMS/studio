@@ -5,6 +5,7 @@
  */
 import { useState, type ReactNode } from "react";
 import { Button, cx } from "./controls";
+import "../styles/pages.css";
 
 export function CodeViewer({ text, label, empty = "Empty", maxHeight = 360, wrap = false, toolbar, className }: { text: string | null; label: string; empty?: string; maxHeight?: number; wrap?: boolean; toolbar?: ReactNode; className?: string }) {
   const [copied, setCopied] = useState(false);

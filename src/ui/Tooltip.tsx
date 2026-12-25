@@ -165,6 +165,8 @@ export function Tooltips() {
     };
     const show = (el: HTMLElement) => {
       if (el === current) return;
+      // Its own menu is open: a tip would lie over it.
+      if (el.matches('[aria-haspopup][aria-expanded="true"]')) return hide();
       window.clearTimeout(timer);
       current = el;
       const warm = Date.now() - lastHidden < WARM;

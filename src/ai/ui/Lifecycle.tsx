@@ -5,7 +5,7 @@
  * of it is Core's own record, read when the list opens, in the same quiet rows as the drafts.
  */
 import { useEffect, useState } from "react";
-import { ApiError, content } from "../../lib/api";
+import { ApiError, content, noneIfRefused } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import { humanize } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
@@ -193,6 +193,17 @@ const labelOf = (a: AdminEntry) => {
   return (typeof v === "string" && v) || a.displayLabel || a.slug;
 };
 
+/** Changes when an entry comes, goes or changes status (the assistant trashed or scheduled one): the lists load again. */
+export const statuses = (s: Pick<typeof store, "entries">) => [...s.entries.values()].map((e) => `${e.id}:${e.status}`).join();
+
+function NotLoaded({ why, onRetry }: { why: string; onRetry: () => void }) {
+  return (
+    <Empty icon="warning" title="This list could not load" action={<Button size="sm" kind="outline" icon="refresh" onClick={onRetry}>Try again</Button>}>
+      {why}
+    </Empty>
+  );
+}
+
 /** Entries Core will publish later, soonest first, with Cancel (back to a draft). */
 export function ScheduledList() {
   const s = useStore();
@@ -205,17 +216,20 @@ export function ScheduledList() {
         content
           .page(p.slug, { status: "scheduled", limit: 100 })
           .then((r) => r.items.filter((a) => a.status === "scheduled").map((a) => ({ a, label: labelOf(a), type: p.singularName })))
-          .catch(() => [] as Row[]),
+          .catch(noneIfRefused),
       ),
     ).then(
-      (all) => setRows(all.flat().sort((x, y) => (x.a.scheduledAt ?? "").localeCompare(y.a.scheduledAt ?? ""))),
+      (all) => {
+        setError(null);
+        setRows(all.flat().sort((x, y) => (x.a.scheduledAt ?? "").localeCompare(y.a.scheduledAt ?? "")));
+      },
       (err: unknown) => setError(errorText(err)),
     );
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.slug, s.schema]);
-  if (error) return <p className="field-error">{error}</p>;
+  }, [s.slug, s.schema, statuses(s)]);
+  if (error) return <NotLoaded why={error} onRetry={() => void load()} />;
   if (!rows) return <p className="chg-note">Loading…</p>;
   if (!rows.length) return <Empty icon="calendar" title="Nothing scheduled" />;
   const cancel = async (r: Row) => {
@@ -278,17 +292,20 @@ export function TrashList() {
           s
             .trashed(p.slug)
             .then((list) => list.map((t) => ({ a: t.raw, label: t.label, type: p.singularName, at: t.at, state: t.state })))
-            .catch(() => []),
+            .catch(noneIfRefused),
         ),
     ).then(
-      (all) => setRows(all.flat().sort((x, y) => (y.at ?? "").localeCompare(x.at ?? ""))),
+      (all) => {
+        setError(null);
+        setRows(all.flat().sort((x, y) => (y.at ?? "").localeCompare(x.at ?? "")));
+      },
       (err: unknown) => setError(errorText(err)),
     );
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.slug, s.schema]);
-  if (error) return <p className="field-error">{error}</p>;
+  }, [s.slug, s.schema, statuses(s)]);
+  if (error) return <NotLoaded why={error} onRetry={() => void load()} />;
   if (!rows) return <p className="chg-note">Loading…</p>;
   if (!rows.length) return <Empty icon="trash" title="Trash is empty" />;
   const restore = async (r: Row) => {

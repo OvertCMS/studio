@@ -4,7 +4,7 @@
  * entry.published), and exported as CSV, JSON or NDJSON with the same filters; and what a write
  * with a given idempotency key did (for checking a retried request).
  */
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { actionLabel, AUDIT_ACTIONS, RECORD_TYPES, recordLabel } from "../../lib/actions";
 import { audit, people, saveFile, siteApi } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
@@ -28,18 +28,22 @@ function AuditLogSection() {
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const clean = (q: AuditQuery): AuditQuery => Object.fromEntries(Object.entries(q).filter(([, v]) => typeof v === "string" && v.trim() !== "").map(([k, v]) => [k, String(v).trim()]));
+  /** Only the newest request may answer: filters change faster than Core replies. */
+  const turn = useRef(0);
   const load = async (q: AuditQuery, after?: string) => {
+    const mine = ++turn.current;
     setBusy(true);
     try {
       const page = await audit.list({ ...clean(q), limit: PAGE, ...(after ? { cursor: after } : {}) });
+      if (mine !== turn.current) return;
       setLogs((cur) => (after ? [...(cur ?? []), ...page.items] : page.items));
       setCursor(page.nextCursor);
       setMore(page.hasMore);
       setError(null);
     } catch (err) {
-      setError(errorText(err));
+      if (mine === turn.current) setError(errorText(err));
     } finally {
-      setBusy(false);
+      if (mine === turn.current) setBusy(false);
     }
   };
   useEffect(() => {

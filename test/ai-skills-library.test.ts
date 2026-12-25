@@ -11,8 +11,8 @@ import { TOOL_TABLE, validateInput, type ToolEnv } from "../src/ai/tools";
 import { Store } from "../src/lib/store";
 import type { Schema, User } from "../src/lib/types";
 
-/** The library the spec asks for, in index order. */
-const SPEC = [
+/** The built-in library, in index order. */
+const LIBRARY = [
   "page-composition",
   "design-direction",
   "motion-and-interaction",
@@ -67,11 +67,11 @@ describe("the index (always in the prompt)", () => {
 });
 
 describe("the library (loaded on demand)", () => {
-  it("is the twelve skills of the spec, in a stable order, with unique ids and titles", () => {
-    expect(SKILLS.map((s) => s.id)).toEqual(SPEC);
+  it("is the twelve built-in skills, in a stable order, with unique ids and titles", () => {
+    expect(SKILLS.map((s) => s.id)).toEqual(LIBRARY);
     expect(new Set(SKILLS.map((s) => s.title)).size).toBe(SKILLS.length);
     for (const s of SKILLS) expect(s.id).toMatch(/^[a-z]+(-[a-z]+)*$/);
-    expect(skillsFor(null).map((s) => s.source)).toEqual(SPEC.map(() => "studio"));
+    expect(skillsFor(null).map((s) => s.source)).toEqual(LIBRARY.map(() => "studio"));
   });
 
   it("keeps each skill within about 5 KB, and substantial", () => {
@@ -98,7 +98,7 @@ describe("the library (loaded on demand)", () => {
       for (const [, ref] of prose.matchAll(/\(([a-z]+(?:-[a-z]+)+)\)/g)) {
         // Skip CSS keywords like (prefers-reduced-motion) or HTML attributes
         if (ref === "prefers-reduced-motion" || ref === "animation-timeline") continue;
-        expect(SPEC, `${s.id} → ${ref}`).toContain(ref);
+        expect(LIBRARY, `${s.id} → ${ref}`).toContain(ref);
       }
     }
   });
@@ -142,7 +142,7 @@ describe("load_skill", () => {
   });
 
   it("refuses an unknown id with a clear error that lists the valid ones", async () => {
-    await expect(loadSkill.run(env(), { id: "parallax-wizardry" })).rejects.toThrow(`There is no skill "parallax-wizardry". Valid ids: ${SPEC.join(", ")}.`);
+    await expect(loadSkill.run(env(), { id: "parallax-wizardry" })).rejects.toThrow(`There is no skill "parallax-wizardry". Valid ids: ${LIBRARY.join(", ")}.`);
     await expect(loadSkill.run(env(), { id: "" })).rejects.toThrow(/Valid ids: page-composition/);
     expect(loadSkill.describe(env(), { id: "nope" })).toBe("Read a skill");
     expect(loadSkill.describe(env(), {})).toBe("Read a skill");
@@ -152,7 +152,7 @@ describe("load_skill", () => {
 describe("listSkills (for Settings › AI › Skills)", () => {
   it("lists id, title, summary, source and size, in index order", () => {
     const list = listSkills(null);
-    expect(list.map((s) => s.id)).toEqual(SPEC);
+    expect(list.map((s) => s.id)).toEqual(LIBRARY);
     for (const [i, s] of list.entries()) {
       expect(Object.keys(s).sort()).toEqual(["chars", "id", "source", "summary", "title"]);
       expect(s).toEqual({ id: SKILLS[i]!.id, title: SKILLS[i]!.title, summary: SKILLS[i]!.summary, source: "studio", chars: SKILLS[i]!.body.length });

@@ -1535,7 +1535,7 @@ export class ChatRuntime {
         if (["write_file", "edit_file", "delete_file"].includes(c.name)) {
           const p = typeof c.input.path === "string" ? c.input.path.trim() : "";
           if (p && !isLocalDocPath(p)) turn.siteCodeChanged = true;
-          // Standalone Markdown documents preview in a doc tab and do not need a browser screenshot review (B7).
+          // Standalone Markdown documents preview in a doc tab and do not need a browser screenshot review.
           if (p.startsWith("src/") && !/\.(md|markdown)$/i.test(p)) turn.needsVisualReview = true;
         }
       }

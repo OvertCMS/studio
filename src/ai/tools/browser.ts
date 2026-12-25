@@ -28,7 +28,8 @@ const SERVER_STARTS_IN = 90_000;
 
 /** The browser view of the canvas in front, opened (and the dev server ready) if need be. */
 async function view(): Promise<string> {
-  if (!store.ui.preview) store.setUi({ preview: true });
+  // Only the new chat page needs telling: an open chat shows its Canvas when `openCanvas` asks.
+  if (!store.ui.preview && !/^\/chat\//.test(globalThis.location?.pathname ?? "")) store.setUi({ preview: true });
   openCanvas();
   const since = Date.now();
   let revealed = false;

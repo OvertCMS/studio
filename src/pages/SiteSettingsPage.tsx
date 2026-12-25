@@ -16,7 +16,7 @@ import { isWorkspaceAvailable, refreshPreview, workspaceApi } from "../lib/works
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { useSyncStatus } from "../lib/sync/engine";
 import { desktop, isLocalCore } from "../desktop/desktop";
-import { Badge, Button, Empty, FieldShell, HelpTip, Modal, TextInput, cx } from "../ui/controls";
+import { Button, Empty, FieldShell, HelpTip, Modal, TextInput, cx } from "../ui/controls";
 import { TimeZoneSelect } from "../ui/TimeZoneSelect";
 import { Icon } from "../ui/Icon";
 import { LanguagesField } from "../ui/LanguageSelect";
@@ -330,14 +330,14 @@ function CloudLink() {
   const st = useSyncStatus();
   if (!cloudLinkAvailable() || st.phase === "unavailable") return null;
   const link = st.link;
-  const when = link?.lastSyncAt ? new Date(link.lastSyncAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : null;
+  const when = link?.lastPublishAt ? new Date(link.lastPublishAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : null;
   return (
     <Section
       title="Publishing"
       id="cloud"
       desc={
         link
-          ? `Published as ${link.siteName}${link.liveUrl ? ` (${link.liveUrl.replace(/^https?:\/\//, "")})` : ""}. ${when ? `Last published ${when}.` : "Not published yet."}`
+          ? `Linked to ${link.siteName}${link.liveUrl ? ` (${link.liveUrl.replace(/^https?:\/\//, "")})` : ""} on OvertCMS Cloud. ${when ? `Last published ${when}.` : "Nothing published from this computer yet."}`
           : "This site lives on this computer. Publish it when you are ready to put it online."
       }
       actions={
@@ -389,7 +389,9 @@ function Redirects() {
         <p className="field-error">{error}</p>
       </Section>
     );
-  const shown = (list ?? []).filter((r) => !q || r.fromPath.includes(q) || r.toPath.includes(q));
+  // The search shows on a longer list only; without it nothing is left out.
+  const searchable = (list?.length ?? 0) > 8;
+  const shown = (list ?? []).filter((r) => !searchable || !q || r.fromPath.includes(q) || r.toPath.includes(q));
   return (
     <>
       <Section
@@ -397,7 +399,7 @@ function Redirects() {
         id="redirects"
         meta={
           <>
-            {list?.length ? <span className="num">{list.length}</span> : null}
+            {list?.length ? <span className="num">{list.length} </span> : null}
             <HelpTip label="About redirects and webhooks">The assistant can set up redirects and webhooks from a chat, too: ask it.</HelpTip>
           </>
         }
@@ -439,7 +441,7 @@ function Redirects() {
           <p className="muted set-empty">No redirects</p>
         ) : (
           <>
-            {list.length > 8 && (
+            {searchable && (
               <div className="filter-bar">
                 <input className="input" type="search" placeholder="Find a path" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find a path" />
               </div>

@@ -32,13 +32,14 @@ describe("AI chat auto-titling", () => {
   it("cleans quotes, markdown, prefixes, and trailing punctuation", () => {
     expect(cleanAutoTitle('"Remove footer credit."')).toBe("Remove footer credit");
     expect(cleanAutoTitle("Title: **Update hero layout**\nExtra line")).toBe("Update hero layout");
+    expect(cleanAutoTitle("Update **hero** in `Home`")).toBe("Update hero in Home");
     expect(cleanAutoTitle("`Fix navbar spacing!`")).toBe("Fix navbar spacing");
     expect(cleanAutoTitle("   ")).toBe("");
   });
 
   it("auto-titles an unrenamed thread without blocking future manual renames", () => {
     const t = newThread("site-title-test");
-    t.title = "okay let's remove Inspired by Benji Taylor";
+    t.title = "okay let's remove the design credit";
     saveThread(t);
 
     expect(autoTitleThread(t.id, '"Remove footer design credit."')).toBe(true);

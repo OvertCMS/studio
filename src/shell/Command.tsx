@@ -47,7 +47,8 @@ export function commands(): Command[] {
     // A page of the site, on the canvas: beside the open chat, else beside a new one.
     if (s.ready) {
       const open = (view: View) => () => {
-        s.setUi({ view, preview: true });
+        const inChat = /^\/chat\/[^/]+$/.test(location.pathname);
+        s.setUi(inChat ? { view } : { view, preview: true });
         if (!/^\/(chat\/[^/]+)?$/.test(location.pathname)) navigate("/");
       };
       siteRoutes(s)

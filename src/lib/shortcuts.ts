@@ -37,7 +37,7 @@ export interface ShortcutContext {
   sidebarOpen: boolean;
 }
 
-/** True when the primary platform command modifier is pressed (⌘ only on macOS so Ctrl+P/N/K text editing stays native, N21). */
+/** True when the primary platform command modifier is pressed (⌘ only on macOS so Ctrl+P/N/K text editing stays native). */
 export function isCommandMod(e: Pick<KeyboardEvent, "metaKey" | "ctrlKey">): boolean {
   const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;

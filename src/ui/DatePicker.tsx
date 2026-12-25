@@ -199,7 +199,7 @@ export function DatePicker(props: DatePickerProps) {
         ref={trigger}
         type="button"
         id={id}
-        className={cx("select-trigger", "select-field", "date-trigger", !day && "empty", className)}
+        className={cx("select-trigger", "select-field", "date-trigger", !day && "unset", className)}
         aria-haspopup="dialog"
         aria-expanded={anchor !== null}
         aria-label={label}
@@ -319,7 +319,7 @@ export function DateTimePicker(props: DateTimePickerProps) {
         ref={trigger}
         type="button"
         id={id}
-        className={cx("select-trigger", "select-field", "date-trigger", t === null && "empty", className)}
+        className={cx("select-trigger", "select-field", "date-trigger", t === null && "unset", className)}
         aria-haspopup="dialog"
         aria-expanded={anchor !== null}
         aria-label={label}

@@ -1,5 +1,5 @@
 /**
- * Languages on the canvas (phase 2): what the canvas is sent, the bridge's language
+ * Languages on the canvas: what the canvas is sent, the bridge's language
  * helpers, addresses under /{locale} (no trailing slash) read back into views, the route switcher
  * per language, the language switch's targets, the previews tools open, and the language tag.
  */

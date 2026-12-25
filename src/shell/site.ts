@@ -1,7 +1,7 @@
 /**
  * The sites of this Core and the active one: the site the sidebar's switcher shows, whose chats,
  * media and settings Studio lists. It is the site open in the store; on arrival, the one last used
- * in this browser (or one an old address named), else Core's default site.
+ * here (or one an old address named), else Core's default site.
  */
 import { useEffect } from "react";
 import { stopRuntimesElsewhere } from "../ai/runtime";
@@ -9,7 +9,7 @@ import { desktop, desktopInfo, isDesktop, isLocalCore } from "../desktop/desktop
 import { loadConfig } from "../lib/api";
 import { activeCloudProject, cloudState, isCloudMode, setActiveCloudProject, trashCloudSite, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
-import { getSyncStatus, isSyncRunning, refreshSyncStatus } from "../lib/sync/engine";
+import { getSyncStatus, isSyncRunning, refreshPublishedSites, refreshSyncStatus, useSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
 import { dropUnsaved } from "../lib/unsaved";
 import { resetWorkspacePreview } from "../lib/workspace";
@@ -19,20 +19,44 @@ const KEY = "studio:site";
 
 let loading: Promise<unknown> | null = null;
 
-/** Every site of this Core (loaded once; again after a failure). */
+/** Whether Studio can make a site here: in Cloud and on this computer, not on a Core of one's own. */
+export const canCreateSites = () => isCloudMode() || isLocalCore();
+
+/** The site's page of a form or a chat stays behind with the site: where to go instead. */
+export const leavesWithSite = (path: string): string | null => (/^\/chat\//.test(path) ? "/" : /^\/forms\/./.test(path) ? "/forms" : null);
+
+/** Why the list did not load, until it does. */
+let listError: string | null = null;
+
+function loadList() {
+  loading ??= store
+    .loadSites()
+    .then(
+      () => (listError = null),
+      (err: unknown) => {
+        listError = err instanceof Error ? err.message : String(err);
+        store.toast(listError, "error");
+      },
+    )
+    .finally(() => (loading = null));
+}
+
+/** Every site of this Core (loaded once; again after a failure), drawn again when one goes online or offline. */
 export function useSites() {
   const s = useStore();
   const cloud = useCloud();
+  useSyncStatus();
   const activeProjectId = cloud.activeProjectId;
   useEffect(() => {
     if (isCloudMode() && !activeProjectId) return;
     if (store.sitesLoaded || loading) return;
-    loading = store
-      .loadSites()
-      .catch((err: unknown) => store.toast(err instanceof Error ? err.message : String(err), "error"))
-      .finally(() => (loading = null));
+    loadList();
   }, [activeProjectId]);
-  return { sites: s.sites, loaded: s.sitesLoaded, defaultSite: s.defaultSite };
+  // Also after a site is made, imported, restored or moved to Trash: each loads the list again.
+  useEffect(() => {
+    if (s.sitesLoaded && !isCloudMode()) void refreshPublishedSites();
+  }, [s.sites, s.sitesLoaded]);
+  return { sites: s.sites, loaded: s.sitesLoaded, defaultSite: s.defaultSite, error: s.sitesLoaded ? null : listError, reload: loadList };
 }
 
 /** The site to open: the first wanted one that exists, else Core's default, else the first. */
@@ -81,20 +105,24 @@ export function useActiveSite() {
 /** A site's one-letter mark. */
 export const mark = (site: Pick<SiteInfo, "name" | "slug">) => (site.name || site.slug).slice(0, 1).toUpperCase();
 
-/** Whether this site was put online: an address typed in Settings says where it belongs, not that it is there. */
-function isLive(slug: string): boolean {
+/** Where a site is online (null: online, address not known), or undefined. An address typed in Settings says where it belongs, not that it is there. */
+export function liveAt(slug: string): string | null | undefined {
   if (isCloudMode()) {
     const { studioSites, activeProjectId } = cloudState();
-    return studioSites.some((x) => x.projectId === activeProjectId && x.siteSlug === slug && Boolean(x.liveSiteUrl));
+    return studioSites.find((x) => x.projectId === activeProjectId && x.siteSlug === slug)?.liveSiteUrl || undefined;
   }
-  return getSyncStatus().published.includes(slug);
+  return getSyncStatus().published[slug];
 }
 
-/** Live with nothing waiting, drafts waiting, or not known to be online. */
+/** The address a site is shown with: where it is online, else the one typed for it. */
+export const siteAddress = (site: SiteInfo) => liveAt(site.slug) || site.baseUrl || null;
+
+/** Live (with the drafts waiting to follow), only drafts, or not known to be online. */
 export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready" | "changes">): { tone: "live" | "draft" | "none"; text: string } {
   const drafts = s.slug === site.slug && s.ready ? s.changes.length : 0;
-  if (drafts) return { tone: "draft", text: `${drafts} ${drafts === 1 ? "draft" : "drafts"}` };
-  if (isLive(site.slug)) return { tone: "live", text: "Live" };
+  const waiting = drafts ? `${drafts} ${drafts === 1 ? "draft" : "drafts"}` : "";
+  if (liveAt(site.slug) !== undefined) return { tone: "live", text: waiting ? `Live · ${waiting}` : "Live" };
+  if (waiting) return { tone: "draft", text: waiting };
   // Studio cannot tell for a site someone hosts themselves: it says only where it belongs.
   if (site.baseUrl && !isLocalCore() && !isCloudMode()) return { tone: "none", text: site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") };
   return { tone: "none", text: "Not published yet" };
@@ -112,7 +140,7 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean; 
     store.toast("Wait for Cloud sync to finish before switching sites.", "info");
     return false;
   }
-  // Save/validate pending drafts BEFORE mutating the desktop server's active site (B4).
+  // Drafts are saved before the app's server moves to the other site.
   if (switchingAway && !options?.gone) {
     const saved = await store.flush().catch(() => false);
     if (!saved) {
@@ -133,14 +161,13 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean; 
   }
   const ok = await store.openSite(slug, { gone: options?.gone });
   if (!ok && desktopSwitch && prevSlug && prevSlug !== slug) {
-    // Roll back desktop active site so UI and server never diverge (B4).
+    // The window stayed where it was: the server goes back to that site.
     await desktop.setActiveSite(prevSlug).catch(() => undefined);
   }
   if (ok) {
-    // Leave an open chat belonging to the previous site so a follow-up never edits the wrong project (N2).
-    if (switchingAway && !options?.keepRoute && typeof location !== "undefined" && /^\/chat\//.test(location.pathname)) {
-      navigate("/");
-    }
+    // An open chat or form belongs to the site left: a follow-up in it must not edit this one.
+    const to = switchingAway && !options?.keepRoute && typeof location !== "undefined" ? leavesWithSite(location.pathname) : null;
+    if (to) navigate(to);
     if (isCloudMode() && activeCloudProject()?.status === "running") {
       resetWorkspacePreview();
     } else if (isDesktop()) {

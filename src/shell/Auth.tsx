@@ -12,7 +12,7 @@ import { cloudAuth, isDesktop } from "../desktop/desktop";
 import { SwitchConnectionLink } from "../desktop/Connect";
 import { signChallenge } from "../lib/webauthn";
 import type { User } from "../lib/types";
-import { Button, FieldShell, cx } from "../ui/controls";
+import { Button, FieldShell, cx, useDismiss } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { QrCode } from "../ui/QrCode";
 
@@ -191,8 +191,19 @@ function SecondStep({ siteName, challenge, onDone, onBack }: { siteName: string;
   );
 }
 
+/** Two-step setup over a page. Esc leaves it, but not once the code is on its way: the recovery codes that follow are shown only once. */
+export function EnrollTotpOverlay(props: { siteName: string; onDone: () => void; onCancel: () => void }) {
+  const held = useRef(false);
+  useDismiss(null, () => !held.current && props.onCancel());
+  return (
+    <div className="auth-overlay" role="dialog" aria-modal="true" aria-label="Two-step sign-in">
+      <EnrollTotp {...props} onHold={(on) => (held.current = on)} />
+    </div>
+  );
+}
+
 /** Turning on an authenticator app: the organisation requires it, or the person chose it. */
-export function EnrollTotp({ siteName, onDone, onCancel }: { siteName: string; onDone: () => void; onCancel?: () => void }) {
+export function EnrollTotp({ siteName, onDone, onCancel, onHold }: { siteName: string; onDone: () => void; onCancel?: () => void; onHold?: (on: boolean) => void }) {
   const [secret, setSecret] = useState<{ secret: string; otpauthUrl: string } | null>(null);
   const [code, setCode] = useState("");
   const [codes, setCodes] = useState<string[] | null>(null);
@@ -206,10 +217,12 @@ export function EnrollTotp({ siteName, onDone, onCancel }: { siteName: string; o
     e.preventDefault();
     setBusy(true);
     setError(null);
+    onHold?.(true);
     try {
       const r = await auth.totpConfirm(code.replace(/\s+/g, ""));
       setCodes(r.recoveryCodes ?? []);
     } catch (err) {
+      onHold?.(false);
       setError(message(err, "That code did not work."));
     } finally {
       setBusy(false);
@@ -278,7 +291,7 @@ export function EnrollTotp({ siteName, onDone, onCancel }: { siteName: string; o
         </Button>
         {onCancel && (
           <div className="auth-links">
-            <button type="button" className="link-btn" onClick={onCancel}>
+            <button type="button" className="link-btn" disabled={busy} onClick={onCancel}>
               Not now
             </button>
           </div>

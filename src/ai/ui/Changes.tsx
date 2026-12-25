@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { entryDiff } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
 import { store, useStore, type Entry, type PublishItem, type View } from "../../lib/store";
-import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi, refreshPreview } from "../../lib/workspace";
+import { isWorkspaceAvailable, useWorkspacePreview, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { openPublish } from "../../shell/openPublish";
 import { Button, Empty, cx } from "../../ui/controls";

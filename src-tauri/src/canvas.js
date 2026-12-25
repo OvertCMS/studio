@@ -244,8 +244,9 @@
   let lastFocusPing = 0;
   window.addEventListener(
     "pointerdown",
-    () => {
-      if (picking) return;
+    (e) => {
+      // Not the assistant's own clicks: Studio's menus stay open while it works in the page.
+      if (picking || !e.isTrusted) return;
       const now = Date.now();
       if (now - lastFocusPing < 120) return;
       lastFocusPing = now;

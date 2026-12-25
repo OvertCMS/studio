@@ -531,6 +531,7 @@ export function cleanAutoTitle(raw: string): string {
       .map((l) => l.trim())
       .find(Boolean) ?? "";
   let cleaned = firstLine
+    .replace(/\*\*|`/g, "")
     .replace(/^title\s*:\s*/i, "")
     .replace(/^[\s"'“”‘’`*#\-–—•]+/, "")
     .replace(/[\s"'“”‘’`*.!?:;]+$/, "")

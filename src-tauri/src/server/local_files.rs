@@ -112,7 +112,7 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
         if name.ends_with("_history") || name == ".zhistory" {
             return true;
         }
-        if name.starts_with("id_rsa.") || name.starts_with("id_ed25519.") || name.starts_with("setup_credentials") {
+        if name.starts_with("id_rsa.") || name.starts_with("id_ed25519.") || (name.contains("credentials") && name.ends_with(".txt")) {
             return true;
         }
         if name.ends_with(".pem") || name.ends_with(".p12") || name.ends_with(".pfx") || name.ends_with(".key") || name.ends_with(".keystore") {
@@ -376,7 +376,7 @@ mod tests {
         assert!(is_denied_secret_path(Path::new("/tmp/project/.env.local")));
         assert!(is_denied_secret_path(Path::new("/tmp/project/server.key")));
         assert!(is_denied_secret_path(Path::new("/tmp/project/cert.pem")));
-        assert!(is_denied_secret_path(Path::new("/tmp/project/SETUP_CREDENTIALS.txt")));
+        assert!(is_denied_secret_path(Path::new("/tmp/project/Server-Credentials.txt")));
         assert!(is_denied_secret_path(Path::new("/tmp/project/credentials.json")));
 
         assert!(!is_denied_secret_path(Path::new("/tmp/project/.env.example")));

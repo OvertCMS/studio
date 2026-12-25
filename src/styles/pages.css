@@ -10,11 +10,6 @@
 .media-page {
   container: page / inline-size;
 }
-.ellipsis {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .nowrap {
   white-space: nowrap;
 }
@@ -96,11 +91,13 @@
 }
 .cell-2 {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   line-height: 1.35;
 }
 .cell-2 strong {
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 .cell-2 small {
   font-size: 13px;
@@ -451,6 +448,7 @@
 }
 .set-nav-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0;
   margin: 0;
   padding: 0;
@@ -499,7 +497,9 @@
   outline-offset: -1px;
 }
 .set-nav-in {
-  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
@@ -575,6 +575,7 @@
 }
 .set-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
 .set-section {
@@ -654,9 +655,6 @@
   justify-content: flex-start;
   margin: 0 0 12px;
 }
-.set-narrow {
-  max-width: 440px;
-}
 .set-empty {
   margin: 4px 0;
 }
@@ -716,7 +714,7 @@
 /* The audit log: filters as three menus of one size; rows of one line (the time, the action in
    words, the kind of record and its short id, who). */
 .audit-filters > .select-trigger {
-  flex: 1 1 0;
+  flex: 1 1 130px;
 }
 .audit-table .audit-time {
   width: 128px;
@@ -1074,6 +1072,7 @@ button.set-avatar:hover .avatar {
 }
 .webhook-detail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   margin: 8px 0 16px 28px;
   padding: 12px 14px;
@@ -1083,7 +1082,7 @@ button.set-avatar:hover .avatar {
 }
 .hook-label {
   flex-shrink: 0;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
 .hook-events {
@@ -1108,6 +1107,7 @@ button.set-avatar:hover .avatar {
 }
 .hook-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   min-height: 30px;
@@ -1266,6 +1266,13 @@ button.set-avatar:hover .avatar {
   font-size: var(--fs-small);
 }
 @container page (max-width: 600px) {
+  .hook-events {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .vis-table :is(th, td) {
+    padding-inline: 4px;
+  }
   .domain-row {
     flex-wrap: wrap;
     padding: 4px 0 8px;

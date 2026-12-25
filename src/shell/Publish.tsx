@@ -67,7 +67,7 @@ export function PublishDialog() {
     const ok = q.result.failed.length === 0 && !q.result.codeError;
     return (
       <Modal
-        title={onlyHere ? (ok ? "Published on this computer" : "Published here with problems") : ok ? "Published" : "Published with problems"}
+        title={q.result.scheduled !== undefined ? (ok ? "Scheduled" : "Scheduled with problems") : onlyHere ? (ok ? "Published on this computer" : "Published here with problems") : ok ? "Published" : "Published with problems"}
         onClose={close}
         footer={
           <>

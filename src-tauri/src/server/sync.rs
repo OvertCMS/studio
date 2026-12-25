@@ -19,6 +19,7 @@
 use super::snapshots::{respell, spelled, write_atomic, Owner, Snapshots};
 use super::workspace::{check_quota, fail, is_local_doc_path, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, MAX_FILE_BYTES, PUBLISH_DIST};
 use super::{error, json_response};
+use crate::settings::Connection;
 use crate::state::Shared;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Method, Request, StatusCode};
@@ -433,17 +434,40 @@ fn link_path(config_dir: &Path, connection_id: &str, site_slug: &str) -> PathBuf
     config_dir.join("links").join(format!("{safe_conn}__{site}.json"))
 }
 
-/// Whether a site here was put online from this computer, or imported from there.
-fn was_published(config_dir: &Path, connection_id: &str, site_slug: &str) -> bool {
+/// The saved link of one site; the default site's may still be in the file from before a connection had several sites.
+fn read_link(config_dir: &Path, connection_id: &str, site_slug: &str) -> Option<Value> {
     fs::read_to_string(link_path(config_dir, connection_id, site_slug))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|v| v["lastPublishAt"].as_str().is_some_and(|s| !s.is_empty()))
+        .or_else(|| if site_slug == "default" { fs::read_to_string(legacy_link_path(config_dir, connection_id)).ok() } else { None })
+        .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
-fn legacy_link_file(st: &Shared, connection_id: &str) -> PathBuf {
+/// The sites here that are online, each with its live address: published from this computer, or
+/// linked to a site that was live already. A site made on Cloud for a first publish is not online
+/// until that publish is through.
+fn published_sites(config_dir: &Path, conn: &Connection) -> Value {
+    let active = conn.active_site_slug();
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut out = serde_json::Map::new();
+    for slug in conn.site_folders.keys().map(String::as_str).chain([active.as_str(), "default"]) {
+        let Some(link) = read_link(config_dir, &conn.id, slug) else { continue };
+        let url = text(&link["liveUrl"]);
+        if text(&link["lastPublishAt"]).is_some() || (url.is_some() && link["origin"] != "new") {
+            out.insert(slug.to_string(), json!(url));
+        }
+    }
+    Value::Object(out)
+}
+
+/// `GET /published-sites`: for the site lists, whichever site is open and whether or not it has a folder.
+pub fn published(st: &Shared) -> Response {
+    let sites = st.active().map(|c| published_sites(&st.config_dir, &c)).unwrap_or_else(|| json!({}));
+    json_response(StatusCode::OK, json!({ "published": sites }))
+}
+
+fn legacy_link_path(config_dir: &Path, connection_id: &str) -> PathBuf {
     let safe: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    st.config_dir.join("links").join(format!("{safe}.json"))
+    config_dir.join("links").join(format!("{safe}.json"))
 }
 
 pub(super) fn save_link_for(st: &Shared, connection_id: &str, site_slug: &str, v: &Value) -> Result<(), String> {
@@ -456,7 +480,7 @@ pub(super) fn save_link_for(st: &Shared, connection_id: &str, site_slug: &str, v
 
 /// Forgets a connection's link (when the connection itself is forgotten).
 pub fn forget_link(st: &Shared, connection_id: &str) {
-    let _ = fs::remove_file(legacy_link_file(st, connection_id));
+    let _ = fs::remove_file(legacy_link_path(&st.config_dir, connection_id));
     let safe_conn: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let prefix = format!("{safe_conn}__");
     if let Ok(rd) = fs::read_dir(st.config_dir.join("links")) {
@@ -481,17 +505,9 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
         }
     }
     let file = link_file(st, &conn.id, &site_slug);
-    let legacy = legacy_link_file(st, &conn.id);
+    let answer = |link: Value| json_response(StatusCode::OK, json!({ "link": link, "published": published_sites(&st.config_dir, &conn) }));
     match *method {
-        Method::GET => {
-            let link = fs::read_to_string(&file)
-                .ok()
-                .or_else(|| if site_slug == "default" { fs::read_to_string(&legacy).ok() } else { None })
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .unwrap_or(Value::Null);
-            let published: Vec<&str> = conn.site_folders.keys().map(String::as_str).chain([site_slug.as_str()]).filter(|s| was_published(&st.config_dir, &conn.id, s)).collect();
-            json_response(StatusCode::OK, json!({ "link": link, "published": published }))
-        }
+        Method::GET => answer(read_link(&st.config_dir, &conn.id, &site_slug).unwrap_or(Value::Null)),
         Method::PUT => {
             let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_LINK_BYTES).await else {
                 return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The link is too large.");
@@ -504,7 +520,7 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
             match save_link_for(st, &conn.id, &site_slug, &v) {
                 Ok(()) => {
                     super::desktop::import_finished(&site_slug);
-                    json_response(StatusCode::OK, json!({ "link": v }))
+                    answer(v)
                 }
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", &e),
             }
@@ -512,9 +528,9 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
         Method::DELETE => {
             let _ = fs::remove_file(&file);
             if site_slug == "default" {
-                let _ = fs::remove_file(&legacy);
+                let _ = fs::remove_file(legacy_link_path(&st.config_dir, &conn.id));
             }
-            json_response(StatusCode::OK, json!({ "link": Value::Null }))
+            answer(Value::Null)
         }
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "method", "Method not allowed"),
     }
@@ -523,6 +539,30 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_site_that_is_online_is_listed_whichever_is_open() {
+        let dir = std::env::temp_dir().join(format!("studio-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("links")).unwrap();
+        let mut conn = Connection::cloud();
+        conn.id = "c1".into();
+        conn.active_site = Some("draft".into());
+        for slug in ["draft", "shop", "linked", "started", "never"] {
+            conn.site_folders.insert(slug.into(), format!("/sites/{slug}"));
+        }
+        let save = |slug: &str, link: Value| fs::write(link_path(&dir, "c1", slug), link.to_string()).unwrap();
+        save("shop", json!({ "origin": "new", "liveUrl": "https://shop.example", "lastPublishAt": "2026-01-01T00:00:00Z" }));
+        save("linked", json!({ "origin": "existing", "liveUrl": "https://linked.example" }));
+        // Its first publish did not go through: the address may be another site's of that project.
+        save("started", json!({ "origin": "new", "liveUrl": "https://other.example" }));
+        assert_eq!(published_sites(&dir, &conn), json!({ "shop": "https://shop.example", "linked": "https://linked.example" }));
+
+        fs::write(legacy_link_path(&dir, "c1"), json!({ "lastPublishAt": "2026-01-01T00:00:00Z" }).to_string()).unwrap();
+        forget_site_link(&dir, "c1", "shop").unwrap();
+        assert_eq!(published_sites(&dir, &conn), json!({ "default": null, "linked": "https://linked.example" }));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_pull_is_one_undo_step_and_never_starts_without_a_snapshot() {

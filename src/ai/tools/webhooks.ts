@@ -3,7 +3,7 @@
  * webhook on or off or giving it a new signing secret. Payloads and secrets never reach the model.
  */
 import type { WebhookDelivery } from "../../lib/types";
-import { by, call, int, obj, quote, scoped, str, text, ToolError, whenText, type Scope, type ToolDef, type ToolEnv } from "./kit";
+import { by, call, int, obj, quote, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
 
 /** Core's delivery states (domain/outbox.go). */
 export const DELIVERY_STATUSES = ["pending", "in_flight", "delivered", "failed", "dead_letter"] as const;

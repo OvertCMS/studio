@@ -21,7 +21,7 @@
  * undo step, however many entries and edits it touches: a whole AI turn undoes at once.
  */
 import { useSyncExternalStore } from "react";
-import { ApiError, currentSite, delivery, forgetAssetUrls, rememberAssetUrls, setSite, siteApi, sites as sitesApi, type StudioConfig } from "./api";
+import { ApiError, currentSite, delivery, forgetAssetUrls, noneIfRefused, rememberAssetUrls, setSite, siteApi, sites as sitesApi, type StudioConfig } from "./api";
 import { activeCloudProject, isCloudMode, mintCloudWsTicket } from "./cloud";
 import { buildSiteModel, postTypeOf, type CanvasManifest, type SiteModel } from "./model";
 import { clone, diffPatch, isObject, looseEqual, merge3 } from "./patch";
@@ -349,13 +349,18 @@ export class Store {
         return false;
       }
     }
+    this.startOver();
+    return true;
+  }
+
+  /** Back to no site and no list, with nothing sent: another account signed in, and what was open or typed is not theirs. */
+  startOver() {
     this.forgetSite();
     this.slug = null;
     this.sites = [];
     this.sitesLoaded = false;
     this.defaultSite = null;
     this.emit();
-    return true;
   }
 
   /** Forgets everything of the site loaded: entries, history, selection, canvas and messages. */
@@ -1483,7 +1488,7 @@ export class Store {
       this.api.content
         .page(postType, { status: "archived", limit: 100 })
         .then((p) => p.items.filter((a) => a.status === "archived"))
-        .catch(() => [] as AdminEntry[]),
+        .catch(noneIfRefused),
     ]);
     const key = this.model.collection(postType).title ?? this.postType(postType)?.displayField;
     const label = (a: AdminEntry) => {
@@ -1892,7 +1897,8 @@ export class Store {
 
   toast(text: string, tone: Toast["tone"] = "info", extra: Pick<Toast, "action" | "href"> = {}) {
     const id = ++this.toastId;
-    this.toasts = [...this.toasts.slice(-2), { id, text, tone, ...extra }];
+    // The same words again replace the message on screen instead of piling up.
+    this.toasts = [...this.toasts.filter((t) => t.text !== text || t.tone !== tone).slice(-2), { id, text, tone, ...extra }];
     this.emit();
     setTimeout(() => this.dismiss(id), tone === "error" ? 9000 : extra.action ? 7000 : 4500);
   }

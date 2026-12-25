@@ -86,7 +86,7 @@ export interface RecorderSession {
 /** Starts capturing microphone PCM audio and reports live RMS amplitude (0..1) via `onLevel`. */
 export async function startMicRecorder(onLevel: (rms: number) => void): Promise<RecorderSession> {
   if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error("Microphone recording is not available in this browser.");
+    throw new Error(isDesktop() ? "Studio could not reach a microphone on this computer." : "Microphone recording is not available in this browser.");
   }
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },

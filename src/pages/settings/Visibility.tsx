@@ -411,7 +411,10 @@ export function VisibilitySettings() {
       )}
       {can && dirty && (
         <div className="set-savebar" data-visibility-save>
-          <Button kind="ghost" disabled={busy} onClick={() => setDraft(structuredClone(view.visibility))}>
+          <Button kind="ghost" disabled={busy} onClick={() => {
+              setDraft(structuredClone(view.visibility));
+              setIssues({});
+            }}>
             Discard
           </Button>
           <Button kind="primary" disabled={busy} onClick={() => void save()}>

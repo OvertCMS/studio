@@ -10,6 +10,7 @@ import { deleteThread, groupThreads, pinThread, renameThread, useThreads, type T
 import { isDesktop, isLocalCore } from "../desktop/desktop";
 import { isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
+import { useSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
 import { Confirm } from "../pages/settings/kit";
 import { follow, navigate, type Route } from "../router";
@@ -19,13 +20,15 @@ import { downloadUpdate, installUpdate, useAppUpdate } from "../desktop/updates"
 import { AccountMenu } from "./Account";
 import { openCloudStudioSite } from "./cloudSession";
 import { NewSiteDialog } from "./NewSite";
-import { siteState, switchSite } from "./site";
+import { siteAddress, siteState, switchSite } from "./site";
 import { scaled } from "../ui/scale";
 
 function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => void }) {
   const s = useStore();
   const cloud = useCloud();
+  useSyncStatus();
   const [at, setAt] = useState<DOMRect | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
   const [creating, setCreating] = useState(false);
   const cur = sites.find((x) => x.slug === s.slug);
   const state = cur ? siteState(cur, s) : null;
@@ -39,12 +42,13 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
     <>
       {/* In a narrow sidebar only the globe and the chevron show (shell.css); the tip then names the site and its state. */}
       <button
+        ref={btn}
         type="button"
         className="site-switcher"
         aria-haspopup="dialog"
         aria-expanded={Boolean(at)}
         aria-label={`Site: ${cur?.name || cur?.slug || "none"}${state ? ` (${state.text})` : ""}. Switch site`}
-        onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())}
+        onClick={(e) => setAt(at ? null : e.currentTarget.getBoundingClientRect())}
         data-tip={state ? `${labelName} · ${state.text}` : labelName}
         data-tip-overflow=".site-switcher-name"
         data-site-switcher={s.slug ?? ""}
@@ -56,7 +60,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
         <Icon name="chevron-down" size={14} className="site-switcher-chev" />
       </button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} className="menu site-menu" width={Math.max(scaled(280), at.width)} label="Sites">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} within={btn} className="menu site-menu" width={Math.max(scaled(280), at.width)} label="Sites">
           <a
             href="/sites"
             className="menu-item"
@@ -95,6 +99,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
                         <Icon name="globe" size={16} />
                         <span className="site-row-name">{site.name || site.siteSlug}</span>
                         <span className="site-row-host">{host}</span>
+                        <span className={cx("status-dot", `status-${site.liveSiteUrl ? "live" : "none"}`)} data-tip={site.liveSiteUrl ? "Live" : "Not published yet"} aria-hidden="true" />
                         <span className="site-row-check" aria-hidden="true">
                           {active && <Icon name="check" size={16} />}
                         </span>
@@ -127,7 +132,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
                       >
                         <Icon name="globe" size={16} />
                         <span className="site-row-name">{site.name || site.slug}</span>
-                        <span className="site-row-host">{site.baseUrl ? site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") : site.slug}</span>
+                        <span className="site-row-host">{(siteAddress(site) ?? site.slug).replace(/^https?:\/\//, "").replace(/\/$/, "")}</span>
                         <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
                         <span className="site-row-check" aria-hidden="true">
                           {site.slug === s.slug && <Icon name="check" size={16} />}
@@ -208,7 +213,7 @@ function ThreadRow({ t, active, onDelete }: { t: ThreadMeta; active: boolean; on
       <a href={`/chat/${encodeURIComponent(t.id)}`} className="thread-link" aria-current={active ? "page" : undefined} onClick={follow} data-tip={t.title} data-tip-overflow="" data-thread-link={t.id}>
         {t.title}
       </a>
-      <button ref={more} type="button" className="thread-more" aria-label={`More for ${t.title}`} aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={(e) => setMenu(e.currentTarget.getBoundingClientRect())} data-thread-menu={t.id}>
+      <button ref={more} type="button" className="thread-more" aria-label={`More for ${t.title}`} aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={(e) => setMenu(menu ? null : e.currentTarget.getBoundingClientRect())} data-thread-menu={t.id}>
         <Icon name="more" size={16} />
       </button>
       {menu && (
@@ -218,6 +223,7 @@ function ThreadRow({ t, active, onDelete }: { t: ThreadMeta; active: boolean; on
             setMenu(null);
             more.current?.focus();
           }}
+          within={more}
           placement="bottom-start"
           className="menu"
           width={168}

@@ -4,7 +4,7 @@
  * shortcuts, Help & docs, then Sign out. Password, two-step sign-in, security keys and signing out
  * everywhere live in Settings › Account.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { canvasApi } from "../desktop/browser";
 import { isDesktop, isLocalCore, showConnect } from "../desktop/desktop";
 import { checkForUpdates, downloadUpdate, installUpdate, useAppUpdate } from "../desktop/updates";
@@ -48,7 +48,9 @@ export async function signOutEverywhere() {
   try {
     await auth.logoutAll();
   } catch (err) {
-    if (err instanceof ApiError && err.cancelled) return;
+    // The other devices are still signed in: say so, and stay here.
+    if (!(err instanceof ApiError && err.cancelled)) store.toast(`Your devices were not signed out. ${err instanceof Error ? err.message : ""}`.trim(), "error");
+    return;
   }
   window.location.reload();
 }
@@ -71,8 +73,9 @@ export function AccountMenu() {
   const linkedUser = useCloudLinkUser();
   const appUpdate = useAppUpdate();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const bar = useRef<HTMLButtonElement>(null);
   const [confirmUpdateBusy, setConfirmUpdateBusy] = useState<string | null>(null);
-  const [theme, setTheme] = useState<UiTheme>(uiTheme);
+  const theme = uiTheme();
 
   // Quietly hydrate the user's OvertCMS publishing account in local-first Desktop mode.
   useEffect(() => {
@@ -90,7 +93,7 @@ export function AccountMenu() {
   const close = () => setAnchor(null);
   return (
     <>
-      <button type="button" className="account-bar" aria-label={localCore && !linkedUser ? "Account: Not signed in" : `Account: ${name}${role ? `, ${role}` : ""}`} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(e) => setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect())} data-account>
+      <button ref={bar} type="button" className="account-bar" aria-label={localCore && !linkedUser ? "Account: Not signed in" : `Account: ${name}${role ? `, ${role}` : ""}`} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(e) => setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect())} data-account>
         {localCore && !linkedUser ? (
           <span className="avatar avatar-signed-out" aria-hidden="true" data-avatar-signed-out="">
             <Icon name="user" size={12} />
@@ -105,7 +108,7 @@ export function AccountMenu() {
         <Icon name="chevron-down" size={14} className="account-more" />
       </button>
       {anchor && (
-        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} placement="top-start" className="menu account-menu" width={scaled(250)} label="Account">
+        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} within={bar} placement="top-start" className="menu account-menu" width={scaled(250)} label="Account">
           {user?.email ? (
             <div className="menu-email" data-tip={user.email} data-tip-overflow="">
               {user.email}
@@ -143,7 +146,6 @@ export function AccountMenu() {
                   data-tip={t.label}
                   className={cx(theme === t.value && "on")}
                   onClick={() => {
-                    setTheme(t.value);
                     setUiTheme(t.value);
                     s.emit();
                   }}
@@ -457,7 +459,7 @@ export function SecurityKeysBody({ onDone }: { onDone?: () => void }) {
           </div>
         </>
       ) : (
-        <p className="muted">Not supported in this browser</p>
+        <p className="muted">{isDesktop() ? "Security keys are not supported in the app" : "Not supported in this browser"}</p>
       )}
     </div>
   );

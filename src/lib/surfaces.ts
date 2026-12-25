@@ -70,6 +70,9 @@ export function aiSettingsFor(user: User | null | undefined): Surface[] {
   return AI_SETTINGS.filter((s) => open(user, s));
 }
 
+/** With no site open (the last Cloud one is in Trash) only Trash has something to show: it is how that site comes back. */
+export const settingsWithoutSite = (): Surface[] => WORKSPACE_SETTINGS.filter((s) => s.id === "trash");
+
 /** The workspace tabs this account may open. */
 export function globalSettingsFor(user: User | null | undefined, localCore = false): Surface[] {
   return WORKSPACE_SETTINGS.filter((s) => {

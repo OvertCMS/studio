@@ -2,6 +2,7 @@
  * A page in the Canvas is any website: nothing it does may act in Studio. The page's own script
  * (canvas.js) in a real browser, then what Studio does with what such a page can send.
  */
+import { keysReach } from "../src/ai/ui/ComposerBanners";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -135,7 +136,27 @@ describe("what Studio does with a key from a page", () => {
     const banners = readFileSync("src/ai/ui/ComposerBanners.tsx", "utf8");
     const handlers = banners.split("const onKey = (e: KeyboardEvent) => {").slice(1);
     expect(handlers).toHaveLength(2);
-    for (const h of handlers) expect(h.slice(0, 260)).toContain("if (!e.isTrusted) return;");
+    for (const h of handlers) expect(h.trimStart()).toMatch(/^if \(!keysReach\(e, box\.current\)\) return;/);
+    const on = { checkVisibility: () => true };
+    const clear = { querySelector: () => null };
+    const key = { isTrusted: true, defaultPrevented: false };
+    expect(keysReach(key, on, clear)).toBe(true);
+    expect(keysReach({ ...key, isTrusted: false }, on, clear)).toBe(false);
+  });
+});
+
+describe("a key of the person's own, with a card waiting", () => {
+  const key = { isTrusted: true, defaultPrevented: false };
+  const over = (what: string | null) => ({ querySelector: (q: string) => (what && q.includes(what) ? ({} as Element) : null) });
+
+  it("answers only a card that is on screen (not behind the expanded Canvas)", () => {
+    expect(keysReach(key, { checkVisibility: () => false }, over(null))).toBe(false);
+    expect(keysReach(key, null, over(null))).toBe(false);
+  });
+
+  it("belongs to what lies over the card, or already took it", () => {
+    for (const layer of [".modal-backdrop", ".popover", ".lightbox-backdrop", ".auth-overlay"]) expect(keysReach(key, { checkVisibility: () => true }, over(layer)), layer).toBe(false);
+    expect(keysReach({ ...key, defaultPrevented: true }, { checkVisibility: () => true }, over(null))).toBe(false);
   });
 });
 

@@ -5,16 +5,15 @@
  * a quiet ⋯ menu opens the live site or downloads its code. New site (Cloud only) asks for a name
  * and a starter (shell/NewSite.tsx); a site Cloud is still setting up shows so until it runs.
  */
-import { useEffect, useState } from "react";
-import { isLocalCore } from "../desktop/desktop";
+import { useCallback, useEffect, useState } from "react";
 import { isCloudMode, loadCloudProjects, loadCloudStudioSites, useCloud, type CloudProject, type CloudStudioSite } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import type { SiteInfo } from "../lib/types";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
-import { navigate } from "../router";
+import { follow, navigate } from "../router";
 import { openCloudStudioSite, switchCloudProject } from "../shell/cloudSession";
 import { NewSiteDialog } from "../shell/NewSite";
-import { mark, siteState, switchSite, useSites } from "../shell/site";
+import { canCreateSites, mark, siteAddress, siteState, switchSite, useSites } from "../shell/site";
 import { Button, Empty, MenuButton, cx, type MenuItem } from "../ui/controls";
 import { Loading } from "./settings/kit";
 import "../styles/pages.css";
@@ -117,12 +116,14 @@ export function cloudCard(p: CloudProject, activeId: string | null): Card {
 function localCard(site: SiteInfo, s: ReturnType<typeof useStore>, cloudProjectId?: string): Card {
   const st = siteState(site, s);
   const active = site.slug === s.slug;
+  const address = siteAddress(site);
   return {
     key: cloudProjectId ? `${cloudProjectId}:${site.slug}` : site.slug,
     name: site.name || site.slug,
     letter: mark(site),
-    host: site.baseUrl ? bare(site.baseUrl) : site.slug,
-    liveUrl: site.baseUrl || null,
+    // The state line of a site on a Core of one's own is its address already.
+    host: address && bare(address) !== st.text ? bare(address) : site.slug,
+    liveUrl: address,
     tone: st.tone,
     state: st.text,
     updatedAt: site.updatedAt,
@@ -178,20 +179,27 @@ function SiteCard({ c }: { c: Card }) {
 
 export default function SitesPage() {
   const cloudMode = isCloudMode();
-  const canCreate = cloudMode || isLocalCore();
+  const canCreate = canCreateSites();
   const cloud = useCloud();
   const s = useStore();
-  const { sites, loaded } = useSites();
+  const { sites, loaded, error: localError, reload: reloadLocal } = useSites();
+  // Cloud's list: whether it answered yet, and why not.
+  const [cloudList, setCloudList] = useState<{ loaded: boolean; error: string | null }>({ loaded: cloud.studioSites.length > 0, error: null });
+  const loadCloud = useCallback(() => {
+    setCloudList((c) => ({ ...c, error: null }));
+    loadCloudStudioSites().then(
+      () => setCloudList({ loaded: true, error: null }),
+      (err: unknown) => setCloudList((c) => ({ ...c, error: err instanceof Error && err.message ? err.message : "OvertCMS Cloud is not reachable." })),
+    );
+    void loadCloudProjects().catch(() => undefined);
+  }, []);
   const [creating, setCreating] = useState(false);
 
   // Cloud: load pure Studio sites on arrival, and poll while any Studio site is still setting up.
   const settling = cloudMode && cloud.studioSites.some((site) => site.status === "provisioning" || site.status === "upgrading");
   useEffect(() => {
-    if (cloudMode) {
-      void loadCloudStudioSites().catch(() => undefined);
-      void loadCloudProjects().catch(() => undefined);
-    }
-  }, [cloudMode]);
+    if (cloudMode) loadCloud();
+  }, [cloudMode, loadCloud]);
   useEffect(() => {
     if (!settling) return;
     const t = setInterval(() => {
@@ -204,15 +212,23 @@ export default function SitesPage() {
   const cards = cloudMode
     ? cloud.studioSites.map((site) => cloudSiteCard(site, cloud.activeProjectId, s.slug))
     : sites.map((site) => localCard(site, s));
-  const waiting = !cloudMode && !loaded;
   const n = cards.length;
+  // A list that failed to load is not an empty one.
+  const error = n > 0 ? null : cloudMode ? cloudList.error : localError;
+  const waiting = !error && n === 0 && !(cloudMode ? cloudList.loaded : loaded);
 
   return (
     <div className="sites-page" data-page="sites">
       <header className="page-bar" data-tauri-drag-region="deep">
         <h1>All sites</h1>
-        {!waiting && <span className="page-bar-meta num">{n === 1 ? "1 site" : `${n} sites`}</span>}
+        {!waiting && !error && <span className="page-bar-meta num">{n === 1 ? "1 site" : `${n} sites`}</span>}
         <span className="page-bar-fill" />
+        {/* With no site open there is no Settings to find Trash in. */}
+        {cloudMode && !cloud.activeProject && (
+          <a className="btn btn-ghost btn-sm" href="/settings/trash" onClick={follow} data-sites-trash="">
+            Trash
+          </a>
+        )}
         {canCreate && (
           <Button kind="outline" size="sm" icon="plus" onClick={() => setCreating(true)} data-new-site="">
             New site
@@ -222,6 +238,20 @@ export default function SitesPage() {
       <div className="sites-body">
         {waiting ? (
           <Loading />
+        ) : error ? (
+          <div className="page-center">
+            <Empty
+              icon="warning"
+              title="Sites could not load"
+              action={
+                <Button size="sm" kind="outline" icon="refresh" onClick={cloudMode ? loadCloud : reloadLocal} data-sites-retry="">
+                  Try again
+                </Button>
+              }
+            >
+              {error}
+            </Empty>
+          </div>
         ) : n === 0 ? (
           <div className="page-center">
             <Empty
@@ -235,7 +265,7 @@ export default function SitesPage() {
                 ) : undefined
               }
             >
-              {canCreate ? "Create a site to start building it locally with the assistant." : "This OvertCMS has no sites yet."}
+              {canCreate ? "Create a site to start building it with the assistant." : "This OvertCMS has no sites yet."}
             </Empty>
           </div>
         ) : (

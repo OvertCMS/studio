@@ -177,7 +177,7 @@ describe("comparing", () => {
   });
 
   it("prefers local content on an unpublished site so retrying a first publish never conflicts on site settings", async () => {
-    const localSite = '{"type":"site","data":{"name":"Bytenary","defaultLocale":"en","locales":["en"]}}\n';
+    const localSite = '{"type":"site","data":{"name":"Field Notes","defaultLocale":"en","locales":["en"]}}\n';
     const cloudSite = '{"type":"site","data":{"name":"Default","defaultLocale":"en","locales":["en"]}}\n';
     answer = (c) => {
       if (c.url.includes("/capabilities")) return json({ workspaceRawUpload: true, mediaSync: true, staticPublish: true, siteEnvVars: false });

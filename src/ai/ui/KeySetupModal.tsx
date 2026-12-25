@@ -83,7 +83,11 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
         setTest({ state: "error", message: "Choose a model." });
         return;
       }
-      if (key.trim()) saveKey(provider, key.trim());
+      const refused = key.trim() ? await saveKey(provider, key.trim()) : null;
+      if (refused) {
+        setTest({ state: "error", message: `The key was not saved. ${refused}` });
+        return;
+      }
       setProviderSettings(provider, { model: model.trim(), baseUrl: provider === "custom" ? baseUrl.trim() : undefined, models: models.slice(0, 400), keyless: provider === "custom" ? !(key.trim() || hasSavedKey) : undefined });
       writeSettings({ active: provider });
       setKey("");
@@ -342,7 +346,7 @@ export function AiSettings() {
                         Use
                       </Button>
                     )}
-                    {hasSaved && <Button size="sm" kind="quiet" icon="trash" title={`Remove the ${p.label} key`} onClick={() => removeKey(p.id)} data-remove-key={p.id} />}
+                    {hasSaved && <Button size="sm" kind="quiet" icon="trash" title={`Remove the ${p.label} key`} onClick={() => void removeKey(p.id).then((why) => why && store.toast(`The key was not removed. ${why}`, "error"))} data-remove-key={p.id} />}
                     <Button size="sm" kind="outline" onClick={() => setOpen(expanded ? null : p.id)} data-edit-provider={p.id}>
                       {expanded ? "Close" : on ? "Edit" : "Connect"}
                     </Button>
@@ -377,8 +381,8 @@ export function AiSettings() {
             size="md"
             disabled={savedKeyCount === 0}
             onClick={() => {
-              wipeKeys();
               setWiped(true);
+              void wipeKeys().then((why) => why && store.toast(`The keys were not wiped from OvertCMS Cloud. ${why}`, "error"));
             }}
             data-wipe-keys=""
           >

@@ -169,7 +169,7 @@ async function candidate(f: Fetch, kind: CustomSkillOrigin, owner: string, repo:
   return { path, parsed: parseSkillText(text, isSkillFile ? `${folder || repo}/SKILL.md` : path), source: { kind, url: page, raw } };
 }
 
-/** Candidates for several paths: the ones that read, in order (a broken one is left out; if all fail on network, surface the error: P2-26). */
+/** Candidates for several paths: the ones that read, in order (a broken one is left out; if all fail on network, surface the error). */
 async function candidates(f: Fetch, kind: CustomSkillOrigin, owner: string, repo: string, ref: string, paths: string[]): Promise<Candidate[]> {
   let networkFailure: SkillImportError | null = null;
   const found = await pool(paths.slice(0, MAX_FOUND), 6, async (p) => {
@@ -198,7 +198,7 @@ async function skillPaths(f: Fetch, owner: string, repo: string, ref: string, un
     .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
 }
 
-/** Filters candidate skills by case-insensitive multi-word match across name, description, and folder slug (excluding `SKILL.md` filename: P3). */
+/** Filters candidate skills by case-insensitive multi-word match across name, description, and folder slug (excluding `SKILL.md` filename). */
 export function filterSkillCandidates(list: Candidate[], query: string): Candidate[] {
   const tokens = query
     .trim()

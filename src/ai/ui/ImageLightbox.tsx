@@ -2,6 +2,7 @@
  * Full-screen zoomable image lightbox for inspecting attached reference images and screenshots
  * inside a chat, with keyboard navigation, pinch/click zoom, re-attach, and annotation handoff.
  */
+import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import { Icon } from "../../ui/Icon";
 import type { UserMediaAttachment } from "../types";
@@ -56,7 +57,8 @@ export function ImageLightbox({
 
   if (!current) return null;
 
-  return (
+  // On the page itself: fixed inside the chat pane it would fill only the pane (a size container).
+  return createPortal(
     <div
       className="lightbox-backdrop"
       role="dialog"
@@ -136,6 +138,7 @@ export function ImageLightbox({
           </button>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

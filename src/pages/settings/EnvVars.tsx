@@ -15,6 +15,7 @@ import {
   validateEnvKey,
   type SiteEnvSummary,
 } from "../../lib/siteEnv";
+import { isCloudMode } from "../../lib/cloud";
 import { useUnsaved } from "../../lib/unsaved";
 import { store, useStore } from "../../lib/store";
 import { scheduleSyncRefresh } from "../../lib/sync/engine";
@@ -341,7 +342,7 @@ export function EnvVarsSettings() {
             setRemoving(null);
           }}
         >
-          Its saved value is deleted from this computer. The live site keeps it until you publish again.
+          Its saved value is deleted{isCloudMode() ? "" : " from this computer"}. The live site keeps it until you publish again.
         </Confirm>
       )}
     </Section>

@@ -302,6 +302,7 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
 function ImportFromUrl() {
   const s = useStore();
   const [at, setAt] = useState<DOMRect | null>(null);
+  const btn = useRef<HTMLElement | null>(null);
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -322,11 +323,14 @@ function ImportFromUrl() {
   };
   return (
     <>
-      <Button kind="outline" icon="link" onClick={(e) => setAt(e.currentTarget.getBoundingClientRect())} aria-haspopup="dialog" data-import-url="">
+      <Button kind="outline" icon="link" onClick={(e) => {
+          btn.current = e.currentTarget;
+          setAt(at ? null : e.currentTarget.getBoundingClientRect());
+        }} aria-haspopup="dialog" data-import-url="">
         Import from URL
       </Button>
       {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} placement="bottom-end" className="import-url" width={scaled(340)} label="Import from URL">
+        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} within={btn} placement="bottom-end" className="import-url" width={scaled(340)} label="Import from URL">
           <form
             onSubmit={(e) => {
               e.preventDefault();

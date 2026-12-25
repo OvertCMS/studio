@@ -72,7 +72,7 @@ describe("workspace code, build & web_fetch tools", () => {
     });
     expect(webRes.ok).toBe(true);
 
-    // Running compensation sends both prevCommit and afterCommit so later user edits are preserved (B2)
+    // Running compensation sends both prevCommit and afterCommit so later user edits are preserved
     await undoFns[0]!();
     expect(fetchMock).toHaveBeenCalledWith(
       "/workspace-api/v1/revert",

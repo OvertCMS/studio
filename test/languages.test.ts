@@ -1,5 +1,5 @@
 /**
- * Languages (phase 1): the store holds every language and reads the default unless asked; every
+ * Languages: the store holds every language and reads the default unless asked; every
  * per-entry request carries the entry's `?locale=` on a multilingual site and none elsewhere;
  * translate_entry and list_translations; `locale` on the read, update, block, publish and batch
  * tools; the digest; the demo's translation turn. A single-language site behaves as before.
@@ -13,7 +13,7 @@ import { runTool, toolNamed, toolsFor, type ToolEnv } from "../src/ai/tools";
 import { languageName, slugify } from "../src/ai/tools/kit";
 import type { Approval, ChatMessage, JsonSchema, ProviderRequest, ToolResult } from "../src/ai/types";
 import { buildSnapshot } from "../src/canvas/link";
-import { ApiError, siteApi } from "../src/lib/api";
+import { siteApi } from "../src/lib/api";
 import { buildSiteModel } from "../src/lib/model";
 import { Store, type Entry } from "../src/lib/store";
 import type { AdminEntry, Data, Field, PostType, Schema, SiteInfo, User } from "../src/lib/types";

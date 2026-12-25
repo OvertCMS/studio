@@ -63,11 +63,11 @@ describe("dates", () => {
 
   it("reads and writes days and times", () => {
     expect(parseDay("2026-02-29")).toBeNull();
-    expect(parseDay("2028-02-29")).toEqual({ y: 2028, m: 2, d: 29 });
+    expect(parseDay("2024-02-29")).toEqual({ y: 2024, m: 2, d: 29 });
     expect(parseDay("17/12/2026")).toBeNull();
     expect(parseTime("23:45")).toEqual({ h: 23, mi: 45 });
     expect(parseTime("24:00")).toBeNull();
-    expect(ymd(addDays({ y: 2026, m: 12, d: 31 }, 1))).toBe("2027-01-01");
+    expect(ymd(addDays({ y: 2025, m: 12, d: 31 }, 1))).toBe("2026-01-01");
     expect(ymd(addMonths({ y: 2026, m: 1, d: 31 }, 1))).toBe("2026-02-28");
     expect(compareDays({ y: 2026, m: 12, d: 1 }, { y: 2026, m: 11, d: 30 })).toBe(1);
   });
@@ -96,7 +96,7 @@ describe("dates", () => {
     const now = Date.parse("2026-12-16T12:00:00Z");
     expect(dateTimeLabel(t, "Europe/Paris", "en-GB", now)).toBe("Thu 17 Dec, 09:00");
     expect(dateTimeLabel(t, "America/New_York", "en-GB", now)).toBe("Thu 17 Dec, 03:00");
-    expect(dateTimeLabel(Date.parse("2027-01-04T08:00:00Z"), "Europe/Paris", "en-GB", now)).toContain("2027");
+    expect(dateTimeLabel(Date.parse("2030-01-04T08:00:00Z"), "Europe/Paris", "en-GB", now)).toContain("2030");
   });
 
   it("suggests the next whole hour an hour away, and a take-down a day later on a quarter hour", () => {

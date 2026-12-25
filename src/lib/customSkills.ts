@@ -17,7 +17,7 @@ import { cloudUpdatePrefs, isCloudMode } from "./cloud";
 
 /** Custom skills turned on at once: each adds one line to the always-present index. */
 export const CUSTOM_ENABLED_LIMIT = 20;
-/** Custom skills kept in this browser, on or off. */
+/** Custom skills kept on this computer, on or off. */
 export const CUSTOM_SAVED_LIMIT = 40;
 /** Characters of a custom skill's text that load_skill returns; the rest is left out, with a note. */
 export const CUSTOM_BODY_LIMIT = 20_000;
@@ -291,7 +291,7 @@ function revive(x: unknown): CustomSkill | null {
 let cache: readonly CustomSkill[] | null = null;
 const listeners = new Set<() => void>();
 
-/** The skills added in this browser, oldest first (on or off). */
+/** The skills the person added, oldest first (on or off). */
 export function readCustomSkills(): readonly CustomSkill[] {
   if (cache) return cache;
   let list: CustomSkill[] = [];

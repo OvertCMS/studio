@@ -465,7 +465,7 @@ const STUDIO_TEMPLATES_TTL_MS = 5 * 60 * 1000;
 let studioTemplatesCache: { items: CloudStudioTemplate[]; fetchedAt: number } | null = null;
 let studioTemplatesInflight: Promise<CloudStudioTemplate[]> | null = null;
 
-/** Loads Studio-compatible Astro static templates dynamically from OvertCMS/templates via Managed API. */
+/** Loads Studio-compatible Astro static templates dynamically from OvertCMS/templates through OvertCMS Cloud. */
 export async function loadStudioTemplates(): Promise<CloudStudioTemplate[]> {
   if (!state.apiUrl) return [];
   if (studioTemplatesCache && Date.now() - studioTemplatesCache.fetchedAt < STUDIO_TEMPLATES_TTL_MS) {

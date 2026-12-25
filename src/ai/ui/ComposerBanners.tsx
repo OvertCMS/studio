@@ -31,6 +31,14 @@ function compactChanges(changes: NonNullable<Approval["rows"][number]["changes"]
   return `Updated ${names.join(", ")}${extra > 0 ? ` +${extra}` : ""}`;
 }
 
+/** Whether a key pressed now may answer this banner: it is on screen, nothing lies over it, and nothing else took the key. */
+export function keysReach(e: Pick<KeyboardEvent, "isTrusted" | "defaultPrevented">, banner: Pick<HTMLElement, "checkVisibility"> | null, doc: Pick<Document, "querySelector"> = document): boolean {
+  // Only the person's own key press answers: never one a script made (a page in the Canvas can cause those).
+  if (!e.isTrusted || e.defaultPrevented || !banner) return false;
+  if (typeof banner.checkVisibility === "function" && !banner.checkVisibility()) return false;
+  return !doc.querySelector(".modal-backdrop, .popover, .lightbox-backdrop, .auth-overlay");
+}
+
 function DockedApprovalBanner({
   approval,
   tab,
@@ -45,6 +53,7 @@ function DockedApprovalBanner({
   onDecline: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
   const isImport = tab?.kind === "import";
   const rows = isImport ? [] : approval.rows;
   const shownRows = expanded ? rows : rows.slice(0, MAX_ROWS);
@@ -53,8 +62,7 @@ function DockedApprovalBanner({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Only the person's own key press answers: never one a script made (a page in the Canvas can cause those).
-      if (!e.isTrusted) return;
+      if (!keysReach(e, box.current)) return;
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable);
       if (e.key === "Escape" && !inInput) {
@@ -70,7 +78,7 @@ function DockedApprovalBanner({
   }, [onApprove, onDecline]);
 
   return (
-    <div className={cx("approval", "composer-banner", approval.danger && "danger")} role="group" aria-label={approval.title} data-approval="" data-composer-approval="">
+    <div ref={box} className={cx("approval", "composer-banner", approval.danger && "danger")} role="group" aria-label={approval.title} data-approval="" data-composer-approval="">
       <div className="approval-head">
         <p className="approval-title">
           <Icon name={approval.danger ? "warning" : "shield"} size={14} />
@@ -271,6 +279,7 @@ function DockedQuestionBanner({
   const [step, setStep] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
+  const box = useRef<HTMLFormElement>(null);
   const advanceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const total = req.questions.length;
@@ -334,7 +343,7 @@ function DockedQuestionBanner({
   useEffect(() => {
     if (!currentQ || collapsed || !(currentQ.options?.length ?? 0)) return;
     const onKey = (e: KeyboardEvent) => {
-      if (!e.isTrusted) return;
+      if (!keysReach(e, box.current)) return;
       const target = e.target as HTMLElement | null;
       const inInput = Boolean(target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable));
       const useAlt = inInput;
@@ -367,7 +376,7 @@ function DockedQuestionBanner({
   };
 
   return (
-    <form className="approval composer-banner" role="group" aria-label={req.title ?? "Question"} onSubmit={submit} data-ask-user="">
+    <form ref={box} className="approval composer-banner" role="group" aria-label={req.title ?? "Question"} onSubmit={submit} data-ask-user="">
       <div className="approval-head">
         <button
           type="button"

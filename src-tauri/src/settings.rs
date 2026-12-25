@@ -13,7 +13,7 @@ pub const DEFAULT_PORT: u16 = 47821;
 pub const DEFAULT_PREVIEW_PORT: u16 = 47822;
 pub const CLOUD_API_URL: &str = "https://api.overtcms.com";
 pub const CLOUD_APP_URL: &str = "https://app.overtcms.com";
-/// The origin the managed API knows Studio by; Cloud requests are presented from it.
+/// The origin OvertCMS Cloud knows Studio by; its requests are presented from it.
 pub const CLOUD_STUDIO_ORIGIN: &str = "https://studio.overtcms.com";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub struct Connection {
     /// The site's code on this computer (an Astro project), when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_dir: Option<String>,
-    /// The managed API, for `cloud` connections.
+    /// The OvertCMS Cloud API, for `cloud` connections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_api_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +109,7 @@ impl Connection {
         self.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
-    /// The managed API this Cloud connection talks to.
+    /// The OvertCMS Cloud API this connection talks to.
     pub fn cloud_api(&self) -> String {
         self.cloud_api_url.as_deref().unwrap_or(CLOUD_API_URL).trim().trim_end_matches('/').to_string()
     }

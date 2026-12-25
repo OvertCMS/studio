@@ -613,7 +613,7 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
       {/* The title (or the rename field) at the left; ⋯ and the Canvas toggle at the far right. */}
       {!editing && <span className="chat-head-fill" />}
       {rt && meta && (
-        <button ref={more} type="button" className="icon-btn chat-more" aria-label="More for this chat" aria-haspopup="menu" aria-expanded={Boolean(menu)} data-tip="More" onClick={(e) => setMenu(e.currentTarget.getBoundingClientRect())} data-chat-menu="">
+        <button ref={more} type="button" className="icon-btn chat-more" aria-label="More for this chat" aria-haspopup="menu" aria-expanded={Boolean(menu)} data-tip="More" onClick={(e) => setMenu(menu ? null : e.currentTarget.getBoundingClientRect())} data-chat-menu="">
           <Icon name="more" size={16} />
         </button>
       )}
@@ -624,6 +624,7 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
             setMenu(null);
             more.current?.focus();
           }}
+          within={more}
           placement="bottom-end"
           className="menu"
           width={180}
@@ -665,7 +666,7 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
               onClick={() => {
                 setMenu(null);
                 void rt.regenerateTitle().then((ok) => {
-                  if (!ok) store.toast("Connect an API key to auto-regenerate chat titles.", "info");
+                  if (!ok) store.toast(activeConfig() ? "The title could not be regenerated." : "Connect an AI provider to regenerate chat titles.", "info");
                 });
               }}
               data-chat-retitle=""
@@ -745,7 +746,7 @@ function ChatPane({
   canvasOpen?: boolean;
   onToggleCanvas?: () => void;
 }) {
-  const s = useStore();
+  useStore(); // drawn again when the store changes
   const threadKey = rt?.thread.id ?? "new";
   const [text, setText] = useState(() => loadDraft(site, threadKey).text);
   const loadedDraftKey = useRef(`${site}:${threadKey}`);
@@ -755,9 +756,7 @@ function ChatPane({
     loadedDraftKey.current = nextKey;
     const saved = loadDraft(site, threadKey);
     setText(saved.text);
-    if (saved.attachments.length) {
-      onAttachments((cur) => (cur.length ? cur : saved.attachments));
-    }
+    onAttachments(() => saved.attachments);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [site, threadKey]);
   useEffect(() => {
@@ -1105,6 +1104,7 @@ function ChatPane({
           onCancelHeldSend={heldSend.cancel}
         />
         <Composer
+          key={`${site}:${threadKey}`}
           site={site}
           chatKey={threadKey}
           value={text}
@@ -1311,17 +1311,20 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   useEffect(() => {
     if (!expanded) return;
     const off = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".popover, .modal, [data-point-hint]")) setExpanded(false);
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".popover, .modal")) setExpanded(false);
     };
     window.addEventListener("keydown", off);
     return () => window.removeEventListener("keydown", off);
   }, [expanded]);
   // Media's "Use in chat" may have handed this composer a file.
-  const [attachments, setAttachments] = useState<Attachment[]>(() => takeAttachments(site));
+  const [attachments, setAttachments] = useState<Attachment[]>(() => {
+    const picked = takeAttachments(site);
+    return picked.length ? picked : loadDraft(site, rt?.thread.id ?? "new").attachments;
+  });
   const prompt = useRef<HTMLTextAreaElement>(null);
   const narrow = useNarrow();
   const box = useRef<HTMLDivElement>(null);
-  // The thread's site is the active one (UI + desktop server in lockstep, N2).
+  // The thread's site is the active one, in the window and in the app's server.
   useEffect(() => {
     // Back to a chat whose site was trashed meanwhile: there is no site to open for it.
     if (s.sitesLoaded && !s.sites.some((x) => x.slug === site)) {

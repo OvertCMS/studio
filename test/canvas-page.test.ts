@@ -100,6 +100,15 @@ describe.skipIf(!CHROME)("the Canvas's script in a page", () => {
     expect(await page.inputValue("input[type=password]")).toBe("hunter2");
   });
 
+  it("tells Studio of a person's click in the page, not of the assistant's own", async () => {
+    await canvas(`click({text:"Send"})`).catch(() => undefined);
+    await page.evaluate(() => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+    await page.waitForTimeout(300);
+    expect(posted.filter((m) => m.type === "focus")).toEqual([]);
+    await page.mouse.click(5, 600);
+    await expect.poll(() => posted.filter((m) => m.type === "focus").length, { timeout: 5000 }).toBe(1);
+  });
+
   it("reports a region where it is on the page, with no element, and swallows the whole drag", async () => {
     await page.evaluate(() => {
       const w = window as unknown as { heard: string[] };

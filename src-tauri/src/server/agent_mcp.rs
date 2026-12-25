@@ -1357,7 +1357,7 @@ mod tests {
             ("cms_transition_entry", json!({ "action": "publish" })),
             ("cms_transition_entry", json!({ "action": "trash" })),
             ("cms_create_entry", json!({ "status": "Published" })),
-            ("cms_create_entry", json!({ "scheduledAt": "2027-01-01T00:00:00Z" })),
+            ("cms_create_entry", json!({ "scheduledAt": "2030-01-01T00:00:00Z" })),
             ("cms_batch_entries", json!({ "items": [{ "op": "create" }, { "op": "trash" }] })),
             ("cms_batch_entries", json!({ "items": [{ "op": "create", "status": "published" }] })),
             ("cms_batch_entries", json!({ "items": [{}] })),

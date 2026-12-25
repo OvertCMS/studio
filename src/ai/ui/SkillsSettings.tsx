@@ -3,10 +3,10 @@
  *
  * - Studio's own playbooks, then the open site's template skill when its canvas manifest carries
  *   one (the store keeps the last manifest per site). Read only.
- * - Your skills: ones added in this browser, in the open Agent Skills format (a SKILL.md with
+ * - Your skills: ones the person added, in the open Agent Skills format (a SKILL.md with
  *   `name` and `description` frontmatter, then markdown), from the public skills library, a GitHub
  *   link, a .md file or pasted text. Each is previewed before it is added, and can be viewed,
- *   turned on or off, updated from its source and removed. They are kept in this browser
+ *   turned on or off, updated from its source and removed. They are kept on this computer
  *   (lib/customSkills.ts), shared by every site; Core has no store for them.
  *
  * Each row: the title, the line the index shows, where it comes from and how long its full text

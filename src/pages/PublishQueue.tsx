@@ -16,6 +16,7 @@ import { Badge, Button, MenuButton, cx } from "../ui/controls";
 import { dateTimeLabel, inAnHourIn, localZone, parseInstant, validZone } from "../ui/dates";
 import { Icon } from "../ui/Icon";
 import { LocaleTag } from "../shell/LocaleTag";
+import "../styles/pages.css";
 
 export const KIND_LABEL = { new: "New", changed: "Changed", deleted: "Deleted" } as const;
 
@@ -111,6 +112,8 @@ export function usePublishQueue(active: boolean) {
     }
     if (!ready || seeded.current) return;
     seeded.current = true;
+    // What the last run said belongs to it, also when it ended after the dialog closed.
+    setResult(null);
     seen.clear();
     setChosen(offer(new Set(), seen, items));
     setIncludeCode(true);
@@ -412,7 +415,7 @@ export function QueueOptions({ q, select = true, schedule = true }: { q: Queue; 
                 <span>Later</span>
               </label>
               {q.when === "later" && (
-                <Suspense fallback={<span className="select-trigger select-field date-trigger empty" />}>
+                <Suspense fallback={<span className="select-trigger select-field date-trigger unset" />}>
                   <DateTimePicker value={q.at} onChange={q.setAt} timeZone={q.zone} min={soon} label="Publish at" data-schedule-at="" />
                 </Suspense>
               )}
@@ -424,7 +427,7 @@ export function QueueOptions({ q, select = true, schedule = true }: { q: Queue; 
               <span>Take down at</span>
             </label>
             {q.until && (
-              <Suspense fallback={<span className="select-trigger select-field date-trigger empty" />}>
+              <Suspense fallback={<span className="select-trigger select-field date-trigger unset" />}>
                 <DateTimePicker value={q.until} onChange={q.setUntil} timeZone={q.zone} min={q.when === "later" ? q.at : soon} label="Take down at" data-takedown-at="" />
               </Suspense>
             )}

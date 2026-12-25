@@ -66,6 +66,12 @@ export function detectPastedSecrets(text: string): DetectedSecret[] {
   return found;
 }
 
+/** Puts `to` where a pasted secret's `$ENV_KEY` stands, or null when it is not in the text any more. */
+export function fillPlaceholder(text: string, envKey: string, to: string): string | null {
+  const at = new RegExp(`\\$${envKey}(?![A-Za-z0-9_])`);
+  return at.test(text) ? text.replace(at, () => to) : null;
+}
+
 /** Replaces raw secret tokens with their `$ENV_KEY` reference or strips them if they made up the entire paste. */
 export function replaceSecretWithPlaceholder(text: string, raw: string, envKey: string): string {
   const trimmed = text.trim();

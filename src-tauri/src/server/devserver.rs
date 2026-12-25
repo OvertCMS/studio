@@ -222,7 +222,7 @@ impl DevServer {
         if self.serves(&key) {
             return self.status();
         }
-        // A site the person has left by now is not started (N11).
+        // A site the person has left by now is not started.
         if !is_active(st, conn) {
             return self.status();
         }
@@ -331,7 +331,7 @@ impl DevServer {
         });
     }
 
-    /// Stops it at once, and any install or build, for the app quitting or pre-update shutdown (N8).
+    /// Stops it at once, and any install or build, for the app quitting or pre-update shutdown.
     pub fn stop_now(&self) {
         self.move_on();
         super::workspace::stop_site_commands();

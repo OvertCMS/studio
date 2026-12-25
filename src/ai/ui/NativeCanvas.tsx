@@ -14,10 +14,12 @@ import { canvasApi, freshStart, onDesktopEvent, setViewFailure, setViewOpen, set
 import { Button } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 
-/** Studio's layers that sit over the page: menus, dialogs, the slide-over sidebar's scrim, help tips. */
-const OVER = ".popover, .modal-backdrop, .auth-overlay, .scrim, .helptip-text:not([hidden]), .plang-missing, .lightbox-backdrop, .quote-popover, .quote-comment-pop";
+/** Studio's layers that sit over the page: menus, dialogs, the slide-over sidebar and its scrim, help tips. */
+const OVER = ".popover, .modal-backdrop, .auth-overlay, .scrim, .app.narrow .sidebar, .helptip-text:not([hidden]), .plang-missing, .lightbox-backdrop, .quote-popover, .quote-comment-pop";
 /** Room beside the view for toasts to move there; one still too wide covers the view like a menu. */
 const TOAST_ROOM = 380;
+/** How long a menu waits for a fresh picture of the page before the view steps aside without one. */
+const PICTURE_WAIT = 250;
 
 const meets = (a: DOMRect, b: DOMRect) => a.width > 0 && a.height > 0 && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 
@@ -65,6 +67,16 @@ export function samePage(a: string | null | undefined, b: string | null | undefi
 }
 
 let toastOwner: string | null = null;
+const placeToasts = (room: number | null) => {
+  const root = document.documentElement.style;
+  if (room === null) {
+    root.removeProperty("--toasts-left");
+    root.removeProperty("--toasts-max");
+  } else {
+    root.setProperty("--toasts-left", `${Math.round(room / 2)}px`);
+    root.setProperty("--toasts-max", `${Math.round(room - 24)}px`);
+  }
+};
 
 /** The address Studio last asked each view for, while the app runs: a hidden view comes back where it was. */
 const asked = new Map<string, string>();
@@ -197,12 +209,12 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         const room = r.left;
         if (room >= TOAST_ROOM) {
           toastOwner = id;
-          document.documentElement.style.setProperty("--toasts-left", `${Math.round(room / 2)}px`);
-        } else if (toastOwner === id) document.documentElement.style.removeProperty("--toasts-left");
+          placeToasts(room);
+        } else if (toastOwner === id) placeToasts(null);
         for (const t of document.querySelectorAll(".toasts .toast")) if (meets(t.getBoundingClientRect(), r)) toastsOver = true;
       } else if (toastOwner === id) {
         toastOwner = null;
-        document.documentElement.style.removeProperty("--toasts-left");
+        placeToasts(null);
       }
       let over = toastsOver;
       if (shown && !over) for (const o of document.querySelectorAll(OVER)) if (meets(o.getBoundingClientRect(), r)) over = true;
@@ -221,6 +233,10 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         }
         if (L.cache) showCover(L.cache);
         const epoch = L.epoch;
+        // A busy page can take seconds to give its picture: the menu does not wait under it.
+        setTimeout(() => {
+          if (alive && L.cover && L.coverGen === gen) send(b, false);
+        }, PICTURE_WAIT);
         void (async () => {
           try {
             const res = await fetch(`/desktop-api/v1/canvas/${encodeURIComponent(id)}/screenshot?quality=0.86`, { credentials: "same-origin" });
@@ -259,7 +275,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       setViewRect(id, null);
       if (toastOwner === id) {
         toastOwner = null;
-        document.documentElement.style.removeProperty("--toasts-left");
+        placeToasts(null);
       }
       // Leaving the screen (Settings, another site's page): hidden, kept with its history.
       if (L.opened) void canvasApi.place(id, { x: 0, y: 0, w: 1, h: 1 }, false).catch(() => undefined);
@@ -271,7 +287,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     };
   }, [id]);
 
-  // Track mount lifecycle per view id so a URL change never aborts an in-flight open (B6)
+  // Track mount lifecycle per view id so a URL change never aborts an in-flight open
   // and a view that finishes opening after unmount is closed immediately instead of leaking.
   const mountedId = useRef<string | null>(null);
   useEffect(() => {
@@ -286,7 +302,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     };
   }, [id]);
 
-  // Opens the view the first time there is somewhere to go (does NOT cancel on url changes: B6).
+  // Opens the view the first time there is somewhere to go (does NOT cancel on url changes).
   const hasUrl = Boolean(url);
   useEffect(() => {
     const L = live.current;
@@ -317,7 +333,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         setFailed(null);
         setViewOpen(id, true);
         setOpen(true);
-        // Navigate to the latest requested URL if it changed while opening, or if reusing an existing view (B6).
+        // Navigate to the latest requested URL if it changed while opening, or if reusing an existing view.
         const want = live.current.url;
         if (want && !samePage(openUrl, want)) {
           void canvasApi.navigate(id, want).catch(() => undefined);
@@ -412,7 +428,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
   }, [open, id, theme]);
   const firstReload = useRef(reloadKey);
   useEffect(() => {
-    if (!open || reloadKey === firstReload.current) return;
+    if (reloadKey === firstReload.current || (!open && !live.current.failed)) return;
     firstReload.current = reloadKey;
     live.current.cacheAt = 0;
     // A page that never loaded has nothing to load again: it is opened.
@@ -440,6 +456,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     window.addEventListener("pointerdown", onDown, { capture: true, passive: true });
     const off = onDesktopEvent((e) => {
       if (e.type === "load" && e.canvas === id && e.finished) {
+        if (e.url && e.url !== "about:blank") setFailed(null);
         live.current.cacheAt = 0;
         setTimeout(() => void picture(), 300);
       } else if (e.type === "page-nav" && e.canvas === id) {

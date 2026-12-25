@@ -20,7 +20,7 @@ import { agentsAvailable, useAgents } from "../agents";
 import { loadDraft, saveDraft } from "../drafts";
 import { useProviderModels } from "../models";
 import { downscaleImageFile } from "../providers/images";
-import { detectPastedSecrets, replaceSecretWithPlaceholder, type DetectedSecret } from "../secretDetect";
+import { detectPastedSecrets, fillPlaceholder, replaceSecretWithPlaceholder, type DetectedSecret } from "../secretDetect";
 import { historyIndex, joinDraft, splice, triggerAt } from "./composerText";
 import { startMicRecorder, transcribeAudioWav, type RecorderSession } from "../speech";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
@@ -501,6 +501,7 @@ function AttachButton({
   const input = useRef<HTMLInputElement>(null);
   const refInput = useRef<HTMLInputElement>(null);
   const docInput = useRef<HTMLInputElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (at && (s.slug !== site || !s.ready)) void store.openSite(site);
   }, [at, site, s.slug, s.ready]);
@@ -540,7 +541,7 @@ function AttachButton({
   const groups = [...new Set(shown.map((i) => i.group))];
   return (
     <>
-      <button type="button" className="composer-icon" data-tip="Attach" aria-label="Attach" aria-haspopup="dialog" onClick={(e) => setAt(anchorOf(e.currentTarget))} data-attach="">
+      <button ref={btn} type="button" className="composer-icon" data-tip="Attach" aria-label="Attach" aria-haspopup="dialog" aria-expanded={Boolean(at)} onClick={(e) => setAt(at ? null : anchorOf(e.currentTarget))} data-attach="">
         <Icon name="plus" size={16} />
       </button>
       <input
@@ -583,7 +584,7 @@ function AttachButton({
         data-attach-doc-file=""
       />
       {at && (
-        <Popover anchor={at} onClose={() => setAt(null)} className="menu attach-pop" placement="top-start" width={scaled(300)} label="Attach">
+        <Popover anchor={at} onClose={() => setAt(null)} within={btn} className="menu attach-pop" placement="top-start" width={scaled(300)} label="Attach">
           {isDesktop() && onPickLocalFiles ? (
             <>
               <button
@@ -983,8 +984,9 @@ export function Composer({
 
   const slashItems = useMemo(() => {
     if (!trigger || trigger.kind !== "slash") return [];
-    return SLASH_COMMANDS.filter((c) => !trigger.query || c.id.includes(trigger.query) || c.hint.toLowerCase().includes(trigger.query));
-  }, [trigger]);
+    const can = (id: string) => (id === "clear" ? Boolean(onFreshContext) : id === "publish" ? Boolean(onOpenPublish) : true);
+    return SLASH_COMMANDS.filter((c) => can(c.id) && (!trigger.query || c.id.includes(trigger.query) || c.hint.toLowerCase().includes(trigger.query)));
+  }, [trigger, onFreshContext, onOpenPublish]);
 
   const commandOpen = Boolean((trigger?.kind === "mention" && mentionItems.length > 0) || (trigger?.kind === "slash" && slashItems.length > 0));
   useEffect(() => setMenuIndex(0), [trigger?.kind, trigger?.query]);
@@ -1060,15 +1062,17 @@ export function Composer({
     recorderRef.current = null;
     setMic("off");
   };
-  // Leaving the page lets go of the microphone.
-  useEffect(
-    () => () => {
+  // Leaving the page, or this chat, lets go of the microphone.
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
       micRun.current++;
       recorderRef.current?.cancel();
       recorderRef.current = null;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const stopAndTranscribe = async () => {
     const rec = recorderRef.current;
@@ -1186,6 +1190,7 @@ export function Composer({
         s.toast(`${f.name}: could not read image.`, "error");
         continue;
       }
+      if (!here.current) return;
       const id = `ref:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       onAttachments((list) => withAttachment(list, { kind: "media", id, label: f.name, reference: true, image: img }));
     }
@@ -1256,6 +1261,7 @@ export function Composer({
           continue;
         }
         const textContent = await f.text().catch(() => null);
+        if (!here.current) return;
         if (textContent === null) continue;
         const id = `file:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         onAttachments((list) =>
@@ -1285,6 +1291,8 @@ export function Composer({
         setUploading((u) => [...u, f.name]);
         try {
           const [asset, img] = await Promise.all([store.upload(f), downscaleImageFile(f).catch(() => null)]);
+          // Another chat is open by now: the image is in Media, and not that chat's.
+          if (!here.current) return;
           onAttachments((list) => withAttachment(list, { kind: "media", id: asset.id, label: asset.filename, ...(img ? { image: img } : {}) }));
         } catch (err) {
           uploadFailed.current = true;
@@ -1297,7 +1305,7 @@ export function Composer({
         }
       }
     }
-    ref.current?.focus();
+    if (here.current) ref.current?.focus();
   };
   const hasFiles = (e: React.DragEvent) => [...e.dataTransfer.types].includes("Files");
 
@@ -1397,13 +1405,15 @@ export function Composer({
                   setSecrets((prev) => prev.filter((x) => x.id !== sec.id));
                   if (value.includes(sec.raw)) {
                     onChange(replaceSecretWithPlaceholder(value, sec.raw, key));
-                  } else if (!value.includes(`$${key}`)) {
-                    onChange(value ? `${value} (saved as $${key})` : `Use $${key}`);
+                    return;
                   }
+                  const named = fillPlaceholder(value, sec.suggestedKey, `$${key}`);
+                  if (named !== null) onChange(named);
+                  else if (!value.includes(`$${key}`)) onChange(value ? `${value} (saved as $${key})` : `Use $${key}`);
                 }}
                 onPasteRaw={() => {
                   setSecrets((prev) => prev.filter((x) => x.id !== sec.id));
-                  onChange(value ? `${value}${sec.raw}` : sec.raw);
+                  onChange(fillPlaceholder(value, sec.suggestedKey, sec.raw) ?? `${value}${sec.raw}`);
                   ref.current?.focus();
                 }}
                 onDismiss={() => setSecrets((prev) => prev.filter((x) => x.id !== sec.id))}

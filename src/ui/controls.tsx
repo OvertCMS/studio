@@ -1,6 +1,8 @@
 /** Small, plain building blocks of Studio's interface. Styles live in styles/shell.css. */
 import { Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { onDesktopEvent } from "../desktop/browser";
+import { isDesktop } from "../desktop/desktop";
 import { Icon } from "./Icon";
 import { scaled } from "./scale";
 
@@ -29,7 +31,7 @@ export function Button({
   onClick?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   kind?: "primary" | "ghost" | "outline" | "danger" | "quiet";
   /** 28, 32 or 36 pixels tall. */
-  size?: "sm" | "md" | "lg";
+  size?: "sm" | "md";
   icon?: string;
   title?: string;
   disabled?: boolean;
@@ -375,7 +377,10 @@ export function Popover({
     };
     window.addEventListener("blur", onBlur);
     window.addEventListener("message", onMessage);
+    // The desktop app's Canvas is a view of its own: the app says when it was clicked.
+    const offDesktop = isDesktop() ? onDesktopEvent((e) => e.type === "page-focus" && latest.current("frame")) : undefined;
     return () => {
+      offDesktop?.();
       clearTimeout(t);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("message", onMessage);
@@ -454,6 +459,7 @@ export interface MenuItem {
 /** A button that opens a small menu. */
 export function MenuButton({ items, title, icon = "more", label, kind = "ghost", size = "sm", placement = "bottom-end" }: { items: (MenuItem | "-")[]; title: string; icon?: string; label?: ReactNode; kind?: "ghost" | "quiet" | "outline"; size?: "sm" | "md"; placement?: "bottom-start" | "bottom-end" }) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const opener = useRef<HTMLElement | null>(null);
   return (
     <>
       <Button
@@ -465,13 +471,14 @@ export function MenuButton({ items, title, icon = "more", label, kind = "ghost",
         aria-expanded={Boolean(anchor)}
         onClick={(e) => {
           e.stopPropagation();
-          setAnchor(e.currentTarget.getBoundingClientRect());
+          opener.current = e.currentTarget;
+          setAnchor(anchor ? null : e.currentTarget.getBoundingClientRect());
         }}
       >
         {label}
       </Button>
       {anchor && (
-        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={() => setAnchor(null)} placement={placement} className="menu" label={title}>
+        <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={() => setAnchor(null)} within={opener} placement={placement} className="menu" label={title}>
           {items.map((item, i) =>
             item === "-" ? (
               <div key={i} className="menu-sep" />

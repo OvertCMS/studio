@@ -427,7 +427,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
         );
         return;
       }
-      if (!project) return;
+      if (!project) return setBusy(false);
       if (mode === "new") {
         const res = await cloudLink.createSite(project.id, { name: cleanName, slug: cleanSlug });
         const made = res.site as { slug?: string; name?: string };
@@ -445,7 +445,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
         );
       } else {
         const target = inProject.find((x) => x.key === siteKey);
-        if (!target) return;
+        if (!target) return setBusy(false);
         onLinked(
           await linkSite(site.current, {
             origin: "existing",
@@ -503,7 +503,12 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
           <>
             {(projects?.length ?? 0) > 1 && (
               <FieldShell label="Workspace" htmlFor="sync-project">
-                <Select id="sync-project" value={projectId} options={(projects ?? []).map((p) => ({ value: p.id, label: p.name, meta: p.orgName }))} onChange={(v) => setProjectId(v)} />
+                <Select id="sync-project" value={projectId} options={(projects ?? []).map((p) => ({ value: p.id, label: p.name, meta: p.orgName }))} onChange={(v) => {
+                    setProjectId(v);
+                    // The site chosen was the other workspace's.
+                    setSiteKey("");
+                    setMode("new");
+                  }} />
               </FieldShell>
             )}
             {!needsNewProject && inProject.length > 0 && (
@@ -884,7 +889,7 @@ function ReviewStep({
 
         {envOnlyLive.length > 0 && (
           <p className="form-error" data-cloud-sync-env-missing="">
-            {envOnlyLive.join(", ")} {envOnlyLive.length === 1 ? "is" : "are"} set for the live site but not on this computer. The site is built here, so add {envOnlyLive.length === 1 ? "it" : "them"} in Settings › Site before you publish if your pages need {envOnlyLive.length === 1 ? "it" : "them"}.
+            {envOnlyLive.join(", ")} {envOnlyLive.length === 1 ? "is" : "are"} set for the live site but not on this computer. The site is built here, so add {envOnlyLive.length === 1 ? "it" : "them"} in Settings › Environment before you publish if your pages need {envOnlyLive.length === 1 ? "it" : "them"}.
           </p>
         )}
         {plan.warnings.map((w) => (

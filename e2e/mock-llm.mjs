@@ -55,7 +55,7 @@ export function script({ prompt, results, system }) {
   const step = results.length ? new Set(results.map((r) => r.id)).size : 0;
   const last = results.at(-1);
   const failed = Boolean(last && (last.error || /^ERROR:/.test(last.content) || /cancel|declin|not approved/i.test(last.content)));
-  // The audit's chats, made to be looked at: a draft on the Home page's first two blocks, a draft on
+  // The chats of the screenshots: a draft on the Home page's first two blocks, a draft on
   // the Home hero, and a look at the Home page.
   if (prompt.includes("polish")) {
     // Ledger's labels are a word or two (24 characters at most); Dock's hero takes a sentence.

@@ -3989,7 +3989,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let run_id = body.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
     let active_conn = st.active();
-    // Guard against stale UI/server site mismatch (e.g. refused draft save on site switch) (B4).
+    // Guard against stale UI/server site mismatch (e.g. refused draft save on site switch).
     if let Some(req_site) = body.site.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let server_site = active_conn.as_ref().map(|c| c.active_site_slug()).unwrap_or_else(|| "default".into());
         if server_site != req_site {

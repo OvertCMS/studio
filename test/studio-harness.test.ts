@@ -1,5 +1,5 @@
 /**
- * Regression suite for the Studio AI harness and blank starter:
+ * The AI chat's prompts, providers and agents, and the blank starter:
  * - JSON-LD escaping prevents </script> injection in built HTML.
  * - Starter getCollection() follows hasMore + nextCursor past 20 items.
  * - Publish build throws when Core is unreachable; dev fallback sets allowIndexing: false.

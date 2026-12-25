@@ -387,7 +387,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
     }
 
     let (root, conn) = root_of(st)?;
-    // Reject workspace requests whose `X-OvertCMS-Site` header does not match the active site (N2).
+    // Reject workspace requests whose `X-OvertCMS-Site` header does not match the active site.
     if let Some(expected_site) = req
         .headers()
         .get("x-overtcms-site")
@@ -460,7 +460,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                 return Err(fail(StatusCode::FORBIDDEN, "immutable_or_forbidden", e));
             }
             let content = b.content.unwrap_or_default();
-            // Snapshot pending user edits BEFORE writing so Undo only reverts this AI write (B2).
+            // Snapshot pending user edits BEFORE writing so Undo only reverts this AI write.
             let step = [clean.clone()];
             let (_, before, head) = repo.change(&step, Owner::Agent, "studio: before write", &format!("studio: write {clean}"), || write_checked(&root, &full, &clean, &content))?;
             Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": content.len(), "commit": head, "prevCommit": before })))
@@ -1005,7 +1005,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
 
     // Scrubbed: nothing from this computer's environment reaches the site's build.
     // Always load encrypted site env vars from the LOCAL site slug (`conn.active_site_slug()`),
-    // never the Cloud delivery override slug (N1).
+    // never the Cloud delivery override slug.
     let user_env = match super::site_env::load_for_process(&st.config_dir, &conn.id, &local_site_slug) {
         Ok(v) => v,
         Err(e) => {
@@ -1349,7 +1349,7 @@ mod tests {
         assert_eq!(conflict.0, StatusCode::CONFLICT);
         assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "<h1>My Manual Edit</h1>\n");
 
-        // B1: renamed file AND non-ASCII filename must both restore cleanly on Undo.
+        // A renamed file and one with a non-ASCII name both come back on Undo.
         fs::write(root.join("src/about.astro"), "<h1>About Us</h1>\n").unwrap();
         fs::write(root.join("src/über.astro"), "<h1>Über</h1>\n").unwrap();
         let (_, before_rename) = repo.commit("studio: seed rename + unicode").unwrap();
@@ -1370,7 +1370,7 @@ mod tests {
         assert_ne!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "<h1>Agent</h1>\n");
         assert_eq!(fs::read_to_string(root.join("src/mine.astro")).unwrap(), "<p>Mine</p>\n");
 
-        // Case-insensitive hidden directory check on macOS APFS (P3).
+        // Case-insensitive hidden directory check on macOS APFS.
         assert!(safe_path(&root, "NODE_MODULES/evil/index.js").is_err());
 
         // Turn diff summary and unified per-file diff.

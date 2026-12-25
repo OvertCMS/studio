@@ -38,19 +38,6 @@
   margin: 0 auto;
   animation: rise 360ms var(--ease) both;
 }
-.home-greet {
-  margin: 0 0 6px;
-  color: var(--ink);
-  font-size: 24px;
-  font-weight: 500;
-  letter-spacing: -0.02em;
-  line-height: 1.3;
-  text-align: center;
-}
-.home-greet.small {
-  margin-bottom: 0;
-  font-size: 19.5px;
-}
 @keyframes rise {
   from {
     opacity: 0;
@@ -190,7 +177,7 @@
   flex: 0 1 auto;
   align-items: center;
   gap: 5px;
-  min-width: 0;
+  min-width: 72px;
   max-width: 34%;
   overflow: hidden;
   white-space: nowrap;
@@ -718,6 +705,7 @@
   overflow-wrap: anywhere;
 }
 .msg-user {
+  position: relative;
   justify-self: end;
   display: grid;
   gap: 6px;
@@ -1160,14 +1148,6 @@
 .approval.danger .approval-title svg {
   color: var(--danger);
 }
-.approval-count {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-chip);
-  color: var(--ink-secondary);
-  font-size: 12px;
-}
 .approval-rows {
   display: grid;
   margin: 0;
@@ -1592,10 +1572,6 @@
   gap: 8px;
   min-height: 39px;
 }
-.agent-none {
-  margin: 0;
-  padding: 6px 0;
-}
 .ai-dot {
   flex-shrink: 0;
   width: 6px;
@@ -2014,6 +1990,10 @@
   background: var(--bg-elevated);
   box-shadow: var(--shadow-pop);
 }
+.quote-comment-pop:focus-within,
+.chat-find-bar:focus-within {
+  border-color: var(--border-focus);
+}
 .quote-comment-input {
   flex: 1;
   min-width: 0;
@@ -2045,6 +2025,7 @@
 /* Inline @ mentions & / quick actions command menu */
 .composer-cmd-menu {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin-bottom: 6px;
   padding: 5px;
@@ -2071,19 +2052,20 @@
 }
 .composer-cmd-row:hover,
 .composer-cmd-row.on {
-  background: var(--bg-active);
+  background: var(--bg-active-menu);
 }
 .composer-cmd-row strong {
   font-weight: 500;
   white-space: nowrap;
 }
 .composer-cmd-row .muted {
+  color: var(--ink-menu);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* Held send, rate-limit, ask-user pager, voice dictation, prompt stash, context meter */
+/* Held send, rate-limit, ask-user pager, voice dictation, prompt stash */
 .held-send-banner {
   display: flex;
   align-items: center;
@@ -2150,33 +2132,6 @@
 }
 .stash-btn:hover {
   opacity: 1;
-}
-.context-meter {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  white-space: nowrap;
-}
-.context-meter.warn {
-  color: var(--amber);
-}
-.context-meter.danger {
-  color: var(--danger);
-}
-.context-meter-bar {
-  width: 34px;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--bg-active);
-  overflow: hidden;
-}
-.context-meter-fill {
-  display: block;
-  height: 100%;
-  background: currentColor;
-  border-radius: 999px;
 }
 
 /* Chat stage overlays: in-chat search, scroll-to-end pill, minimap, fresh context divider */
@@ -2360,6 +2315,17 @@
   gap: 8px;
   margin-top: 4px;
 }
+.user-msg-foot:empty {
+  display: none;
+}
+/* Edit alone shows on hover, under the bubble: it takes no room in it. */
+.user-msg-foot:not(:has(.user-fold-btn)) {
+  position: absolute;
+  top: 100%;
+  right: 6px;
+  margin: 0;
+  padding-top: 4px;
+}
 .user-fold-btn,
 .user-edit-btn {
   display: inline-flex;
@@ -2510,9 +2476,6 @@
   .home {
     padding: 56px 16px 12vh;
   }
-  .home-greet {
-    font-size: 21.5px;
-  }
   .chat-lines {
     gap: 36px;
     padding: 20px 16px 12px;
@@ -2521,7 +2484,7 @@
     padding: 4px 12px 8px;
   }
   .ai-provider-row {
-    grid-template-columns: 6px minmax(0, 1fr) 72px 56px auto;
+    grid-template-columns: 6px minmax(0, 1fr) auto auto auto;
   }
   .ai-provider-model {
     display: none;
