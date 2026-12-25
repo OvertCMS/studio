@@ -16,7 +16,8 @@
 //!
 //! Nothing here talks to Cloud: Studio does, through `/cloud-api` and the person's Cloud session.
 
-use super::workspace::{check_quota, fail, is_local_doc_path, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, Snapshots, MAX_FILE_BYTES, PUBLISH_DIST};
+use super::snapshots::{Owner, Snapshots};
+use super::workspace::{check_quota, fail, is_local_doc_path, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, MAX_FILE_BYTES, PUBLISH_DIST};
 use super::{error, json_response};
 use crate::state::Shared;
 use axum::body::Body;
@@ -140,6 +141,64 @@ fn edited_since(full: &Path, path: &str, expected: &std::collections::HashMap<St
     expected.get(path).is_some_and(|want| fs::read(full).ok().map(|b| sha256_hex(&b)) != *want)
 }
 
+/// Takes the files asked for from Cloud's copy, and removes the others asked for. What could not be
+/// done is skipped, with the reason.
+fn pull(root: &Path, snap: &Path, body: &PullBody) -> (Vec<String>, Vec<String>, Vec<Value>) {
+    let (mut written, mut removed, mut skipped) = (vec![], vec![], vec![]);
+    for p in &body.paths {
+        let step = (|| -> Result<String, String> {
+            let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
+            if let Some(e) = validate_writable(&clean) {
+                return Err(e);
+            }
+            if edited_since(&full, p, &body.expected) {
+                return Err(EDITED_SINCE.into());
+            }
+            let data = fs::read(snap.join(&clean)).map_err(|_| "Cloud's copy has no such file.".to_string())?;
+            if data.len() > MAX_FILE_BYTES * 4 {
+                return Err("The file is too large.".into());
+            }
+            if is_text(&data) {
+                if let Some(e) = validate_source(&clean, &String::from_utf8_lossy(&data)) {
+                    return Err(e);
+                }
+            }
+            if let Some(e) = check_quota(root, &clean, data.len() as u64) {
+                return Err(e);
+            }
+            if let Some(d) = full.parent() {
+                fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            fs::write(&full, &data).map_err(|e| e.to_string())?;
+            Ok(clean)
+        })();
+        match step {
+            Ok(c) => written.push(c),
+            Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
+        }
+    }
+    for p in &body.remove {
+        let step = (|| -> Result<String, String> {
+            let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
+            if let Some(e) = validate_writable(&clean) {
+                return Err(e);
+            }
+            if edited_since(&full, p, &body.expected) {
+                return Err(EDITED_SINCE.into());
+            }
+            if full.is_file() {
+                fs::remove_file(&full).map_err(|e| e.to_string())?;
+            }
+            Ok(clean)
+        })();
+        match step {
+            Ok(c) => removed.push(c),
+            Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
+        }
+    }
+    (written, removed, skipped)
+}
+
 pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Method, rest: &str, req: Request<Body>) -> Result<Response, Fail> {
     match (method.clone(), rest) {
         (Method::GET, "manifest") => {
@@ -202,64 +261,12 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "Request body too large"))?;
             let body: PullBody = serde_json::from_slice(&bytes).map_err(|e| fail(StatusCode::BAD_REQUEST, "invalid_json", e.to_string()))?;
             let snap = snapshot_path(st, &body.snapshot)?;
-            let mut written = vec![];
-            let mut removed = vec![];
-            let mut skipped = vec![];
-            // What is here now is one Undo step of its own, so nothing unsaved is lost to Cloud's copy.
-            repo.commit("studio: before sync from OvertCMS Cloud");
-            for p in &body.paths {
-                let step = (|| -> Result<String, String> {
-                    let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
-                    if let Some(e) = validate_writable(&clean) {
-                        return Err(e);
-                    }
-                    if edited_since(&full, p, &body.expected) {
-                        return Err(EDITED_SINCE.into());
-                    }
-                    let data = fs::read(snap.join(&clean)).map_err(|_| "Cloud's copy has no such file.".to_string())?;
-                    if data.len() > MAX_FILE_BYTES * 4 {
-                        return Err("The file is too large.".into());
-                    }
-                    if is_text(&data) {
-                        if let Some(e) = validate_source(&clean, &String::from_utf8_lossy(&data)) {
-                            return Err(e);
-                        }
-                    }
-                    if let Some(e) = check_quota(root, &clean, data.len() as u64) {
-                        return Err(e);
-                    }
-                    if let Some(d) = full.parent() {
-                        fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                    }
-                    fs::write(&full, &data).map_err(|e| e.to_string())?;
-                    Ok(clean)
-                })();
-                match step {
-                    Ok(c) => written.push(c),
-                    Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
-                }
-            }
-            for p in &body.remove {
-                let step = (|| -> Result<String, String> {
-                    let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
-                    if let Some(e) = validate_writable(&clean) {
-                        return Err(e);
-                    }
-                    if edited_since(&full, p, &body.expected) {
-                        return Err(EDITED_SINCE.into());
-                    }
-                    if full.is_file() {
-                        fs::remove_file(&full).map_err(|e| e.to_string())?;
-                    }
-                    Ok(clean)
-                })();
-                match step {
-                    Ok(c) => removed.push(c),
-                    Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
-                }
-            }
-            let message = body.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "studio: sync from OvertCMS Cloud".into());
-            let (prev, head) = if written.is_empty() && removed.is_empty() { (String::new(), String::new()) } else { repo.commit(&message) };
+            let message = body.message.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "studio: sync from OvertCMS Cloud".into());
+            let paths: Vec<String> = body.paths.iter().chain(&body.remove).filter_map(|p| safe_path(root, p).ok()).map(|(_, clean)| clean).collect();
+            // What is here now is an Undo step of its own, so nothing unsaved is lost to Cloud's copy.
+            // When that cannot be saved, nothing is pulled.
+            let ((written, removed, skipped), prev, head) = repo.change(&paths, Owner::User, "studio: before sync from OvertCMS Cloud", &message, || Ok(pull(root, &snap, &body)))?;
+            let (prev, head) = if written.is_empty() && removed.is_empty() { (String::new(), String::new()) } else { (prev, head) };
             Ok(json_response(StatusCode::OK, json!({ "written": written, "removed": removed, "skipped": skipped, "commit": head, "prevCommit": prev })))
         }
 
@@ -370,10 +377,30 @@ fn pack_dist_zip(dist: &Path) -> Result<Vec<u8>, String> {
 // The link -------------------------------------------------------------------------------------
 
 fn link_file(st: &Shared, connection_id: &str, site_slug: &str) -> PathBuf {
+    link_path(&st.config_dir, connection_id, site_slug)
+}
+
+/// Forgets where one site is published (when the site is permanently deleted).
+pub fn forget_site_link(config_dir: &Path, connection_id: &str, site_slug: &str) -> Result<(), String> {
+    match fs::remove_file(link_path(config_dir, connection_id, site_slug)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn link_path(config_dir: &Path, connection_id: &str, site_slug: &str) -> PathBuf {
     let safe_conn: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let safe_site: String = site_slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
     let site = if safe_site.is_empty() { "default".to_string() } else { safe_site };
-    st.config_dir.join("links").join(format!("{safe_conn}__{site}.json"))
+    config_dir.join("links").join(format!("{safe_conn}__{site}.json"))
+}
+
+/// Whether a site here was put online from this computer, or imported from there.
+fn was_published(config_dir: &Path, connection_id: &str, site_slug: &str) -> bool {
+    fs::read_to_string(link_path(config_dir, connection_id, site_slug))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|v| v["lastPublishAt"].as_str().is_some_and(|s| !s.is_empty()))
 }
 
 fn legacy_link_file(st: &Shared, connection_id: &str) -> PathBuf {
@@ -424,7 +451,8 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
                 .or_else(|| if site_slug == "default" { fs::read_to_string(&legacy).ok() } else { None })
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .unwrap_or(Value::Null);
-            json_response(StatusCode::OK, json!({ "link": link }))
+            let published: Vec<&str> = conn.site_folders.keys().map(String::as_str).chain([site_slug.as_str()]).filter(|s| was_published(&st.config_dir, &conn.id, s)).collect();
+            json_response(StatusCode::OK, json!({ "link": link, "published": published }))
         }
         Method::PUT => {
             let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_LINK_BYTES).await else {
@@ -436,7 +464,10 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
                 return error(StatusCode::BAD_REQUEST, "invalid_link", "A link names a project and site.");
             }
             match save_link_for(st, &conn.id, &site_slug, &v) {
-                Ok(()) => json_response(StatusCode::OK, json!({ "link": v })),
+                Ok(()) => {
+                    super::desktop::import_finished(&site_slug);
+                    json_response(StatusCode::OK, json!({ "link": v }))
+                }
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", &e),
             }
         }
@@ -448,5 +479,35 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
             json_response(StatusCode::OK, json!({ "link": Value::Null }))
         }
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "method", "Method not allowed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_is_one_undo_step_and_never_starts_without_a_snapshot() {
+        use super::super::snapshots::tests::{break_store, site};
+        let (base, root, repo) = site("pull");
+        let cloud = base.join("cloud");
+        fs::create_dir_all(cloud.join("src")).unwrap();
+        fs::write(cloud.join("src/index.astro"), "cloud\n").unwrap();
+        // Not in any snapshot yet.
+        fs::write(root.join("src/mine.astro"), "mine\n").unwrap();
+        let body = PullBody { paths: vec!["src/index.astro".into()], remove: vec!["src/mine.astro".into()], ..Default::default() };
+        let paths = [body.paths.clone(), body.remove.clone()].concat();
+        let run = || repo.change(&paths, Owner::User, "before", "pull", || Ok(pull(&root, &cloud, &body)));
+        let ((written, removed, skipped), prev, head) = run().unwrap();
+        assert_eq!((written.len(), removed.len(), skipped.len()), (1, 1, 0));
+        assert!(!root.join("src/mine.astro").exists());
+        repo.revert_turn(&prev, Some(&head), false, &[]).unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/mine.astro")).unwrap(), "mine\n");
+
+        break_store(&repo);
+        assert_eq!(run().unwrap_err().1, "snapshot_failed");
+        assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "one\ntwo\nthree\n");
+        assert!(root.join("src/mine.astro").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

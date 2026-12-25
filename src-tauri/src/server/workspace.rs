@@ -5,12 +5,13 @@
 //! - writes only to static-site files under `src/` and `public/` (config files stay as they are),
 //!   with an extension allow-list, file and workspace size limits, and a scan that blocks Node
 //!   system modules, shell execution and server-side rendering;
-//! - every write is a Git snapshot (in a history the app keeps, never the folder's own Git), so Undo
-//!   can return the code to any earlier turn;
+//! - every write is a snapshot in a history the app keeps (`snapshots.rs`), so Undo can return the
+//!   code to any earlier turn;
 //! - builds run Astro with the app's own Node in a scrubbed environment (no secrets from this
 //!   computer), one at a time, and must produce a static site only.
 //! What changes on the desktop is speed: nothing goes over the network to build or preview.
 
+use super::snapshots::{Owner, Snapshots};
 use super::{error, json_response, webfetch};
 use crate::settings::{Connection, ConnectionKind};
 use crate::state::Shared;
@@ -24,8 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The last publish build, for `sync/pack-dist` alone.
@@ -52,21 +52,34 @@ pub const OUTPUT_EXT: &[&str] = &[
 ];
 const SCANNED_EXT: &[&str] = &["astro", "ts", "tsx", "js", "jsx", "mjs", "mdx", "html"];
 
+/// What may stand between two parts of a statement: spaces and comments.
+const GAP: &str = r"(?:\s|/\*(?s:.*?)\*/|//[^\n]*\n)*";
+const NODE_MODULES: &str = "child_process|fs|net|dgram|tls|dns|http|https|http2|os|vm|worker_threads|cluster|inspector|module|v8|process|perf_hooks|async_hooks|readline|repl|tty|zlib|crypto|diagnostics_channel";
+
 fn forbidden_rules() -> &'static [(&'static str, Regex)] {
     static RULES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     RULES.get_or_init(|| {
+        // Each way a module is named: `… from "x"`, `import "x"`, `import("x")`, `require("x")`.
+        let named = format!(r"(?:\bfrom{GAP}|\bimport{GAP}(?:\({GAP})?|\brequire{GAP}\({GAP})");
+        // `import(` as code, not the word before a parenthesis in a page's text.
+        let call = format!(r"(?:\bimport(?:/\*(?s:.*?)\*/)*\(|(?:[=(,;:{{&|?!]|=>|\b(?:await|return|void|yield)\b){GAP}import{GAP}\(){GAP}");
         [
-            ("node system module", r#"(?i)(?:from\s+["']|import\s*\(\s*["']|require\s*\(\s*["'])\s*(?:node:)?(?:child_process|fs|fs/promises|net|dgram|tls|dns|http|https|http2|os|vm|worker_threads|cluster|inspector|module|v8|process|perf_hooks|async_hooks|readline|repl|tty|zlib|crypto)["']"#),
-            ("dynamic require", r"\brequire\s*\("),
-            ("shell execution", r"\b(?:execSync|execFileSync|spawnSync|execFile|child_process)\b"),
-            ("process internals", r"\bprocess\s*\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b"),
-            ("global process escape", r#"\b(?:globalThis|global|window)\s*\[\s*["']process["']\s*\]|\bglobalThis\s*\.\s*process\b"#),
-            ("non-node runtime", r"\b(?:Deno|Bun)\s*\."),
-            ("dynamic code eval", r"\b(?:eval\s*\(|new\s+Function\s*\()"),
-            ("astro ssr prerender disable", r"(?i)\bexport\s+const\s+prerender\s*=\s*false\b"),
+            ("node system module", format!(r#"(?i){named}["'`]\s*(?:(?:node:\s*)?(?:{NODE_MODULES})(?:/[\w/]+)?|node:(?:wasi|sea|test|sqlite)[\w/]*)\s*["'`]"#)),
+            // Written so that what it loads cannot be read here: escapes, pieces put together, a variable.
+            ("hidden import", format!(r#"{named}(?:"[^"\n]*\\[^"\n]*"|'[^'\n]*\\[^'\n]*')"#)),
+            ("computed import", format!(r#"\bimport{GAP}\({GAP}(?:"[^"\n]*"{GAP}[^\s,)/]|'[^'\n]*'{GAP}[^\s,)/]|`[^`]*[$\\][^`]*`|`[^`]*`{GAP}[^\s,)/])"#)),
+            ("computed import", format!(r#"{call}[^\s"'`/)]|\bimport\s*\([^()\n]*\)\s*\.\s*then\b"#)),
+            ("dynamic require", r"\brequire\s*\(".into()),
+            ("shell execution", r"\b(?:execSync|execFileSync|spawnSync|execFile|child_process)\b".into()),
+            ("process internals", r"\bprocess\s*(?:\?\s*)?\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b".into()),
+            ("process internals", r"\bgetBuiltinModule\b|\bprocess\s*(?:\?\s*\.\s*)?\[".into()),
+            ("global process escape", r#"\b(?:globalThis|global|window)\s*(?:\?\s*\.\s*)?\[\s*["'`]process["'`]\s*\]|\bglobalThis\s*(?:\?\s*)?\.\s*process\b"#.into()),
+            ("non-node runtime", r"\b(?:Deno|Bun)\s*\.".into()),
+            ("dynamic code eval", r#"\b(?:eval\s*\(|new\s+Function\s*\(|Function\s*\(\s*["'`]|constructor\s*\(\s*["'`])"#.into()),
+            ("astro ssr prerender disable", r"(?i)\bexport\s+const\s+prerender\s*=\s*false\b".into()),
         ]
         .into_iter()
-        .map(|(n, r)| (n, Regex::new(r).expect("rule")))
+        .map(|(n, r): (_, String)| (n, Regex::new(&r).expect("rule")))
         .collect()
     })
 }
@@ -204,287 +217,6 @@ pub(super) fn check_quota(root: &Path, target: &str, incoming: u64) -> Option<St
         return Some(format!("Workspace exceeds maximum of {MAX_WORKSPACE_FILES} files."));
     }
     (total + incoming > MAX_WORKSPACE_BYTES).then(|| "Workspace exceeds 10 MiB total source limit.".to_string())
-}
-
-// ---------------------------------------------------------------------------------------- Git
-
-/// Studio's own history of the site's code: a Git repository the app keeps for each folder (in
-/// its settings folder), with the site's folder as its work tree. Every change is a snapshot there,
-/// so Undo can go back to any turn, and a folder that is the person's own Git repository is never
-/// committed to: its branches, index and history stay theirs.
-pub(super) struct Snapshots {
-    git_dir: PathBuf,
-    root: PathBuf,
-}
-
-/// Checks once whether a real `git` binary is available without triggering macOS's Command Line
-/// Tools installer dialog (when `/usr/bin/git` is only Apple's stub).
-pub(super) fn git_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        #[cfg(target_os = "macos")]
-        {
-            if Path::new("/opt/homebrew/bin/git").is_file() || Path::new("/usr/local/bin/git").is_file() {
-                return true;
-            }
-            // `xcode-select -p` exits 0 iff Command Line Tools or Xcode is installed (never pops a GUI dialog).
-            return Command::new("/usr/bin/xcode-select")
-                .arg("-p")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Command::new("git")
-                .arg("--version")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        }
-    })
-}
-
-impl Snapshots {
-    pub(super) fn of(st: &Shared, root: &Path) -> Self {
-        // FNV-1a of the folder's path: one history per folder.
-        let id = root.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-        Self { git_dir: st.config_dir.join("snapshots").join(format!("{id:016x}.git")), root: root.to_path_buf() }
-    }
-
-    fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        if !git_available() {
-            return Err("Git is not available on this computer.".into());
-        }
-        let home = std::env::temp_dir();
-        let out = Command::new("git")
-            .arg(format!("--git-dir={}", self.git_dir.display()))
-            .arg(format!("--work-tree={}", self.root.display()))
-            .args(args)
-            .current_dir(&self.root)
-            .env_clear()
-            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", &home)
-            .env("GIT_AUTHOR_NAME", "OvertCMS Studio")
-            .env("GIT_AUTHOR_EMAIL", "studio@overtcms.com")
-            .env("GIT_COMMITTER_NAME", "OvertCMS Studio")
-            .env("GIT_COMMITTER_EMAIL", "studio@overtcms.com")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .map_err(|e| format!("Could not run git: {e}"))?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if err.is_empty() { format!("git {:?} exited with {}", args.first().copied().unwrap_or(""), out.status) } else { err })
-        }
-    }
-
-    fn git_result(&self, args: &[&str]) -> Result<String, String> {
-        self.git_bytes(args).map(|b| String::from_utf8_lossy(&b).trim().to_string())
-    }
-
-    /// Parses NUL-delimited `git diff --no-renames --name-only -z` output so renames report both
-    /// old and new paths and non-ASCII filenames are never octal-quoted (B1).
-    pub(super) fn diff_paths(&self, from_sha: &str, to_sha: &str) -> Result<Vec<String>, String> {
-        let raw = self.git_bytes(&["diff", "--no-renames", "--name-only", "-z", from_sha, to_sha])?;
-        Ok(raw
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect())
-    }
-
-    /// Computes per-file line addition/deletion statistics between two snapshot commits.
-    pub(super) fn diff_summary(&self, from_sha: &str, to_sha: &str) -> Result<Value, String> {
-        let raw = self.git_bytes(&["diff", "--no-renames", "--numstat", "-z", from_sha, to_sha])?;
-        let mut files: Vec<Value> = Vec::new();
-        let mut total_added: u64 = 0;
-        let mut total_removed: u64 = 0;
-        let mut file_count: usize = 0;
-        for record in raw.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-            let line = String::from_utf8_lossy(record);
-            let mut parts = line.splitn(3, '\t');
-            let (Some(a_raw), Some(r_raw), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-                continue;
-            };
-            if path.is_empty() {
-                continue;
-            }
-            let binary = a_raw == "-" || r_raw == "-";
-            let added = if binary { 0 } else { a_raw.parse::<u64>().unwrap_or(0) };
-            let removed = if binary { 0 } else { r_raw.parse::<u64>().unwrap_or(0) };
-            total_added += added;
-            total_removed += removed;
-            file_count += 1;
-            if files.len() < 100 {
-                files.push(json!({
-                    "path": path,
-                    "added": added,
-                    "removed": removed,
-                    "binary": binary,
-                }));
-            }
-        }
-        Ok(json!({
-            "fromCommit": from_sha,
-            "toCommit": to_sha,
-            "fileCount": file_count,
-            "totalAdded": total_added,
-            "totalRemoved": total_removed,
-            "files": files,
-        }))
-    }
-
-    /// Returns a bounded unified diff for a single file between two snapshot commits.
-    pub(super) fn file_diff(&self, from_sha: &str, to_sha: &str, rel_path: &str) -> Result<Value, String> {
-        let raw = self.git_bytes(&["diff", "--no-renames", "-U3", from_sha, to_sha, "--", rel_path])?;
-        let text = String::from_utf8_lossy(&raw);
-        const MAX_DIFF_BYTES: usize = 64 * 1024;
-        let truncated = text.len() > MAX_DIFF_BYTES;
-        let diff = if truncated {
-            let mut end = MAX_DIFF_BYTES;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text[..end].to_string()
-        } else {
-            text.into_owned()
-        };
-        Ok(json!({
-            "fromCommit": from_sha,
-            "toCommit": to_sha,
-            "path": rel_path,
-            "diff": diff,
-            "truncated": truncated,
-        }))
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        self.git_result(args).unwrap_or_default()
-    }
-
-    fn commit_exists(&self, sha: &str) -> bool {
-        self.git_result(&["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
-    }
-
-    /// Safely reverts a turn's exact file diff without deleting edits, renames, or non-ASCII files (N3/B1).
-    pub(super) fn revert_turn(&self, before_sha: &str, after_sha: Option<&str>, force: bool, keep: &[String]) -> Result<(), Fail> {
-        if !self.commit_exists(before_sha) {
-            return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", format!("Snapshot commit \"{before_sha}\" was not found.")));
-        }
-        if let Some(after) = after_sha {
-            if !self.commit_exists(after) {
-                return Err(fail(StatusCode::BAD_REQUEST, "invalid_commit", format!("End-of-turn commit \"{after}\" was not found.")));
-            }
-        }
-        // Snapshot any uncommitted user edits first so nothing is ever lost irreversibly.
-        let (_, current_head) = self.commit("studio: before undo");
-        let mut target_files = match after_sha {
-            Some(after) => self
-                .diff_paths(before_sha, after)
-                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", e))?,
-            None => self
-                .diff_paths(before_sha, &current_head)
-                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", e))?,
-        };
-        target_files.retain(|f| !keep.contains(f));
-        if target_files.is_empty() {
-            return Ok(());
-        }
-        if let Some(after) = after_sha {
-            if !force && after != current_head {
-                let since_vec = self.diff_paths(after, &current_head).unwrap_or_default();
-                let since: HashSet<&str> = since_vec.iter().map(String::as_str).collect();
-                let conflicts: Vec<&str> = target_files.iter().map(String::as_str).filter(|f| since.contains(f)).collect();
-                if !conflicts.is_empty() {
-                    return Err(fail(
-                        StatusCode::CONFLICT,
-                        "revert_conflict",
-                        format!(
-                            "Cannot undo cleanly because these files were edited after that turn: {}. Your edits were kept safe.",
-                            conflicts.join(", ")
-                        ),
-                    ));
-                }
-            }
-        }
-        for rel in &target_files {
-            let existed_before = self.git_result(&["cat-file", "-e", &format!("{before_sha}:{rel}")]).is_ok();
-            if existed_before {
-                self.git_result(&["checkout", before_sha, "--", rel])
-                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", format!("Could not restore {rel}: {e}")))?;
-            } else {
-                self.git_result(&["rm", "-f", "--ignore-unmatch", "--", rel])
-                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", format!("Could not remove {rel}: {e}")))?;
-                let disk = self.root.join(rel);
-                if disk.is_file() {
-                    let _ = fs::remove_file(&disk);
-                }
-            }
-        }
-        self.commit(&format!("studio: revert to {}", &before_sha[..before_sha.len().min(7)]));
-        Ok(())
-    }
-
-    pub(super) fn ensure(&self) {
-        let already = self.git_dir.join("HEAD").is_file();
-        if !already {
-            let _ = fs::create_dir_all(&self.git_dir);
-            self.git(&["init", "-q"]);
-        } else {
-            // Clear stale index.lock left behind by a crashed process so Undo never silently stops working.
-            let lock = self.git_dir.join("index.lock");
-            if let Ok(meta) = fs::metadata(&lock) {
-                if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() >= 60) {
-                    let _ = fs::remove_file(&lock);
-                }
-            }
-        }
-        // Always ensure non-source and Studio internal folders stay out of snapshot history,
-        // including for workspaces initialized by older Studio versions.
-        let _ = fs::create_dir_all(self.git_dir.join("info"));
-        let exclude_path = self.git_dir.join("info").join("exclude");
-        let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-        let required = ["/.git", "node_modules", ".astro", "dist", ".preview-dist*", ".next", ".DS_Store", ".overtcms", ".agents", ".env", ".env.*"];
-        let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
-        let mut changed = !exclude_path.is_file();
-        for entry in required {
-            if !lines.iter().any(|l| l.trim() == entry) {
-                lines.push(entry.to_string());
-                changed = true;
-            }
-        }
-        if changed {
-            let mut body = lines.join("\n");
-            body.push('\n');
-            let _ = fs::write(&exclude_path, body);
-            if already {
-                // Histories from before secrets were left out: stop following them (the files stay).
-                self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ".env", ".env.*"]);
-            }
-        }
-        if !already {
-            self.git(&["add", "-A"]);
-            self.git(&["commit", "-q", "-m", "studio: initial workspace", "--allow-empty"]);
-        }
-    }
-
-    pub(super) fn head(&self) -> String {
-        self.git(&["rev-parse", "HEAD"])
-    }
-
-    pub(super) fn commit(&self, message: &str) -> (String, String) {
-        self.ensure();
-        let prev = self.head();
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", message]);
-        (prev, self.head())
-    }
 }
 
 // -------------------------------------------------------------------------------------- routes
@@ -639,10 +371,8 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             }
             let content = b.content.unwrap_or_default();
             // Snapshot pending user edits BEFORE writing so Undo only reverts this AI write (B2).
-            let (_, before) = repo.commit("studio: before write");
-            write_checked(&root, &full, &clean, &content)?;
-            st.agents.note_studio_write(&root, &clean);
-            let (_, head) = repo.commit(&format!("studio: write {clean}"));
+            let step = [clean.clone()];
+            let (_, before, head) = repo.change(&step, Owner::Agent, "studio: before write", &format!("studio: write {clean}"), || write_checked(&root, &full, &clean, &content))?;
             Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": content.len(), "commit": head, "prevCommit": before })))
         }
 
@@ -684,10 +414,8 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                     replacements += 1;
                 }
             }
-            let (_, before) = repo.commit("studio: before edit");
-            write_checked(&root, &full, &clean, &src)?;
-            st.agents.note_studio_write(&root, &clean);
-            let (_, head) = repo.commit(&format!("studio: edit {clean}"));
+            let step = [clean.clone()];
+            let (_, before, head) = repo.change(&step, Owner::Agent, "studio: before edit", &format!("studio: edit {clean}"), || write_checked(&root, &full, &clean, &src))?;
             Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": src.len(), "replacements": replacements, "commit": head, "prevCommit": before })))
         }
 
@@ -699,10 +427,10 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             if !full.is_file() {
                 return Err(fail(StatusCode::NOT_FOUND, "file_not_found", format!("File \"{clean}\" does not exist.")));
             }
-            let (_, before) = repo.commit("studio: before delete");
-            fs::remove_file(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
-            st.agents.note_studio_write(&root, &clean);
-            let (_, head) = repo.commit(&format!("studio: delete {clean}"));
+            let step = [clean.clone()];
+            let (_, before, head) = repo.change(&step, Owner::Agent, "studio: before delete", &format!("studio: delete {clean}"), || {
+                fs::remove_file(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))
+            })?;
             Ok(json_response(StatusCode::OK, json!({ "path": clean, "commit": head, "prevCommit": before })))
         }
 
@@ -817,7 +545,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
 
         (Method::POST, "/install") => {
             let _one_at_a_time = st.build_lock.lock().await;
-            match install_packages(&root).await {
+            match install_packages(&st.config_dir, &root).await {
                 Ok(output) => Ok(json_response(
                     StatusCode::OK,
                     json!({ "ok": true, "installed": astro_entry(&root).is_some(), "output": output }),
@@ -976,8 +704,64 @@ pub(super) fn needs_install(root: &Path) -> bool {
     !nm.join("astro").join("dist").join("index.js").is_file() || nm.join(INSTALL_MARKER).exists()
 }
 
-/// Runs a command with a process group and kills the entire group cleanly if `timeout` elapses.
-async fn run_cmd_with_group_timeout(mut cmd: tokio::process::Command, timeout: Duration) -> Result<std::process::Output, String> {
+/// A command that runs a site's own code (its packages' scripts, its build, its dev server): in the
+/// site's folder, with nothing of this computer's or Studio's environment but what is set here.
+pub(super) fn site_command(program: &Path, root: &Path, path: &str, home: &Path, site_env: &[(String, String)]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.current_dir(root).env_clear().envs(site_env.iter().map(|(k, v)| (k, v))).env("PATH", path).env("HOME", home);
+    cmd
+}
+
+/// The installs and builds running now, by process group.
+static SITE_COMMANDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Stops every install and build at once, for the app quitting: none may go on without it, or be in
+/// the way of the next launch.
+pub(super) fn stop_site_commands() {
+    let pids = SITE_COMMANDS.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+    for pid in pids {
+        crate::process_guard::terminate_process_group(pid, 1500);
+    }
+}
+
+/// A running command's whole process group: stopped when this is dropped, also when the task waiting
+/// for it is, and by the next launch if Studio crashes.
+struct GroupGuard {
+    pid: u32,
+    config_dir: PathBuf,
+}
+
+impl GroupGuard {
+    fn new(config_dir: &Path, pid: u32, kind: &str) -> Self {
+        crate::process_guard::register_child(config_dir, pid, kind);
+        if let Ok(mut p) = SITE_COMMANDS.lock() {
+            p.push(pid);
+        }
+        Self { pid, config_dir: config_dir.to_path_buf() }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        let mine = SITE_COMMANDS.lock().is_ok_and(|mut p| {
+            let before = p.len();
+            p.retain(|x| *x != self.pid);
+            p.len() != before
+        });
+        #[cfg(unix)]
+        if mine {
+            // Nothing it started outlives it.
+            unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
+        }
+        #[cfg(not(unix))]
+        let _ = mine;
+        crate::process_guard::unregister_child(&self.config_dir, self.pid);
+    }
+}
+
+/// Runs a command in a process group of its own, stopped as a whole if `timeout` passes or the
+/// caller stops waiting.
+async fn run_site_command(config_dir: &Path, kind: &str, mut cmd: tokio::process::Command, timeout: Duration) -> Result<std::process::Output, String> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -985,28 +769,15 @@ async fn run_cmd_with_group_timeout(mut cmd: tokio::process::Command, timeout: D
     #[cfg(unix)]
     cmd.process_group(0);
     let child = cmd.spawn().map_err(|e| e.to_string())?;
-    let pid = child.id();
+    let _group = child.id().map(|pid| GroupGuard::new(config_dir, pid, kind));
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => Ok(o),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(p) = pid {
-                unsafe {
-                    libc::kill(-(p as i32), libc::SIGTERM);
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                unsafe {
-                    libc::kill(-(p as i32), libc::SIGKILL);
-                }
-            }
-            Err(format!("timed out after {} seconds", timeout.as_secs()))
-        }
+        Ok(res) => res.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("timed out after {} seconds", timeout.as_secs())),
     }
 }
 
 /// Installs npm packages for a site folder when `node_modules` is missing or interrupted.
-pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
+pub(super) async fn install_packages(config_dir: &Path, root: &Path) -> Result<String, String> {
     if !root.join("package.json").is_file() {
         return Err("This folder has no package.json.".into());
     }
@@ -1036,17 +807,13 @@ pub(super) async fn install_packages(root: &Path) -> Result<String, String> {
         }
     }
     path_parts.push(super::agents::search_path().to_string());
-    let mut cmd = tokio::process::Command::new(&npm_prog);
+    let mut cmd = site_command(&npm_prog, root, &path_parts.join(":"), &tmp_home, &[]);
     cmd.args(&npm_prefix_args)
         .args(["install", "--no-audit", "--no-fund", "--prefer-offline"])
-        .current_dir(root)
-        .env_clear()
-        .env("PATH", path_parts.join(":"))
-        .env("HOME", &tmp_home)
         .env("npm_config_cache", &npm_cache)
         .env("NO_COLOR", "1")
         .env("CI", "1");
-    let output = match run_cmd_with_group_timeout(cmd, INSTALL_TIMEOUT).await {
+    let output = match run_site_command(config_dir, "npm-install", cmd, INSTALL_TIMEOUT).await {
         Ok(o) => o,
         Err(msg) => return Err(format!("npm install {msg}.")),
     };
@@ -1097,7 +864,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     let astro = match (!needs_install(root)).then(|| astro_entry(root)).flatten() {
         Some(a) => a,
         None => {
-            if let Err(msg) = install_packages(root).await {
+            if let Err(msg) = install_packages(&st.config_dir, root).await {
                 return done(false, msg.clone(), Some(msg), None);
             }
             match astro_entry(root) {
@@ -1156,17 +923,10 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
             return done(false, e.clone(), Some(format!("Could not read this site's environment variables: {e}")), None);
         }
     };
-    let mut cmd = tokio::process::Command::new(&node);
+    let mut cmd = site_command(&node, root, &format!("{node_dir}:/usr/bin:/bin"), &tmp_home, &user_env);
     cmd.arg(&astro)
         .args(["build", "--outDir"])
         .arg(&out_dir)
-        .current_dir(root)
-        .env_clear();
-    for (k, v) in &user_env {
-        cmd.env(k, v);
-    }
-    cmd.env("PATH", format!("{node_dir}:/usr/bin:/bin"))
-        .env("HOME", &tmp_home)
         .env("NODE_ENV", "production")
         .env("ASTRO_TELEMETRY_DISABLED", "1")
         .env("OVERTCMS_BUILD_MODE", mode)
@@ -1179,7 +939,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     if let Some(site_url) = overrides.site_url.as_deref().and_then(public_origin) {
         cmd.env("SITE_URL", site_url);
     }
-    let output = match run_cmd_with_group_timeout(cmd, BUILD_TIMEOUT).await {
+    let output = match run_site_command(&st.config_dir, "build", cmd, BUILD_TIMEOUT).await {
         Ok(o) => o,
         Err(msg) => {
             let _ = fs::remove_dir_all(&out_dir);
@@ -1462,11 +1222,10 @@ mod tests {
         let base = std::env::temp_dir().join(format!("overtcms-revert-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("site");
-        let git_dir = base.join("snapshots.git");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/index.astro"), "<h1>Original</h1>\n").unwrap();
 
-        let repo = Snapshots { git_dir: git_dir.clone(), root: root.clone() };
+        let repo = Snapshots::at(&base, &root, Default::default());
         repo.ensure();
         let before = repo.head();
 
@@ -1480,7 +1239,7 @@ mod tests {
         // Simulate CLI turn editing index.astro and adding cli-only.astro.
         fs::write(root.join("src/index.astro"), "<h1>CLI Edit</h1>\n").unwrap();
         fs::write(root.join("src/cli-only.astro"), "<p>CLI</p>\n").unwrap();
-        let (_, after) = repo.commit("studio: CLI turn");
+        let (_, after) = repo.commit("studio: CLI turn").unwrap();
 
         // User adds an unrelated file AFTER the CLI turn.
         fs::write(root.join("src/user-later.astro"), "<p>User work</p>\n").unwrap();
@@ -1494,7 +1253,7 @@ mod tests {
         // Conflict protection: if user edits the SAME file touched by a CLI turn, revert returns 409 without clobbering.
         let before2 = repo.head();
         fs::write(root.join("src/index.astro"), "<h1>CLI 2</h1>\n").unwrap();
-        let (_, after2) = repo.commit("studio: CLI turn 2");
+        let (_, after2) = repo.commit("studio: CLI turn 2").unwrap();
         fs::write(root.join("src/index.astro"), "<h1>My Manual Edit</h1>\n").unwrap();
         let conflict = repo.revert_turn(&before2, Some(&after2), false, &[]).expect_err("conflict must refuse");
         assert_eq!(conflict.0, StatusCode::CONFLICT);
@@ -1503,10 +1262,10 @@ mod tests {
         // B1: renamed file AND non-ASCII filename must both restore cleanly on Undo.
         fs::write(root.join("src/about.astro"), "<h1>About Us</h1>\n").unwrap();
         fs::write(root.join("src/über.astro"), "<h1>Über</h1>\n").unwrap();
-        let (_, before_rename) = repo.commit("studio: seed rename + unicode");
+        let (_, before_rename) = repo.commit("studio: seed rename + unicode").unwrap();
         fs::rename(root.join("src/about.astro"), root.join("src/company.astro")).unwrap();
         fs::write(root.join("src/über.astro"), "<h1>Über Edited</h1>\n").unwrap();
-        let (_, after_rename) = repo.commit("studio: rename + unicode edit");
+        let (_, after_rename) = repo.commit("studio: rename + unicode edit").unwrap();
         repo.revert_turn(&before_rename, Some(&after_rename), false, &[]).expect("rename + unicode undo should succeed");
         assert_eq!(fs::read_to_string(root.join("src/about.astro")).unwrap(), "<h1>About Us</h1>\n");
         assert!(!root.join("src/company.astro").exists());
@@ -1516,7 +1275,7 @@ mod tests {
         let before3 = repo.head();
         fs::write(root.join("src/index.astro"), "<h1>Agent</h1>\n").unwrap();
         fs::write(root.join("src/mine.astro"), "<p>Mine</p>\n").unwrap();
-        let (_, after3) = repo.commit("studio: turn 3");
+        let (_, after3) = repo.commit("studio: turn 3").unwrap();
         repo.revert_turn(&before3, Some(&after3), false, &["src/mine.astro".to_string()]).unwrap();
         assert_ne!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "<h1>Agent</h1>\n");
         assert_eq!(fs::read_to_string(root.join("src/mine.astro")).unwrap(), "<p>Mine</p>\n");
@@ -1528,7 +1287,7 @@ mod tests {
         let before_diff = repo.head();
         fs::write(root.join("src/index.astro"), "<h1>Diff A</h1>\n<p>Line 2</p>\n").unwrap();
         fs::write(root.join("src/added.astro"), "<p>Added</p>\n").unwrap();
-        let (_, after_diff) = repo.commit("studio: diff test");
+        let (_, after_diff) = repo.commit("studio: diff test").unwrap();
         let summary = repo.diff_summary(&before_diff, &after_diff).expect("diff summary");
         assert_eq!(summary["fileCount"], 2);
         assert!(summary["totalAdded"].as_u64().unwrap() >= 3);
@@ -1536,5 +1295,137 @@ mod tests {
         assert!(patch["diff"].as_str().unwrap().contains("+<h1>Diff A</h1>"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn code_rules_see_every_way_to_name_a_node_module() {
+        let blocked = [
+            r#"import{readFileSync}from"node:fs""#,
+            r#"import fs from 'fs'"#,
+            r#"import"node:child_process""#,
+            r#"import * as p from "fs/promises""#,
+            r#"export{readFileSync}from"node:fs""#,
+            r#"import x from/**/"node:fs""#,
+            "import x from // why\n \"node:os\"",
+            r#"await import("node:fs")"#,
+            "await import(`node:fs`)",
+            r#"await import("node:" + "fs")"#,
+            r#"await import('no'+'de:fs')"#,
+            "await import(`node:${name}`)",
+            "const m = import(name)",
+            "await import(/* @vite-ignore */ name)",
+            "import (name).then(run)",
+            r#"await import("\x6eode:fs")"#,
+            r#"import x from "\u006eode:fs""#,
+            r#"process.getBuiltinModule("fs")"#,
+            r#"process["getBuiltin" + "Module"]("fs")"#,
+            r#"process?.["binding"]("fs")"#,
+            r#"process ?. binding("fs")"#,
+            r#"globalThis?.process"#,
+            r#"globalThis[`process`]"#,
+            r#"Function("return process")()"#,
+            r#"(()=>{}).constructor("return process")()"#,
+            r#"import { DatabaseSync } from "node:sqlite""#,
+        ];
+        for code in blocked {
+            assert!(validate_source("src/pages/index.astro", code).is_some(), "not blocked: {code}");
+        }
+        let fine = [
+            r#"import Layout from "../layouts/Layout.astro""#,
+            r#"import { fileURLToPath } from "node:url""#,
+            r#"import "../styles/global.css""#,
+            r#"const { gsap } = await import("gsap")"#,
+            "const a = await import('./a.js')\n",
+            "await import(`./b.js`)",
+            "<p>We import (mostly) coffee from \"farms\" and test it.</p>",
+            "const pages = import.meta.glob('./posts/*.md')",
+            "const key = process.env.SITE_URL",
+            "class A extends HTMLElement { constructor() { super(); } }",
+            "Array.from(list)",
+        ];
+        for code in fine {
+            assert_eq!(validate_source("src/pages/index.astro", code), None, "blocked: {code}");
+        }
+    }
+
+    #[test]
+    fn code_rules_accept_every_starter_template() {
+        let mut seen = 0;
+        let mut check = |name: &str, text: &str| {
+            seen += 1;
+            // Some read their own sample content from a file: a line of theirs that was always refused
+            // (the file is not for the agent to edit). Nothing else in them may be.
+            let text = text.replace("import { readFileSync } from \"node:fs\";", "");
+            assert_eq!(validate_source(name, &text), None, "{name}");
+        };
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for slug in ["blank", "dock", "docs", "ledger"] {
+            let mut zip = zip::ZipArchive::new(fs::File::open(here.join(format!("templates/{slug}.zip"))).unwrap()).unwrap();
+            for i in 0..zip.len() {
+                let mut f = zip.by_index(i).unwrap();
+                let name = f.name().unwrap().to_string();
+                if name.contains("src/") || name.contains("public/") {
+                    let mut buf = vec![];
+                    std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+                    check(&name, &String::from_utf8_lossy(&buf));
+                }
+            }
+        }
+        // The catalog's others, where its repository is checked out beside this one.
+        let others = here.join("../../overt-cms-templates/clients");
+        for f in walk_files(&others, &others).into_iter().filter(|f| f.path.contains("/src/") || f.path.contains("/public/")) {
+            check(&f.path, &String::from_utf8_lossy(&fs::read(others.join(&f.path)).unwrap()));
+        }
+        assert!(seen > 20, "{seen}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sites_code_runs_without_this_computers_environment() {
+        assert!(std::env::var_os("USER").is_some() || std::env::var_os("CARGO").is_some());
+        let mut cmd = site_command(Path::new("/usr/bin/env"), Path::new("/"), "/usr/bin:/bin", Path::new("/nowhere"), &[("PUBLIC_NAME".into(), "Shop".into()), ("PATH".into(), "/evil".into())]);
+        let out = cmd.output().await.unwrap();
+        let mut vars: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().filter(|l| !l.starts_with("__CF")).map(str::to_string).collect();
+        vars.sort();
+        assert_eq!(vars, ["HOME=/nowhere", "PATH=/usr/bin:/bin", "PUBLIC_NAME=Shop"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_install_is_recorded_and_stopped_with_everything_it_started() {
+        let dir = std::env::temp_dir().join(format!("overtcms-install-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        // Once by quitting, once by the start that waited for it being dropped.
+        for quit in [true, false] {
+            let out = dir.join("inner");
+            let _ = fs::remove_file(&out);
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &format!("sleep 60 & echo $! > {}; wait", out.display())]);
+            let config = dir.clone();
+            let task = tokio::spawn(async move { run_site_command(&config, "npm-install", cmd, Duration::from_secs(60)).await });
+            let started = Instant::now();
+            let inner: i32 = loop {
+                if let Some(pid) = fs::read_to_string(&out).ok().and_then(|s| s.trim().parse().ok()) {
+                    break pid;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let tracked = crate::process_guard::list_tracked_children(&dir);
+            assert_eq!(tracked.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["npm-install"]);
+            if quit {
+                tokio::task::spawn_blocking(stop_site_commands).await.unwrap();
+                assert!(!tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().is_ok_and(|o| o.status.success()));
+            } else {
+                task.abort();
+                let _ = task.await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!alive(inner), "quit: {quit}");
+            assert!(crate::process_guard::list_tracked_children(&dir).is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

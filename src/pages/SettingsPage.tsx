@@ -13,6 +13,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isLocalCore } from "../desktop/desktop";
 import { useStore } from "../lib/store";
+import { useLeaveGuard } from "../lib/unsaved";
 import { SETTINGS_ALIASES, aiSettingsFor, globalSettingsFor, isSiteSetting, searchSettings, siteSettingsFor, type Surface } from "../lib/surfaces";
 import { closeSettings, follow, navigate } from "../router";
 import { DOCS_URL } from "../shell/Account";
@@ -20,7 +21,7 @@ import { Button, Empty, cx, useDismiss, useFocusTrap } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { AccountSettings } from "./settings/AccountSecurity";
 import { AuditSettings } from "./settings/Audit";
-import { Loading } from "./settings/kit";
+import { Confirm, Loading } from "./settings/kit";
 import { SystemSettings } from "./settings/System";
 import { TeamSettings } from "./settings/Team";
 import { TrashSettings } from "./settings/Trash";
@@ -60,6 +61,8 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
     if (alias && current?.id === alias.tab) scrollToSection(alias.section);
   }, [alias, current?.id]);
   const results = q.trim() ? searchSettings(q, all) : null;
+  const [leave, setLeave] = useState<{ go: () => void } | null>(null);
+  useLeaveGuard((go) => setLeave({ go }));
   const box = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   useFocusTrap(box);
@@ -181,6 +184,19 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
           </div>
         </div>
       </div>
+      {leave && (
+        <Confirm
+          title="Discard unsaved changes?"
+          action="Discard"
+          onClose={() => setLeave(null)}
+          onConfirm={() => {
+            setLeave(null);
+            leave.go();
+          }}
+        >
+          What you changed on this tab has not been saved.
+        </Confirm>
+      )}
     </div>,
     document.body,
   );

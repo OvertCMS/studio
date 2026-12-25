@@ -10,6 +10,10 @@ export const ALLOWED_DOC_EXT = new Set([".md", ".markdown"]);
 export const ALLOWED_PUBLIC_EXT = new Set([".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".txt", ".xml", ".json", ".webmanifest", ".css", ".js"]);
 
 export const MAX_FILE_BYTES = 256 * 1024;
+/** One image, font or other binary file sent to Cloud's copy of the code. */
+export const MAX_BINARY_UPLOAD_BYTES = 4 * 1024 * 1024;
+/** One file of a published site. */
+export const MAX_PUBLISHED_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_WORKSPACE_FILES = 300;
 export const MAX_WORKSPACE_BYTES = 10 * 1024 * 1024;
 

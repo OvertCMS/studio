@@ -8,11 +8,12 @@
  * Every tool waits for the page to settle first: just after a code change the dev server reloads
  * the page, so a look right away would show the old one.
  */
-import { canvasApi, canvasController, canvasStateOf, devServer, hasDevServer, hasNativeCanvas, isViewOpen, type DevLogLine } from "../../desktop/browser";
+import { adminAddresses, canvasApproval, isAdminAddress } from "../../canvas/admin";
+import { canvasApi, canvasController, canvasStateOf, devServer, hasDevServer, hasNativeCanvas, isViewOpen, openCanvas, viewFailure, type DevLogLine } from "../../desktop/browser";
 import { store } from "../../lib/store";
 import type { Data } from "../../lib/types";
 import { lastWorkspaceCodeChange } from "../../lib/workspace";
-import { int, obj, str, text, ToolError, type ToolDef } from "./kit";
+import { int, obj, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
 
 const unfit = () => (hasNativeCanvas() ? null : "The Canvas's browser tools need the OvertCMS Studio desktop app.");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -20,26 +21,68 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
 const bool = (description: string) => ({ type: "boolean" as const, description });
 const oneOf = (description: string, values: string[]) => ({ type: "string" as const, description, enum: values });
 
+/** How long a closed Canvas may take to come back, and its view to open once the site is up. */
+const OPENS_IN = 5_000;
+const VIEW_OPENS_IN = 20_000;
+const SERVER_STARTS_IN = 90_000;
+
 /** The browser view of the canvas in front, opened (and the dev server ready) if need be. */
 async function view(): Promise<string> {
   if (!store.ui.preview) store.setUi({ preview: true });
-  canvasController()?.reveal();
-  const until = Date.now() + (hasDevServer() ? 90_000 : 20_000);
+  openCanvas();
+  const since = Date.now();
   let revealed = false;
-  while (Date.now() < until) {
+  for (;;) {
     const c = canvasController();
     if (c && !revealed) {
       c.reveal();
       revealed = true;
     }
+    const waited = Date.now() - since;
+    if (!c && waited > OPENS_IN) throw new ToolError("The Canvas is closed and could not be opened from here. Ask the person to open the Canvas beside this chat, then try again.");
     const dev = devServer.current();
     if (hasDevServer() && dev.state === "error") throw new ToolError(`The site's dev server is not running: ${clip(dev.error ?? "it stopped", 1500)}\nFix the code it names (dev_server_logs shows its output), then try again.`);
     const id = c?.view();
+    const failed = id ? viewFailure(id) : null;
+    if (failed) throw new ToolError(`The Canvas could not show the page: ${failed}`);
     if (id && isViewOpen(id)) return id;
+    const starting = hasDevServer() && dev.state !== "ready";
+    if (waited > (starting ? SERVER_STARTS_IN : VIEW_OPENS_IN)) throw new ToolError(starting ? "The site's dev server is still starting. Try again in a moment." : "The Canvas did not open.");
     await sleep(120);
   }
-  throw new ToolError(hasDevServer() && devServer.current().state !== "ready" ? "The site's dev server is still starting. Try again in a moment." : "The Canvas did not open.");
 }
+
+/** What a tool is about to do on the page, for the card that asks. */
+interface Doing {
+  does: string;
+  detail?: string;
+  reads?: boolean;
+}
+
+/** On the signed-in Admin (`to`: where it is about to go, else the page in front) the person is asked first, in every mode. */
+async function allowed(env: ToolEnv, id: string, doing: Doing, to?: string) {
+  const here = async () => {
+    try {
+      // The browser's own word for where it is: a page can claim another address in the state it reports.
+      return (await canvasApi.state(id)).url;
+    } catch (err) {
+      throw new ToolError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const page = to ?? (await here());
+  let admins: string[];
+  try {
+    admins = await adminAddresses();
+  } catch {
+    throw new ToolError("Studio could not check whether this page is the site's Admin, so nothing was done. Try again.");
+  }
+  if (!isAdminAddress(page, admins)) return;
+  const ok = await env.approveAction?.(canvasApproval({ page: page.replace(/[?#].*$/, ""), does: doing.does, detail: doing.detail, reads: doing.reads === true, admin: true }));
+  if (!ok) throw new ToolError("The person declined this in the Admin, so nothing was done. Do not retry unless they ask.");
+  if (!to && (await here()) !== page) throw new ToolError("The Canvas moved to another page while this waited for approval, so nothing was done. Look at the page again first.");
+}
+
+const READS: Doing = { does: "read the page", reads: true };
 
 /** Waits until the page has loaded and stopped changing (and any code change has reached it). */
 async function settle(id: string, max = 10_000) {
@@ -107,9 +150,10 @@ export const browserScreenshotTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: () => "Looking at the Canvas",
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
     await settle(id);
+    await allowed(env, id, READS);
     const t = targetOf(input);
     if (Object.keys(t).length) await helper(id, "scroll", { ...t, block: "center" });
     else if (input.scroll === "top" || input.scroll === "bottom") await helper(id, "scroll", { to: input.scroll });
@@ -145,9 +189,10 @@ export const browserSnapshotTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: () => "Reading the page",
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
     await settle(id);
+    await allowed(env, id, READS);
     const out = await helper<{ url: string; title: string; viewport: unknown; outline: string; errorOverlay: string | null }>(id, "outline", {
       selector: text(input.selector).trim() || undefined,
       maxChars: typeof input.maxChars === "number" ? Math.min(60_000, input.maxChars) : 16_000,
@@ -165,9 +210,10 @@ export const browserClickTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => `Clicking ${clip(named(input), 40)}`,
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
     await settle(id, 4000);
+    await allowed(env, id, { does: `click “${clip(named(input), 80)}”` });
     const result = await helper<string>(id, "click", { ...targetOf(input), double: input.double === true });
     return { output: await after(id, result), summary: `Clicked ${clip(named(input), 40)}` };
   },
@@ -181,9 +227,10 @@ export const browserTypeTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => `Typing in ${clip(named(input), 40)}`,
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
     await settle(id, 4000);
+    await allowed(env, id, { does: `type in “${clip(named(input), 80)}”`, detail: text(input.value) });
     const result = await helper<string>(id, "fill", { ...targetOf(input), value: text(input.value), append: input.append === true, submit: input.submit === true });
     return { output: await after(id, result), summary: `Typed in ${clip(named(input), 40)}` };
   },
@@ -197,10 +244,11 @@ export const browserPressKeyTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => `Pressing ${text(input.key)}`,
-  async run(_env, input) {
+  async run(env, input) {
     const key = text(input.key).trim();
     if (!key) throw new ToolError("Which key?");
     const id = await view();
+    await allowed(env, id, { does: `press ${clip(key, 20)}` });
     const result = await helper<string>(id, "press", { ...targetOf(input), key, shift: input.shift === true, meta: input.meta === true, ctrl: input.ctrl === true, alt: input.alt === true });
     return { output: await after(id, result), summary: `Pressed ${key}` };
   },
@@ -214,8 +262,9 @@ export const browserScrollTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: () => "Scrolling the page",
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
+    await allowed(env, id, READS);
     const t = targetOf(input);
     const result = await helper<string>(id, "scroll", Object.keys(t).length ? t : { to: input.to, direction: input.direction, y: typeof input.pixels === "number" ? input.pixels * (input.direction === "up" ? -1 : 1) : undefined });
     return { output: { result, ...where(id) }, summary: "Scrolled the page" };
@@ -230,8 +279,9 @@ export const browserHoverTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => `Hovering ${clip(named(input), 40)}`,
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
+    await allowed(env, id, READS);
     const result = await helper<string>(id, "hover", targetOf(input));
     return { output: await after(id, result), summary: `Hovered ${clip(named(input), 40)}` };
   },
@@ -245,7 +295,7 @@ export const browserNavigateTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => (input.action ? `Going ${text(input.action)}` : `Opening ${clip(text(input.url), 50)}`),
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
     const action = text(input.action);
     if (action === "back") await canvasApi.back(id);
@@ -261,6 +311,7 @@ export const browserNavigateTool: ToolDef = {
       } catch {
         throw new ToolError(`Not an address: ${raw}`);
       }
+      await allowed(env, id, { does: "open a page" }, url);
       await canvasApi.navigate(id, url);
     }
     await sleep(250);
@@ -277,8 +328,9 @@ export const browserConsoleTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: () => "Reading the console",
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
+    await allowed(env, id, READS);
     const level = input.level === "errors" ? "error" : input.level === "warnings" ? "warn+" : undefined;
     const logs = await helper<{ level: string; text: string; at: number }[]>(id, "logs", [0, level]);
     const limit = typeof input.limit === "number" ? Math.min(400, input.limit) : 60;
@@ -296,8 +348,9 @@ export const browserNetworkTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: () => "Reading network requests",
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
+    await allowed(env, id, READS);
     const all = await helper<{ kind: string; method: string; url: string; status?: number; error?: string; ms: number; size?: number }[]>(id, "network", [0]);
     const filter = text(input.filter).trim();
     const rows = all.filter((r) => (!input.failed || r.status === 0 || (r.status ?? 0) >= 400 || r.error) && (!filter || r.url.includes(filter)));
@@ -316,10 +369,11 @@ export const browserEvalTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: () => "Running a script in the page",
-  async run(_env, input) {
+  async run(env, input) {
     const script = text(input.script);
     if (!script.trim()) throw new ToolError("Which script?");
     const id = await view();
+    await allowed(env, id, { does: "run a script", detail: script });
     let value: unknown;
     try {
       value = await canvasApi.run(id, script, typeof input.timeoutMs === "number" ? Math.min(60_000, input.timeoutMs) : 10_000);
@@ -339,13 +393,14 @@ export const browserWaitTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => (text(input.text) ? `Waiting for “${clip(text(input.text), 30)}”` : "Waiting"),
-  async run(_env, input) {
+  async run(env, input) {
     const id = await view();
     const want = text(input.text).trim();
     if (!want) {
       await sleep(Math.min(10_000, typeof input.ms === "number" ? input.ms : 1000));
       return { output: { ...where(id) }, summary: "Waited" };
     }
+    await allowed(env, id, READS);
     const gone = input.gone === true;
     const until = Date.now() + Math.min(60_000, typeof input.timeoutMs === "number" ? input.timeoutMs : 10_000);
     while (Date.now() < until) {
@@ -461,7 +516,7 @@ export const reviewPageTool: ToolDef = {
   allowed: (u) => Boolean(u),
   unfit,
   describe: (_e, input) => (text(input.path).trim() ? `Reviewing ${clip(text(input.path).trim(), 40)}` : "Reviewing the page"),
-  async run(_env, input) {
+  async run(env, input) {
     let id = await view();
     const rawPath = text(input.path).trim();
     if (rawPath) {
@@ -474,9 +529,11 @@ export const reviewPageTool: ToolDef = {
       } catch {
         throw new ToolError(`Not an address: ${rawPath}`);
       }
+      await allowed(env, id, { does: "open a page" }, targetUrl);
       await canvasApi.navigate(id, targetUrl);
       await sleep(300);
     }
+    await allowed(env, id, READS);
     const c = canvasController();
     const wasMobile = Boolean(c?.mobile());
     const images: { mediaType: string; data: string }[] = [];

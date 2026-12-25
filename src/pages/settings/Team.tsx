@@ -282,6 +282,7 @@ function InviteDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
     <Modal
       title="Invite someone"
       onClose={link ? onDone : onClose}
+      keep={Boolean(link) || busy}
       width={460}
       footer={
         link ? (

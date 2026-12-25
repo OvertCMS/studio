@@ -20,6 +20,8 @@ const FIRST_CORE_PORT: u16 = 47825;
 /// Proactively refresh the local Core owner session before Core's 15-minute access cookie expires.
 const SESSION_FRESH_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_RECENT_CORE_LOGS: usize = 200;
+/// The log line that opens each start, so an error quotes only its own run.
+const START_MARK: &str = "[studio] Starting Core";
 const MAX_CORE_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -46,6 +48,10 @@ pub struct LocalCore {
     auth_lock: tokio::sync::Mutex<()>,
     agent_key_lock: tokio::sync::Mutex<()>,
     draft_key_lock: tokio::sync::Mutex<()>,
+    /// Why the last start failed, or why a running Core stopped. None while it runs.
+    start_error: RwLock<Option<String>>,
+    /// Signalled when a Core that was running exits without being asked to.
+    crashed: tokio::sync::Notify,
 }
 
 impl Default for LocalCore {
@@ -65,6 +71,8 @@ impl Default for LocalCore {
             auth_lock: tokio::sync::Mutex::new(()),
             agent_key_lock: tokio::sync::Mutex::new(()),
             draft_key_lock: tokio::sync::Mutex::new(()),
+            start_error: RwLock::new(None),
+            crashed: tokio::sync::Notify::new(),
         }
     }
 }
@@ -171,6 +179,14 @@ fn format_cookie_jar(jar: &HashMap<String, String>) -> Option<String> {
     Some(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
 }
 
+fn with_output(what: &str, output: &str) -> String {
+    if output.trim().is_empty() {
+        what.to_string()
+    } else {
+        format!("{what}\n{output}")
+    }
+}
+
 fn agent_key_name(slug: &str, approved: bool) -> String {
     format!("{slug}{}", if approved { "#approved" } else { "" })
 }
@@ -185,6 +201,31 @@ impl LocalCore {
             .lock()
             .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Why Core is not running, in words for the person (secrets redacted).
+    pub fn start_error(&self) -> Option<String> {
+        self.start_error.read().ok().and_then(|g| g.clone())
+    }
+
+    fn set_start_error(&self, e: Option<String>) {
+        if let Ok(mut g) = self.start_error.write() {
+            *g = e;
+        }
+    }
+
+    /// Resolves when a running Core exits on its own (never for a stop or restart Studio asked for).
+    pub async fn wait_for_crash(&self) {
+        self.crashed.notified().await;
+    }
+
+    /// The last lines Core logged since its latest start, redacted before they are shortened.
+    fn latest_output(&self) -> String {
+        let logs = self.recent_logs();
+        let from = logs.iter().rposition(|l| l == START_MARK).map_or(0, |i| i + 1);
+        let lines: Vec<&str> = logs[from..].iter().map(|l| l.split_once("] ").map_or(l.as_str(), |(_, rest)| rest)).collect();
+        let last = lines[lines.len().saturating_sub(4)..].join("\n");
+        super::diagnostics::tail(&super::diagnostics::redact_text(&last), 600).to_string()
     }
 
     fn append_log(&self, config_dir: &Path, stream: &str, line: &str) {
@@ -265,9 +306,15 @@ impl LocalCore {
         if let Some(existing) = self.base_url() {
             return Ok(existing);
         }
-        let Some(bin) = core_binary() else {
-            return Err("Bundled OvertCMS Core binary not found.".into());
+        let result = match core_binary() {
+            Some(bin) => self.launch(&bin, config_dir, http).await,
+            None => Err("The site engine is missing from this copy of Studio. Install Studio again.".into()),
         };
+        self.set_start_error(result.as_ref().err().cloned());
+        result
+    }
+
+    async fn launch(self: &Arc<Self>, bin: &Path, config_dir: &Path, http: &reqwest::Client) -> Result<String, String> {
         let core_dir = config_dir.join("core");
         let media_dir = core_dir.join("media");
         fs::create_dir_all(&media_dir).map_err(|e| format!("Could not create local Core data dir: {e}"))?;
@@ -278,7 +325,7 @@ impl LocalCore {
         let bind = format!("127.0.0.1:{port}");
         let db_dsn = core_dir.join("overtcms.db").to_string_lossy().to_string();
 
-        let mut cmd = tokio::process::Command::new(&bin);
+        let mut cmd = tokio::process::Command::new(bin);
         cmd.arg("serve")
             .current_dir(&core_dir)
             .env_clear()
@@ -305,6 +352,7 @@ impl LocalCore {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        self.append_log(config_dir, "studio", "Starting Core");
         let mut child = cmd.spawn().map_err(|e| format!("Could not start local OvertCMS Core: {e}"))?;
         let pid = child.id();
         if let Ok(mut d) = self.config_dir.write() {
@@ -351,8 +399,9 @@ impl LocalCore {
         // Reap child and clear stale pid / base_url if Core exits unexpectedly so we never signal a recycled PID.
         let this = Arc::clone(self);
         let cfg_dir = config_dir.to_path_buf();
+        let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            let status = child.wait().await.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
             if let Some(p) = pid {
                 crate::process_guard::unregister_child(&cfg_dir, p);
             }
@@ -363,17 +412,23 @@ impl LocalCore {
                     cleared = true;
                 }
             }
-            if cleared {
-                if let Ok(mut b) = this.base_url.write() {
-                    *b = None;
-                }
+            let was_running = cleared && this.base_url.write().ok().and_then(|mut b| b.take()).is_some();
+            if was_running {
+                this.set_start_error(Some(with_output(&format!("The site engine stopped unexpectedly ({status})."), &this.latest_output())));
+                this.crashed.notify_one();
             }
+            let _ = exit_tx.send(status);
         });
 
         let base = format!("http://{bind}");
         let health_url = format!("{base}/healthz");
         let mut ready = false;
         for _ in 0..150 {
+            // A Core that has already exited (a damaged database, say) never answers: say why now.
+            if let Ok(status) = exit_rx.try_recv() {
+                tokio::time::sleep(Duration::from_millis(100)).await; // its last lines are still being read
+                return Err(with_output(&format!("The site engine stopped while starting ({status})."), &self.latest_output()));
+            }
             if let Ok(resp) = http.get(&health_url).timeout(Duration::from_millis(500)).send().await {
                 if resp.status().is_success() {
                     ready = true;
@@ -384,7 +439,7 @@ impl LocalCore {
         }
         if !ready {
             self.stop_now();
-            return Err("Local OvertCMS Core did not become healthy in time.".into());
+            return Err(with_output("The site engine did not answer in time.", &self.latest_output()));
         }
 
         if let Ok(mut g) = self.creds.write() {
@@ -721,5 +776,44 @@ mod tests {
         h3.append(SET_COOKIE, HeaderValue::from_static("overtcms_access=; Path=/; Max-Age=0"));
         lc.merge_set_cookies(&h3);
         assert_eq!(lc.cookie_header().as_deref(), Some("overtcms_refresh=old_r"));
+    }
+
+    #[cfg(unix)]
+    fn fake_core(name: &str, script: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("studio-core-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-core");
+        fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, bin)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_core_that_exits_while_starting_says_why_at_once() {
+        let (dir, bin) = fake_core("exit", "echo 'database disk image is malformed password=hunter2hunter2' >&2; exit 3");
+        let lc = Arc::new(LocalCore::default());
+        let began = Instant::now();
+        let err = lc.launch(&bin, &dir, &reqwest::Client::new()).await.unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(5), "it waited for a process that had exited");
+        assert!(err.contains("stopped while starting") && err.contains("database disk image is malformed"), "{err}");
+        assert!(!err.contains("hunter2hunter2"), "{err}");
+        assert!(lc.base_url().is_none());
+        // Not a crash of a running Core: the supervisor must not start it over and over.
+        assert!(tokio::time::timeout(Duration::from_millis(50), lc.wait_for_crash()).await.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_error_quotes_only_the_latest_start() {
+        let dir = std::env::temp_dir().join(format!("studio-core-quote-{}", std::process::id()));
+        let lc = LocalCore::default();
+        lc.append_log(&dir, "err", "an old problem");
+        lc.append_log(&dir, "studio", "Starting Core");
+        lc.append_log(&dir, "err", "the real problem");
+        assert_eq!(lc.latest_output(), "the real problem");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

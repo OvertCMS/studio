@@ -6,7 +6,9 @@
 import { useEffect, useState } from "react";
 import { CloudApiError, type CloudStudioSite, type CloudUser } from "../lib/cloud";
 import { cloudLink } from "../lib/sync/cloudLink";
+import { importCloudSite } from "../lib/sync/engine";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
+import { preferSite } from "../shell/site";
 import { Button, FieldShell, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { Select } from "../ui/Select";
@@ -60,11 +62,7 @@ export function Connect() {
   };
 
   if (step === "core") return <CoreForm onBack={() => setStep("choose")} />;
-  if (step === "clone") {
-    const builtinCore = state?.connections.find((c) => c.builtin && c.coreUrl)?.coreUrl;
-    const defaultCore = builtinCore ?? state?.connections.find((c) => c.kind === "core" && c.coreUrl)?.coreUrl ?? "http://127.0.0.1:8080";
-    return <CloneCloudForm defaultCoreUrl={defaultCore} hasBuiltinCore={Boolean(builtinCore)} onBack={() => setStep("choose")} />;
-  }
+  if (step === "clone") return <CloneCloudForm onBack={() => setStep("choose")} />;
 
   const saved = state?.connections ?? [];
   const forget = async (id: string) => {
@@ -181,13 +179,13 @@ function CoreForm({ onBack }: { onBack: () => void }) {
   );
 }
 
-function CloneCloudForm({ defaultCoreUrl, hasBuiltinCore, onBack }: { defaultCoreUrl: string; hasBuiltinCore: boolean; onBack: () => void }) {
+function CloneCloudForm({ onBack }: { onBack: () => void }) {
   const [checking, setChecking] = useState(true);
   const [user, setUser] = useState<CloudUser | null>(null);
   const [sites, setSites] = useState<CloudStudioSite[]>([]);
   const [siteKey, setSiteKey] = useState("");
   const [folder, setFolder] = useState<PickedFolder | null>(null);
-  const [coreUrl, setCoreUrl] = useState(defaultCoreUrl);
+  const [incomplete, setIncomplete] = useState<string[] | null>(null);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -254,29 +252,34 @@ function CloneCloudForm({ defaultCoreUrl, hasBuiltinCore, onBack }: { defaultCor
     setBusy(true);
     setError(null);
     try {
-      setStatus("Downloading site files…");
-      const zip = await cloudLink.exportZip(site.projectId, site.siteSlug);
-      setStatus("Unpacking into folder and linking…");
-      await desktop.cloneSite(
-        {
-          dir: folder.path,
-          coreUrl: coreUrl.trim(),
-          projectId: site.projectId,
-          projectName: site.projectName,
-          siteSlug: site.siteSlug,
-          siteName: site.name,
-          liveUrl: site.liveSiteUrl,
-          deliveryUrl: site.deliveryUrl,
-        },
-        zip,
-      );
+      const { slug, mediaFailed } = await importCloudSite(site, folder.path, setStatus);
+      preferSite(slug);
+      // Said before Studio opens the site: nothing would mention it afterwards.
+      if (mediaFailed.length) return setIncomplete(mediaFailed);
       restartStudio();
     } catch (err) {
-      setError(message(err, "Could not clone that site."));
+      setError(message(err, "Could not import that site."));
       setStatus(null);
       setBusy(false);
     }
   };
+
+  if (incomplete)
+    return (
+      <Frame title="Imported, with files missing" lead={`${incomplete.length === 1 ? "1 media file" : `${incomplete.length} media files`} could not be downloaded. Your live site still has them; here, upload them again where they are used.`}>
+        <ul className="sync-paths" data-connect-incomplete="">
+          {incomplete.slice(0, 20).map((name, i) => (
+            <li key={i}>
+              <span className="mono ellipsis">{name}</span>
+            </li>
+          ))}
+        </ul>
+        {incomplete.length > 20 && <p className="muted small">And {incomplete.length - 20} more.</p>}
+        <Button kind="primary" onClick={() => restartStudio()} className="auth-submit">
+          Open site
+        </Button>
+      </Frame>
+    );
 
   if (checking) {
     return (
@@ -349,14 +352,9 @@ function CloneCloudForm({ defaultCoreUrl, hasBuiltinCore, onBack }: { defaultCor
             <span>{folder?.folder?.name ?? "Choose a folder…"}</span>
           </button>
         </FieldShell>
-        {!hasBuiltinCore && (
-          <FieldShell label="Local Core address" htmlFor="clone-core">
-            <input id="clone-core" className="input" type="text" inputMode="url" spellCheck={false} placeholder="http://127.0.0.1:8080" value={coreUrl} onChange={(e) => setCoreUrl(e.target.value)} required />
-          </FieldShell>
-        )}
         {status && <p className="connect-note">{status}</p>}
         <ErrorLine error={error} />
-        <Button kind="primary" type="submit" disabled={busy || !siteKey || !folder?.path || !coreUrl.trim()} className="auth-submit">
+        <Button kind="primary" type="submit" disabled={busy || !siteKey || !folder?.path} className="auth-submit">
           {busy ? "Importing…" : "Import and open"}
         </Button>
         <div className="auth-links">

@@ -546,9 +546,10 @@ export function useFocusTrap(ref: { current: HTMLElement | null }) {
   }, [ref, opener]);
 }
 
-export function Modal({ title, onClose, children, footer, width = 520 }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: number }) {
+/** `keep`: only its own buttons close it, never Esc or a click outside (a secret shown once, a save under way). */
+export function Modal({ title, onClose, children, footer, width = 520, keep = false }: { title: ReactNode; onClose: () => void; keep?: boolean; children: ReactNode; footer?: ReactNode; width?: number }) {
   const ref = useRef<HTMLDivElement>(null);
-  useDismiss(ref, onClose);
+  useDismiss(keep ? null : ref, keep ? () => undefined : onClose);
   useFocusTrap(ref);
   return createPortal(
     <div className="modal-backdrop">

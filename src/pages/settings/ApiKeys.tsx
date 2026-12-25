@@ -200,6 +200,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
       <Modal
         title={created.name}
         onClose={onClose}
+        keep
         width={560}
         footer={
           <Button kind="primary" onClick={onClose} data-key-done="">
@@ -219,6 +220,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
     <Modal
       title="New API key"
       onClose={onClose}
+      keep={busy}
       width={520}
       footer={
         <>

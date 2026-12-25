@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { API_BASE, KEY_PLACEHOLDER, MCP_CLIENTS, coreHref, mcpEndpoint, mcpOAuthSnippet, mcpSnippet } from "../src/lib/mcp";
+import { API_BASE, KEY_PLACEHOLDER, MCP_CLIENTS, coreHref, desktopMcpEndpoint, mcpClients, mcpEndpoint, mcpOAuthSnippet, mcpSnippet } from "../src/lib/mcp";
 
 describe("the MCP endpoint", () => {
   it("is the origin of a relative (proxied) API base, as the browser sees it, plus /mcp", () => {
@@ -23,6 +23,21 @@ describe("the MCP endpoint", () => {
       expect(code).not.toMatch(/localhost|127\.0\.0\.1/);
     }
     expect(card).toMatch(/mcpEndpoint\(API_BASE, location\.href\)/);
+  });
+});
+
+describe("in the desktop app", () => {
+  it("gives clients the Core's own address, which needs only their key, not the app window's cookie", () => {
+    expect(desktopMcpEndpoint("http://127.0.0.1:47825")).toBe("http://127.0.0.1:47825/mcp");
+    expect(desktopMcpEndpoint("https://cms.example.com/core/")).toBe("https://cms.example.com/core/mcp");
+    expect(desktopMcpEndpoint(undefined)).toBeNull();
+    const card = readFileSync(new URL("../src/pages/settings/McpConnect.tsx", import.meta.url), "utf8");
+    expect(card).toMatch(/desktopMcpEndpoint\(\) \?\? mcpEndpoint/);
+  });
+
+  it("offers only clients that run on this computer", () => {
+    expect(mcpClients(true)).toEqual(["claude", "cursor"]);
+    expect(mcpClients(false)).toEqual(MCP_CLIENTS);
   });
 });
 

@@ -6,6 +6,7 @@
  * to take them down again; a change note kept with the version; and what happened afterwards.
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { isLocalCore } from "../desktop/desktop";
 import { sites as sitesApi } from "../lib/api";
 import { entryDiff } from "../lib/diff";
 import { publishedPathOf } from "../lib/routes";
@@ -204,7 +205,8 @@ export function usePublishQueue(active: boolean) {
       setResult(r);
       if (r.failed.length === 0 && !r.codeError) {
         const liveUrl = wsPreview.liveUrl || s.site?.baseUrl;
-        s.toast("Published.", "success", liveUrl ? { href: { label: "View site", url: liveUrl } } : {});
+        if (isLocalCore()) s.toast("Published on this computer. It is not online yet.", "success");
+        else s.toast("Published.", "success", liveUrl ? { href: { label: "View site", url: liveUrl } } : {});
       } else if (r.codeError) {
         s.toast(r.codeError, "error");
       }
@@ -442,6 +444,8 @@ export function QueueResultView({ result, onOpen }: { result: QueueResult; onOpe
   const ok = result.failed.length === 0 && !result.codeError;
   const count = result.published.length + result.deleted.length;
   const building = s.canvas.capabilities.buildInfo;
+  const here = isLocalCore();
+  const done = [count > 0 && `${count} ${count === 1 ? "content change" : "content changes"}`, result.codePublished && "your site design changes"].filter(Boolean).join(" and ");
   const text =
     result.codeError
       ? `Site build failed: ${result.codeError}`
@@ -449,6 +453,8 @@ export function QueueResultView({ result, onOpen }: { result: QueueResult; onOpe
         ? `${result.scheduled} ${result.scheduled === 1 ? "change goes" : "changes go"} live on ${dateTimeLabel(Date.parse(result.at!), siteZone(s.site?.timezone))}.`
         : result.unpublished !== undefined
           ? `${result.unpublished} ${result.unpublished === 1 ? "entry is" : "entries are"} off the site. Their drafts stay.`
+          : here
+            ? `${done ? `Published on this computer: ${done}. ` : ""}Nothing went online. To update your live site, use Publish at the top of the window.`
           : count === 0 && result.codePublished
             ? "Site design changes are live."
             : result.codePublished

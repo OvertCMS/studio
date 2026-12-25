@@ -3,6 +3,7 @@
  * the call (src-tauri/src/server/agent_mcp.rs) and sends its real arguments here; the card is built
  * from those and from what the store knows, never from the agent's words, as for API-key models.
  */
+import { canvasApproval, isAdminAddress, knownAdmins } from "../canvas/admin";
 import type { Store } from "../lib/store";
 import type { Approval } from "./types";
 
@@ -78,6 +79,22 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
     };
   }
 
+  // A Canvas tool on a page that is not the site itself (agent_mcp.rs, `canvas_allowed`).
+  if (tool === "canvas_page") {
+    const page = text(input.page);
+    const args = (input.input && typeof input.input === "object" ? input.input : {}) as Input;
+    const what = text(args.label) || text(args.ref) || text(args.selector) || "an element";
+    const act = text(input.act);
+    return canvasApproval({
+      who,
+      page,
+      does: act === "click" ? `click “${clip(what)}”` : act === "type" ? `type in “${clip(what)}”` : "read the page",
+      ...(act === "type" ? { detail: text(args.text) || text(args.value) } : {}),
+      reads: input.reads === true,
+      admin: isAdminAddress(page, knownAdmins()),
+    });
+  }
+
   if (tool === "agent_permission") {
     const kind = text(input.kind);
     const command = commandText(input.command);
@@ -112,9 +129,8 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
       title: outside ? `Let ${who} work outside the site folder` : `Let ${who} use ${text(input.permission).replace(/_/g, " ") || "this"}`,
       rows: patterns.map((p) => ({ label: outside ? "Folder" : "For", mono: p })),
       action: "Allow once",
-      allowSession: true,
-      sessionLabel: "Allow for this chat",
-      sessionKey: `opencode:${text(input.permission)}`,
+      // For the chat, exactly what the card shows: another command or folder asks again.
+      ...(patterns.length ? { allowSession: true, sessionLabel: "Allow for this chat", sessionKey: `opencode:${text(input.permission)}:${patterns.join("\n")}` } : {}),
       danger: outside,
     };
   }

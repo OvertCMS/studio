@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildPortablePatch, importedKeys, nextContentBase, parsePortableNDJSON, planContentSync, resolveContent, summarizeContent } from "../src/lib/sync/contentPlan";
+import { buildPortablePatch, canDeleteLive, importedKeys, invertIds, matchEntryIds, nextContentBase, parsePortableNDJSON, planContentSync, resolveContent, summarizeContent, translateIds } from "../src/lib/sync/contentPlan";
 
 function ndjson(...lines: Record<string, unknown>[]): string {
   return [{ type: "header", data: { format: "overtcms-portable", formatVersion: 1 } }, ...lines].map((x) => JSON.stringify(x)).join("\n") + "\n";
@@ -180,7 +180,10 @@ describe("forms in the content sync", () => {
 
   it("a form deleted on one side is never deleted on the other", () => {
     const old = snap(form());
-    expect(planContentSync(snap(), old, old.hashes)).toMatchObject({ push: [], pull: [], conflicts: [] });
+    const gone = planContentSync(snap(), old, old.hashes);
+    expect(gone).toMatchObject({ push: [], pull: [], conflicts: [], deletedHere: [{ key: "form:contact" }] });
+    // Its submissions are on the live site: it is reported, never offered for deletion.
+    expect(canDeleteLive(gone.deletedHere[0]!)).toBe(false);
     expect(planContentSync(old, snap(), old.hashes)).toMatchObject({ push: [], pull: [], conflicts: [] });
   });
 
@@ -212,5 +215,82 @@ describe("forms in the content sync", () => {
     const base = nextContentBase({ "site:settings": "x" }, here, snap(), importedKeys(keys, 0), []);
     expect(planContentSync(here, snap(), base).push).toMatchObject([{ key: "form:contact" }]);
     expect(importedKeys(keys, 1)).toEqual(["form:contact"]);
+  });
+});
+
+describe("media inside rich text", () => {
+  const A = "0198c1d2-0000-7000-8000-00000000000a";
+  const B = "0198c1d2-0000-7000-8000-00000000000b";
+  const VIDEO = "0198c1d2-0000-7000-8000-00000000000c";
+  const html = (img: string, video: string) =>
+    `<p>Hi <a href="/delivery/v1/media/${video}">film</a></p><img src="/delivery/v1/media/${img}" data-asset-id="${img}" width="3" height="4"><video poster="/media/${img}"><source src="/delivery/v1/media/${video}"></video>`;
+  const site = (img: string, video: string, body = html(img, video)) =>
+    parsePortableNDJSON(
+      ndjson(
+        { type: "media", data: { id: img, sha256: "s-img", filename: "a.png", url: `/delivery/v1/media/${img}` } },
+        { type: "media", data: { id: video, sha256: "s-vid", filename: "b.mp4", url: `/delivery/v1/media/${video}` } },
+        { type: "entry", data: { id: "e1", postTypeSlug: "posts", locale: "en", status: "published", slug: "hi", draftData: { body, clip: { posterAssetId: img } }, publishedData: { body, clip: { posterAssetId: img } } } },
+      ),
+    );
+
+  it("the same page with each Core's own media ids is the same page", () => {
+    const here = site(A, VIDEO);
+    const cloud = site(B, "0198c1d2-0000-7000-8000-00000000000d");
+    expect(here.hashes["entry:e1"]).toBe(cloud.hashes["entry:e1"]);
+    // Another picture is a change.
+    const other = parsePortableNDJSON(ndjson({ type: "media", data: { id: A, sha256: "s-other", filename: "c.png" } }, { type: "entry", data: { id: "e1", postTypeSlug: "posts", locale: "en", status: "published", slug: "hi", draftData: { body: `<img data-asset-id="${A}">` } } }));
+    expect(other.hashes["entry:e1"]).not.toBe(here.hashes["entry:e1"]);
+  });
+
+  it("a patch brings every file the text shows, at the address it has there", () => {
+    const patch = buildPortablePatch(site(A, VIDEO), ["entry:e1"]);
+    expect(patch.mediaNeeded.map((m) => m.id).sort()).toEqual([A, VIDEO].sort());
+    const there = buildPortablePatch(site(A, VIDEO), ["entry:e1"], { mediaUrls: { [A]: "https://cdn.example/a.png", [VIDEO]: "https://cdn.example/b.mp4" } }).ndjson;
+    const body = JSON.parse(there.split("\n").find((l) => l.includes('"type":"entry"'))!).data.publishedData.body as string;
+    expect(body).toContain('poster="https://cdn.example/a.png"');
+    expect(body).toContain('<source src="https://cdn.example/b.mp4">');
+    expect(body).toContain('href="https://cdn.example/b.mp4"');
+    expect(body).not.toContain(`/media/${VIDEO}`);
+  });
+});
+
+describe("sites that share a Core", () => {
+  const X = "0198c1d2-aaaa-7000-8000-000000000001";
+  const Y = "0198c1d2-bbbb-7000-8000-000000000002";
+  const page = (id: string, slug: string) => ({ type: "entry", data: { id, postTypeSlug: "pages", locale: "en", status: "published", slug, draftData: { t: slug }, publishedData: { t: slug } } });
+
+  it("a second site from the same one gets ids of its own there, the same ones each time, and they translate back", () => {
+    const text = ndjson(page(X, "home"));
+    const here = parsePortableNDJSON(text);
+    const none = parsePortableNDJSON(ndjson());
+    const one = matchEntryIds(here, none, {}, { toCloud: "p1/first" });
+    const two = matchEntryIds(here, none, {}, { toCloud: "p1/second" });
+    expect(one[X]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(new Set([X, one[X], two[X]]).size).toBe(3);
+    expect(matchEntryIds(here, none, {}, { toCloud: "p1/first" })).toEqual(one);
+    expect(translateIds(translateIds(text, one), invertIds(one))).toBe(text);
+  });
+
+  it("the same page made on both sides is one page to choose a version of, not a clash of addresses", () => {
+    const text = ndjson(page(X, "home"));
+    const cloud = parsePortableNDJSON(ndjson({ ...page(Y, "home"), data: { ...page(Y, "home").data, draftData: { t: "theirs" }, publishedData: { t: "theirs" } } }));
+    const ids = matchEntryIds(parsePortableNDJSON(text), cloud, {});
+    expect(ids).toEqual({ [X]: Y });
+    const plan = planContentSync(parsePortableNDJSON(translateIds(text, ids)), cloud, null);
+    expect(plan.push).toEqual([]);
+    expect(plan.conflicts).toMatchObject([{ key: `entry:${Y}` }]);
+  });
+});
+
+describe("deletions", () => {
+  const redirect = { type: "redirect", data: { id: "r1", fromPath: "/old", toPath: "/new", statusCode: 301 } };
+  it("a redirect deleted here is reported as still live and can be deleted there; one edited there is not lost", () => {
+    const both = parsePortableNDJSON(ndjson(redirect));
+    const plan = planContentSync(parsePortableNDJSON(ndjson()), both, both.hashes);
+    expect(plan.push).toEqual([]);
+    expect(plan.deletedHere).toHaveLength(1);
+    expect(canDeleteLive(plan.deletedHere[0]!)).toBe(true);
+    const edited = parsePortableNDJSON(ndjson({ ...redirect, data: { ...redirect.data, toPath: "/newer" } }));
+    expect(planContentSync(parsePortableNDJSON(ndjson()), edited, both.hashes).deletedHere).toEqual([]);
   });
 });

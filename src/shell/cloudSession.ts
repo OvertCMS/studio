@@ -3,6 +3,7 @@
  * content store, encrypted BYOK provider vault, custom skills, and persisted threads.
  */
 import { hydrateCloudProviders, resetCloudProviders } from "../ai/keys";
+import { stopRuntimesElsewhere } from "../ai/runtime";
 import { notifyThreadsChanged } from "../ai/threads";
 import { isDesktop } from "../desktop/desktop";
 import { auth, configureApiTransport } from "../lib/api";
@@ -99,6 +100,8 @@ export async function switchCloudProject(project: CloudProject, siteSlug?: strin
     return false;
   }
   if (!(await store.resetProject())) return false;
+  // Before anything points at the new project.
+  stopRuntimesElsewhere(null);
   if (siteSlug) preferSite(siteSlug);
   bindCloudProjectTransport(project);
   notifyThreadsChanged();
@@ -141,6 +144,7 @@ export async function openCloudStudioSite(site: CloudStudioSite): Promise<boolea
 }
 
 export function clearCloudRuntime(): void {
+  stopRuntimesElsewhere(null);
   unwatch?.();
   unwatch = null;
   bound = null;

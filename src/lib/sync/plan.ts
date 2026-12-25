@@ -3,11 +3,12 @@
  * comparison, as Git does. The files here, Cloud's files, and the base: what both had at the last
  * sync (kept in the link). A file changed only here goes to Cloud, one changed only on Cloud comes
  * here, one changed on both sides differently is the person's choice. With no base yet (the first
- * sync), `prefer` says which side wins: going live from this computer prefers "here".
+ * sync), `prefer` says which side wins: a site just made on Cloud from this computer prefers "here".
+ * Without it, a file on one side only goes to the other, and one that differs is a conflict.
  *
  * Pure: no I/O. `engine.ts` gathers the manifests and carries the plan out.
  */
-import { MAX_FILE_BYTES, MAX_WORKSPACE_BYTES, MAX_WORKSPACE_FILES, writableProblem } from "../workspaceRules";
+import { MAX_BINARY_UPLOAD_BYTES, MAX_FILE_BYTES, MAX_PUBLISHED_FILE_BYTES, MAX_WORKSPACE_BYTES, MAX_WORKSPACE_FILES, writableProblem } from "../workspaceRules";
 
 export interface FileInfo {
   path: string;
@@ -56,6 +57,8 @@ export interface SyncPlan {
   firstSync: boolean;
   /** Problems with the whole push (Cloud's file and size limits). */
   warnings: string[];
+  /** Files here that Cloud refuses in a published site: publishing stops until they are smaller. */
+  unpublishable: string[];
 }
 
 export interface PlanOptions {
@@ -69,12 +72,15 @@ const changeOf = (now: string | undefined, base: string | undefined): Change => 
 
 const isConfigPath = (path: string) => (!path.startsWith("src/") && !path.startsWith("public/")) || path === "public/_headers" || path === "public/_redirects";
 
+const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+
 /** Why a file cannot go to Cloud, or null. */
 function pushProblem(f: FileInfo | undefined, path: string, opts: PlanOptions): { reason: string; config: boolean } | null {
   const w = writableProblem(path);
   if (w) return { reason: w, config: isConfigPath(path) };
   if (!f) return null; // a removal
   if (f.binary && !opts.binaryUpload) return { reason: "Images, fonts and other binary files go to Cloud once it accepts them from the app.", config: false };
+  if (f.binary && f.bytes > MAX_BINARY_UPLOAD_BYTES) return { reason: `${mb(f.bytes)}: larger than 4 MB, the limit for one file in Cloud's copy of the code.`, config: false };
   if (!f.binary && f.bytes > MAX_FILE_BYTES) return { reason: "Larger than 256 KB, Cloud's limit for a source file.", config: false };
   return null;
 }
@@ -88,7 +94,7 @@ function pullProblem(path: string): { reason: string; config: boolean } | null {
 export function planSync(here: Manifest, cloud: Manifest, base: Base | null, opts: PlanOptions = {}): SyncPlan {
   const firstSync = !base || Object.keys(base).length === 0;
   const b: Base = base ?? {};
-  const plan: SyncPlan = { push: [], pull: [], conflicts: [], blocked: [], unchanged: 0, firstSync, warnings: [] };
+  const plan: SyncPlan = { push: [], pull: [], conflicts: [], blocked: [], unchanged: 0, firstSync, warnings: [], unpublishable: [] };
   const paths = [...new Set([...Object.keys(here), ...Object.keys(cloud), ...Object.keys(b)])].sort();
 
   const goPush = (path: string) => {
@@ -142,7 +148,12 @@ export function planSync(here: Manifest, cloud: Manifest, base: Base | null, opt
   }
   const total = [...after.values()].reduce((a, n) => a + n, 0);
   if (after.size > MAX_WORKSPACE_FILES) plan.warnings.push(`Cloud keeps up to ${MAX_WORKSPACE_FILES} files for a site; this would make ${after.size}.`);
-  if (total > MAX_WORKSPACE_BYTES) plan.warnings.push(`Cloud keeps up to 10 MB of code for a site; this would make ${(total / 1024 / 1024).toFixed(1)} MB.`);
+  if (total > MAX_WORKSPACE_BYTES) plan.warnings.push(`Cloud keeps up to 10 MB of code for a site; this would make ${mb(total)}.`);
+  for (const f of Object.values(here)) {
+    if (!f.path.startsWith("public/") || f.bytes <= MAX_PUBLISHED_FILE_BYTES) continue;
+    plan.unpublishable.push(f.path);
+    plan.warnings.push(`${f.path} is ${mb(f.bytes)}. Cloud takes files up to 10 MB in a published site: make it smaller, or host it elsewhere, then publish.`);
+  }
   return plan;
 }
 

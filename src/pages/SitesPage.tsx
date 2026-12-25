@@ -68,11 +68,14 @@ function exported(run: () => Promise<string>) {
     .catch((err: unknown) => store.toast(err instanceof Error ? err.message : "Export failed.", "error"));
 }
 
+/** A project always has an address of its own; only a published site is live there. */
+const published = (live: boolean) => (live ? { tone: "live" as const, text: "Live" } : { tone: "none" as const, text: "Not published yet" });
+
 export function cloudSiteCard(site: CloudStudioSite, activeProjectId: string | null, activeSiteSlug: string | null): Card {
   const liveUrl = site.liveSiteUrl || (site.primaryDomain ? `https://${site.primaryDomain}` : null);
   const running = site.status === "running";
   const st = running
-    ? { tone: liveUrl ? ("live" as const) : ("none" as const), text: liveUrl ? "Live" : "Not published anywhere" }
+    ? published(Boolean(site.liveSiteUrl))
     : (CLOUD_STATE[site.status] ?? { tone: "none" as const, text: site.status });
   const active = site.projectId === activeProjectId && (activeSiteSlug ? site.siteSlug === activeSiteSlug : site.siteSlug === "default");
   return {
@@ -94,7 +97,7 @@ export function cloudCard(p: CloudProject, activeId: string | null): Card {
   // Cloud's live address first: a verified custom domain once it serves the site.
   const liveUrl = p.liveSiteUrl || p.clientUrl || (p.primaryDomain ? `https://${p.primaryDomain}` : null);
   const running = p.status === "running";
-  const st = running ? { tone: liveUrl ? ("live" as const) : ("none" as const), text: liveUrl ? "Live" : "Not published anywhere" } : (CLOUD_STATE[p.status] ?? { tone: "none" as const, text: p.status });
+  const st = running ? published(Boolean(p.liveSiteUrl || p.clientUrl)) : (CLOUD_STATE[p.status] ?? { tone: "none" as const, text: p.status });
   const active = p.id === activeId;
   return {
     key: p.id,

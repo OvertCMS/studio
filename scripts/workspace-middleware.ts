@@ -33,14 +33,27 @@ const MAX_WEB_FETCH_CHARS = 16_000;
 const ALLOWED_OUTPUT_EXT = new Set([".html", ".css", ".js", ".mjs", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"]);
 const SCANNED_CODE_EXT = new Set([".astro", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mdx", ".html"]);
 
+// The same rules as the desktop app's (`forbidden_rules` in src-tauri/src/server/workspace.rs).
+const GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*`;
+const NODE_MODULES = "child_process|fs|net|dgram|tls|dns|http|https|http2|os|vm|worker_threads|cluster|inspector|module|v8|process|perf_hooks|async_hooks|readline|repl|tty|zlib|crypto|diagnostics_channel";
+// Each way a module is named: `… from "x"`, `import "x"`, `import("x")`, `require("x")`.
+const NAMED = String.raw`(?:\bfrom${GAP}|\bimport${GAP}(?:\(${GAP})?|\brequire${GAP}\(${GAP})`;
+// `import(` as code, not the word before a parenthesis in a page's text.
+const CALL = String.raw`(?:\bimport(?:/\*[\s\S]*?\*/)*\(|(?:[=(,;:{&|?!]|=>|\b(?:await|return|void|yield)\b)${GAP}import${GAP}\()${GAP}`;
+const TICK = "`";
+
 const FORBIDDEN_SOURCE_RULES: Array<{ name: string; re: RegExp }> = [
-  { name: "node system module", re: /(?:from\s+["']|import\s*\(\s*["']|require\s*\(\s*["'])\s*(?:node:)?(?:child_process|fs|fs\/promises|net|dgram|tls|dns|http|https|http2|os|vm|worker_threads|cluster|inspector|module|v8|process|perf_hooks|async_hooks|readline|repl|tty|zlib|crypto)["']/i },
+  { name: "node system module", re: new RegExp(String.raw`${NAMED}["'${TICK}]\s*(?:(?:node:\s*)?(?:${NODE_MODULES})(?:/[\w/]+)?|node:(?:wasi|sea|test|sqlite)[\w/]*)\s*["'${TICK}]`, "i") },
+  { name: "hidden import", re: new RegExp(String.raw`${NAMED}(?:"[^"\n]*\\[^"\n]*"|'[^'\n]*\\[^'\n]*')`) },
+  { name: "computed import", re: new RegExp(String.raw`\bimport${GAP}\(${GAP}(?:"[^"\n]*"${GAP}[^\s,)/]|'[^'\n]*'${GAP}[^\s,)/]|${TICK}[^${TICK}]*[$\\][^${TICK}]*${TICK}|${TICK}[^${TICK}]*${TICK}${GAP}[^\s,)/])`) },
+  { name: "computed import", re: new RegExp(String.raw`${CALL}[^\s"'${TICK}/)]|\bimport\s*\([^()\n]*\)\s*\.\s*then\b`) },
   { name: "dynamic require", re: /\brequire\s*\(/ },
   { name: "shell execution", re: /\b(?:execSync|execFileSync|spawnSync|execFile|child_process)\b/ },
-  { name: "process internals", re: /\bprocess\s*\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b/ },
-  { name: "global process escape", re: /\b(?:globalThis|global|window)\s*\[\s*["']process["']\s*\]|\bglobalThis\s*\.\s*process\b/ },
+  { name: "process internals", re: /\bprocess\s*(?:\?\s*)?\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b/ },
+  { name: "process internals", re: /\bgetBuiltinModule\b|\bprocess\s*(?:\?\s*\.\s*)?\[/ },
+  { name: "global process escape", re: /\b(?:globalThis|global|window)\s*(?:\?\s*\.\s*)?\[\s*["'`]process["'`]\s*\]|\bglobalThis\s*(?:\?\s*)?\.\s*process\b/ },
   { name: "non-node runtime", re: /\b(?:Deno|Bun)\s*\./ },
-  { name: "dynamic code eval", re: /\b(?:eval\s*\(|new\s+Function\s*\()/ },
+  { name: "dynamic code eval", re: /\b(?:eval\s*\(|new\s+Function\s*\(|Function\s*\(\s*["'`]|constructor\s*\(\s*["'`])/ },
   { name: "astro ssr prerender disable", re: /\bexport\s+const\s+prerender\s*=\s*false\b/i },
 ];
 
@@ -136,7 +149,7 @@ function validateWritablePath(clean: string): string | null {
   return `File "${clean}" is locked; Studio can only modify static site files inside src/ and public/ (or local Markdown notes in docs/).`;
 }
 
-function validateSourceCode(clean: string, content: string): string | null {
+export function validateSourceCode(clean: string, content: string): string | null {
   const ext = extname(clean).toLowerCase();
   if (!SCANNED_CODE_EXT.has(ext)) return null;
   for (const rule of FORBIDDEN_SOURCE_RULES) {

@@ -24,6 +24,11 @@ export interface SiteEnvPair {
   value: string;
 }
 
+/** A variable for a sync: `digest` stands for the value (keyed by the app, so it tells nothing about it). */
+export interface SyncEnvVar extends SiteEnvPair {
+  digest?: string;
+}
+
 export const ENV_KEY_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
 export const MAX_ENV_VARS = 50;
 export const MAX_ENV_VALUE_BYTES = 8 * 1024;
@@ -197,9 +202,9 @@ export async function deleteSiteEnvVar(key: string, site?: string): Promise<void
 }
 
 /** Local desktop only: loads decrypted user env vars strictly for syncing to Cloud during Publish. */
-export async function getLocalSyncEnvVars(site?: string): Promise<SiteEnvPair[]> {
+export async function getLocalSyncEnvVars(site?: string): Promise<SyncEnvVar[]> {
   if (!isDesktop() || isCloudMode()) return [];
   const slug = siteSlugOf(site);
-  const res = await desktopCall<{ vars?: SiteEnvPair[] }>(`/site-env/sync-payload?site=${encodeURIComponent(slug)}`);
+  const res = await desktopCall<{ vars?: SyncEnvVar[] }>(`/site-env/sync-payload?site=${encodeURIComponent(slug)}`);
   return res.vars ?? [];
 }

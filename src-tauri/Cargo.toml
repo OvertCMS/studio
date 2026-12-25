@@ -55,8 +55,8 @@ minisign-verify = "0.3"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSData", "NSError", "NSDictionary", "NSValue", "NSGeometry", "NSObject"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAppearance", "NSView", "NSResponder", "NSGraphics", "NSWindow", "NSApplication", "NSDockTile"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAppearance", "NSView", "NSResponder", "NSGraphics", "NSWindow", "NSApplication", "NSDockTile", "NSAlert", "NSButton", "NSCell", "NSControl", "NSTextField", "NSPanel", "block2"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "WKPreferences", "WKWebViewConfiguration", "WKFrameInfo", "WKSecurityOrigin", "block2", "objc2-app-kit"] }
 
 [profile.release]
 codegen-units = 1

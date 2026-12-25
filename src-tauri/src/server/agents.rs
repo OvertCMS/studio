@@ -16,6 +16,7 @@
 //! Chatting through an agent (its turns, streaming, Studio's tools offered to it) is the next step:
 //! local coding agents connected through the user's own accounts.
 
+use super::turns::{reach_of, Touch, Turn};
 use super::{error, json_response};
 use crate::state::Shared;
 use axum::body::Body;
@@ -873,9 +874,8 @@ pub struct Agents {
     installs: Mutex<HashMap<String, Run>>,
     models: Mutex<HashMap<String, (std::time::Instant, Vec<AgentModel>)>>,
     pub active_chats: ActiveChats,
-    /// Files saved through Studio itself while an agent runs: the person's (or another chat's), so the
-    /// agent's Undo leaves them alone.
-    studio_writes: Mutex<Vec<(std::time::Instant, PathBuf, String)>>,
+    /// Which files each running agent changed, so its Undo leaves everyone else's alone.
+    pub turns: super::turns::Turns,
     last_runs: Mutex<HashMap<String, LastRunMeta>>,
     /// Live active-turn steer registry for native mid-turn steering without killing CLI processes.
     pub steer_hub: super::agent_protocols::SteerHub,
@@ -2508,7 +2508,7 @@ struct ChatBody {
     /// Native provider session/thread ID to resume cleanly across turns.
     #[serde(default)]
     resume_session_id: Option<String>,
-    /// Additional non-secret local directories pre-approved by the user for this session.
+    /// Files and folders outside the site the person allowed this chat to read.
     #[serde(default)]
     extra_dirs: Vec<String>,
 }
@@ -2651,18 +2651,61 @@ fn write_ephemeral_claude_mcp_config(ep: &McpEndpoints<'_>) -> Option<TempFileGu
     write_ephemeral_json_file("overtcms-claude-mcp", &json!({ "mcpServers": servers }))
 }
 
-fn build_opencode_mcp_config_json(ep: &McpEndpoints<'_>) -> Option<String> {
-    build_opencode_mcp_config_json_merged(ep, std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref())
+/// What OpenCode asks about in Ask mode; left to itself it runs commands and opens addresses unasked.
+const OPENCODE_ASKS: [&str; 4] = ["bash", "webfetch", "websearch", "external_directory"];
+
+/// The rules of a new OpenCode session. They come after the person's own settings, so they decide.
+fn opencode_session_rules(full_access: bool) -> Value {
+    let rule = |permission: &str, action: &str| json!({ "permission": permission, "pattern": "*", "action": action });
+    let mut rules = vec![rule("plan_enter", "deny"), rule("plan_exit", "deny")];
+    if !full_access {
+        rules.extend(OPENCODE_ASKS.iter().map(|p| rule(p, "ask")));
+    }
+    Value::Array(rules)
+}
+
+/// Claude Code's own file tools may read what the person allowed outside the site, and only read it:
+/// `--add-dir` would open it to edits too. A path the rule syntax cannot hold is left to Studio's tool.
+fn claude_read_rules(approved: &[PathBuf]) -> Vec<String> {
+    approved
+        .iter()
+        .take(12)
+        .filter_map(|p| {
+            let path = p.to_str().filter(|s| s.starts_with('/') && !s.contains(['(', ')', ',', '*', '?', '[', ']', '{', '}', '!', '\\']))?;
+            Some(if p.is_dir() { format!("Read(/{path}/**)") } else { format!("Read(/{path})") })
+        })
+        .collect()
+}
+
+fn build_opencode_mcp_config_json(ep: &McpEndpoints<'_>, full_access: bool) -> Option<String> {
+    build_opencode_mcp_config_json_merged(ep, full_access, std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref())
 }
 
 /// Merges Studio's `overtcms` and `studio` MCP servers into any existing `OPENCODE_CONFIG_CONTENT`
 /// without discarding the user's other OpenCode settings or MCP servers.
-fn build_opencode_mcp_config_json_merged(ep: &McpEndpoints<'_>, existing: Option<&str>) -> Option<String> {
+fn build_opencode_mcp_config_json_merged(ep: &McpEndpoints<'_>, full_access: bool, existing: Option<&str>) -> Option<String> {
     let mut root = existing
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     let obj = root.as_object_mut()?;
+    if !full_access {
+        // Here too, for the sessions a subagent opens, a resumed one and the plain `opencode run`.
+        let mut rules = match obj.remove("permission") {
+            Some(Value::Object(m)) => m,
+            Some(Value::String(all)) => serde_json::Map::from_iter([("*".to_string(), json!(all))]),
+            _ => serde_json::Map::new(),
+        };
+        for p in OPENCODE_ASKS {
+            // Last, where a rule counts most; what the person's settings deny stays denied.
+            if rules.remove(p).as_ref() != Some(&json!("deny")) {
+                rules.insert(p.into(), json!("ask"));
+            } else {
+                rules.insert(p.into(), json!("deny"));
+            }
+        }
+        obj.insert("permission".into(), Value::Object(rules));
+    }
     let mcp = obj.entry("mcp").or_insert_with(|| json!({})).as_object_mut()?;
     if let (Some(mcp_url), Some(api_key)) = (ep.core_url, ep.core_key) {
         mcp.insert(
@@ -2837,20 +2880,18 @@ fn sanitize_session_id(raw: Option<&str>) -> Option<String> {
 
 fn materialize_file_attachments(workspace: &Path, files: &[ChatFileAttachment]) -> (Vec<String>, Vec<PathBuf>) {
     let mut notes: Vec<String> = Vec::new();
-    let mut approved_dirs: Vec<PathBuf> = Vec::new();
+    let mut approved: Vec<PathBuf> = Vec::new();
     if files.is_empty() {
-        return (notes, approved_dirs);
+        return (notes, approved);
     }
     let dir = workspace.join(".overtcms").join("attachments");
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     for (idx, att) in files.iter().take(12).enumerate() {
         if let Some(raw_local) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(canon) = super::local_files::resolve_safe_local_path(raw_local) {
-                if let Some(parent) = canon.parent() {
-                    let parent_buf = parent.to_path_buf();
-                    if !approved_dirs.contains(&parent_buf) {
-                        approved_dirs.push(parent_buf);
-                    }
+                // The file itself: the ones beside it were not attached.
+                if !approved.contains(&canon) {
+                    approved.push(canon.clone());
                 }
                 notes.push(format!(
                     "- Local file: {} (read with studio_read_local_file if needed)",
@@ -2886,7 +2927,7 @@ fn materialize_file_attachments(workspace: &Path, files: &[ChatFileAttachment]) 
             }
         }
     }
-    (notes, approved_dirs)
+    (notes, approved)
 }
 
 #[derive(Default)]
@@ -2901,6 +2942,24 @@ struct StreamAcc {
     seen_tools: HashSet<String>,
     seen_tools_with_input: HashSet<String>,
     last_thinking_ms: u128,
+    /// Tools that started or finished and may have changed files.
+    touches: Vec<Touch>,
+}
+
+impl StreamAcc {
+    fn tool_started(&mut self, id: &str, name: &str, input: Option<&Value>) {
+        self.touches.extend(reach_of(name, input.unwrap_or(&Value::Null)).map(|reach| Touch::start(id, reach)));
+    }
+    fn tool_finished(&mut self, id: &str) {
+        self.touches.push(Touch::done(id));
+    }
+    fn report_touches(&mut self, turn: Option<&Turn>) {
+        for touch in self.touches.drain(..) {
+            if let Some(t) = turn {
+                t.touch(touch);
+            }
+        }
+    }
 }
 
 fn should_emit_thinking(acc: &mut StreamAcc) -> bool {
@@ -3058,6 +3117,7 @@ fn parse_claude_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                         "tool_use" => {
                             let id = b.get("id").and_then(Value::as_str).unwrap_or("tool");
                             let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            acc.tool_started(id, name, b.get("input"));
                             let input = summarize_tool_input(b.get("input"));
                             let is_new = acc.seen_tools.insert(id.to_string());
                             let has_detail = input.as_object().is_some_and(|m| !m.is_empty());
@@ -3077,6 +3137,7 @@ fn parse_claude_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                 for b in blocks {
                     if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                         if let Some(id) = b.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            acc.tool_finished(id);
                             let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             out.push(json!({ "type": "tool_done", "id": id, "isError": is_err }));
                         }
@@ -3184,6 +3245,13 @@ fn parse_codex_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                     }
                 } else if matches!(kind, "mcp_tool_call" | "command_execution" | "file_change" | "web_search") {
                     let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let completed = v.get("type").and_then(Value::as_str) == Some("item.completed");
+                    if !completed || !acc.seen_tools.contains(&id) {
+                        acc.tool_started(&id, kind, Some(item));
+                    }
+                    if completed {
+                        acc.tool_finished(&id);
+                    }
                     let dedupe = if id.is_empty() { format!("{kind}:{}", acc.seen_tools.len()) } else { id.clone() };
                     if acc.seen_tools.insert(dedupe) {
                         let name = item
@@ -3260,7 +3328,13 @@ fn parse_gemini_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
             let id = v.get("tool_id").or_else(|| v.get("id")).and_then(Value::as_str).unwrap_or("tool");
             let name = v.get("tool_name").or_else(|| v.get("name")).and_then(Value::as_str).unwrap_or("tool");
             note_tool_name(acc, name);
+            acc.tool_started(id, name, v.get("parameters"));
             out.push(json!({ "type": "tool", "id": id, "name": name }));
+        }
+        "tool_result" => {
+            if let Some(id) = v.get("tool_id").and_then(Value::as_str) {
+                acc.tool_finished(id);
+            }
         }
         "error" => {
             acc.saw_error = true;
@@ -3295,6 +3369,13 @@ fn parse_opencode_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                 .or_else(|| v.get("tool").or_else(|| v.get("name")))
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
+            // Told once, when the tool is done.
+            let state = part.and_then(|p| p.get("state"));
+            if let Some(reach) = reach_of(name, state.and_then(|s| s.get("input")).unwrap_or(&Value::Null)) {
+                let began = state.and_then(|s| s.pointer("/time/start")).and_then(Value::as_u64).unwrap_or(0);
+                acc.touches.push(Touch::Start { id: id.into(), reach, since: Some(std::time::UNIX_EPOCH + Duration::from_millis(began)) });
+                acc.tool_finished(id);
+            }
             if acc.seen_tools.insert(format!("{id}:{name}")) {
                 note_tool_name(acc, name);
                 out.push(json!({ "type": "tool", "id": id, "name": name }));
@@ -3352,6 +3433,7 @@ fn parse_antigravity_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                     let id = su.get("step_index").map(|i| i.to_string()).unwrap_or_default();
                     if state == "ACTIVE" {
                         if let Some(name) = su.get("tool_name").and_then(Value::as_str) {
+                            acc.tool_started(&id, name, None);
                             let dedupe = if id.is_empty() { format!("agy:{name}:{}", acc.seen_tools.len()) } else { format!("agy:{id}") };
                             if acc.seen_tools.insert(dedupe) {
                                 note_tool_name(acc, name);
@@ -3359,6 +3441,7 @@ fn parse_antigravity_line(line: &str, acc: &mut StreamAcc) -> Vec<Value> {
                             }
                         }
                     } else if matches!(state, "DONE" | "COMPLETED" | "SUCCEEDED" | "ERROR" | "FAILED") && !id.is_empty() {
+                        acc.tool_finished(&id);
                         out.push(json!({ "type": "tool_done", "id": id, "isError": matches!(state, "ERROR" | "FAILED") }));
                     }
                 }
@@ -3464,6 +3547,16 @@ fn parse_opencode_sse_event(raw: &str, state: &mut OpenCodeSseState, acc: &mut S
         }
         "message.part.updated" => {
             let Some(part) = props.and_then(|p| p.get("part")) else { return out };
+            // Of any session: what a subagent changes is this turn's work too.
+            if part.get("type").and_then(Value::as_str) == Some("tool") {
+                if let (Some(id), Some(name)) = (part.get("callID").or_else(|| part.get("id")).and_then(Value::as_str), part.get("tool").and_then(Value::as_str)) {
+                    match part.pointer("/state/status").and_then(Value::as_str) {
+                        Some("running") => acc.tool_started(id, name, part.pointer("/state/input")),
+                        Some("completed" | "error") => acc.tool_finished(id),
+                        _ => {}
+                    }
+                }
+            }
             let sid = part.get("sessionID").and_then(Value::as_str).unwrap_or("");
             if !state.session_id.is_empty() && !sid.is_empty() && sid != state.session_id {
                 return out;
@@ -3757,83 +3850,41 @@ async fn spawn_opencode_serve(
     })
 }
 
-impl Agents {
-    /// Called for every file Studio itself writes or deletes.
-    pub fn note_studio_write(&self, root: &Path, clean: &str) {
-        if self.active_chats.is_empty() {
-            return;
-        }
-        if let Ok(mut w) = self.studio_writes.lock() {
-            w.retain(|(at, _, _)| at.elapsed() < CHAT_MAX_TIMEOUT * 2);
-            w.push((std::time::Instant::now(), root.to_path_buf(), clean.to_string()));
-        }
-    }
-
-    fn studio_writes_since(&self, started: std::time::Instant, root: Option<&PathBuf>) -> Vec<String> {
-        let (Some(root), Ok(w)) = (root, self.studio_writes.lock()) else { return vec![] };
-        let mut out: Vec<String> = w.iter().filter(|(at, r, _)| *at >= started && r == root).map(|(_, _, p)| p.clone()).collect();
-        out.sort();
-        out.dedup();
-        out
-    }
+/// What a turn did to the site's files, for the chat and its Undo.
+#[derive(Default)]
+struct TurnFiles {
+    workspace_changed: bool,
+    site_code_changed: bool,
+    changed_docs: Vec<String>,
+    prev_commit: Option<String>,
+    commit: Option<String>,
+    diff_summary: Option<Value>,
+    kept_files: Vec<String>,
 }
 
-/// A folder's files with their sizes and times, to see an agent's edits on a computer without Git.
-fn files_stamp(root: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
-    let mut out: Vec<_> = super::workspace::walk_files(root, root)
-        .into_iter()
-        .map(|f| {
-            let at = std::fs::metadata(root.join(&f.path)).and_then(|m| m.modified()).ok();
-            (f.path, f.bytes, at)
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-fn finalize_workspace_snapshot(
-    st: &Shared,
-    workspace_root: Option<&PathBuf>,
-    before_commit: Option<String>,
-    before_stamp: Option<Vec<(String, u64, Option<std::time::SystemTime>)>>,
-    agent_name: &str,
-) -> (bool, bool, Vec<String>, Option<String>, Option<String>, Option<Value>) {
-    if let (Some(root), Some(before)) = (workspace_root, before_stamp) {
-        // No Git, so no Undo; that the site changed is still known, for Publish and the Canvas.
-        let after = files_stamp(root);
-        let changed: Vec<&String> = after.iter().filter(|f| !before.contains(f)).map(|f| &f.0).chain(before.iter().filter(|b| !after.iter().any(|a| a.0 == b.0)).map(|b| &b.0)).collect();
-        let docs: Vec<String> = changed.iter().filter(|p| super::workspace::is_local_doc_path(p)).map(|p| p.to_string()).collect();
-        return (!changed.is_empty(), changed.len() > docs.len(), docs, None, None, None);
-    }
-    let mut workspace_changed = false;
-    let mut site_code_changed = false;
-    let mut changed_docs: Vec<String> = vec![];
-    let mut commit_after: Option<String> = None;
-    let mut commit_prev: Option<String> = before_commit;
-    let mut diff_summary: Option<Value> = None;
-    if let Some(root) = workspace_root {
-        let repo = super::workspace::Snapshots::of(st, root);
-        let (prev, next) = repo.commit(&format!("studio: {agent_name} edit"));
-        let effective_prev = commit_prev.clone().filter(|s| !s.is_empty()).unwrap_or(prev);
-        workspace_changed = !effective_prev.is_empty() && !next.is_empty() && effective_prev != next;
-        if workspace_changed {
-            let paths = repo.diff_paths(&effective_prev, &next).unwrap_or_default();
-            for p in &paths {
-                if super::workspace::is_local_doc_path(p) {
-                    changed_docs.push(p.clone());
-                } else {
-                    site_code_changed = true;
-                }
-            }
-            if paths.is_empty() {
-                site_code_changed = true;
-            }
-            diff_summary = repo.diff_summary(&effective_prev, &next).ok();
-            commit_prev = Some(effective_prev);
-            commit_after = Some(next);
+/// Snapshots what the agent changed. When that fails the chat says so: the turn has no Undo.
+async fn finish_turn_files(turn: Option<&Turn>, agent_name: &str, tx: &tokio::sync::mpsc::Sender<Value>) -> TurnFiles {
+    let Some(turn) = turn else { return TurnFiles::default() };
+    let outcome = match turn.finish(agent_name) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = tx.send(json!({ "type": "notice", "message": format!("Studio could not snapshot this turn, so its file changes cannot be undone. {e}") })).await;
+            return TurnFiles { workspace_changed: true, site_code_changed: true, ..Default::default() };
         }
+    };
+    if outcome.files.is_empty() {
+        return TurnFiles { kept_files: outcome.kept, ..Default::default() };
     }
-    (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary)
+    let changed_docs: Vec<String> = outcome.files.iter().filter(|p| super::workspace::is_local_doc_path(p)).cloned().collect();
+    TurnFiles {
+        workspace_changed: true,
+        site_code_changed: changed_docs.len() < outcome.files.len(),
+        changed_docs,
+        diff_summary: turn.repo().diff_summary(&outcome.prev, &outcome.commit).ok(),
+        prev_commit: Some(outcome.prev),
+        commit: Some(outcome.commit),
+        kept_files: outcome.kept,
+    }
 }
 
 /// Why this version of an agent cannot be used, in words the person can act on. OpenCode 2 speaks
@@ -3914,14 +3965,11 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
 
     // Snapshot any uncommitted user edits BEFORE spawning the CLI so Undo only reverts the CLI's
     // own changes and never wipes out edits the user made right before the turn.
-    let started = std::time::Instant::now();
-    let before_stamp = workspace_root.as_ref().filter(|_| !super::workspace::git_available()).map(|r| files_stamp(r));
-    let before_commit: Option<String> = workspace_root.as_ref().map(|root| {
-        let repo = super::workspace::Snapshots::of(st, root);
-        repo.ensure();
-        let (_, head) = repo.commit(&format!("studio: before {}", a.name));
-        head
-    });
+    // An agent whose work could not be undone is not started.
+    let turn = match workspace_root.as_ref().map(|root| Turn::start(super::snapshots::Snapshots::of(st, root), a.name)).transpose() {
+        Ok(t) => t,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "snapshot_failed", &format!("Studio could not save a snapshot of the site first, so {} was not started. {e}", a.name)),
+    };
 
     let cwd = match &workspace_root {
         Some(r) => r.clone(),
@@ -3939,11 +3987,12 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(128);
     let full_access = body.permission_mode.eq_ignore_ascii_case("full");
     let resume_session_id = sanitize_session_id(body.resume_session_id.as_deref());
-    let mut approved_folders: Vec<PathBuf> = Vec::new();
-    for raw_dir in body.extra_dirs.iter().take(12) {
+    // Files and folders outside the site the person let this chat read; nothing may write there.
+    let mut approved_paths: Vec<PathBuf> = Vec::new();
+    for raw_dir in body.extra_dirs.iter().take(24) {
         if let Ok(canon) = super::local_files::resolve_safe_local_path(raw_dir) {
-            if canon.is_dir() && !approved_folders.contains(&canon) {
-                approved_folders.push(canon);
+            if !approved_paths.contains(&canon) {
+                approved_paths.push(canon);
             }
         }
     }
@@ -3962,10 +4011,10 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         }
     }
     if !body.file_attachments.is_empty() {
-        let (file_notes, file_dirs) = materialize_file_attachments(&cwd, &body.file_attachments);
-        for d in file_dirs {
-            if !approved_folders.contains(&d) {
-                approved_folders.push(d);
+        let (file_notes, attached) = materialize_file_attachments(&cwd, &body.file_attachments);
+        for p in attached {
+            if !approved_paths.contains(&p) {
+                approved_paths.push(p);
             }
         }
         if !file_notes.is_empty() {
@@ -4002,7 +4051,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         core_mcp_url,
         body.schema_tier != "auto",
         full_access,
-        approved_folders.clone(),
+        approved_paths.clone(),
         tx.clone(),
     );
     let studio_mcp_url = format!("{}/__agent-mcp", st.origin());
@@ -4019,14 +4068,26 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     if a.id == "antigravity" || a.id == "codex" {
         use super::agent_protocols::{AgentSession, TurnHost, TurnParams};
         let mcp_host = st.clone();
+        let (asking, touching) = (turn.clone(), turn.clone());
         let host = TurnHost {
             config_dir: st.config_dir.clone(),
             version: st.version.clone(),
             steer_hub: st.agents.steer_hub.clone(),
             active_chats: st.agents.active_chats.clone(),
             ask: std::sync::Arc::new(move |tx, tool, input| {
-                let st = mcp_host.clone();
-                Box::pin(async move { st.agent_mcp.ask(&tx, tool, &input).await })
+                let (st, turn) = (mcp_host.clone(), asking.clone());
+                Box::pin(async move {
+                    let answer = st.agent_mcp.ask(&tx, tool, &input).await;
+                    if let Some(t) = turn.filter(|_| tool != "ask_user") {
+                        t.answered();
+                    }
+                    answer
+                })
+            }),
+            touch: std::sync::Arc::new(move |touch| {
+                if let Some(t) = &touching {
+                    t.touch(touch);
+                }
             }),
         };
         let params = TurnParams {
@@ -4038,7 +4099,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             thinking_level: thinking_level.clone(),
             resume_session_id: resume_session_id.clone(),
             full_access,
-            approved_folders: approved_folders.clone(),
+            approved_paths: approved_paths.clone(),
             studio_mcp_url: studio_mcp_url.clone(),
             studio_mcp_token: studio_mcp_guard.token.clone(),
             core_mcp_url: local_mcp_url.clone(),
@@ -4064,9 +4125,8 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                 tokio::spawn(async move {
                     let _guard = studio_mcp_guard;
                     let res = session.run(&host, &params, &tx).await;
-                    let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary) =
-                        finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, a.name);
-                    let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
+                    let TurnFiles { workspace_changed, site_code_changed, changed_docs, prev_commit: commit_prev, commit: commit_after, diff_summary, kept_files } =
+                    finish_turn_files(turn.as_ref(), a.name, &tx).await;
                     let meta = LastRunMeta {
                         workspace_changed,
                         site_code_changed,
@@ -4117,7 +4177,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
 
     // OpenCode 1.x real-time streaming via `opencode serve` + SSE `/event`.
     if a.id == "opencode" {
-        let oc_mcp_json = build_opencode_mcp_config_json(&mcp_endpoints);
+        let oc_mcp_json = build_opencode_mcp_config_json(&mcp_endpoints, full_access);
         let core_base = active_conn
             .as_ref()
             .and_then(|c| c.core_url.as_deref())
@@ -4194,10 +4254,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                             let sess_val: Value = client
                                 .post(&sess_url)
                                 .header(header::AUTHORIZATION, &oc_run.auth_header)
-                                .json(&json!({ "permission": [
-                                    { "permission": "plan_enter", "pattern": "*", "action": "deny" },
-                                    { "permission": "plan_exit", "pattern": "*", "action": "deny" },
-                                ] }))
+                                .json(&json!({ "permission": opencode_session_rules(full_access) }))
                                 .send()
                                 .await
                                 .map_err(|e| format!("Could not start OpenCode session: {e}"))?
@@ -4276,7 +4333,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                                             if !payload.contains("\"server.heartbeat\"") {
                                                 last_event = tokio::time::Instant::now();
                                             }
-                                            for ev in parse_opencode_sse_event(&payload, &mut oc_state, &mut acc) {
+                                            let events = parse_opencode_sse_event(&payload, &mut oc_state, &mut acc);
+                                            acc.report_touches(turn.as_ref());
+                                            for ev in events {
                                                 if tx.send(ev).await.is_err() {
                                                     aborted = true;
                                                     break;
@@ -4317,15 +4376,20 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                                                 let auth = oc_run.auth_header.clone();
                                                 let (st3, tx3) = (st2.clone(), tx.clone());
                                                 let auto_allow = full_access;
+                                                let turn = turn.clone();
                                                 tokio::spawn(async move {
                                                     let reply = if auto_allow {
                                                         json!({ "reply": "always" })
                                                     } else {
                                                         let ans = st3.agent_mcp.ask(&tx3, "opencode_permission", &about).await;
                                                         drop(tx3);
+                                                        if let Some(t) = &turn {
+                                                            t.answered();
+                                                        }
                                                         if ans.approved {
-                                                            let mode = if ans.scope.as_deref() == Some("session") { "always" } else { "once" };
-                                                            json!({ "reply": mode })
+                                                            // Never "always": OpenCode would widen it to every command that starts
+                                                            // the same. What "for this chat" covers is remembered by the chat.
+                                                            json!({ "reply": "once" })
                                                         } else {
                                                             json!({ "reply": "reject", "message": "The person did not allow this. Continue without it, inside the site folder." })
                                                         }
@@ -4381,9 +4445,8 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                     Some(h) => tokio::time::timeout(Duration::from_secs(1), h).await.ok().and_then(|r| r.ok()).unwrap_or_default(),
                     None => String::new(),
                 };
-                let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary) =
-                    finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, agent_name);
-                let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
+                let TurnFiles { workspace_changed, site_code_changed, changed_docs, prev_commit: commit_prev, commit: commit_after, diff_summary, kept_files } =
+                    finish_turn_files(turn.as_ref(), agent_name, &tx).await;
                 let exit_code = if run_res.is_ok() && !acc.saw_error { Some(0) } else { Some(1) };
                 if let Some(ref rid) = run_id {
                     if let Ok(mut map) = st2.agents.last_runs.lock() {
@@ -4455,9 +4518,6 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             if let Some(ref sid) = resume_session_id {
                 cmd.args(["--resume", sid]);
             }
-            for dir in approved_folders.iter().take(6) {
-                cmd.args(["--add-dir", &dir.to_string_lossy()]);
-            }
             if let Some(guard) = write_ephemeral_claude_mcp_config(&mcp_endpoints) {
                 if let Some(p) = &guard.0 {
                     cmd.args(["--mcp-config", &p.to_string_lossy()]);
@@ -4468,6 +4528,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                     "mcp__studio__*"
                 };
                 cmd.args(["--allowedTools", allowed]);
+                cmd.args(claude_read_rules(&approved_paths));
                 _mcp_guard = guard;
             }
             if let Some(m) = &selected_model {
@@ -4560,7 +4621,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         }
         "opencode" => {
             let msg = fit_cli_payload(&system, &prompt, 48_000);
-            if let Some(cfg_json) = build_opencode_mcp_config_json(&mcp_endpoints) {
+            if let Some(cfg_json) = build_opencode_mcp_config_json(&mcp_endpoints, full_access) {
                 cmd.env("OPENCODE_CONFIG_CONTENT", cfg_json);
             }
             cmd.args(["run", "--format", "json", "--dir", &cwd.to_string_lossy()]);
@@ -4679,7 +4740,9 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
                     res = tokio::time::timeout_at(step_deadline, read_lossy_line(&mut reader, &mut buf)) => {
                         match res {
                             Ok(Ok(Some(line))) => {
-                                for ev in parse_agent_line(agent_id, &line, &mut acc) {
+                                let events = parse_agent_line(agent_id, &line, &mut acc);
+                                acc.report_touches(turn.as_ref());
+                                for ev in events {
                                     if tx.send(ev).await.is_err() {
                                         aborted = true;
                                         break;
@@ -4726,9 +4789,8 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
         let exit_code = status.and_then(|s| s.code());
         let exited_ok = status.is_some_and(|s| s.success());
 
-        let (workspace_changed, site_code_changed, changed_docs, commit_prev, commit_after, diff_summary) =
-            finalize_workspace_snapshot(&st2, workspace_root.as_ref(), before_commit, before_stamp, agent_name);
-        let kept_files = st2.agents.studio_writes_since(started, workspace_root.as_ref());
+        let TurnFiles { workspace_changed, site_code_changed, changed_docs, prev_commit: commit_prev, commit: commit_after, diff_summary, kept_files } =
+                    finish_turn_files(turn.as_ref(), agent_name, &tx).await;
         let stderr_clean = truncate_chars(stderr_text.trim(), 400);
         let stderr_low = stderr_clean.to_ascii_lowercase();
         if !exited_ok
@@ -4883,15 +4945,38 @@ mod tests {
     }
 
     #[test]
-    fn only_files_studio_wrote_during_a_run_are_kept() {
-        let (a, root) = (Agents::default(), PathBuf::from("/site"));
-        let started = std::time::Instant::now();
-        a.note_studio_write(&root, "src/idle.astro");
-        let _turn = a.active_chats.track(Some(1));
-        a.note_studio_write(&root, "src/mine.astro");
-        a.note_studio_write(Path::new("/other"), "src/b.astro");
-        assert_eq!(a.studio_writes_since(started, Some(&root)), vec!["src/mine.astro".to_string()]);
-        assert!(a.studio_writes_since(std::time::Instant::now(), Some(&root)).is_empty());
+    fn every_agent_stream_says_which_files_a_tool_may_change() {
+        use super::super::turns::Reach;
+        let files = |f: &str| Reach::Files(vec![f.to_string()]);
+        let long = format!("src/{}.astro", "a".repeat(300));
+        let read = |agent: &str, lines: &[String]| {
+            let mut acc = StreamAcc::default();
+            for l in lines {
+                parse_agent_line(agent, l, &mut acc);
+            }
+            acc.touches
+        };
+        let claude = |name: &str, input: Value| json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "t", "name": name, "input": input }] } }).to_string();
+        let done = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t" }] } }).to_string();
+        // The whole path, not the shortened one the chat shows.
+        assert_eq!(read("claude", &[claude("Write", json!({ "file_path": long })), done]), vec![Touch::start("t", files(&long)), Touch::done("t")]);
+        assert_eq!(read("claude", &[claude("Bash", json!({ "command": "ls" }))]), vec![Touch::start("t", Reach::Anything)]);
+        assert!(read("claude", &[claude("Read", json!({ "file_path": "a" })), claude("mcp__studio__studio_ask_user", json!({}))]).is_empty());
+
+        let item = |t: &str, item: Value| json!({ "type": t, "item": item }).to_string();
+        let change = json!({ "id": "c", "type": "file_change", "changes": [{ "path": "src/a.astro", "kind": "update" }] });
+        assert_eq!(read("codex", &[item("item.completed", change)]), vec![Touch::start("c", files("src/a.astro")), Touch::done("c")]);
+        let shell = json!({ "id": "s", "type": "command_execution", "command": "ls" });
+        assert_eq!(read("codex", &[item("item.started", shell.clone()), item("item.completed", shell)]), vec![Touch::start("s", Reach::Anything), Touch::done("s")]);
+
+        let mut acc = StreamAcc::default();
+        let mut state = OpenCodeSseState { session_id: "main".into(), ..Default::default() };
+        for status in ["running", "completed"] {
+            let part = json!({ "sessionID": "a subagent's", "type": "tool", "callID": "o", "tool": "edit", "state": { "status": status, "input": { "filePath": "src/a.astro" } } });
+            let shown = parse_opencode_sse_event(&json!({ "type": "message.part.updated", "properties": { "part": part } }).to_string(), &mut state, &mut acc);
+            assert!(shown.is_empty());
+        }
+        assert_eq!(acc.touches, vec![Touch::start("o", files("src/a.astro")), Touch::done("o")]);
     }
 
     #[test]
@@ -5143,7 +5228,7 @@ opencode/old-model
         }
         assert!(!path.exists(), "ephemeral Claude MCP config must be deleted on drop");
 
-        let oc_raw = build_opencode_mcp_config_json(&ep).expect("opencode config");
+        let oc_raw = build_opencode_mcp_config_json(&ep, false).expect("opencode config");
         let oc: Value = serde_json::from_str(&oc_raw).expect("valid opencode json");
         assert_eq!(oc["mcp"]["overtcms"]["type"], "remote");
         assert_eq!(oc["mcp"]["overtcms"]["enabled"], true);
@@ -5158,6 +5243,44 @@ opencode/old-model
             assert_eq!(v["mcpServers"]["studio"]["httpUrl"], "http://127.0.0.1:47820/__agent-mcp");
         }
         assert!(!gm_path.exists(), "ephemeral Gemini settings must be deleted on drop");
+    }
+
+    #[test]
+    fn opencode_asks_before_commands_addresses_and_other_folders_in_ask_mode_only() {
+        let ep = McpEndpoints { core_url: None, core_key: None, site_slug: "default", studio_url: "http://127.0.0.1:1/__agent-mcp", studio_token: "t" };
+        let rules = |full: bool, own: &str| -> Value {
+            serde_json::from_str::<Value>(&build_opencode_mcp_config_json_merged(&ep, full, Some(own)).unwrap()).unwrap()["permission"].clone()
+        };
+        let ask = json!({ "bash": "ask", "webfetch": "ask", "websearch": "ask", "external_directory": "ask" });
+        assert_eq!(rules(false, "{}"), ask);
+        // The person's own "allow" does not turn Ask mode off, and what they deny stays denied.
+        let own = rules(false, r#"{"permission":{"bash":{"*":"allow"},"webfetch":"deny","edit":"ask"}}"#);
+        assert_eq!((&own["bash"], &own["webfetch"], &own["edit"]), (&json!("ask"), &json!("deny"), &json!("ask")));
+        assert_eq!(rules(false, r#"{"permission":"allow"}"#)["bash"], "ask");
+        assert_eq!(rules(true, "{}"), Value::Null);
+
+        let session = opencode_session_rules(false);
+        let last = |p: &str| session.as_array().unwrap().iter().rev().find(|r| r["permission"] == p).map(|r| r["action"].clone());
+        for p in OPENCODE_ASKS {
+            assert_eq!(last(p), Some(json!("ask")), "{p}");
+        }
+        assert_eq!(opencode_session_rules(true).as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_attached_file_is_allowed_alone_and_only_to_read() {
+        let base = std::env::temp_dir().join(format!("overtcms-attached-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::fs::write(base.join("docs/brief.md"), "x").unwrap();
+        std::fs::write(base.join("docs/odd (1).md"), "x").unwrap();
+        let docs = std::fs::canonicalize(base.join("docs")).unwrap();
+        let att = |p: &str| ChatFileAttachment { filename: "f".into(), local_path: Some(base.join(p).to_string_lossy().to_string()), text_content: None };
+        let (_, allowed) = materialize_file_attachments(&base, &[att("docs/brief.md"), att("docs/odd (1).md")]);
+        assert_eq!(allowed, [docs.join("brief.md"), docs.join("odd (1).md")]);
+        let rules = claude_read_rules(&[docs.join("brief.md"), docs.clone(), docs.join("odd (1).md")]);
+        assert_eq!(rules, [format!("Read(/{}/brief.md)", docs.display()), format!("Read(/{}/**)", docs.display())]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -5292,7 +5415,7 @@ opencode/old-model
             studio_url: "http://127.0.0.1:47820/__agent-mcp",
             studio_token: "t",
         };
-        let merged = build_opencode_mcp_config_json_merged(&ep, Some(r#"{"theme":"dark","mcp":{"custom":{"type":"local"}}}"#)).unwrap();
+        let merged = build_opencode_mcp_config_json_merged(&ep, false, Some(r#"{"theme":"dark","mcp":{"custom":{"type":"local"}}}"#)).unwrap();
         let v: Value = serde_json::from_str(&merged).unwrap();
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["mcp"]["custom"]["type"], "local");

@@ -3,6 +3,7 @@
  * permanently delete them (no expiry). On OvertCMS Cloud, sites stay recoverable for 30 days.
  */
 import { useState } from "react";
+import { deleteThread } from "../../ai/threads";
 import { desktop, isLocalCore } from "../../desktop/desktop";
 import { sites as sitesApi } from "../../lib/api";
 import { isCloudMode, loadStudioTrash, purgeCloudSite, restoreCloudSite, useCloud, type CloudTrashedSite } from "../../lib/cloud";
@@ -40,7 +41,8 @@ function LocalTrashSettings() {
     setBusySlug(purging.slug);
     setPurgeError(null);
     try {
-      await desktop.purgeLocalSite(purging.slug);
+      const { chats } = await desktop.purgeLocalSite(purging.slug);
+      for (const id of chats) deleteThread(id); // the copies this window holds
       store.toast(`Permanently deleted ${purging.name}.`, "success");
       setPurging(null);
       setConfirmSlug("");

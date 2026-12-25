@@ -11,6 +11,7 @@ import { isObject } from "../../lib/patch";
 import { store, useStore, type Entry, type PublishItem, type View } from "../../lib/store";
 import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
+import { openPublish } from "../../shell/openPublish";
 import { Button, Empty, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { LocaleTag } from "../../shell/LocaleTag";
@@ -421,7 +422,7 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
                       <>
                         <RowAction icon="eye" label="Show preview on canvas" onClick={() => onShow({ kind: "route", path: "/" })} data-change-show="site-code" />
                         {s.allows("entries.publish") && (
-                          <RowAction icon="upload" label="Review and publish" onClick={() => s.setUi({ publishOpen: true })} data-change-publish="site-code" />
+                          <RowAction icon="upload" label="Review and publish" onClick={openPublish} data-change-publish="site-code" />
                         )}
                       </>
                     }

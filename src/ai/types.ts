@@ -188,6 +188,8 @@ export type ChatMessage =
       toolCalls: ToolCall[];
       /** The provider's own content blocks, replayed unchanged (thinking signatures, Gemini's thought signatures). */
       native?: NativeReply;
+      /** The local agent's own session this reply was given in. */
+      session?: string;
     }
   | { role: "tool"; results: ToolResult[] };
 
@@ -242,6 +244,9 @@ export interface ProviderRequest {
     runId?: string;
     permissionMode?: PermissionMode;
     resumeSessionId?: string | null;
+    /** The first of `messages` the resumed session has not seen. */
+    resumeFrom?: number;
+    /** Files and folders outside the site the person let this chat read. */
     extraDirs?: string[];
     fileAttachments?: Array<{
       filename: string;

@@ -68,7 +68,10 @@ export async function readSse(res: Response, onEvent: (e: SseEvent) => void, sig
   try {
     for (;;) {
       if (signal?.aborted) throw new ProviderError("Stopped.", 0, "aborted");
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch((err: unknown) => {
+        const e = networkError("the provider", err, signal);
+        throw e.kind === "aborted" ? e : new ProviderError("The connection dropped before the reply was finished. Check your connection, then try again.", 0, "network");
+      });
       if (done) break;
       for (const e of decoder.push(text.decode(value, { stream: true }))) onEvent(e);
     }

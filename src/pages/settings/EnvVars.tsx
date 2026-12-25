@@ -15,12 +15,13 @@ import {
   validateEnvKey,
   type SiteEnvSummary,
 } from "../../lib/siteEnv";
+import { useUnsaved } from "../../lib/unsaved";
 import { store, useStore } from "../../lib/store";
 import { scheduleSyncRefresh } from "../../lib/sync/engine";
 import { refreshPreview } from "../../lib/workspace";
 import { Button, Empty, FieldShell, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
-import { Loading, Section } from "./kit";
+import { Confirm, Loading, Section } from "./kit";
 
 export function EnvVarsSettings() {
   const s = useStore();
@@ -36,6 +37,7 @@ export function EnvVarsSettings() {
   const [bulkText, setBulkText] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  useUnsaved(Boolean(keyInput || valInput || bulkText.trim()));
 
   const [revealed, setRevealed] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -183,6 +185,7 @@ export function EnvVarsSettings() {
     }
   };
 
+  const [removing, setRemoving] = useState<string | null>(null);
   const normalizedKey = keyInput.trim().toUpperCase();
   const isPublicPreview = normalizedKey.startsWith("PUBLIC_");
 
@@ -319,7 +322,7 @@ export function EnvVarsSettings() {
                   <Button size="sm" kind="ghost" disabled={busy} onClick={() => void startEdit(v.key)} data-env-edit={v.key}>
                     Edit
                   </Button>
-                  <Button size="sm" kind="ghost" disabled={busy} onClick={() => void remove(v.key)} aria-label={`Remove ${v.key}`} data-env-delete={v.key}>
+                  <Button size="sm" kind="ghost" disabled={busy} onClick={() => setRemoving(v.key)} aria-label={`Remove ${v.key}`} data-env-delete={v.key}>
                     <Icon name="trash" size={14} />
                   </Button>
                 </div>
@@ -327,6 +330,19 @@ export function EnvVarsSettings() {
             );
           })}
         </ul>
+      )}
+      {removing && (
+        <Confirm
+          title={`Remove ${removing}?`}
+          action="Remove variable"
+          onClose={() => setRemoving(null)}
+          onConfirm={async () => {
+            await remove(removing);
+            setRemoving(null);
+          }}
+        >
+          Its saved value is deleted from this computer. The live site keeps it until you publish again.
+        </Confirm>
       )}
     </Section>
   );

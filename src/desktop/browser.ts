@@ -78,7 +78,7 @@ export type DesktopEvent =
   | { type: "title"; canvas: string; title: string }
   | { type: "open"; canvas: string; url: string }
   | { type: "closed"; canvas: string }
-  | { type: "page-key"; canvas: string; key: string; code: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean }
+  | { type: "page-key"; canvas: string; key: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean }
   | { type: "page-point"; canvas: string; info: PickedElement }
   /** A Google or GitHub sign-in to Cloud came back from the browser (server/desktop.rs). */
   | { type: "cloud-auth" }
@@ -307,11 +307,38 @@ const openViews = new Set<string>();
 export const setViewOpen = (id: string, open: boolean) => void (open ? openViews.add(id) : openViews.delete(id));
 export const isViewOpen = (id: string) => openViews.has(id);
 
+/** Why a view could not show its page, while that lasts (the Canvas says it, and the AI's tools). */
+const failures = new Map<string, string>();
+export const setViewFailure = (id: string, why: string | null) => void (why ? failures.set(id, why) : failures.delete(id));
+export const viewFailure = (id: string) => failures.get(id) ?? null;
+
+/** The chat beside the Canvas shows it again when asked (the person had closed it, a tool needs it). */
+const openers = new Set<() => void>();
+export function onOpenCanvas(fn: () => void): () => void {
+  openers.add(fn);
+  return () => void openers.delete(fn);
+}
+export function openCanvas() {
+  for (const fn of openers) fn();
+}
+
+/**
+ * The views Studio has open or kept hidden. Those no tab shows any more are closed, whichever pane
+ * opened them, and the next view waits for that: the app keeps a few views at most.
+ */
+let keptViews = new Set<string>();
+let closing: Promise<unknown> = Promise.resolve();
+export function keepViews(ids: readonly string[]) {
+  const gone = [...keptViews].filter((id) => !ids.includes(id));
+  keptViews = new Set(ids);
+  if (gone.length) closing = Promise.all([closing, ...gone.map((id) => canvasApi.close(id).catch(() => undefined))]);
+}
+
 /** Views left from before this page loaded (Studio reloaded): closed once, before the first opens. */
 let fresh: Promise<unknown> | null = null;
 export function freshStart(): Promise<unknown> {
   if (!fresh) fresh = canvasApi.reset().catch(() => undefined);
-  return fresh;
+  return fresh.then(() => closing);
 }
 
 /** Studio's own view takes the keyboard back (after a key pressed in the page opened a menu). */

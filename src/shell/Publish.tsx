@@ -6,6 +6,7 @@
  * follows the site's rebuild (the canvas reads /studio-build.json) from "Publishing…" to "Live".
  * The queue itself is pages/PublishQueue.tsx.
  */
+import { isLocalCore } from "../desktop/desktop";
 import { activeCloudProject, cloudState, isCloudMode } from "../lib/cloud";
 import { QueueList, QueueOptions, QueueResultView, publishLabel, usePublishQueue } from "../pages/PublishQueue";
 import { useStore } from "../lib/store";
@@ -42,7 +43,10 @@ export function PublishDialog() {
     s.setUi({ publishOpen: false });
     q.setResult(null);
   };
+  // A site on this computer: this saves the changes as published here. Going online is the Cloud dialog.
+  const onlyHere = isLocalCore();
   const liveSiteHref = (() => {
+    if (onlyHere) return undefined;
     if (isCloudMode()) {
       if (wsPreview.liveUrl && /^https?:\/\//i.test(wsPreview.liveUrl)) return wsPreview.liveUrl;
       const p = activeCloudProject();
@@ -57,11 +61,13 @@ export function PublishDialog() {
     return s.site?.baseUrl;
   })();
 
+  const publishNow = onlyHere ? "Publish on this computer" : "Publish live";
+
   if (q.result) {
     const ok = q.result.failed.length === 0 && !q.result.codeError;
     return (
       <Modal
-        title={ok ? "Published" : "Published with problems"}
+        title={onlyHere ? (ok ? "Published on this computer" : "Published here with problems") : ok ? "Published" : "Published with problems"}
         onClose={close}
         footer={
           <>
@@ -77,7 +83,7 @@ export function PublishDialog() {
         }
       >
         <QueueResultView result={q.result} />
-        {(q.result.published.length + q.result.deleted.length > 0 || q.result.codePublished) && <BuildStatus />}
+        {!onlyHere && (q.result.published.length + q.result.deleted.length > 0 || q.result.codePublished) && <BuildStatus />}
       </Modal>
     );
   }
@@ -95,7 +101,7 @@ export function PublishDialog() {
               Cancel
             </Button>
             <Button kind="primary" icon="upload" disabled data-confirm-publish>
-              Publish live
+              {publishNow}
             </Button>
           </>
         }
@@ -125,12 +131,12 @@ export function PublishDialog() {
       width={600}
       footer={
         <>
-          <span className="modal-foot-note muted small">{totalChanges === 0 ? "Everything is live." : blocked ? `${blocked} ${blocked === 1 ? "needs" : "need"} a fix first` : `${selectedTotal} of ${totalChanges} ${totalChanges === 1 ? "change" : "changes"}`}</span>
+          <span className="modal-foot-note muted small">{totalChanges === 0 ? onlyHere ? "Nothing is waiting." : "Everything is live." : blocked ? `${blocked} ${blocked === 1 ? "needs" : "need"} a fix first` : `${selectedTotal} of ${totalChanges} ${totalChanges === 1 ? "change" : "changes"}`}</span>
           <Button kind="ghost" onClick={close}>
             Cancel
           </Button>
           <Button kind="primary" icon={q.when === "later" ? "calendar" : "upload"} onClick={() => void q.publish()} disabled={q.busy || !canPublish} data-confirm-publish>
-            {q.when === "later" ? publishLabel(q) : q.busy ? "Publishing…" : "Publish live"}
+            {q.when === "later" ? publishLabel(q) : q.busy ? "Publishing…" : publishNow}
           </Button>
         </>
       }

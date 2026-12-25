@@ -688,7 +688,7 @@ pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
                     | "studio_list_local_dir"
                     | "studio_ask_user"
                     | "studio_browser_navigate"
-            );
+            ) || canvas_act(&name).is_some();
             let st = st.clone();
             answer_slowly(streams && slow, async move {
                 let res = call_tool(&st, &session, &name, args).await;
@@ -751,6 +751,74 @@ fn is_allowed_review_target(target: &str, allowed_origins: &[String]) -> bool {
     })
 }
 
+/// What a tool does to the page in the Canvas: reads it, or acts in it as the person would.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CanvasAct {
+    Read,
+    Act,
+}
+
+fn canvas_act(tool: &str) -> Option<CanvasAct> {
+    match tool {
+        "studio_browser_click" | "studio_browser_type" => Some(CanvasAct::Act),
+        "studio_browser_console" | "studio_browser_screenshot" | "studio_browser_snapshot" | "studio_browser_network" | "studio_review_page" => Some(CanvasAct::Read),
+        _ => None,
+    }
+}
+
+/// Whether a tool asks first on the page the Canvas is on. The site's own dev server and preview are
+/// free. Anywhere else (the Admin, another website) the page may be signed in as the person, so an
+/// agent there acts with their account: it asks in every mode, as publishing and deleting do.
+/// Gives the page's origin to ask about.
+fn canvas_asks(page: &str, own_origins: &[String]) -> Option<String> {
+    if page.is_empty() || page.starts_with("about:") || is_allowed_review_target(page, own_origins) {
+        return None;
+    }
+    Some(url::Url::parse(page).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| page.to_string()))
+}
+
+/// The origins the Canvas shows the site itself from: its preview, and its dev server.
+fn site_origins(st: &Shared) -> Vec<String> {
+    let mut own = vec![st.preview_url()];
+    own.extend(st.dev.status().url);
+    own
+}
+
+/// Holds a Canvas tool until the person allows it on this page (see `canvas_asks`). Reading may be
+/// allowed for the rest of the chat; each click and each text is asked for on its own.
+async fn canvas_allowed(st: &Shared, session: &AgentMcpSession, tool: &str, act: CanvasAct, args: &Value) -> Result<(), Value> {
+    let Some(canvas_id) = st.canvas.active_id() else { return Ok(()) };
+    // Where the browser itself says it is, never what the page says.
+    let page = st.canvas.read_state(&canvas_id).await.map_err(|e| tool_text(e, true))?.url;
+    let Some(origin) = canvas_asks(&page, &site_origins(st)) else { return Ok(()) };
+    let kept = format!("canvas-read:{origin}");
+    if act == CanvasAct::Read && session.approved_tools.lock().ok().is_some_and(|m| m.contains(&kept)) {
+        return Ok(());
+    }
+    // Without its query: an address may carry a sign-in token, and the card stays in the chat.
+    let shown = page.split(['?', '#']).next().unwrap_or(&page);
+    let input = json!({ "page": shown, "origin": origin, "act": tool.trim_start_matches("studio_browser_"), "reads": act == CanvasAct::Read, "input": args });
+    let a = st.agent_mcp.ask(&session.chat, "canvas_page", &input).await;
+    if !a.approved {
+        return Err(tool_text(a.result.unwrap_or_else(|| DECLINED.into()), true));
+    }
+    // The page may have moved while the card waited: the yes was for the page it named.
+    let now = st.canvas.read_state(&canvas_id).await.map_err(|e| tool_text(e, true))?.url;
+    let moved = match act {
+        CanvasAct::Read => canvas_asks(&now, &site_origins(st)).is_some_and(|o| o != origin),
+        CanvasAct::Act => now != page,
+    };
+    if moved || st.canvas.active_id().as_deref() != Some(canvas_id.as_str()) {
+        return Err(tool_text("The Canvas moved to another page while this waited for approval, so nothing was done. Look at the page again first.".into(), true));
+    }
+    if act == CanvasAct::Read && a.scope.as_deref() == Some("session") {
+        if let Ok(mut m) = session.approved_tools.lock() {
+            m.insert(kept);
+        }
+    }
+    Ok(())
+}
+
 fn local_path_preapproved(session: &AgentMcpSession, target: &Path) -> bool {
     if session.full_access {
         return true;
@@ -773,6 +841,13 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
         Ok(c) => c,
         Err(out) => return out,
     };
+    // A review of a named page goes to the site's own page first: nothing is read where the Canvas is now.
+    let opens_own_page = name == "studio_review_page" && args.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
+    if let Some(act) = canvas_act(name).filter(|_| !opens_own_page) {
+        if let Err(out) = canvas_allowed(st, session, name, act, &args).await {
+            return out;
+        }
+    }
     match name {
         "studio_request_env_var" => {
             let a = st.agent_mcp.ask(&session.chat, "request_env_var", &args).await;
@@ -1049,17 +1124,13 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             let path = args.get("path").and_then(Value::as_str).unwrap_or("/").trim();
             let dev_url = st.dev.status().url;
             let preview_url = st.preview_url();
-            let base = dev_url.clone().unwrap_or_else(|| preview_url.clone());
+            let base = dev_url.unwrap_or(preview_url);
             let target = if path.starts_with("http://") || path.starts_with("https://") {
                 path.to_string()
             } else {
                 format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
             };
-            let mut allowed_origins = vec![preview_url];
-            if let Some(du) = dev_url {
-                allowed_origins.push(du);
-            }
-            if !is_allowed_review_target(&target, &allowed_origins) {
+            if !is_allowed_review_target(&target, &site_origins(st)) {
                 return tool_text(format!("Refused to navigate outside the active site's local dev/preview origin: {target}"), true);
             }
             if let Err(e) = st.canvas.navigate(&canvas_id, &target) {
@@ -1109,19 +1180,13 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             if let Some(path) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                 let dev_url = st.dev.status().url;
                 let preview_url = st.preview_url();
-                let base = dev_url
-                    .clone()
-                    .unwrap_or_else(|| preview_url.clone());
+                let base = dev_url.unwrap_or(preview_url);
                 let target = if path.starts_with("http://") || path.starts_with("https://") {
                     path.to_string()
                 } else {
                     format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
                 };
-                let mut allowed_origins = vec![preview_url];
-                if let Some(du) = dev_url {
-                    allowed_origins.push(du);
-                }
-                if !is_allowed_review_target(&target, &allowed_origins) {
+                if !is_allowed_review_target(&target, &site_origins(st)) {
                     return tool_text(
                         format!("Refused to navigate studio_review_page outside the active dev/preview origin: {target}"),
                         true,
@@ -1305,6 +1370,25 @@ mod tests {
         drop(rx);
         assert!(!mcp.ask(&tx, "cms_manage_forms", &args).await.approved);
         assert!(mcp.asks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn canvas_tools_ask_first_on_the_admin_and_other_sites() {
+        let own = vec!["http://127.0.0.1:47821".to_string(), "http://127.0.0.1:4321".to_string()];
+        for page in ["", "about:blank", "http://127.0.0.1:4321/contact", "http://127.0.0.1:47821/"] {
+            assert_eq!(canvas_asks(page, &own), None, "{page}");
+        }
+        assert_eq!(canvas_asks("http://127.0.0.1:47824/?site=a", &own).as_deref(), Some("http://127.0.0.1:47824"));
+        assert_eq!(canvas_asks("https://admin.example.com/entries", &own).as_deref(), Some("https://admin.example.com"));
+        assert_eq!(canvas_asks("http://127.0.0.1:4321@evil.example/", &own).as_deref(), Some("http://evil.example"));
+        // Every tool that touches the page is held; only those that act in it are asked for each time.
+        for d in tool_definitions().as_array().unwrap() {
+            let name = d["name"].as_str().unwrap();
+            let touches = name == "studio_review_page" || (name.starts_with("studio_browser_") && !matches!(name, "studio_browser_navigate" | "studio_browser_device"));
+            assert_eq!(canvas_act(name).is_some(), touches, "{name}");
+        }
+        assert_eq!(canvas_act("studio_browser_click"), Some(CanvasAct::Act));
+        assert_eq!(canvas_act("studio_browser_type"), Some(CanvasAct::Act));
     }
 
     #[test]

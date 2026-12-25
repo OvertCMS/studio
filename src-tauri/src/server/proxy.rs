@@ -85,6 +85,37 @@ fn upstream_cookies(headers: &HeaderMap, scope: &str) -> Option<String> {
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
+const CLOUD_LOGOUT: &str = "/cloud-api/v1/auth/logout";
+
+/// Forgets this connection's cookies in the window. Signing out must work when Cloud cannot be
+/// reached too, and Studio's page cannot delete them itself (HttpOnly). A cookie sent to this path
+/// has one of its parents as its own path, so one expiry for each reaches it.
+fn expire_cookies(headers: &HeaderMap, scope: &str, path: &str) -> Vec<String> {
+    let mut paths = vec!["/".to_string()];
+    for (i, _) in path.match_indices('/').skip(1) {
+        paths.push(path[..i].to_string());
+        paths.push(path[..=i].to_string());
+    }
+    paths.push(path.to_string());
+    let cookies = upstream_cookies(headers, scope).unwrap_or_default();
+    let names: Vec<&str> = cookies.split("; ").filter_map(|p| p.split('=').next()).filter(|n| !n.is_empty()).collect();
+    names.iter().flat_map(|n| paths.iter().map(move |p| format!("{scope}{n}=; Path={p}; Max-Age=0; HttpOnly; SameSite=Lax"))).collect()
+}
+
+fn forget_session(sent: &HeaderMap, scope: &str, answer: &mut HeaderMap) {
+    for c in expire_cookies(sent, scope, CLOUD_LOGOUT) {
+        if let Ok(v) = HeaderValue::from_str(&c) {
+            answer.append(header::SET_COOKIE, v);
+        }
+    }
+}
+
+/// A request that brings its own key (an agent key's prompt) is answered as that key: the person's
+/// session is never added to it.
+fn uses_session(headers: &HeaderMap) -> bool {
+    !headers.contains_key(header::AUTHORIZATION)
+}
+
 /// A cookie the upstream sets, as the window keeps it: under the connection's prefix, without
 /// `Domain` or `Secure`, and (for Cloud) on the path Studio uses for it.
 fn rewrite_set_cookie(v: &str, scope: &str, path_prefix: &str) -> String {
@@ -127,7 +158,8 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
         }
     }
     let mut used_builtin_cookie: Option<String> = None;
-    if up.builtin_core {
+    let sign_in = uses_session(&parts.headers);
+    if up.builtin_core && sign_in {
         let cookie = st.local_core.ensure_fresh_auth(&st.http).await;
         if let Some(c) = cookie {
             if let Ok(v) = reqwest::header::HeaderValue::from_str(&c) {
@@ -135,7 +167,7 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
                 used_builtin_cookie = Some(c);
             }
         }
-    } else if let Some(c) = upstream_cookies(&parts.headers, &up.scope) {
+    } else if let Some(c) = upstream_cookies(&parts.headers, &up.scope).filter(|_| sign_in) {
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&c) {
             out.insert(reqwest::header::COOKIE, v);
         }
@@ -188,7 +220,8 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
         rb
     };
 
-    let can_retry = up.builtin_core && (no_body || buffered_body.is_some());
+    let can_retry = up.builtin_core && sign_in && (no_body || buffered_body.is_some());
+    let signing_out = parts.uri.path() == CLOUD_LOGOUT;
     let first_rb = build_req(out.clone(), buffered_body.clone(), stream_body);
 
     let mut res = match first_rb.send().await {
@@ -199,7 +232,11 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
             } else {
                 "Can't reach OvertCMS Cloud right now."
             };
-            return super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", msg);
+            let mut resp = super::error(StatusCode::BAD_GATEWAY, "upstream_unreachable", msg);
+            if signing_out {
+                forget_session(&parts.headers, &up.scope, resp.headers_mut());
+            }
+            return resp;
         }
     };
 
@@ -247,6 +284,9 @@ pub async fn http(st: &Shared, req: Request<Body>, up: Upstream) -> Response {
         if let Some(val) = value {
             h.append(hn, val);
         }
+    }
+    if signing_out {
+        forget_session(&parts.headers, &up.scope, h);
     }
     *resp.body_mut() = Body::from_stream(res.bytes_stream());
     resp
@@ -465,5 +505,31 @@ async fn relay(client: WebSocket, upstream: tokio_tungstenite::WebSocketStream<t
     tokio::select! {
         _ = to_upstream => {},
         _ = to_client => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_out_forgets_only_this_connections_cookies_on_every_path_they_can_have() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_static("ovd_c1__refresh=secret; ovd_local__session=keep; other=1"));
+        let mut out = HeaderMap::new();
+        forget_session(&h, "ovd_c1__", &mut out);
+        let set: Vec<&str> = out.get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).collect();
+        assert!(set.iter().all(|c| c.starts_with("ovd_c1__refresh=;") && c.contains("Max-Age=0") && !c.contains("secret")), "{set:?}");
+        for path in ["/", "/cloud-api", "/cloud-api/", "/cloud-api/v1/auth", CLOUD_LOGOUT] {
+            assert!(set.iter().any(|c| c.contains(&format!("; Path={path};"))), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_request_with_its_own_key_never_gets_the_persons_session() {
+        let mut h = HeaderMap::new();
+        assert!(uses_session(&h));
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer ocms_test"));
+        assert!(!uses_session(&h));
     }
 }

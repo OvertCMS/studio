@@ -156,7 +156,9 @@ export async function streamLocalAgent(
   const label = selectedModel ? `${agentLabel(agentId)} · ${modelLabel(selectedModel)}` : agentLabel(agentId);
   const latestUser = [...req.messages].reverse().find((m): m is Extract<ChatMessage, { role: "user" }> => m.role === "user");
   const resumeSessionId = req.agentOptions?.resumeSessionId?.trim() || "";
-  const prompt = resumeSessionId && latestUser ? latestUser.text.trim() : formatHistory(req.messages).trim();
+  // A resumed session knows its own turns: it gets the new message, with whatever others said since its last one.
+  const unheard = req.messages.slice(req.agentOptions?.resumeFrom ?? req.messages.length);
+  const prompt = !resumeSessionId || !latestUser ? formatHistory(req.messages).trim() : unheard.length > 1 ? `This chat went on without you since your last reply. What was said, the newest message last:\n\n${formatHistory(unheard)}` : latestUser.text.trim();
   if (!prompt) throw new ProviderError("Enter a message first.", 400, "bad");
 
   // Forward attached reference/media images from the latest user message so the CLI can inspect pixels on disk.

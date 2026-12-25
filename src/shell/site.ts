@@ -4,11 +4,11 @@
  * in this browser (or one an old address named), else Core's default site.
  */
 import { useEffect } from "react";
-import { stopRuntimesExceptSite } from "../ai/runtime";
-import { desktop, desktopInfo, isDesktop } from "../desktop/desktop";
-import { activeCloudProject, isCloudMode, useCloud } from "../lib/cloud";
+import { stopRuntimesElsewhere } from "../ai/runtime";
+import { desktop, desktopInfo, isDesktop, isLocalCore } from "../desktop/desktop";
+import { activeCloudProject, cloudState, isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
-import { isSyncRunning, refreshSyncStatus } from "../lib/sync/engine";
+import { getSyncStatus, isSyncRunning, refreshSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
 import { resetWorkspacePreview } from "../lib/workspace";
 import { navigate } from "../router";
@@ -79,12 +79,23 @@ export function useActiveSite() {
 /** A site's one-letter mark. */
 export const mark = (site: Pick<SiteInfo, "name" | "slug">) => (site.name || site.slug).slice(0, 1).toUpperCase();
 
-/** Live with nothing waiting, drafts waiting, or no address to be live at. */
+/** Whether this site was put online: an address typed in Settings says where it belongs, not that it is there. */
+function isLive(slug: string): boolean {
+  if (isCloudMode()) {
+    const { studioSites, activeProjectId } = cloudState();
+    return studioSites.some((x) => x.projectId === activeProjectId && x.siteSlug === slug && Boolean(x.liveSiteUrl));
+  }
+  return getSyncStatus().published.includes(slug);
+}
+
+/** Live with nothing waiting, drafts waiting, or not known to be online. */
 export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready" | "pending">): { tone: "live" | "draft" | "none"; text: string } {
   const drafts = s.slug === site.slug && s.ready ? s.pending.length : 0;
   if (drafts) return { tone: "draft", text: `${drafts} ${drafts === 1 ? "draft" : "drafts"}` };
-  if (site.baseUrl) return { tone: "live", text: "Live" };
-  return { tone: "none", text: "Not published anywhere" };
+  if (isLive(site.slug)) return { tone: "live", text: "Live" };
+  // Studio cannot tell for a site someone hosts themselves: it says only where it belongs.
+  if (site.baseUrl && !isLocalCore() && !isCloudMode()) return { tone: "none", text: site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") };
+  return { tone: "none", text: "Not published yet" };
 }
 
 /** Switches the active site. False when a sync is running or the site open now has changes that could not be saved. */
@@ -103,7 +114,7 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean }
       return false;
     }
   }
-  stopRuntimesExceptSite(slug);
+  stopRuntimesElsewhere(slug);
   const desktopSwitch = isDesktop() && !isCloudMode();
   if (desktopSwitch) {
     try {

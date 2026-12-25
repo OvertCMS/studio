@@ -53,6 +53,8 @@ function DockedApprovalBanner({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Only the person's own key press answers: never one a script made (a page in the Canvas can cause those).
+      if (!e.isTrusted) return;
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable);
       if (e.key === "Escape" && !inInput) {
@@ -332,6 +334,7 @@ function DockedQuestionBanner({
   useEffect(() => {
     if (!currentQ || collapsed || !(currentQ.options?.length ?? 0)) return;
     const onKey = (e: KeyboardEvent) => {
+      if (!e.isTrusted) return;
       const target = e.target as HTMLElement | null;
       const inInput = Boolean(target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable));
       const useAlt = inInput;

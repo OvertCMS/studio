@@ -163,9 +163,14 @@ fn acquire_single_instance(config_dir: &std::path::Path) -> Option<SingleInstanc
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return None;
+        // After an update the old Studio is still quitting as the new one starts: give it a moment.
+        let mut tries = 0;
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            tries += 1;
+            if tries > 30 {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     Some(SingleInstanceGuard(file))

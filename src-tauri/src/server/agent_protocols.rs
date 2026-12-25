@@ -9,6 +9,7 @@
 //! A turn has two halves. Connecting (process, handshake, session) may fail in a way the plain CLI
 //! would not, so the caller falls back to it; once the prompt is sent, the turn belongs to the driver.
 
+use super::turns::{reach_of, Reach, Touch};
 use super::agent_mcp::Answer;
 use super::agents::{is_core_write_tool, resolve_antigravity_model_for_effort, ActiveChats, ChatPidGuard, CHAT_IDLE_TIMEOUT, CHAT_MAX_TIMEOUT};
 use super::jsonrpc_stdio::{Envelope, InboundRpc, JsonRpcStdio, RpcError};
@@ -101,6 +102,8 @@ pub struct TurnHost {
     pub active_chats: ActiveChats,
     /// Shows a card in the chat and waits for the person's answer.
     pub ask: AskFn,
+    /// Told of each tool that starts or finishes and may change files.
+    pub touch: Arc<dyn Fn(Touch) + Send + Sync>,
 }
 
 
@@ -290,7 +293,8 @@ pub struct TurnParams {
     pub thinking_level: Option<String>,
     pub resume_session_id: Option<String>,
     pub full_access: bool,
-    pub approved_folders: Vec<PathBuf>,
+    /// Files and folders outside the site the person let this chat read.
+    pub approved_paths: Vec<PathBuf>,
     pub studio_mcp_url: String,
     pub studio_mcp_token: String,
     pub core_mcp_url: Option<String>,
@@ -439,17 +443,34 @@ fn tool_call_paths(call: &Value) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// What runs without asking: Studio's own tools (they ask for themselves), and reads and edits that
-/// stay inside the site folder or a folder the person already allowed.
-fn acp_call_is_preapproved(call: &Value, workspace_root: Option<&Path>, approved_folders: &[PathBuf]) -> bool {
+/// What a tool call may change, by its kind or the diff it carries.
+fn acp_reach(call: &Value) -> Option<Reach> {
+    let input = call.get("rawInput").unwrap_or(&Value::Null);
+    let has = |keys: &[&str]| keys.iter().any(|k| input.get(*k).is_some());
+    let diff = call.get("content").and_then(Value::as_array).is_some_and(|c| c.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("diff")));
+    match call.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "read" | "search" | "fetch" | "think" => None,
+        "execute" => Some(Reach::Anything),
+        "edit" | "delete" | "move" => Some(tool_call_paths(call).filter(|p| !p.is_empty()).map_or(Reach::Anything, Reach::Files)),
+        _ if has(&["CommandLine", "commandLine", "command_line", "command"]) => Some(Reach::Anything),
+        _ if diff || has(&["TargetFile"]) => tool_call_paths(call).filter(|p| !p.is_empty()).map(Reach::Files),
+        _ => None,
+    }
+}
+
+/// What runs without asking: Studio's own tools (they ask for themselves), reads and edits that stay
+/// inside the site folder, and reads (never edits) of what the person already allowed outside it.
+fn acp_call_is_preapproved(call: &Value, workspace_root: Option<&Path>, approved_paths: &[PathBuf]) -> bool {
     let input = call.get("rawInput").unwrap_or(&Value::Null);
     if studio_mcp_tool(call.get("title").and_then(Value::as_str).unwrap_or(""), input).is_some() {
         return true;
     }
     match call.get("kind").and_then(Value::as_str).unwrap_or("") {
         "think" => true,
-        "read" | "search" | "edit" | "delete" | "move" => tool_call_paths(call)
-            .is_some_and(|paths| !paths.is_empty() && paths.iter().all(|p| is_path_inside_workspace(p, workspace_root, approved_folders))),
+        kind @ ("read" | "search" | "edit" | "delete" | "move") => {
+            let outside: &[PathBuf] = if matches!(kind, "read" | "search") { approved_paths } else { &[] };
+            tool_call_paths(call).is_some_and(|paths| !paths.is_empty() && paths.iter().all(|p| is_path_inside_workspace(p, workspace_root, outside)))
+        }
         _ => false,
     }
 }
@@ -726,7 +747,7 @@ impl AcpSession {
 
     async fn handle(&self, host: &TurnHost, params: &TurnParams, tx: &mpsc::Sender<Value>, ev: InboundRpc, out: &mut ProtocolTurnResult) {
         match ev {
-            InboundRpc::Notification { method, params: p } if method == "session/update" => self.update(&p, tx, out).await,
+            InboundRpc::Notification { method, params: p } if method == "session/update" => self.update(host, &p, tx, out).await,
             InboundRpc::Request { id, method, params: p } if method == "session/request_permission" => self.permission(host, params, tx, id, &p),
             InboundRpc::Request { id, method, .. } => {
                 self.process.rpc.respond_error(id, METHOD_NOT_FOUND as i32, &format!("Unsupported client method: {method}"));
@@ -735,12 +756,16 @@ impl AcpSession {
         }
     }
 
-    async fn update(&self, p: &Value, tx: &mpsc::Sender<Value>, out: &mut ProtocolTurnResult) {
+    async fn update(&self, host: &TurnHost, p: &Value, tx: &mpsc::Sender<Value>, out: &mut ProtocolTurnResult) {
         if p.get("sessionId").and_then(Value::as_str).is_some_and(|s| s != self.session_id) {
             return;
         }
         let upd = p.get("update").unwrap_or(p);
         let id = upd.get("toolCallId").and_then(Value::as_str).unwrap_or("tool");
+        let is_call = matches!(upd.get("sessionUpdate").and_then(Value::as_str), Some("tool_call" | "tool_call_update"));
+        if let Some(reach) = acp_reach(upd).filter(|_| is_call) {
+            (host.touch)(Touch::start(id, reach));
+        }
         match upd.get("sessionUpdate").and_then(Value::as_str).unwrap_or("") {
             "agent_message_chunk" => {
                 if let Some(t) = upd.pointer("/content/text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
@@ -759,6 +784,7 @@ impl AcpSession {
             "tool_call_update" => {
                 let status = upd.get("status").and_then(Value::as_str).unwrap_or("");
                 if matches!(status, "completed" | "failed") {
+                    (host.touch)(Touch::done(id));
                     emit(tx, json!({ "type": "tool_done", "id": id, "isError": status == "failed" })).await;
                 }
             }
@@ -778,19 +804,33 @@ impl AcpSession {
 
         // The agent's own questions share this method: their options are answers, not permissions.
         if call.get("toolCallId").and_then(Value::as_str).is_some_and(|s| s.starts_with("interaction_")) {
+            let follow_up = params.run_id.clone().filter(|_| self.steers).map(|rid| (host.steer_hub.clone(), rid));
             tokio::spawn(async move {
                 let label = |o: &Value| o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 let card = questions_for_card(&json!({ "questions": [{
                     "question": call.get("title").and_then(Value::as_str).unwrap_or("Which one?"),
                     "options": options.iter().map(|o| json!({ "label": label(o) })).collect::<Vec<_>>(),
                 }] }));
-                let ans = ask(tx, "ask_user", card.clone()).await;
+                let ans = ask(tx.clone(), "ask_user", card.clone()).await;
                 let picked = answers_by_question(ans.result.as_deref()).remove("q1").and_then(|l| l.into_iter().next());
                 let option = options
                     .iter()
                     .find(|o| ans.approved && picked.as_deref() == Some(label(o).as_str()))
                     .and_then(|o| o.get("optionId").and_then(Value::as_str))
                     .map(str::to_string);
+                // This reply can only name an option. Words of the person's own go as a message, sent first:
+                // a question that ends unanswered may end the turn.
+                if let (None, Some(own)) = (&option, picked.filter(|p| ans.approved && !p.trim().is_empty())) {
+                    let question = call.get("title").and_then(Value::as_str).unwrap_or("your question");
+                    let message = format!("My answer to \"{question}\": {own}");
+                    let taken = match follow_up {
+                        Some((hub, run_id)) => hub.steer(&run_id, message).await,
+                        None => false,
+                    };
+                    if !taken {
+                        emit(&tx, json!({ "type": "notice", "message": "This version of Antigravity only takes one of its own options, so your typed answer did not reach it. Send it as a message." })).await;
+                    }
+                }
                 rpc.respond(id, selected(option));
             });
             return;
@@ -798,7 +838,7 @@ impl AcpSession {
 
         // Only ever this once: what "for this chat" covers is remembered by the chat, not by the agent.
         let allow = option_id(&options, &["allow_once", "allow_always"]);
-        if params.full_access || acp_call_is_preapproved(&call, params.workspace_root.as_deref(), &params.approved_folders) {
+        if params.full_access || acp_call_is_preapproved(&call, params.workspace_root.as_deref(), &params.approved_paths) {
             rpc.respond(id, selected(allow));
             return;
         }
@@ -1025,7 +1065,7 @@ impl CodexSession {
                     clock.touch();
                     match msg {
                         Some(InboundRpc::Notification { method, params: p }) => {
-                            if self.notified(&method, &p, tx, &mut state, &mut out).await {
+                            if self.notified(host, &method, &p, tx, &mut state, &mut out).await {
                                 break;
                             }
                         }
@@ -1069,7 +1109,7 @@ impl CodexSession {
     }
 
     /// Takes a notification; true when the turn is over.
-    async fn notified(&self, method: &str, p: &Value, tx: &mpsc::Sender<Value>, state: &mut CodexTurn, out: &mut ProtocolTurnResult) -> bool {
+    async fn notified(&self, host: &TurnHost, method: &str, p: &Value, tx: &mpsc::Sender<Value>, state: &mut CodexTurn, out: &mut ProtocolTurnResult) -> bool {
         if method == "account/rateLimits/updated" {
             if let Some((primary, pct)) = p.pointer("/rateLimits/primary").and_then(|w| Some((w, w.get("usedPercent")?.as_f64()?))) {
                 emit(tx, json!({
@@ -1083,6 +1123,19 @@ impl CodexSession {
                 .await;
             }
             return false;
+        }
+        // Of any thread: what a helper changes is this turn's work too.
+        if let Some(item) = p.get("item") {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("tool");
+            match method {
+                "item/started" => {
+                    if let Some(reach) = reach_of(item.get("type").and_then(Value::as_str).unwrap_or(""), item) {
+                        (host.touch)(Touch::start(id, reach));
+                    }
+                }
+                "item/completed" => (host.touch)(Touch::done(id)),
+                _ => {}
+            }
         }
         if !codex_event_is_ours(p, &self.thread_id, state.turn_id.as_deref()) {
             return false;
@@ -1231,6 +1284,7 @@ mod tests {
                 let a = answer.clone();
                 Box::pin(async move { a })
             }),
+            touch: Arc::new(|_| {}),
         }
     }
 
@@ -1244,7 +1298,7 @@ mod tests {
             thinking_level: None,
             resume_session_id: None,
             full_access: false,
-            approved_folders: vec![],
+            approved_paths: vec![],
             studio_mcp_url: "http://127.0.0.1:1/__agent-mcp".into(),
             studio_mcp_token: "t".into(),
             core_mcp_url: None,
@@ -1310,6 +1364,18 @@ mod tests {
         assert!(!allowed(json!({ "kind": "read", "rawInput": { "AbsolutePath": root.join(".env") } })));
         assert!(!allowed(json!({ "kind": "edit", "locations": [{ "path": root.join("a.md") }, { "path": "/etc/hosts" }] })));
         assert!(!allowed(json!({ "kind": "read", "rawInput": {} })));
+        // What the person allowed outside the site is there to read, never to change.
+        let docs = temp("approve-docs");
+        std::fs::write(docs.join("brief.md"), "x").unwrap();
+        std::fs::write(docs.join("other.md"), "x").unwrap();
+        let with = |kind: &str, file: &str, approved: PathBuf| acp_call_is_preapproved(&json!({ "kind": kind, "locations": [{ "path": docs.join(file) }] }), Some(&root), &[approved]);
+        assert!(with("read", "brief.md", docs.clone()) && with("search", "brief.md", docs.clone()));
+        for kind in ["edit", "delete", "move"] {
+            assert!(!with(kind, "brief.md", docs.clone()), "{kind}");
+        }
+        assert!(with("read", "brief.md", docs.join("brief.md")));
+        assert!(!with("read", "other.md", docs.join("brief.md")));
+        let _ = std::fs::remove_dir_all(&docs);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1488,6 +1554,32 @@ mod tests {
         assert_eq!((res.error, said(&events).as_str()), (None, "One.Two."));
         assert!(sent(&dir).iter().all(|m| m["jsonrpc"] == "2.0"));
         assert_eq!(sent_as(&dir, "session/new")["_meta"]["antigravity"]["eagerMcpServers"], json!(["studio"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_gets_an_answer_typed_instead_of_picked() {
+        let dir = temp("typed");
+        let script = r#"
+*'"initialize"'*) ok '{"agentInfo":{"version":"1.5.26"}}' ;;
+*'"authenticate"'*) ok '{}' ;;
+*'"session/new"'*) ok '{"sessionId":"s1"}' ;;
+*'"session/prompt"'*'Hello'*) first=$id
+  say '{"jsonrpc":"2.0","id":55,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"interaction_1","title":"Which color?"},"options":[{"optionId":"o1","name":"Blue"}]}}' ;;
+*'"session/prompt"'*) follow=$id ;;
+*'"id":55'*) say "{\"id\":$first,\"result\":{\"stopReason\":\"end_turn\"}}"
+  say '{"method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Teal it is."}}}}'
+  say "{\"id\":$follow,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+"#;
+        let h = host(&dir, Answer { approved: true, result: Some(r#"{"answers":{"q1":"A deep teal"}}"#.into()), scope: None });
+        let p = turn(&dir);
+        let session = connect("antigravity", &h, fake_cli(&dir, script), &p).await.unwrap();
+        let (res, events) = finish(session, &h, &p).await;
+        assert_eq!((res.error, said(&events).as_str()), (None, "Teal it is."));
+        let log = sent(&dir);
+        let at = |f: &dyn Fn(&Value) -> bool| log.iter().position(f).unwrap();
+        let answer = at(&|m| m["method"] == "session/prompt" && m["params"]["prompt"][0]["text"] == "My answer to \"Which color?\": A deep teal");
+        assert!(answer < at(&|m| m["id"] == 55 && m["result"]["outcome"]["outcome"] == "cancelled"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

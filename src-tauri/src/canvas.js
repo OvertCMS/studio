@@ -9,6 +9,12 @@
   const CFG = __OVERT_CANVAS__;
   const page = Math.random().toString(36).slice(2, 10);
   const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+  // What a message to Studio goes through, taken before the page's scripts can replace it: a page
+  // that swaps JSON.stringify would otherwise be handed the key.
+  const stringify = JSON.stringify;
+  const now = Date.now;
+  const POST = CFG.post;
+  const KEY = CFG.key;
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
   const one = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 
@@ -16,13 +22,19 @@
   let seq = 0;
   const outbox = [];
   function send(msg) {
-    const item = { msg: { ...msg, canvas: CFG.id, page, seq: ++seq }, sent: false, at: Date.now() };
-    outbox.push(item);
-    if (outbox.length > 40) outbox.shift();
+    const item = { msg: { ...msg, canvas: CFG.id, page, seq: ++seq }, sent: false, at: now() };
+    // (By hand, as all of this: the page can replace what arrays do.)
+    outbox[outbox.length] = item;
+    if (outbox.length > 40) {
+      for (let i = 1; i < outbox.length; i++) outbox[i - 1] = outbox[i];
+      outbox.length--;
+    }
     if (!nativeFetch) return;
     try {
       // The key travels in the body, never in the address (pages can list the addresses fetched).
-      nativeFetch(CFG.post, { method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", keepalive: true, body: JSON.stringify({ ...item.msg, k: CFG.key }) }).then(
+      // No prototype on either object: a getter or toJSON the page puts on Object.prototype would see them.
+      const body = stringify({ __proto__: null, ...item.msg, k: KEY });
+      nativeFetch(POST, { __proto__: null, method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", keepalive: true, body }).then(
         () => (item.sent = true),
         () => undefined,
       );
@@ -32,9 +44,14 @@
   }
   /** What could not be posted (a page's Content-Security-Policy): Studio picks it up. */
   function drain() {
-    const old = Date.now() - 800;
-    const out = outbox.filter((i) => !i.sent && i.at < old).map((i) => i.msg);
-    for (const i of outbox) if (i.at < old) i.sent = true;
+    const old = now() - 800;
+    const out = [];
+    for (let i = 0; i < outbox.length; i++) {
+      const item = outbox[i];
+      if (item.at >= old) continue;
+      if (!item.sent) out[out.length] = item.msg;
+      item.sent = true;
+    }
     return out;
   }
 
@@ -189,15 +206,20 @@
   document.addEventListener("DOMContentLoaded", hideToolbar, { once: true });
 
   // ------------------------------------------------------------------ keys Studio answers to
-  const STUDIO_KEYS = new Set(["k", "n", "o", "\\", ",", "p", "r", "t", "w", ".", "[", "]", "l", "-", "_", "=", "+", "0"]);
+  // (canvas.rs lets the same ones through, PAGE_KEYS. None acts by itself: ⌘. and Enter are not here.)
+  const STUDIO_KEYS = ["k", "n", "o", "\\", ",", "p", "r", "t", "w", "[", "]", "l", "-", "_", "=", "+", "0"];
+  const studioKey = (k) => {
+    for (let i = 0; i < STUDIO_KEYS.length; i++) if (STUDIO_KEYS[i] === k) return true;
+    return false;
+  };
   window.addEventListener("keydown", (e) => {
     if (!e.isTrusted || e.defaultPrevented) return;
     if (picking && e.key === "Escape") return;
     const mod = e.metaKey || e.ctrlKey;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if ((mod && !e.altKey && STUDIO_KEYS.has(k)) || (e.key === "Escape" && !mod)) {
+    if ((mod && !e.altKey && studioKey(k)) || (e.key === "Escape" && !mod && !e.altKey && !e.shiftKey)) {
       if (e.key !== "Escape") e.preventDefault();
-      send({ type: "key", key: e.key, code: e.code, meta: e.metaKey, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });
+      send({ type: "key", key: e.key, meta: e.metaKey, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });
     }
   });
 

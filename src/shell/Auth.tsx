@@ -455,11 +455,20 @@ export function AcceptInvite({ siteName, token, onDone }: { siteName: string; to
   );
 }
 
-export function Unreachable({ message: text, onRetry, onSwitch }: { message: string; onRetry: () => void; onSwitch?: () => void }) {
+/** `local`: it is the app's own Core that is not running, which "Try again" restarts. */
+export function Unreachable({ message: text, local = false, onRetry, onSwitch }: { message: string; local?: boolean; onRetry: () => void; onSwitch?: () => void }) {
   // The usual "not reachable" says nothing the title does not; anything more specific is shown.
   const plain = /^OvertCMS is not reachable/.test(text);
   return (
-    <Frame siteName="OvertCMS" title="can't reach OvertCMS" lead="Studio got no answer from OvertCMS. Check that it is running and that Studio points at it, then try again.">
+    <Frame
+      siteName="OvertCMS"
+      title="can't reach OvertCMS"
+      lead={
+        local
+          ? "The site engine on this computer is not running. Your sites are safe on disk. Try again to restart it."
+          : "Studio got no answer from OvertCMS. Check that it is running and that Studio points at it, then try again."
+      }
+    >
       {!plain && <ErrorLine error={text} />}
       <Button kind="primary" onClick={onRetry} className="auth-submit">
         Try again

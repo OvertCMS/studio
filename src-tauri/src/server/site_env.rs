@@ -198,6 +198,24 @@ fn env_file_path(config_dir: &Path, conn_id: &str, site_slug: &str) -> PathBuf {
     env_dir(config_dir).join(format!("{}.enc", hex::encode(sum.as_ref())))
 }
 
+/// What stands for a value in the link to Cloud, to see that it was edited since the last publish:
+/// HMAC-SHA256 under a key derived from the keychain's. Without that key, guessing even a short value
+/// against the link file is no use.
+fn value_digest(master: &[u8; 32], scope: &str, key: &str, value: &str) -> String {
+    use ring::hmac;
+    let derived = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, master), b"overtcms-studio env value digest v1");
+    let msg = serde_json::to_vec(&(scope, key, value)).unwrap_or_default();
+    hex::encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref()), &msg).as_ref())
+}
+
+/// Deletes a site's saved environment variables (when the site is permanently deleted).
+pub fn forget(config_dir: &Path, conn_id: &str, site_slug: &str) -> Result<(), String> {
+    match fs::remove_file(env_file_path(config_dir, conn_id, site_slug)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn has_any_encrypted_store(config_dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(env_dir(config_dir)) else {
         return false;
@@ -477,7 +495,15 @@ pub async fn handle(st: &Shared, method: &Method, rest: &[&str], req: Request<Bo
         },
         (Method::GET, ["sync-payload"]) => match load_for_process(&st.config_dir, &conn.id, &site_slug) {
             Ok(list) => {
-                let pairs: Vec<Value> = list.into_iter().map(|(k, v)| json!({ "key": k, "value": v })).collect();
+                let master = if list.is_empty() { Ok([0u8; 32]) } else { load_master_key(&st.config_dir, false) };
+                let master = match master {
+                    Ok(k) => k,
+                    Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "env_read_failed", &e),
+                };
+                let pairs: Vec<Value> = list
+                    .into_iter()
+                    .map(|(k, v)| json!({ "digest": value_digest(&master, &scope_id(&conn.id, &site_slug), &k, &v), "key": k, "value": v }))
+                    .collect();
                 no_store(json_response(StatusCode::OK, json!({ "vars": pairs })))
             }
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "env_read_failed", &e),
@@ -695,6 +721,21 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         assert!(summaries.iter().any(|s| s.key == "PUBLIC_POSTHOG_KEY" && s.is_public && s.masked == "••••9999"));
         assert!(summaries.iter().any(|s| s.key == "RESEND_API_KEY" && !s.is_public && s.masked == "••••1234"));
+
+        // The digest of a value is steady, differs per value, key, site and keychain key, and is not a bare hash.
+        let d = value_digest(&[1; 32], "conn1:site-a", "FLAG", "on");
+        assert_eq!(d, value_digest(&[1; 32], "conn1:site-a", "FLAG", "on"));
+        for other in [value_digest(&[1; 32], "conn1:site-a", "FLAG", "off"), value_digest(&[1; 32], "conn1:site-a", "FLAG2", "on"), value_digest(&[1; 32], "conn1:site-b", "FLAG", "on"), value_digest(&[2; 32], "conn1:site-a", "FLAG", "on")] {
+            assert_ne!(d, other);
+        }
+        assert_ne!(d, hex::encode(digest(&SHA256, b"on").as_ref()));
+
+        // Deleting the site for good removes only its own file, and doing it twice is fine.
+        write_store_unlocked(&tmp, "conn1", "site-b", &map).expect("write store");
+        forget(&tmp, "conn1", "site-a").unwrap();
+        forget(&tmp, "conn1", "site-a").unwrap();
+        assert!(!env_file_path(&tmp, "conn1", "site-a").exists());
+        assert_eq!(load_for_process(&tmp, "conn1", "site-b").unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

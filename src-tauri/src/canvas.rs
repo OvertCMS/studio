@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
 use tauri::{LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{broadcast, oneshot};
@@ -74,6 +74,50 @@ fn label_of(id: &str) -> String {
 /// Web addresses only: the views never open files, apps or the app's own schemes.
 pub fn allowed(u: &url::Url) -> bool {
     matches!(u.scheme(), "http" | "https" | "about" | "data" | "blob")
+}
+
+/// What a page in the Canvas may use of the computer.
+fn page_permission(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::Camera | PermissionKind::Microphone | PermissionKind::DisplayCapture => PermissionResponse::Deny,
+        _ => PermissionResponse::Default,
+    }
+}
+
+/// The shortcuts a page hands back to Studio (`STUDIO_KEYS` in canvas.js, src/canvas/pageKeys.ts), all
+/// with ⌘ or Ctrl. Each only moves around or opens something: never Enter, nor ⌘. (stops the agent).
+const PAGE_KEYS: [&str; 17] = ["k", "n", "o", "\\", ",", "p", "r", "t", "w", "[", "]", "l", "-", "_", "=", "+", "0"];
+
+/// A key pressed in a page, if Studio answers to it: one of `PAGE_KEYS` with its modifier, or a plain
+/// Escape (which Studio only uses to leave the expanded Canvas).
+fn page_key(m: &Value) -> Option<Value> {
+    let key = m.get("key").and_then(Value::as_str)?;
+    let on = |k: &str| m.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let (meta, ctrl, shift, alt) = (on("meta"), on("ctrl"), on("shift"), on("alt"));
+    if alt {
+        return None;
+    }
+    let known = if meta || ctrl { PAGE_KEYS.contains(&key.to_ascii_lowercase().as_str()) } else { key == "Escape" && !shift };
+    known.then(|| json!({ "type": "page-key", "key": key, "meta": meta, "ctrl": ctrl, "shift": shift, "alt": false }))
+}
+
+/// What Studio is told of a page's message: known kinds and their own fields only. `here`: the page's
+/// address, as the browser has it.
+fn page_event(m: &Value, here: &str) -> Option<Value> {
+    let text = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("");
+    match text("type") {
+        "key" => page_key(m),
+        "point" => m.get("info").filter(|i| i.is_object()).map(|i| json!({ "type": "page-point", "info": i })),
+        "point-cancel" => Some(json!({ "type": "page-point-cancel" })),
+        // A page moves itself (pushState) only within its own site: it cannot name another in the address bar.
+        "nav" => {
+            let (to, at) = (url::Url::parse(text("url")).ok()?, url::Url::parse(here).ok()?);
+            (to.origin() == at.origin()).then(|| json!({ "type": "page-nav", "url": to.as_str(), "title": text("title") }))
+        }
+        "focus" => Some(json!({ "type": "page-focus" })),
+        "error" => Some(json!({ "type": "page-error", "text": text("text") })),
+        _ => None,
+    }
 }
 
 impl Canvas {
@@ -144,6 +188,9 @@ impl Canvas {
             .devtools(true)
             .profile_identifier(PROFILE)
             .focused(false)
+            // A page never gets the camera or the microphone: macOS would answer with the permission
+            // the person gave Studio itself (dictation), without asking them.
+            .on_permission_request(|_wv, kind| page_permission(kind))
             .on_navigation(move |u| {
                 if allowed(u) {
                     return true;
@@ -193,7 +240,10 @@ impl Canvas {
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = webview.with_webview(|pw| unsafe { crate::webkit::set_inspectable(pw.inner()) });
+            let _ = webview.with_webview(|pw| unsafe {
+                crate::webkit::set_inspectable(pw.inner());
+                crate::webkit::show_dialogs(pw.inner());
+            });
         }
         if let Ok(mut v) = self.views.lock() {
             v.insert(canvas_id, View { webview, visible, bounds, theme: None, last: ViewState::default(), zoom: 1.0, mobile: false });
@@ -354,15 +404,15 @@ impl Canvas {
     }
 
     pub fn devtools(&self, id: &str) -> Result<()> {
-        #[cfg(debug_assertions)]
+        let wv = self.webview(id)?;
+        #[cfg(target_os = "macos")]
         {
-            self.webview(id)?.open_devtools();
-            return Ok(());
+            wv.with_webview(|pw| unsafe { crate::webkit::show_inspector(pw.inner()) }).map_err(|e| e.to_string())
         }
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(target_os = "macos"))]
         {
-            let _ = self.webview(id)?;
-            Err("Developer tools are only enabled in debug builds.".into())
+            let _ = wv;
+            Err("The inspector needs macOS for now.".into())
         }
     }
 
@@ -447,12 +497,11 @@ impl Canvas {
         }
     }
 
-    /// A message a page posted (a key, a pick, a move): once each, onto the events stream.
-    pub fn message(&self, mut m: Value) {
+    /// A message a page posted (a key, a pick, a move): once each, onto the events stream. Both ways
+    /// in (`/__canvas/msg` and `drain`) end here, and a hostile page can forge either.
+    pub fn message(&self, m: Value) {
         let Some(canvas) = m.get("canvas").and_then(Value::as_str).map(str::to_string) else { return };
-        if !self.views.lock().map(|v| v.contains_key(&canvas)).unwrap_or(false) {
-            return;
-        }
+        let Some(here) = self.views.lock().ok().and_then(|v| v.get(&canvas).map(|x| x.last.url.clone())) else { return };
         let id = format!("{}:{}:{}", canvas, m.get("page").and_then(Value::as_str).unwrap_or(""), m.get("seq").and_then(Value::as_u64).unwrap_or(0));
         if let Ok(mut seen) = self.seen.lock() {
             if seen.contains(&id) {
@@ -463,15 +512,10 @@ impl Canvas {
                 seen.pop_front();
             }
         }
-        let kind = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        if !matches!(kind.as_str(), "key" | "point" | "point-cancel" | "nav" | "focus" | "error") {
-            return;
+        if let Some(mut out) = page_event(&m, &here) {
+            out["canvas"] = json!(canvas);
+            self.emit(out);
         }
-        if let Some(o) = m.as_object_mut() {
-            o.remove("k");
-            o.insert("type".into(), json!(format!("page-{kind}")));
-        }
-        self.emit(m);
     }
 
     /// Runs a script in the page and gives its value (JSON). Exceptions come back as errors.
@@ -575,5 +619,58 @@ pub async fn eval_in(wv: &Webview, expr: &str, timeout: Duration) -> Result<Valu
         Ok(v.get("value").cloned().unwrap_or(Value::Null))
     } else {
         Err(v.get("error").and_then(Value::as_str).unwrap_or("The script failed.").to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(k: &str, meta: bool, alt: bool) -> Option<Value> {
+        page_event(&json!({ "type": "key", "key": k, "meta": meta, "alt": alt }), "http://127.0.0.1:4321/")
+    }
+
+    #[test]
+    fn a_page_can_only_send_studio_safe_shortcuts() {
+        for k in PAGE_KEYS {
+            assert!(key(k, true, false).is_some(), "{k}");
+            assert!(key(k, false, false).is_none(), "{k} without its modifier");
+            assert!(key(k, true, true).is_none(), "{k} with alt");
+        }
+        assert!(key("K", true, false).is_some());
+        for k in ["Enter", "Escape", "NumpadEnter", " ", ".", "1", "f", "s", "Backspace", "", "kk"] {
+            assert!(key(k, true, false).is_none(), "{k:?} with \u{2318}");
+        }
+        for k in ["Enter", "1", "?", "Tab"] {
+            assert!(key(k, false, false).is_none(), "{k:?}");
+        }
+        assert!(key("Escape", false, false).is_some());
+        assert!(page_key(&json!({ "key": "Escape", "shift": true })).is_none());
+    }
+
+    #[test]
+    fn both_ways_in_pass_through_the_same_check() {
+        // A forged message carries fields of its own: only the known ones go on.
+        let out = page_event(&json!({ "type": "key", "key": "k", "meta": true, "k": "secret", "code": "Enter", "extra": 1 }), "").unwrap();
+        assert_eq!(out, json!({ "type": "page-key", "key": "k", "meta": true, "ctrl": false, "shift": false, "alt": false }));
+        for forged in [json!({ "type": "menu-action", "action": "publish" }), json!({ "type": "update" }), json!({ "type": "point" }), json!({ "type": "point", "info": "x" }), json!({})] {
+            assert!(page_event(&forged, "http://127.0.0.1:4321/").is_none(), "{forged}");
+        }
+    }
+
+    #[test]
+    fn a_page_cannot_claim_another_sites_address() {
+        let nav = |to: &str| page_event(&json!({ "type": "nav", "url": to, "title": "T" }), "http://127.0.0.1:4321/a");
+        assert_eq!(nav("http://127.0.0.1:4321/b?x=1#y").unwrap()["url"], "http://127.0.0.1:4321/b?x=1#y");
+        assert!(nav("https://bank.example/").is_none());
+        assert!(nav("http://127.0.0.1:47824/").is_none());
+        assert!(nav("not an address").is_none());
+    }
+
+    #[test]
+    fn pages_never_get_the_camera_or_the_microphone() {
+        for k in [PermissionKind::Camera, PermissionKind::Microphone, PermissionKind::DisplayCapture] {
+            assert!(matches!(page_permission(k), PermissionResponse::Deny));
+        }
     }
 }

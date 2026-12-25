@@ -25,6 +25,8 @@ export interface DesktopInfo {
   devServer: boolean;
   /** True when Studio Desktop is running its built-in local OvertCMS Core engine. */
   localCore: boolean;
+  /** Why the built-in Core is not running (it failed to start, or stopped). */
+  coreError?: string;
   /** Currently active site slug inside the active Core connection. */
   activeSite?: string;
   /**
@@ -63,6 +65,14 @@ export interface LocalFileReadResult {
   content: string;
 }
 
+/** What the person let a chat read outside the site folder. */
+export interface LocalAccess {
+  /** Files, and folders with all they hold. */
+  approved: string[];
+  /** The chat runs with full access. */
+  fullAccess?: boolean;
+}
+
 export interface LocalDirListResult {
   path: string;
   entries: Array<{ name: string; path: string; kind: "file" | "dir"; bytes: number }>;
@@ -98,6 +108,8 @@ export class DesktopError extends Error {
   constructor(
     message: string,
     readonly code = "desktop_error",
+    /** The path the answer is about, with every link and ".." followed. */
+    readonly path?: string,
   ) {
     super(message);
   }
@@ -109,13 +121,15 @@ export async function call<T>(path: string, init: RequestInit = {}): Promise<T> 
     ...init,
     headers: { Accept: "application/json", ...(init.body && typeof init.body === "string" ? { "Content-Type": "application/json" } : {}), ...init.headers },
   });
-  const body = (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string } } & T;
-  if (!res.ok) throw new DesktopError(body.error?.message ?? `The app could not do that (${res.status}).`, body.error?.code);
+  const body = (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string; path?: string } } & T;
+  if (!res.ok) throw new DesktopError(body.error?.message ?? `The app could not do that (${res.status}).`, body.error?.code, body.error?.path);
   return body;
 }
 
 export const desktop = {
   state: () => call<DesktopState>("/state"),
+  /** Stops the built-in Core if it runs, and starts it again. Rejects with the reason when it can't. */
+  restartCore: () => call<{ ok: boolean }>("/core/restart", { method: "POST" }),
   addCore: (coreUrl: string, workspaceDir?: string) => call<DesktopState>("/connections", { method: "POST", body: JSON.stringify({ kind: "core", coreUrl, workspaceDir: workspaceDir || undefined }) }),
   addCloud: () => call<DesktopState>("/connections", { method: "POST", body: JSON.stringify({ kind: "cloud" }) }),
   activate: (id: string) => call<DesktopState>(`/connections/${encodeURIComponent(id)}/activate`, { method: "POST" }),
@@ -123,15 +137,16 @@ export const desktop = {
   pickFolder: () => call<PickedFolder>("/pick-folder", { method: "POST" }),
   pickLocalFolder: () => call<{ folder: { path: string; name: string } | null; skippedSecret?: boolean }>("/pick-local-folder", { method: "POST" }),
   pickFiles: () => call<{ files: PickedLocalFile[]; skippedSecrets?: number }>("/pick-files", { method: "POST" }),
-  readLocalFile: (path: string, startLine?: number, endLine?: number) =>
+  /** Reads a file of this computer. Outside the site folder only what `access` covers; anything else fails with `approval_required`. */
+  readLocalFile: (path: string, access: LocalAccess, startLine?: number, endLine?: number) =>
     call<LocalFileReadResult>("/local-file/read", {
       method: "POST",
-      body: JSON.stringify({ path, ...(startLine ? { startLine } : {}), ...(endLine ? { endLine } : {}) }),
+      body: JSON.stringify({ path, ...access, ...(startLine ? { startLine } : {}), ...(endLine ? { endLine } : {}) }),
     }),
-  listLocalDir: (path: string, limit?: number) =>
+  listLocalDir: (path: string, access: LocalAccess, limit?: number) =>
     call<LocalDirListResult>("/local-file/list", {
       method: "POST",
-      body: JSON.stringify({ path, ...(limit ? { limit } : {}) }),
+      body: JSON.stringify({ path, ...access, ...(limit ? { limit } : {}) }),
     }),
   setBusy: (busy: boolean) => call<{ ok: boolean; busy: boolean }>("/busy", { method: "POST", body: JSON.stringify({ busy }) }),
   openExternal: (url: string) => call<{ ok: boolean }>("/open-external", { method: "POST", body: JSON.stringify({ url }) }),
@@ -158,38 +173,25 @@ export const desktop = {
   restoreLocalSite: (slug: string) =>
     call<{ ok: boolean; slug: string }>(`/local-sites/${encodeURIComponent(slug)}/restore`, { method: "POST" }),
   purgeLocalSite: (slug: string) =>
-    call<{ ok: boolean; purged: boolean; slug: string }>(`/local-sites/${encodeURIComponent(slug)}`, { method: "DELETE" }),
+    call<{ ok: boolean; purged: boolean; slug: string; chats: string[] }>(`/local-sites/${encodeURIComponent(slug)}`, { method: "DELETE" }),
+  /** An import's first half: the site's code in a folder, and a new empty site for it in this computer's Core. */
   cloneSite: (
     params: {
       dir: string;
-      coreUrl: string;
-      projectId: string;
-      projectName: string;
       siteSlug: string;
       siteName: string;
-      liveUrl?: string;
-      deliveryUrl?: string;
-      orgId?: string;
     },
     zip: Blob,
   ) => {
-    const q = new URLSearchParams({
-      dir: params.dir,
-      coreUrl: params.coreUrl,
-      projectId: params.projectId,
-      projectName: params.projectName,
-      siteSlug: params.siteSlug,
-      siteName: params.siteName,
-      ...(params.liveUrl ? { liveUrl: params.liveUrl } : {}),
-      ...(params.deliveryUrl ? { deliveryUrl: params.deliveryUrl } : {}),
-      ...(params.orgId ? { orgId: params.orgId } : {}),
-    });
-    return call<{ ok: boolean; folder: string; connectionId: string }>(`/clone-site?${q.toString()}`, {
+    const q = new URLSearchParams(params);
+    return call<{ ok: boolean; folder: string; slug: string }>(`/clone-site?${q.toString()}`, {
       method: "POST",
       body: zip,
       headers: { "Content-Type": "application/zip" },
     });
   },
+  /** Takes back an import that did not finish: its site, its folder's files, and what was open before. */
+  discardClone: (slug: string) => call<{ ok: boolean }>(`/clone-site/${encodeURIComponent(slug)}`, { method: "DELETE" }),
 };
 
 /**

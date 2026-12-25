@@ -6,7 +6,7 @@
 //! - `/admin-api`, `/agent`, `/delivery`, `/mcp`, `/oauth`, `/.well-known`: passed to the active
 //!   connection's Core (WebSockets too).
 //! - `/cloud-api/…`: passed to OvertCMS Cloud's API, for a Cloud connection.
-//! - `/workspace-api/v1/…`: the site's code on this computer: files, search, Git snapshots, builds.
+//! - `/workspace-api/v1/…`: the site's code on this computer: files, search, snapshots, builds.
 //! - `/desktop-api/v1/…`: what only the app can do: connections, folders, the keychain, the browser,
 //!   the site's dev server (`devserver.rs`), the Canvas's browser views (`canvas_api.rs`) and the
 //!   events stream.
@@ -34,9 +34,11 @@ mod preview;
 mod proxy;
 pub mod site_env;
 mod sitecheck;
+mod snapshots;
 pub mod speech;
 mod sync;
 pub mod templates;
+mod turns;
 mod webfetch;
 mod workspace;
 
@@ -61,10 +63,12 @@ pub async fn start(st: Shared) -> std::io::Result<(u16, u16)> {
     st.set_ports(port, preview_port);
 
     // Boot the bundled local OvertCMS Core engine so Studio opens straight into local sites
-    // with zero sign-in wall. If unavailable (e.g. stripped dev build), fall back cleanly.
+    // with zero sign-in wall. When it can't start, Studio shows the reason (`coreError` in
+    // /studio-config.json) and "Try again" restarts it.
     if let Ok(core_url) = st.local_core.start(&st.config_dir, &st.http).await {
         st.ensure_local_connection(core_url);
     }
+    tauri::async_runtime::spawn(supervise_core(st.clone()));
 
     let app = Router::new().fallback(dispatch).with_state(st.clone());
     tauri::async_runtime::spawn(async move {
@@ -84,6 +88,31 @@ pub async fn start(st: Shared) -> std::io::Result<(u16, u16)> {
         }
     }
     Ok((port, preview_port))
+}
+
+/// Starts the local Core again when it exits on its own. A Core that keeps exiting is left stopped,
+/// with its reason on screen, rather than started forever.
+async fn supervise_core(st: Shared) {
+    let mut recent: Vec<std::time::Instant> = Vec::new();
+    loop {
+        st.local_core.wait_for_crash().await;
+        if !may_restart(&mut recent, std::time::Instant::now()) {
+            continue;
+        }
+        if let Ok(core_url) = st.local_core.start(&st.config_dir, &st.http).await {
+            st.ensure_local_connection(core_url);
+        }
+    }
+}
+
+/// At most three automatic restarts in five minutes.
+fn may_restart(recent: &mut Vec<std::time::Instant>, now: std::time::Instant) -> bool {
+    recent.retain(|t| now.duration_since(*t) < std::time::Duration::from_secs(300));
+    if recent.len() >= 3 {
+        return false;
+    }
+    recent.push(now);
+    true
 }
 
 /// The port asked for, or the next free one after it.
@@ -310,6 +339,15 @@ fn percent_decode_path(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_core_that_keeps_crashing_is_not_restarted_forever() {
+        let t0 = std::time::Instant::now();
+        let mut recent = Vec::new();
+        assert!((0..3).all(|_| may_restart(&mut recent, t0)));
+        assert!(!may_restart(&mut recent, t0));
+        assert!(may_restart(&mut recent, t0 + std::time::Duration::from_secs(301)));
+    }
 
     #[test]
     fn delivery_proxy_blocks_all_dotdot_variants() {

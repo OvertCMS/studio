@@ -138,9 +138,11 @@ export interface ApiTransportConfig {
 
 let transport: ApiTransportConfig | null = null;
 
-/** Configures Cloud proxy transport (pass null to restore default same-origin Core mode). */
-export function configureApiTransport(next: ApiTransportConfig | null) {
+/** Configures Cloud proxy transport (pass null to restore default same-origin Core mode). Returns the one in use until now. */
+export function configureApiTransport(next: ApiTransportConfig | null): ApiTransportConfig | null {
+  const before = transport;
   transport = next;
+  return before;
 }
 
 const resolveUrl = (path: string) => (transport && path.startsWith("/") ? `${transport.corePrefix}${path}` : path);

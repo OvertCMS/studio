@@ -290,13 +290,15 @@ async function localJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     let msg = `Workspace request failed (${res.status}).`;
+    let code: string | undefined;
     try {
-      const j = (await res.json()) as { error?: { message?: string } };
+      const j = (await res.json()) as { error?: { code?: string; message?: string } };
       if (j.error?.message) msg = j.error.message;
+      code = j.error?.code;
     } catch {
       // Ignore parse errors.
     }
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { code });
   }
   return (await res.json()) as T;
 }

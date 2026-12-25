@@ -15,7 +15,8 @@
  * received it: it is never read from an export, planned or written to a patch, so test submissions
  * on this computer cannot reach Cloud's inbox and Cloud's cannot be replaced. Core's import upserts a
  * form by its slug and leaves its submissions and CAPTCHA secret alone, and a form deleted on one
- * side is never deleted on the other, because its submissions would go with it.
+ * side is never deleted on the other, because its submissions would go with it. The review says so
+ * (`deletedHere`).
  *
  * Pure: zero I/O. `engine.ts` fetches exports, syncs media first, and executes the plan.
  */
@@ -82,6 +83,8 @@ export interface ContentSyncPlan {
   push: ContentSyncItem[];
   pull: ContentSyncItem[];
   conflicts: ContentConflict[];
+  /** Deleted here, unchanged and still there on Cloud. An import never deletes: only what the person confirms goes (see `canDeleteLive`). */
+  deletedHere: ContentSyncItem[];
   unchanged: number;
   firstSync: boolean;
 }
@@ -158,34 +161,62 @@ function stableStringify(v: unknown): string {
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
+const mediaToken = (m: PortableMediaRecord) => (m.sha256 ? `media:sha256:${m.sha256}` : `media:id:${m.id}`);
+
+/** Addresses in text and HTML: absolute, or from the site's root. Stops at quotes, also escaped ones (`&#34;`, `\"`). */
+const URL_IN_TEXT = /(?:https?:\/\/|\/)[^\s"'<>()\\&]+/g;
+/** Core's own media routes: `/delivery/v1/media/<id>`, and the short `/media/<id>`. */
+const MEDIA_ROUTE = /^(?:https?:\/\/[^/]+)?\/(?:delivery\/v1\/)?media\/([A-Za-z0-9_-]+)/;
+/**
+ * An asset named by its id inside a string: `<img data-asset-id="…">` in rich text, and `assetId` or
+ * `posterAssetId` in the JSON of a `<cms-block data-props="…">`, where the quotes are escaped.
+ */
+const ASSET_ID_IN_TEXT = /((?:data-asset-id|assetId|posterAssetId)(?:\\|&quot;|&#34;|&#39;|["'=:\s])+)([A-Za-z0-9_-]+)/g;
+
+/** Replaces the media addresses in a string; `to` gives the new address, or undefined to leave one alone. */
+function replaceMediaUrls(text: string, mediaById: Record<string, PortableMediaRecord>, mediaByUrl: Map<string, PortableMediaRecord>, to: (m: PortableMediaRecord) => string | undefined): string {
+  if (!text.includes("/")) return text;
+  return text.replace(URL_IN_TEXT, (url) => {
+    const exact = mediaByUrl.get(url);
+    if (exact) return to(exact) ?? url;
+    const route = MEDIA_ROUTE.exec(url);
+    const m = route ? mediaById[route[1]!] : undefined;
+    const next = m && to(m);
+    return next === undefined ? url : next + url.slice(route![0].length);
+  });
+}
+
 function collectAndNormalizeMedia(
   value: unknown,
   mediaById: Record<string, PortableMediaRecord>,
   mediaByUrl: Map<string, PortableMediaRecord>,
   found: Set<string>,
 ): unknown {
-  if (value === null || value === undefined || typeof value !== "object") {
-    if (typeof value === "string" && mediaByUrl.has(value)) {
-      const m = mediaByUrl.get(value)!;
+  if (typeof value === "string") {
+    const token = (m: PortableMediaRecord) => {
       found.add(m.id);
-      return m.sha256 ? `media:sha256:${m.sha256}` : `media:id:${m.id}`;
-    }
-    return value;
+      return mediaToken(m);
+    };
+    return replaceMediaUrls(value, mediaById, mediaByUrl, token).replace(ASSET_ID_IN_TEXT, (all, before: string, id: string) => {
+      const m = mediaById[id];
+      return m ? before + token(m) : all;
+    });
   }
+  if (value === null || value === undefined || typeof value !== "object") return value;
   if (Array.isArray(value)) {
     return value.map((item) => collectAndNormalizeMedia(item, mediaById, mediaByUrl, found));
   }
   const obj = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  const assetId = str(obj.assetId);
-  const mediaMatch = assetId ? mediaById[assetId] : undefined;
-  if (mediaMatch) found.add(mediaMatch.id);
+  const mediaMatch = mediaById[str(obj.assetId)];
   for (const [k, v] of Object.entries(obj)) {
-    if (k === "assetId" && mediaMatch) {
-      out[k] = mediaMatch.sha256 ? `media:sha256:${mediaMatch.sha256}` : mediaMatch.id;
+    const named = k === "assetId" || k === "posterAssetId" ? mediaById[str(v)] : undefined;
+    if (named) {
+      found.add(named.id);
+      out[k] = named.sha256 ? mediaToken(named) : named.id;
     } else if (k === "url" && mediaMatch && typeof v === "string") {
       // Media URL differs between local Core and Cloud R2; normalize to SHA-256/ID so synced entries match.
-      out[k] = mediaMatch.sha256 ? `media:sha256:${mediaMatch.sha256}` : mediaMatch.id;
+      out[k] = mediaMatch.sha256 ? mediaToken(mediaMatch) : mediaMatch.id;
     } else {
       out[k] = collectAndNormalizeMedia(v, mediaById, mediaByUrl, found);
     }
@@ -327,7 +358,8 @@ function entryLabel(d: Record<string, unknown>): { label: string; detail: string
 export function parsePortableNDJSON(text: string): ContentSnapshot {
   let header: PortableRecord | null = null;
   const rawRecords: PortableRecord[] = [];
-  const mediaById: Record<string, PortableMediaRecord> = {};
+  // No prototype: ids found in text are looked up here ("constructor" is not an asset).
+  const mediaById: Record<string, PortableMediaRecord> = Object.create(null) as Record<string, PortableMediaRecord>;
   const mediaBySha256: Record<string, PortableMediaRecord> = {};
   const mediaByUrl = new Map<string, PortableMediaRecord>();
 
@@ -447,7 +479,7 @@ function sortItems<T extends { kind: ContentKind; label: string; key: string }>(
 export function planContentSync(here: ContentSnapshot, cloud: ContentSnapshot, base: ContentBase | null | undefined, opts: { prefer?: Side } = {}): ContentSyncPlan {
   const firstSync = !base || Object.keys(base).length === 0;
   const b: ContentBase = base ?? {};
-  const plan: ContentSyncPlan = { push: [], pull: [], conflicts: [], unchanged: 0, firstSync };
+  const plan: ContentSyncPlan = { push: [], pull: [], conflicts: [], deletedHere: [], unchanged: 0, firstSync };
   const keys = [...new Set([...Object.keys(here.hashes), ...Object.keys(cloud.hashes), ...Object.keys(b)])].sort();
 
   for (const key of keys) {
@@ -485,7 +517,9 @@ export function planContentSync(here: ContentSnapshot, cloud: ContentSnapshot, b
 
     if (hereMoved && !cloudMoved) {
       // Core NDJSON import is additive (intentional deletes use `status: "trashed"` which is a "changed" push).
+      // A record that is gone here is still live: it is reported, never dropped in silence.
       if (hm) plan.push.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail, change: changeOf(h, prev) });
+      else if (cm) plan.deletedHere.push({ key, kind: cm.kind, label: cm.label, detail: cm.detail, change: "removed" });
     } else if (cloudMoved && !hereMoved) {
       if (cm) plan.pull.push({ key, kind: cm.kind, label: cm.label, detail: cm.detail, change: changeOf(c, prev) });
     } else if (hereMoved && cloudMoved) {
@@ -510,8 +544,16 @@ export function planContentSync(here: ContentSnapshot, cloud: ContentSnapshot, b
   sortItems(plan.push);
   sortItems(plan.pull);
   sortItems(plan.conflicts);
+  sortItems(plan.deletedHere);
   return plan;
 }
+
+/**
+ * What Studio may delete on the live site when the person says so. A redirect is only a rule. A form
+ * takes its submissions with it, and a collection, a component or a purged entry cannot be brought
+ * back from here: those are deleted in the live site's own admin.
+ */
+export const canDeleteLive = (item: { kind: ContentKind }) => item.kind === "redirect";
 
 export function resolveContent(plan: ContentSyncPlan, choices: Record<string, Side>, here: ContentSnapshot, cloud: ContentSnapshot): ContentSyncPlan {
   const next: ContentSyncPlan = { ...plan, push: [...plan.push], pull: [...plan.pull], conflicts: [] };
@@ -538,8 +580,13 @@ export function resolveContent(plan: ContentSyncPlan, choices: Record<string, Si
  * Builds a minimal valid OvertCMS NDJSON archive containing ONLY the records named in `keys`,
  * plus the header, any referenced media records, and stripping `baseUrl` from `site` so neither
  * local nor Cloud overwrites the other's domain.
+ *
+ * Collections, components and redirects go without their ids: Core matches them by slug or path, and
+ * ids are unique across all sites of a Core, so another site's would refuse the import.
+ * `mediaUrls` (asset id here → its address there) moves the addresses Core's import leaves alone
+ * (`<video poster>`, `<source src>`, links to a file) along with the images it does remap.
  */
-export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[]): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; forms: number; site: boolean } } {
+export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[], opts: { mediaUrls?: Record<string, string> } = {}): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; forms: number; site: boolean } } {
   const keySet = new Set(keys);
   const lines: string[] = [];
   const header = source.header ?? { type: "header", data: { format: "overtcms-portable", formatVersion: 1 } };
@@ -570,8 +617,13 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
     delete cleanData.baseUrl;
     lines.push(JSON.stringify({ type: "site", data: cleanData }));
   }
-  for (const c of components) lines.push(JSON.stringify(c.raw));
-  for (const p of postTypes) lines.push(JSON.stringify(p.raw));
+  const withoutId = (rec: PortableRecord) => {
+    const data = { ...rec.data };
+    delete data.id;
+    return JSON.stringify({ ...rec, data });
+  };
+  for (const c of components) lines.push(withoutId(c.raw));
+  for (const p of postTypes) lines.push(withoutId(p.raw));
 
   const mediaNeeded: PortableMediaRecord[] = [];
   for (const mid of mediaIds) {
@@ -581,8 +633,11 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
     lines.push(JSON.stringify(m.raw));
   }
 
-  for (const e of entries) lines.push(JSON.stringify(e.raw));
-  for (const r of redirects) lines.push(JSON.stringify(r.raw));
+  const urls = opts.mediaUrls ?? {};
+  const mediaByUrl = new Map(Object.values(source.mediaById).filter((m) => m.url).map((m) => [m.url, m]));
+  const moveUrls = (_key: string, v: unknown) => (typeof v === "string" ? replaceMediaUrls(v, source.mediaById, mediaByUrl, (m) => urls[m.id]) : v);
+  for (const e of entries) lines.push(JSON.stringify(e.raw, Object.keys(urls).length ? moveUrls : undefined));
+  for (const r of redirects) lines.push(withoutId(r.raw));
   for (const f of forms) lines.push(JSON.stringify(f.raw));
 
   return {
@@ -607,11 +662,12 @@ export function importedKeys(keys: readonly string[], forms: number | undefined)
   return forms ? [...keys] : keys.filter((k) => !k.startsWith("form:"));
 }
 
-export function nextContentBase(prev: ContentBase | null | undefined, here: ContentSnapshot, cloud: ContentSnapshot, pushedKeys: readonly string[], pulledKeys: readonly string[]): ContentBase {
+export function nextContentBase(prev: ContentBase | null | undefined, here: ContentSnapshot, cloud: ContentSnapshot, pushedKeys: readonly string[], pulledKeys: readonly string[], deletedKeys: readonly string[] = []): ContentBase {
   const out: ContentBase = {};
   const pushed = new Set(pushedKeys);
   const pulled = new Set(pulledKeys);
   const all = new Set([...Object.keys(here.hashes), ...Object.keys(cloud.hashes), ...Object.keys(prev ?? {})]);
+  for (const key of deletedKeys) all.delete(key);
   for (const key of all) {
     const h = here.hashes[key];
     const c = cloud.hashes[key];
@@ -623,6 +679,80 @@ export function nextContentBase(prev: ContentBase | null | undefined, here: Cont
     if (agreed !== undefined) out[key] = agreed;
   }
   return out;
+}
+
+// Entry ids ------------------------------------------------------------------------------------------
+
+/**
+ * Entry ids are unique across every site of a Core, and a sync knows an entry by its id. So a site
+ * next to others (a second Cloud site made from the same local site, a Cloud site imported beside the
+ * one it was published from) has ids of its own: this maps an entry's id here to its id on Cloud.
+ * Everything Studio compares is in Cloud's ids; what comes here is translated back.
+ */
+export type EntryIds = Record<string, string>;
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const isUuid = (id: string) => id.length === 36 && id.replace(UUID, "") === "";
+
+/** The ids of an NDJSON export replaced, wherever they stand (an entry, a reference to it, a translation group). */
+export function translateIds(ndjson: string, ids: EntryIds): string {
+  return Object.keys(ids).length ? ndjson.replace(UUID, (id) => ids[id] ?? id) : ndjson;
+}
+
+export const invertIds = (ids: EntryIds): EntryIds => Object.fromEntries(Object.entries(ids).map(([a, b]) => [b, a]));
+
+/** An id for the same entry in another site: always the same one, so a sync that broke off is taken up again. */
+export function idForSite(id: string, site: string): string {
+  const h = sha256Hex(`${site}\n${id}`);
+  // Keeps the time and the last digits of a UUIDv7, so entries stay in order.
+  return `${id.slice(0, 13)}-7${h.slice(0, 3)}-8${h.slice(3, 6)}-${h.slice(6, 14)}${id.slice(-4)}`.toLowerCase();
+}
+
+/** What an entry occupies in its site: one live entry per slug, or per singleton, and language. */
+function entrySlot(rec: ContentRecordMeta, snap: ContentSnapshot): string | null {
+  const d = rec.raw.data;
+  if (rec.kind !== "entry" || d.status === "trashed") return null;
+  const type = str(d.postTypeSlug);
+  const locale = str(d.locale) || "en";
+  if (str(snap.records[`post_type:${type}`]?.raw.data.kind) === "singleton") return `${type}\n${locale}`;
+  return str(d.slug) ? `${type}\n${locale}\n${str(d.slug)}` : null;
+}
+
+/**
+ * The ids to compare with. `here` is this computer's export, already in Cloud's ids as far as `known`
+ * goes. An entry that is only here takes the id of the one that is only on Cloud in the same place
+ * (the same page made on both sides is one entry to choose a version of, not a slug clash). With
+ * `own`, entries without a counterpart get ids of their own on the side they are new to.
+ */
+export function matchEntryIds(here: ContentSnapshot, cloud: ContentSnapshot, known: EntryIds, own?: { toCloud?: string; toHere?: string }): EntryIds {
+  const ids: EntryIds = { ...known };
+  const original = invertIds(known);
+  const entries = (a: ContentSnapshot, b: ContentSnapshot) => Object.values(a.records).filter((r) => r.kind === "entry" && !b.records[r.key] && isUuid(str(r.raw.data.id)));
+  const onlyCloud = entries(cloud, here);
+  const bySlot = new Map<string, ContentRecordMeta>();
+  for (const r of onlyCloud) {
+    const slot = entrySlot(r, cloud);
+    if (slot) bySlot.set(slot, r);
+  }
+  const paired = new Set<string>();
+  for (const r of entries(here, cloud)) {
+    const id = str(r.raw.data.id);
+    const slot = entrySlot(r, here);
+    const twin = slot ? bySlot.get(slot) : undefined;
+    if (twin) {
+      const [group, twinGroup] = [str(r.raw.data.translationGroupId), str(twin.raw.data.translationGroupId)];
+      if (group !== id && group !== twinGroup && isUuid(group) && isUuid(twinGroup) && !ids[group]) ids[group] = twinGroup;
+      ids[original[id] ?? id] = str(twin.raw.data.id);
+      paired.add(twin.key);
+    } else if (own?.toCloud && !original[id]) ids[id] = idForSite(id, own.toCloud);
+  }
+  if (own?.toHere) {
+    for (const r of onlyCloud) {
+      const id = str(r.raw.data.id);
+      if (!paired.has(r.key) && !original[id]) ids[idForSite(id, own.toHere)] = id;
+    }
+  }
+  return ids;
 }
 
 export interface DraftEntryInfo {

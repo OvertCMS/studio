@@ -11,6 +11,7 @@
 import { Fragment, useEffect, useId, useState } from "react";
 import { mediaSrc, sites as sitesApi, siteApi } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
+import { useUnsaved } from "../../lib/unsaved";
 import { refreshPreview } from "../../lib/workspace";
 import type { Visibility, VisibilityArtifact, VisibilityPreview, VisibilityView } from "../../lib/types";
 import { MediaLibrary } from "../../panels/MediaPanels";
@@ -143,6 +144,8 @@ export function VisibilitySettings() {
   useEffect(() => {
     if (view) setDraft(structuredClone(view.visibility));
   }, [view]);
+  const dirty = Boolean(view && draft && JSON.stringify(draft) !== JSON.stringify(view.visibility));
+  useUnsaved(dirty);
   if (error) return <p className="field-error">{error}</p>;
   if (!view || !draft || !s.slug) return <Loading />;
   const can = s.allows("site.updateVisibility");
@@ -153,7 +156,6 @@ export function VisibilitySettings() {
     fn(next);
     setDraft(next);
   };
-  const dirty = JSON.stringify(draft) !== JSON.stringify(view.visibility);
   const save = async () => {
     setBusy(true);
     setIssues({});

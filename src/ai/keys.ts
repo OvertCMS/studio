@@ -667,16 +667,18 @@ const PATTERNS: RegExp[] = [
   /([?&](?:key|api_key|apikey)=)[^&\s"']+/gi,
 ];
 
+/** A saved key shorter than this (a local server's placeholder) is a word of ordinary text. */
+const MIN_KEY = 12;
+
 /**
  * Text with every saved key (and anything that looks like an API key) replaced by "[redacted]".
  * Every provider error passes through here before it is shown, logged or stored.
  */
 export function redact(text: string, extra: (string | undefined)[] = [], { patterns = true }: { patterns?: boolean } = {}): string {
   let out = String(text);
-  const known = [...Object.values(readJson<KeyMap>(savedKeys(), KEYS_KEY) ?? {}), ...Object.values(readJson<KeyMap>(storage("session"), KEYS_KEY) ?? {}), ...extra];
-  for (const k of known) {
-    if (typeof k === "string" && k.length >= 4) out = out.split(k).join("[redacted]");
-  }
+  const saved = [...Object.values(readJson<KeyMap>(savedKeys(), KEYS_KEY) ?? {}), ...Object.values(readJson<KeyMap>(storage("session"), KEYS_KEY) ?? {})];
+  const known = [...saved.filter((k) => typeof k === "string" && k.length >= MIN_KEY), ...extra.filter((k) => typeof k === "string" && k.length >= 4)];
+  for (const k of known) out = out.split(k!).join("[redacted]");
   if (patterns) for (const re of PATTERNS) out = out.replace(re, (_m, prefix?: string) => `${typeof prefix === "string" ? prefix : ""}[redacted]`);
   return out;
 }

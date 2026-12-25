@@ -69,6 +69,14 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
             "/.config/gh",
             "/.config/overtcms",
             "/.config/gcloud",
+            "/.config/op",
+            "/.azure",
+            "/.terraform.d",
+            "/.vault-token",
+            "/.claude/.credentials.json",
+            "/.claude.json",
+            "/.zsh_sessions",
+            "/.bash_sessions",
             "/.codex/auth.json",
             "/.local/share/opencode/auth.json",
             "/.gemini/oauth_creds.json",
@@ -83,20 +91,25 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
 
     // Check any component for sensitive directories anywhere on disk
     for comp in &components {
-        if matches!(comp.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | "keychains") {
+        if matches!(comp.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".azure" | "keychains") {
             return true;
         }
     }
 
     // Check filename patterns
     if let Some(name) = components.last() {
-        if name == ".env" || (name.starts_with(".env.") && !matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template")) {
+        if name == ".env" || name == ".envrc" || (name.starts_with(".env.") && !matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template")) {
             return true;
         }
         if matches!(
             name.as_str(),
-            ".netrc" | ".npmrc" | ".pypirc" | "credentials.json" | "service-account.json" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+            ".netrc" | ".git-credentials" | ".vault-token" | ".pgpass" | ".my.cnf" | ".npmrc" | ".pypirc" | ".terraformrc" | "credentials.tfrc.json"
+                | "credentials.json" | ".credentials.json" | "application_default_credentials.json" | "service-account.json" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
         ) {
+            return true;
+        }
+        // What was typed into a shell or a database prompt, passwords included.
+        if name.ends_with("_history") || name == ".zhistory" {
             return true;
         }
         if name.starts_with("id_rsa.") || name.starts_with("id_ed25519.") || name.starts_with("setup_credentials") {
@@ -129,6 +142,22 @@ pub fn is_inside_dir(target: &Path, dir: &Path) -> bool {
     let Ok(ct) = fs::canonicalize(target) else { return false };
     let Ok(cd) = fs::canonicalize(dir) else { return false };
     ct.starts_with(&cd)
+}
+
+/// The real path behind `raw`, when it may be read without asking: inside the site folder or one of the
+/// paths the person allowed, links and `..` followed on both sides. The error names that real path.
+pub fn resolve_allowed_local_path(raw: &str, workspace: Option<&Path>, approved: &[String], full_access: bool) -> Result<PathBuf, (LocalFileErr, Option<PathBuf>)> {
+    let canonical = resolve_safe_local_path(raw).map_err(|e| (e, None))?;
+    let allowed = full_access
+        || workspace.is_some_and(|dir| is_inside_dir(&canonical, dir))
+        || approved.iter().filter_map(|p| expand_user_path(p).ok()).any(|p| is_inside_dir(&canonical, &p));
+    if allowed {
+        return Ok(canonical);
+    }
+    Err((
+        err(StatusCode::FORBIDDEN, "approval_required", "This is outside the site folder. The person has to allow it first."),
+        Some(canonical),
+    ))
 }
 
 /// Reads a local text, code, Markdown, JSON, CSV, or PDF file with line numbers and safe size caps.
@@ -353,6 +382,60 @@ mod tests {
         assert!(!is_denied_secret_path(Path::new("/tmp/project/.env.example")));
         assert!(!is_denied_secret_path(Path::new("/tmp/project/README.md")));
         assert!(!is_denied_secret_path(Path::new("/tmp/project/brand-guidelines.pdf")));
+    }
+
+    #[test]
+    fn blocks_the_credentials_of_other_tools_and_shell_histories() {
+        for p in [
+            ".git-credentials", ".envrc", ".vault-token", ".pgpass", ".terraform.d/credentials.tfrc.json", ".azure/msal_token_cache.json",
+            ".claude/.credentials.json", ".config/gcloud/application_default_credentials.json", ".zsh_history", ".bash_history", ".psql_history",
+            ".local/share/fish/fish_history",
+        ] {
+            assert!(is_denied_secret_path(&Path::new("/Users/test").join(p)), "{p}");
+        }
+        let home = home_dir().unwrap();
+        for p in [".claude.json", ".codex/auth.json", ".config/gcloud/credentials.db", ".zsh_sessions/a.history"] {
+            assert!(is_denied_secret_path(&home.join(p)), "{p}");
+        }
+        assert!(!is_denied_secret_path(Path::new("/Users/test/site/history.md")));
+    }
+
+    #[test]
+    fn a_path_outside_the_site_needs_the_persons_yes_whatever_it_is_spelled_like() {
+        let base = std::env::temp_dir().join(format!("overtcms-local-access-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for dir in ["site/src", "site-private", "docs"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        for file in ["site/src/a.md", "site-private/plan.md", "docs/brief.md", "docs/other.md"] {
+            fs::write(base.join(file), "text").unwrap();
+        }
+        let site = base.join("site");
+        let at = |p: &str| base.join(p).to_string_lossy().to_string();
+        let code = |raw: &str, approved: &[String]| resolve_allowed_local_path(raw, Some(&site), approved, false).map_err(|(e, _)| e.1);
+        assert!(code(&at("site/src/a.md"), &[]).is_ok());
+        assert!(code(&at("site//src/./a.md"), &[]).is_ok());
+        for outside in ["site/../docs/brief.md", "site/src/../../docs/brief.md", "site-private/plan.md", "docs/brief.md"] {
+            assert_eq!(code(&at(outside), &[]), Err("approval_required"), "{outside}");
+        }
+        // The card shows where the path really leads.
+        let (_, real) = resolve_allowed_local_path(&at("site/../docs/brief.md"), Some(&site), &[], false).unwrap_err();
+        assert_eq!(real, Some(fs::canonicalize(base.join("docs/brief.md")).unwrap()));
+        // One file allowed is that file, not its folder; a folder allowed is all it holds.
+        assert!(code(&at("docs/brief.md"), &[at("docs/brief.md")]).is_ok());
+        assert_eq!(code(&at("docs/other.md"), &[at("docs/brief.md")]), Err("approval_required"));
+        assert_eq!(code(&at("docs"), &[at("docs/brief.md")]), Err("approval_required"));
+        assert!(code(&at("docs/other.md"), &[at("docs")]).is_ok());
+        assert_eq!(code(&at("docs/../site-private/plan.md"), &[at("docs")]), Err("approval_required"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("docs"), site.join("linked")).unwrap();
+            assert_eq!(code(&at("site/linked/brief.md"), &[]), Err("approval_required"));
+        }
+        // A secret stays closed even with full access.
+        fs::write(site.join(".env"), "A=1").unwrap();
+        assert_eq!(resolve_allowed_local_path(&at("site/.env"), Some(&site), &[], true).unwrap_err().0 .1, "secret_path_blocked");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

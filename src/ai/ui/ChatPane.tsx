@@ -14,12 +14,13 @@
  * answers the arrow keys and remembers where it was; below 900px a Chat | Browser switch.
  */
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { onDesktopEvent } from "../../desktop/browser";
+import { onDesktopEvent, onOpenCanvas } from "../../desktop/browser";
 import { isCommandMod } from "../../lib/shortcuts";
 import { pageOf, viewKey } from "../../lib/routes";
 import { store, useStore, type Store } from "../../lib/store";
 import { Confirm, OneTimeSecret } from "../../pages/settings/kit";
 import { follow, navigate } from "../../router";
+import { openPublish } from "../../shell/openPublish";
 import { setSplitOpen } from "../../shell/split";
 import { switchSite } from "../../shell/site";
 import { CodeViewer } from "../../ui/CodeViewer";
@@ -1120,7 +1121,7 @@ function ChatPane({
           onTyped={() => setLastTypedAt(Date.now())}
           onHeldSendChange={onHeldSendChange}
           onFreshContext={rt ? () => rt.startFreshContext() : undefined}
-          onOpenPublish={() => s.setUi({ publishOpen: true })}
+          onOpenPublish={openPublish}
           promptHistory={promptHistory}
           usage={rt?.thread.usage}
           onInspectImage={(url, label) => setLightbox({ images: [{ url, label }], index: 0 })}
@@ -1172,7 +1173,7 @@ function ChatPane({
             rewind(target, true);
           }}
         >
-          This rewinds the chat back to this message and restores your site files to how they were before this turn.
+          This takes the chat back to this message and puts your site files back to how they were before it. If you edited files yourself since then, nothing is changed and the chat says which files. Drafts and other CMS content stay as they are now.
         </Confirm>
       )}
       {keyModal !== null && (
@@ -1283,6 +1284,15 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
       }
     });
   }, []);
+  // An AI browser tool needs the Canvas: it opens again, in front.
+  useEffect(
+    () =>
+      onOpenCanvas(() => {
+        setCanvasClosed(false);
+        setView("browser");
+      }),
+    [],
+  );
   const focusSeq = rt?.focus?.seq ?? 0;
   const lastFocusSeq = useRef(focusSeq);
   useEffect(() => {

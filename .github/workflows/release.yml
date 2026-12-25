@@ -16,6 +16,8 @@ concurrency:
 jobs:
   verify:
     name: Verify Version, Web, Blank Starter & Rust Tests
+    # Started by hand from a branch there is no version to release: choose the tag under "Use workflow from".
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
@@ -23,7 +25,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Verify tag matches package.json, Cargo.toml, and tauri.conf.json
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TAG: ${{ github.ref_name }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -243,46 +244,30 @@ jobs:
           xcrun stapler validate "$APP_PATH"
 
   verify-updater-manifest:
-    name: Verify latest.json covers both Mac architectures
+    name: Publish and verify latest.json for both Mac architectures
     needs: [verify, publish-tauri]
     runs-on: ubuntu-latest
     steps:
-      - name: Validate uploaded latest.json on draft release
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # The build uploads latest.json with api.github.com asset addresses, which apps cannot download
+      # without signing in. This runs once, after both builds, so nothing writes it afterwards.
+      - name: Point latest.json at the public downloads
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           RELEASE_ID: ${{ needs.verify.outputs.release_id }}
-        run: |
-          node - <<'EOF'
-          const { execFileSync } = require("node:child_process");
-          const repo = process.env.REPO;
-          const tag = process.env.TAG;
-          const expectedVersion = tag.replace(/^v/, "");
-          const rel = JSON.parse(
-            execFileSync("gh", ["api", `repos/${repo}/releases/${process.env.RELEASE_ID}`], { encoding: "utf8" }),
-          );
-          const latestAsset = (rel.assets || []).find((a) => a.name === "latest.json");
-          if (!latestAsset) {
-            throw new Error(`latest.json was not uploaded to draft release ${tag}`);
-          }
-          const raw = execFileSync(
-            "gh",
-            ["api", "-H", "Accept: application/octet-stream", `repos/${repo}/releases/assets/${latestAsset.id}`],
-            { encoding: "utf8" },
-          );
-          const manifest = JSON.parse(raw);
-          if (manifest.version !== expectedVersion) {
-            throw new Error(`latest.json version "${manifest.version}" != "${expectedVersion}"`);
-          }
-          for (const plat of ["darwin-aarch64", "darwin-x86_64"]) {
-            const entry = manifest.platforms?.[plat];
-            if (!entry || !entry.signature || !entry.url) {
-              throw new Error(`latest.json missing required platform "${plat}"`);
-            }
-            if (!entry.url.includes(`/releases/download/${tag}/`)) {
-              throw new Error(`latest.json URL for "${plat}" is not a published tag download link: ${entry.url}`);
-            }
-          }
-          console.log(`Verified latest.json v${manifest.version} with darwin-aarch64 and darwin-x86_64.`);
-          EOF
+        run: node scripts/updater-manifest.mjs rewrite
+
+      - name: Verify latest.json on the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_ID: ${{ needs.verify.outputs.release_id }}
+        run: node scripts/updater-manifest.mjs verify

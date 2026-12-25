@@ -4,6 +4,7 @@
  * closes the slide-over sidebar. Text fields keep their own keys.
  */
 import { navigate } from "../router";
+import { openPublish } from "../shell/openPublish";
 import { store } from "./store";
 
 function typing(target: EventTarget | null): boolean {
@@ -72,7 +73,7 @@ export function onKeyDown(e: KeyboardEvent, ctx: ShortcutContext) {
   if (mod && key === "p" && !e.shiftKey) {
     e.preventDefault();
     // Before the site has loaded the dialog opens at once and shows that it is loading.
-    store.setUi({ publishOpen: true });
+    openPublish();
     return;
   }
   if (e.key === "?" && !typing(e.target) && !mod) {

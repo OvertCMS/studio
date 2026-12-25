@@ -315,7 +315,7 @@ function Threads({ site, current }: { site: string | null; current: string | nul
             if (doomed.id === current) navigate("/");
           }}
         >
-          {isCloudMode() ? "The chat is permanently deleted from your OvertCMS Cloud history. Changes it made to the site stay." : "The chat is removed from this browser. Changes it made to the site stay."}
+          {isCloudMode() ? "The chat is permanently deleted from your OvertCMS Cloud history. Changes it made to the site stay." : "The chat is deleted from this computer. Changes it made to the site stay."}
         </Confirm>
       )}
     </nav>

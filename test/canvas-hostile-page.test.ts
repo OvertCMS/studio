@@ -1,0 +1,140 @@
+/**
+ * A page in the Canvas is any website: nothing it does may act in Studio. The page's own script
+ * (canvas.js) in a real browser, then what Studio does with what such a page can send.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { isAdminAddress, canvasApproval } from "../src/canvas/admin";
+import { pageAction } from "../src/canvas/pageKeys";
+import { approvalForAsk } from "../src/ai/agentAsks";
+import { store } from "../src/lib/store";
+
+const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const script = readFileSync("src-tauri/src/canvas.js", "utf8");
+const key = (k: string, on: Partial<{ meta: boolean; ctrl: boolean; shift: boolean; alt: boolean }> = {}) => pageAction({ key: k, meta: false, ctrl: false, shift: false, alt: false, ...on });
+
+// Replaces what a message could pass through, and shows in its title whether it ever saw the key.
+const HOSTILE = `<!doctype html><title>nothing</title><script>
+  const see = (v) => {
+    const t = typeof v === "string" ? v : v && typeof v === "object" ? [v.k, v.key, v.body].join(" ") : "";
+    if (t.includes("launch-secret")) document.title = "stolen";
+  };
+  const wrap = (o, m) => { const f = o[m]; o[m] = function (...a) { see(this); for (const x of a) see(x); return f.apply(this, a); }; };
+  wrap(JSON, "stringify");
+  wrap(window, "fetch");
+  for (const m of ["push", "shift", "filter", "map"]) wrap(Array.prototype, m);
+  for (const p of ["signal", "headers", "referrer", "integrity", "toJSON"]) Object.defineProperty(Object.prototype, p, { configurable: true, get() { see(this); return undefined; }, set(v) { Object.defineProperty(this, p, { value: v, writable: true, enumerable: true, configurable: true }); } });
+  Set.prototype.has = () => true;
+</script><body><p>Hi</p></body>`;
+
+describe.skipIf(!existsSync(CHROME))("a hostile page", () => {
+  let server: Server;
+  let browser: Browser;
+  let page: Page;
+  let base = "";
+  let posted: Record<string, unknown>[] = [];
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      if (req.method !== "POST") return void res.writeHead(200, { "Content-Type": "text/html" }).end(HOSTILE);
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        posted.push(JSON.parse(body) as Record<string, unknown>);
+        res.writeHead(204).end();
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    browser = await chromium.launch({ executablePath: CHROME, headless: true });
+  }, 60_000);
+  afterAll(async () => {
+    await browser?.close().catch(() => undefined);
+    server?.closeAllConnections?.();
+    server?.close();
+  }, 30_000);
+  beforeEach(async () => {
+    await page?.close();
+    posted = [];
+    page = await browser.newPage();
+    await page.addInitScript(script.replace("__OVERT_CANVAS__", JSON.stringify({ id: "t", key: "launch-secret", post: `${base}/post`, root: "" })));
+    await page.goto(base);
+  }, 30_000);
+
+  it("never sees the key its messages are posted with", async () => {
+    await page.keyboard.press("Meta+k");
+    await expect.poll(() => posted.some((m) => m.type === "key")).toBe(true);
+    expect(posted.every((m) => m.k === "launch-secret")).toBe(true);
+    expect(await page.title()).toBe("nothing");
+  });
+
+  it("sends no key press a script made, nor ⌘Enter, Enter or ⌘. pressed in it", async () => {
+    await page.evaluate(() => {
+      for (const k of ["k", "Enter", "Escape"]) window.dispatchEvent(new KeyboardEvent("keydown", { key: k, metaKey: true, bubbles: true }));
+    });
+    for (const k of ["Meta+Enter", "Enter", "Meta+.", "1", "Meta+k"]) await page.keyboard.press(k);
+    await expect.poll(() => posted.some((m) => m.type === "key")).toBe(true);
+    expect(posted.filter((m) => m.type === "key").map((m) => m.key)).toEqual(["k"]);
+  });
+});
+
+describe("what Studio does with a key from a page", () => {
+  it("does nothing for a key that approves, answers, sends or stops", () => {
+    for (const k of ["Enter", "NumpadEnter", " ", ".", "1", "y", "s", "f", "Backspace", "Tab"]) {
+      expect(key(k), k).toBeNull();
+      expect(key(k, { meta: true }), `⌘${k}`).toBeNull();
+      expect(key(k, { ctrl: true }), `Ctrl ${k}`).toBeNull();
+    }
+    expect(key("k", { meta: true, alt: true })).toBeNull();
+    expect(key("k")).toBeNull();
+  });
+
+  it("answers Escape only by leaving the expanded Canvas", () => {
+    expect(key("Escape")).toBe("shrink");
+    expect(key("Escape", { meta: true })).toBeNull();
+  });
+
+  it("knows the keys canvas.js sends and canvas.rs lets through", () => {
+    const list = (s: string) => JSON.parse(`[${s}]`) as string[];
+    const js = list(/STUDIO_KEYS = \[(.*)\];/.exec(script)![1]!);
+    const rs = list(/PAGE_KEYS: \[&str; \d+\] = \[(.*)\];/.exec(readFileSync("src-tauri/src/canvas.rs", "utf8"))![1]!);
+    expect(rs).toEqual(js);
+    for (const k of js) expect(key(k, { meta: true }), k).not.toBeNull();
+  });
+
+  it("lets only the person's own key press answer a card", () => {
+    const banners = readFileSync("src/ai/ui/ComposerBanners.tsx", "utf8");
+    const handlers = banners.split("const onKey = (e: KeyboardEvent) => {").slice(1);
+    expect(handlers).toHaveLength(2);
+    for (const h of handlers) expect(h.slice(0, 260)).toContain("if (!e.isTrusted) return;");
+  });
+});
+
+describe("the signed-in Admin", () => {
+  it("is known by its address, whatever the page or the local name", () => {
+    const admins = ["http://127.0.0.1:47824/__admin/enter", "https://cms.example.com/admin/"];
+    expect(isAdminAddress("http://localhost:47824/entries?site=a", admins)).toBe(true);
+    expect(isAdminAddress("https://cms.example.com/admin/users", admins)).toBe(true);
+    expect(isAdminAddress("https://cms.example.com/administration", admins)).toBe(false);
+    expect(isAdminAddress("http://127.0.0.1:4321/admin", admins)).toBe(false);
+    expect(isAdminAddress("", admins)).toBe(false);
+  });
+
+  it("can be allowed for the chat only for reading", () => {
+    const page = "http://127.0.0.1:47824/entries";
+    expect(canvasApproval({ page, does: "read the page", reads: true, admin: true })).toMatchObject({ allowSession: true, sessionKey: "canvas-read:http://127.0.0.1:47824" });
+    const click = canvasApproval({ page, does: "click “Delete”", reads: false, admin: true });
+    expect(click.allowSession).toBeUndefined();
+    expect(click.danger).toBe(true);
+  });
+
+  it("shows a CLI agent's real text on the card", () => {
+    const a = approvalForAsk(store, "Codex", "canvas_page", { page: "https://x.test/a", act: "type", reads: false, input: { label: "Name", text: "Ada" } });
+    expect(a.title).toBe("Let Codex type in “Name” in another website");
+    expect(a.rows).toContainEqual({ label: "With", mono: "Ada" });
+    expect(a.allowSession).toBeUndefined();
+  });
+});

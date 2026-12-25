@@ -36,14 +36,14 @@ describe("All sites", () => {
       primaryDomain: "field-notes.overtcms.app", adminUrl: "https://field-notes.overtcms.app/admin", deliveryUrl: "https://field-notes.overtcms.app/delivery/v1",
       retention: { planTier: "starter", retentionDays: 30, maxThreads: 50 },
     };
-    expect(cloudCard(p, null)).toMatchObject({ host: "field-notes.overtcms.app", liveUrl: "https://field-notes.overtcms.app" });
-    expect(cloudCard({ ...p, liveSiteUrl: "https://www.example.com" }, null)).toMatchObject({ host: "www.example.com", liveUrl: "https://www.example.com" });
+    expect(cloudCard(p, null)).toMatchObject({ host: "field-notes.overtcms.app", liveUrl: "https://field-notes.overtcms.app", state: "Not published yet" });
+    expect(cloudCard({ ...p, liveSiteUrl: "https://www.example.com" }, null)).toMatchObject({ host: "www.example.com", liveUrl: "https://www.example.com", state: "Live" });
   });
 
   it("keeps pure headless projects hidden from Studio initial selection and builds pure Studio site cards", () => {
     const headlessProject: CloudProject = {
-      id: "p_docs", orgId: "o1", orgName: "Org", planTier: "free", name: "Docs Headless", slug: "overcms", status: "running",
-      primaryDomain: "overcms.overtcms.app", adminUrl: "https://overcms.overtcms.app/admin", deliveryUrl: "https://overcms.overtcms.app/delivery/v1",
+      id: "p_docs", orgId: "o1", orgName: "Org", planTier: "free", name: "Docs Headless", slug: "docs", status: "running",
+      primaryDomain: "docs.example.com", adminUrl: "https://docs.example.com/admin", deliveryUrl: "https://docs.example.com/delivery/v1",
       retention: { planTier: "free", retentionDays: 30, maxThreads: 25 },
     };
     // 0 Studio sites returned even though a headless project is running -> Studio lands on /sites (null)
@@ -53,14 +53,14 @@ describe("All sites", () => {
       key: "p_docs:marketing",
       projectId: "p_docs",
       projectName: "Docs Headless",
-      projectSlug: "overcms",
+      projectSlug: "docs",
       siteSlug: "marketing",
       name: "Marketing Site",
       status: "running",
-      primaryDomain: "overcms.overtcms.app",
-      adminUrl: "https://overcms.overtcms.app/admin",
-      deliveryUrl: "https://overcms.overtcms.app/delivery/v1",
-      liveSiteUrl: "https://marketing-overcms.overtcms.app",
+      primaryDomain: "docs.example.com",
+      adminUrl: "https://docs.example.com/admin",
+      deliveryUrl: "https://docs.example.com/delivery/v1",
+      liveSiteUrl: "https://marketing.example.com",
       retention: { planTier: "free", retentionDays: 30, maxThreads: 25 },
     };
     const picked = pickInitialCloudStudioSite([studioSite], [headlessProject]);
@@ -69,7 +69,7 @@ describe("All sites", () => {
     expect(cloudSiteCard(studioSite, "p_docs", "marketing")).toMatchObject({
       key: "p_docs:marketing",
       name: "Marketing Site",
-      host: "marketing-overcms.overtcms.app",
+      host: "marketing.example.com",
       active: true,
     });
   });

@@ -4,13 +4,14 @@
  * and the agent kill switch). Each section shows only to accounts that can act on it
  * (lib/surfaces.ts). The site's own content (brand, navigation...) changes in the chat.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { sites as sitesApi } from "../lib/api";
 import { isCloudMode, trashCloudSite, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import { navigate } from "../router";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
+import { dropUnsaved, rebaseDraft, useUnsaved } from "../lib/unsaved";
 import { isWorkspaceAvailable, refreshPreview, workspaceApi } from "../lib/workspace";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { useSyncStatus } from "../lib/sync/engine";
@@ -30,16 +31,24 @@ import { VisibilitySettings } from "./settings/Visibility";
 import { WebhookSettings } from "./settings/Webhooks";
 import "../styles/pages.css";
 
+const generalOf = (site: SiteInfo | null | undefined) => ({
+  name: site?.name ?? "",
+  baseUrl: site?.baseUrl ?? "",
+  timezone: site?.timezone ?? "UTC",
+  defaultLocale: site?.defaultLocale ?? "en",
+  locales: site?.locales?.length ? site.locales : [site?.defaultLocale ?? "en"],
+  instruction: site?.instruction ?? "",
+});
+
 function General() {
   const s = useStore();
   const cloud = useCloud();
   const site = s.site;
-  const [name, setName] = useState(site?.name ?? "");
-  const [baseUrl, setBaseUrl] = useState(site?.baseUrl ?? "");
-  const [timezone, setTimezone] = useState(site?.timezone ?? "UTC");
-  const [defaultLocale, setDefaultLocale] = useState(site?.defaultLocale ?? "en");
-  const [locales, setLocales] = useState<string[]>(site?.locales?.length ? site.locales : [site?.defaultLocale ?? "en"]);
-  const [instruction, setInstruction] = useState(site?.instruction ?? "");
+  const [draft, setDraft] = useState(() => generalOf(site));
+  const { name, baseUrl, timezone, defaultLocale, locales, instruction } = draft;
+  const edit = (patch: Partial<typeof draft>) => setDraft((d) => ({ ...d, ...patch }));
+  /** The record the draft started from: a save elsewhere updates only fields not being edited here. */
+  const from = useRef({ slug: site?.slug, values: draft });
   const [busy, setBusy] = useState(false);
   const [issues, setIssues] = useState<Record<string, string>>({});
   const [trashStep, setTrashStep] = useState<"closed" | "warn" | "verify">("closed");
@@ -50,24 +59,25 @@ function General() {
   const siteBase = site?.baseUrl ?? "";
   useEffect(() => {
     if (!site) return;
-    setName(site.name);
-    setBaseUrl(site.baseUrl ?? "");
-    setTimezone(site.timezone ?? "UTC");
-    setDefaultLocale(site.defaultLocale ?? "en");
-    setLocales(site.locales?.length ? site.locales : [site.defaultLocale ?? "en"]);
-    setInstruction(site.instruction ?? "");
+    const now = generalOf(site);
+    const was = from.current;
+    from.current = { slug: site.slug, values: now };
+    setDraft((d) => (was.slug === site.slug ? rebaseDraft(d, was.values, now) : now));
   }, [site?.slug, siteUpdated, siteBase]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!site) return <Loading />;
-  const can = s.allows("site.update");
   const allLocales = locales.includes(defaultLocale) ? locales : [defaultLocale, ...locales];
   const changes: Partial<Record<keyof SiteInfo, unknown>> = {};
-  if (name.trim() !== site.name) changes.name = name.trim();
-  if (baseUrl.trim() !== (site.baseUrl ?? "")) changes.baseUrl = baseUrl.trim();
-  if (timezone !== (site.timezone ?? "UTC")) changes.timezone = timezone;
-  if (defaultLocale.trim() !== (site.defaultLocale ?? "")) changes.defaultLocale = defaultLocale.trim();
-  if (JSON.stringify(allLocales) !== JSON.stringify(site.locales ?? [])) changes.locales = allLocales;
-  if (instruction.trim() !== (site.instruction ?? "")) changes.instruction = instruction.trim();
+  if (site) {
+    if (name.trim() !== site.name) changes.name = name.trim();
+    if (baseUrl.trim() !== (site.baseUrl ?? "")) changes.baseUrl = baseUrl.trim();
+    if (timezone !== (site.timezone ?? "UTC")) changes.timezone = timezone;
+    if (defaultLocale.trim() !== (site.defaultLocale ?? "")) changes.defaultLocale = defaultLocale.trim();
+    if (JSON.stringify(allLocales) !== JSON.stringify(site.locales ?? [])) changes.locales = allLocales;
+    if (instruction.trim() !== (site.instruction ?? "")) changes.instruction = instruction.trim();
+  }
   const dirty = Object.keys(changes).length > 0;
+  const can = s.allows("site.update");
+  useUnsaved(can && dirty);
+  if (!site) return <Loading />;
   const save = async () => {
     setBusy(true);
     setIssues({});
@@ -99,27 +109,24 @@ function General() {
       <Section title="Site" id="general" meta={<span className="mono muted">{site.slug}</span>}>
         <fieldset className="fset fields" disabled={!can}>
           <FieldShell label="Name" htmlFor="site-name" error={issues.name}>
-            <TextInput id="site-name" value={name} onChange={(v) => setName(v ?? "")} maxLength={200} />
+            <TextInput id="site-name" value={name} onChange={(v) => edit({ name: v ?? "" })} maxLength={200} />
           </FieldShell>
           <FieldShell label="Address" htmlFor="site-url" help="Where the site is published. Studio finds the site's canvas page here." error={issues.baseUrl}>
-            <TextInput id="site-url" className="mono" value={baseUrl} onChange={(v) => setBaseUrl(v ?? "")} type="url" placeholder="https://example.com" />
+            <TextInput id="site-url" className="mono" value={baseUrl} onChange={(v) => edit({ baseUrl: v ?? "" })} type="url" placeholder="https://example.com" />
           </FieldShell>
           <FieldShell label="Time zone" htmlFor="site-tz" help="Scheduled publishing and the site's dates use it." error={issues.timezone}>
-            <TimeZoneSelect id="site-tz" look="inline" value={timezone} onChange={setTimezone} data-site-timezone="" />
+            <TimeZoneSelect id="site-tz" look="inline" value={timezone} onChange={(v) => edit({ timezone: v })} data-site-timezone="" />
           </FieldShell>
           <FieldShell label="Languages" help="The languages the site is written in. New pages start in the default one." error={issues.locales ?? issues.defaultLocale}>
             <LanguagesField
               id="site-languages"
               defaultLocale={defaultLocale}
               locales={allLocales}
-              onChange={(next) => {
-                setDefaultLocale(next.defaultLocale);
-                setLocales(next.locales);
-              }}
+              onChange={(next) => edit({ defaultLocale: next.defaultLocale, locales: next.locales })}
             />
           </FieldShell>
           <FieldShell label="AI instruction" htmlFor="site-instruction" help="What every assistant should know about this site: its voice, audience and rules." error={issues.instruction}>
-            <textarea id="site-instruction" className="input textarea" rows={4} maxLength={8000} value={instruction} onChange={(e) => setInstruction(e.target.value)} />
+            <textarea id="site-instruction" className="input textarea" rows={4} maxLength={8000} value={instruction} onChange={(e) => edit({ instruction: e.target.value })} />
           </FieldShell>
           {issues.form && <p className="field-error">{issues.form}</p>}
         </fieldset>
@@ -130,12 +137,7 @@ function General() {
             kind="ghost"
             disabled={busy}
             onClick={() => {
-              setName(site.name);
-              setBaseUrl(site.baseUrl ?? "");
-              setTimezone(site.timezone ?? "UTC");
-              setDefaultLocale(site.defaultLocale ?? "en");
-              setLocales(site.locales ?? []);
-              setInstruction(site.instruction ?? "");
+              setDraft(generalOf(site));
               setIssues({});
             }}
           >
@@ -256,6 +258,7 @@ function General() {
                         await store.loadSites().catch(() => undefined);
                         store.toast(`Moved ${site.name} to Trash.`, "success");
                         setTrashStep("closed");
+                        dropUnsaved();
                         navigate("/sites");
                       } catch (err) {
                         if (!cancelled(err)) setTrashError(errorText(err));
@@ -285,6 +288,7 @@ function General() {
                     await store.loadSites().catch(() => undefined);
                     store.toast(`Moved ${site.name} to Trash.`, "success");
                     setTrashStep("closed");
+                    dropUnsaved();
                     navigate("/sites");
                   } catch (err) {
                     if (!cancelled(err)) setTrashError(errorText(err));
@@ -386,6 +390,7 @@ function Redirects() {
   const [err, setErr] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Redirect | null>(null);
   const can = s.allows("redirects.change");
+  useUnsaved(Boolean(from.trim() || to.trim()));
   const add = async () => {
     setBusy(true);
     setErr(null);

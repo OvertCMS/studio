@@ -5,6 +5,7 @@
  * address Studio's own API calls go to, as the browser sees it.
  */
 
+import { desktopInfo, isDesktop } from "../desktop/desktop";
 import { ADMIN_API } from "./endpoints";
 
 /** Where Studio sends its API calls (the same base as every Admin API route). */
@@ -20,6 +21,14 @@ export const KEY_PLACEHOLDER = "YOUR_AGENT_KEY";
 export function mcpEndpoint(apiBase: string, pageHref: string): string {
   const api = new URL(apiBase, pageHref);
   return new URL("/mcp", api.origin).href;
+}
+
+/**
+ * In the desktop app, Studio's own address answers only its window, so clients reach the connected
+ * Core at its own address (the built-in Core listens on this computer only). Null on the web.
+ */
+export function desktopMcpEndpoint(coreUrl = desktopInfo()?.connection?.coreUrl): string | null {
+  return coreUrl ? `${coreUrl.replace(/\/+$/, "")}/mcp` : null;
 }
 
 export type McpClient = "claude" | "chatgpt" | "cursor";
@@ -67,6 +76,12 @@ export function mcpSnippet(client: McpClient, endpoint: string, key = KEY_PLACEH
 
 export const MCP_CLIENTS: McpClient[] = ["claude", "chatgpt", "cursor"];
 
+/** The clients that can reach the endpoint: ChatGPT calls from its own servers, never from this computer. */
+export const mcpClients = (onThisComputer: boolean): McpClient[] => (onThisComputer ? MCP_CLIENTS.filter((c) => c !== "chatgpt") : MCP_CLIENTS);
+
+/** The app's own server wants the window's cookie before it passes a request on; it never sends the session with a key. */
+const credentials = (): RequestCredentials => (isDesktop() ? "same-origin" : "omit");
+
 /**
  * Sign-in with OAuth (no key): clients that do the OAuth dance themselves only need the address.
  * Shown when Core answers `/.well-known/oauth-authorization-server`.
@@ -90,7 +105,7 @@ export function coreHref(path: string, apiBase = API_BASE, pageHref = location.h
 /** Whether Core signs MCP clients in with OAuth: its authorization-server metadata answers. */
 export async function oauthAvailable(): Promise<boolean> {
   try {
-    const r = await fetch(coreHref("/.well-known/oauth-authorization-server"), { credentials: "omit", headers: { Accept: "application/json" } });
+    const r = await fetch(coreHref("/.well-known/oauth-authorization-server"), { credentials: credentials(), headers: { Accept: "application/json" } });
     return r.ok;
   } catch {
     return false;
@@ -103,7 +118,7 @@ export async function oauthAvailable(): Promise<boolean> {
  */
 export async function agentPrompt(secret: string): Promise<string | null> {
   try {
-    const r = await fetch(coreHref("/agent/v1/prompt"), { credentials: "omit", headers: { Authorization: `Bearer ${secret}`, Accept: "text/markdown" } });
+    const r = await fetch(coreHref("/agent/v1/prompt"), { credentials: credentials(), headers: { Authorization: `Bearer ${secret}`, Accept: "text/markdown" } });
     if (!r.ok) return null;
     const text = await r.text();
     return text.trim() ? text : null;

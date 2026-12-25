@@ -1,11 +1,11 @@
 /** What a sync does when part of it fails or it is cancelled: nothing half-finished goes live. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), desktopInfo: () => ({ cloud: { apiUrl: "https://cloud.example", appUrl: "https://app.example" } }) }));
+vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), isDesktop: () => true, desktopInfo: () => ({ cloud: { apiUrl: "https://cloud.example", appUrl: "https://app.example" } }) }));
 import { setSite } from "../src/lib/api";
-import { CloudApiError } from "../src/lib/cloud";
+import { CloudApiError, type CloudStudioSite } from "../src/lib/cloud";
 import { isOfflineError } from "../src/lib/sync/cloudLink";
 import { parsePortableNDJSON, planContentSync } from "../src/lib/sync/contentPlan";
-import { checkSync, getSyncStatus, notReadyToPublish, refreshSyncStatus, runSync, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
+import { checkSync, envDiff, getSyncStatus, importCloudSite, isSyncRunning, notReadyToPublish, refreshSyncStatus, runSync, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
 import { planSync, type FileInfo } from "../src/lib/sync/plan";
 
 const link: CloudLinkRecord = { version: 1, projectId: "p1", projectName: "Mine", siteSlug: "live", siteName: "Live", deliveryUrl: "https://c.example/delivery/v1", linkedAt: "", base: { "src/a.astro": "old", "src/b.astro": "old" } };
@@ -178,9 +178,15 @@ describe("comparing", () => {
       }
       return undefined;
     };
-    const checked = await checkSync({ ...link, lastPublishAt: undefined, contentSyncedAt: undefined, contentBase: undefined });
+    const checked = await checkSync({ ...link, origin: "new", lastPublishAt: undefined, contentSyncedAt: undefined, contentBase: undefined });
     expect(checked.contentPlan.conflicts).toEqual([]);
     expect(checked.contentPlan.push.map((i) => i.key)).toContain("site:settings");
+    // A live site with work of its own never loses to what is here by itself.
+    for (const origin of ["existing", "cloud", undefined] as const) {
+      const other = await checkSync({ ...link, origin, lastPublishAt: undefined, contentSyncedAt: undefined, contentBase: undefined });
+      expect(other.contentPlan.conflicts.map((i) => i.key), String(origin)).toEqual(["site:settings"]);
+      expect(other.contentPlan.push, String(origin)).toEqual([]);
+    }
   });
 });
 
@@ -212,5 +218,191 @@ describe("offline detection", () => {
     await refreshSyncStatus({ silent: true });
     expect(getSyncStatus().phase).toBe("unlinked");
     expect(went("/v1/auth/refresh").length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("what a sync may do", () => {
+  const draft = '{"type":"entry","data":{"id":"e1","postTypeSlug":"posts","locale":"en","status":"draft","slug":"hi","draftData":{"title":"Hi"}}}\n';
+  const contentOf = (here: string, cloud: string, base: Record<string, string>) => {
+    const localContent = parsePortableNDJSON(header + here);
+    const cloudContent = parsePortableNDJSON(header + cloud);
+    return { localContent, cloudContent, localContentRaw: header + here, contentPlan: planContentSync(localContent, cloudContent, base) };
+  };
+  const saved = () => JSON.parse(String(went("/cloud-link").filter((c) => c.method === "PUT").at(-1)!.body)) as CloudLinkRecord;
+
+  it("syncing without publishing never publishes a draft", async () => {
+    const r = await runSync(mkCheck(contentOf(draft, "", {})), { content: true, publish: false, publishDrafts: true });
+    expect(went("/publish")).toHaveLength(0);
+    expect(r.draftsPublished).toBeUndefined();
+  });
+
+  it("stops and says so when publishing drafts brings up a conflict", async () => {
+    const theirs = draft.replace('"Hi"', '"Theirs"');
+    const old = parsePortableNDJSON(header + draft);
+    const c = contentOf(draft, draft, old.hashes);
+    // The live entry changed since the last sync, and so does the one here once its draft is published.
+    const cloudContent = parsePortableNDJSON(header + theirs);
+    let done = false;
+    answer = (x) => {
+      if (x.url.includes("/posts/entries/e1/publish")) return (done = true), json({ entry: { id: "e1", status: "published", version: 2 } });
+      if (x.url.includes("/posts/entries/e1")) return json({ entry: { id: "e1", status: "draft", version: 1 } });
+      if (/\/sites\/[^/]+\/export/.test(x.url)) return new Response(header + (done ? entry : draft));
+      return undefined;
+    };
+    const check = mkCheck({ ...c, cloudContent, link: { ...link, contentBase: old.hashes } });
+    const r = await runSync(check, { publish: true, publishDrafts: true });
+    expect(r.conflicts).toHaveLength(1);
+    expect(r.publishError).toMatch(/changed both here and on your live site/);
+    expect(went("/import")).toHaveLength(0);
+    expect(went("/publish-static")).toHaveLength(0);
+  });
+
+  it("deletes a redirect on the live site only when the person said so", async () => {
+    const redirect = '{"type":"redirect","data":{"id":"r1","fromPath":"/old","toPath":"/new","statusCode":301}}\n';
+    const both = parsePortableNDJSON(header + redirect);
+    const check = () => mkCheck({ ...contentOf("", redirect, both.hashes), link: { ...link, contentBase: both.hashes } });
+    const key = check().contentPlan.deletedHere[0]!.key;
+    await runSync(check(), { publish: true });
+    expect(went("/redirects/")).toHaveLength(0);
+    const r = await runSync(check(), { publish: true, deleteLive: [key] });
+    expect(went("/redirects/r1").map((c) => c.method)).toEqual(["DELETE"]);
+    expect(r.redirectsDeleted).toBe(1);
+    expect(saved().contentBase).not.toHaveProperty([key]);
+  });
+
+  it("refuses a second run while one is going", async () => {
+    const first = runSync(mkCheck(), { publish: true });
+    expect(isSyncRunning()).toBe(true);
+    await expect(runSync(mkCheck(), { publish: true })).rejects.toThrow(/still running/);
+    await first;
+    expect(isSyncRunning()).toBe(false);
+  });
+
+  it("stopped while the site is being sent: it never claims nothing went live", async () => {
+    const ctrl = new AbortController();
+    answer = (c) => {
+      if (!c.url.includes("/publish-static")) return undefined;
+      ctrl.abort();
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    };
+    const r = await runSync(mkCheck(), { publish: true, signal: ctrl.signal });
+    expect(r).toMatchObject({ cancelled: true, maybeLive: true });
+    expect(r.publishError).toBeUndefined();
+  });
+
+  describe("environment variables", () => {
+    const caps = { workspaceRawUpload: true, mediaSync: false, staticPublish: true, siteEnvVars: true };
+    const vars = [{ key: "API_TOKEN", value: "hunter2", digest: "d2" }];
+
+    it("sees an edited value, and never takes a link without digests for an edit", () => {
+      expect(envDiff(vars, { syncedEnvKeys: ["API_TOKEN"], envDigests: { API_TOKEN: "d2" } })).toMatchObject({ changed: 0, stale: [] });
+      expect(envDiff(vars, { syncedEnvKeys: ["API_TOKEN"], envDigests: { API_TOKEN: "d1" } })).toMatchObject({ changed: 1, stale: ["API_TOKEN"] });
+      expect(envDiff(vars, { syncedEnvKeys: ["API_TOKEN"] })).toMatchObject({ changed: 0, stale: ["API_TOKEN"] });
+      expect(envDiff([], { syncedEnvKeys: ["API_TOKEN"], envDigests: { API_TOKEN: "d2" } })).toMatchObject({ changed: 1, removed: ["API_TOKEN"] });
+    });
+
+    it("remembers the digest once Cloud has the value, never the value", async () => {
+      answer = (c) => (c.url.includes("/sync-payload") ? json({ vars }) : c.url.includes("/workspace/env") ? json({ vars: [] }) : undefined);
+      await runSync(mkCheck({ caps }), { publish: true });
+      expect(saved()).toMatchObject({ syncedEnvKeys: ["API_TOKEN"], envDigests: { API_TOKEN: "d2" } });
+      expect(JSON.stringify(saved())).not.toContain("hunter2");
+    });
+
+    it("a Member, who may not change them, still publishes and is told", async () => {
+      answer = (c) => (c.url.includes("/sync-payload") ? json({ vars }) : c.url.includes("/workspace/env") ? json({ error: { message: "Forbidden" } }, 403) : undefined);
+      const r = await runSync(mkCheck({ caps }), { publish: true });
+      expect(r.liveUrl).toBe("https://live.example");
+      expect(r.envWarning).toMatch(/Owner or Admin/);
+      expect(saved().envDigests ?? {}).toEqual({});
+      // Anything else that goes wrong with them still keeps the site from going live without them.
+      calls = [];
+      answer = (c) => (c.url.includes("/sync-payload") ? json({ vars }) : c.url.includes("/workspace/env") ? json({ error: { message: "Busy" } }, 500) : undefined);
+      expect((await runSync(mkCheck({ caps }), { publish: true })).publishError).toMatch(/environment variables/);
+      expect(went("/publish-static")).toHaveLength(0);
+    });
+  });
+});
+
+describe("importing a published site", () => {
+  const PAGE = "0198c1d2-aaaa-7000-8000-000000000001";
+  const IMG = "0198c1d2-bbbb-7000-8000-000000000002";
+  const from = { key: "p1:live", projectId: "p1", projectName: "Mine", siteSlug: "live", name: "Live", liveSiteUrl: "https://live.example", deliveryUrl: "https://c.example/delivery/v1" } as CloudStudioSite;
+  const record = (id: string, img: string) => JSON.stringify({ type: "entry", data: { id, postTypeSlug: "pages", locale: "en", status: "published", slug: "home", draftData: { image: { assetId: img } }, publishedData: { image: { assetId: img } } } });
+  const mediaRecord = (id: string) => JSON.stringify({ type: "media", data: { id, sha256: "s1", filename: "a.png", mimeType: "image/png", url: `/delivery/v1/media/${id}` } });
+  const cloudText = `${header}${mediaRecord(IMG)}\n${record(PAGE, IMG)}\n`;
+  let imported: string;
+  const serve = (over: (c: Call) => Response | undefined = () => undefined) => async (c: Call) => {
+    const special = over(c);
+    if (special) return special;
+    const cloud = c.url.includes("/core/") || c.url.includes("cloud.example");
+    if (c.url.includes("/clone-site/")) return json({ ok: true });
+    if (c.url.includes("/clone-site")) return json({ ok: true, folder: "/tmp/live", slug: "live-2" });
+    if (/\/sites\/[^/]+\/export/.test(c.url)) return new Response(cloud ? cloudText : imported.replaceAll(IMG, "m-here"));
+    if (c.url.includes("/workspace/export") || c.url.includes("/export.zip")) return new Response("zip");
+    if (c.url.includes("/import")) {
+      imported = await (c.body as Blob).text();
+      return json({ valid: true, summary: { entries: 1, errors: [] } });
+    }
+    if (c.url.includes("/media/") && c.method === "GET") return new Response("img");
+    if (c.url.includes("/media")) return c.method === "POST" ? json({ asset: { id: "m-here", filename: "a.png" } }) : json({ assets: [{ id: "m-here", sha256: "s1", filename: "a.png", url: "/delivery/v1/media/m-here" }] });
+    if (c.url.includes("/manifest")) return json({ files: [file("src/a.astro", "same"), file("package.json", "mine")] });
+    if (c.url.includes("/remote")) return json({ snapshot: "s", files: [file("src/a.astro", "same"), file("package.json", "theirs")] });
+    return undefined;
+  };
+  /** Media goes up with XMLHttpRequest (it reports progress): the same answers as fetch. */
+  class Upload {
+    status = 0;
+    responseText = "";
+    upload = {};
+    onload = () => undefined;
+    private url = "";
+    open(_m: string, url: string) { this.url = url; }
+    setRequestHeader() {}
+    send(body: FormData) {
+      void fetch(this.url, { method: "POST", body }).then(async (r) => {
+        this.status = r.status;
+        this.responseText = await r.text();
+        this.onload();
+      });
+    }
+  }
+  beforeEach(() => vi.stubGlobal("XMLHttpRequest", Upload));
+  const puts = () => went("/cloud-link").filter((c) => c.method === "PUT");
+
+  it("brings code and content into a site of its own, then links it with what both have in common", async () => {
+    answer = serve() as typeof answer;
+    const res = await importCloudSite(from, "/tmp");
+    expect(res).toEqual({ slug: "live-2", mediaFailed: [] });
+    // Its entries do not take the ids of the site here it may have been published from.
+    expect(imported).not.toContain(PAGE);
+    // Written once, last, for the new site.
+    expect(puts()).toHaveLength(1);
+    expect(calls.at(-1)).toBe(puts()[0]);
+    expect(puts()[0]!.headers.get("X-OvertCMS-Site")).toBe("live-2");
+    const l = JSON.parse(String(puts()[0]!.body)) as CloudLinkRecord;
+    expect(l).toMatchObject({ origin: "cloud", siteSlug: "live", projectId: "p1", base: { "src/a.astro": "same" } });
+    expect(l.base).not.toHaveProperty(["package.json"]);
+    expect(l.contentSyncedAt && l.lastPublishAt).toBeTruthy();
+    expect(Object.keys(l.contentBase!)).toEqual([`entry:${PAGE}`]);
+    expect(Object.values(l.entryIds!)).toEqual([PAGE]);
+    // Nothing was sent to Cloud.
+    expect(calls.filter((c) => c.url.includes("cloud.example") && !["GET", "HEAD"].includes(c.method) && !c.url.includes("/auth/"))).toEqual([]);
+  });
+
+  it.each([
+    ["the content is refused", (c: Call) => (c.url.includes("/import") ? json({ valid: false, summary: { errors: ["bad"] } }) : undefined)],
+    ["the folder cannot be read afterwards", (c: Call) => (c.url.includes("/manifest") ? json({ error: { message: "gone" } }, 500) : undefined)],
+  ])("leaves no link and takes the site back when %s", async (_what, fail) => {
+    answer = serve(fail) as typeof answer;
+    await expect(importCloudSite(from, "/tmp")).rejects.toThrow();
+    expect(puts()).toHaveLength(0);
+    expect(went("/clone-site/live-2").map((c) => c.method)).toEqual(["DELETE"]);
+    expect(isSyncRunning()).toBe(false);
+  });
+
+  it("names a media file that could not be fetched, and still brings the site", async () => {
+    answer = serve((c) => (/\/media\/[^?]+/.test(c.url) && c.method === "GET" ? json({ error: { message: "gone" } }, 404) : undefined)) as typeof answer;
+    expect((await importCloudSite(from, "/tmp")).mediaFailed).toEqual(["a.png"]);
+    expect(puts()).toHaveLength(1);
   });
 });

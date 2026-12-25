@@ -11,6 +11,7 @@ import { auth, people } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import { cloudLink, cloudLinkAppUrl, useCloudLinkUser } from "../../lib/sync/cloudLink";
 import type { User } from "../../lib/types";
+import { useUnsaved } from "../../lib/unsaved";
 import { ChangePasswordForm, SecurityKeysBody, displayName, signOut, signOutEverywhere } from "../../shell/Account";
 import { EnrollTotp } from "../../shell/Auth";
 import { Avatar } from "../../ui/Avatar";
@@ -43,10 +44,11 @@ function Profile() {
   const [busy, setBusy] = useState(false);
   const [issues, setIssues] = useState<Record<string, string>>({});
   const [picking, setPicking] = useState<DOMRect | null>(null);
-  if (!user) return null;
   const base = draftOf(user);
   const set = (k: keyof Draft, v: string) => setD((x) => ({ ...x, [k]: v }));
   const changed = (Object.keys(d) as (keyof Draft)[]).filter((k) => d[k].trim() !== base[k].trim());
+  useUnsaved(changed.length > 0);
+  if (!user) return null;
   const authors = s.schema.postTypes.filter((p) => p.kind === "collection" && PEOPLE.test(`${p.slug} ${p.pluralName}`)).flatMap((p) => s.list(p.slug).map((e) => ({ id: e.id, label: `${s.label(e)} · ${p.singularName}` })));
   const images = s.assets.filter((a) => a.kind === "image");
   const save = async () => {

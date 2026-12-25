@@ -31,8 +31,8 @@ export interface ToolEnv {
   askUser?: (req: UserQuestionRequest) => Promise<UserQuestionAnswers | null>;
   /** Current execution permission mode ("ask" or "full"). */
   permissionMode?: PermissionMode;
-  /** True when a local path is already inside the workspace or a folder approved for this chat. */
-  isLocalPathApproved?: (path: string) => boolean;
+  /** Files and folders outside the site the person already let this chat read. */
+  approvedPaths?: () => string[];
   /** Prompts the user to approve an on-demand action (such as reading a local file outside the workspace). */
   approveAction?: (approval: Approval) => Promise<boolean>;
   /** Records a workspace commit pair so API-key turns can build a per-turn diff summary. */

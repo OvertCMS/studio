@@ -96,7 +96,16 @@ function changed() {
   for (const l of listeners) l();
 }
 
-if (typeof window !== "undefined") window.addEventListener("popstate", changed);
+/** Back from Settings with something unsaved: Settings stays (its entry is put back) until the person agrees. */
+function popped() {
+  if (leaveGuard && isSettings(current) && !leaveGuard(closeSettings)) {
+    history.pushState({ over: location.pathname + location.search }, "", current);
+    return;
+  }
+  changed();
+}
+
+if (typeof window !== "undefined") window.addEventListener("popstate", popped);
 
 /**
  * Settings is a dialog over the page it was opened on. Its history entry remembers that page
@@ -106,11 +115,29 @@ if (typeof window !== "undefined") window.addEventListener("popstate", changed);
 type SettingsEntry = { over?: string; replaced?: boolean } | null;
 const settingsEntry = (): SettingsEntry => (typeof history !== "undefined" && history.state && typeof history.state === "object" ? (history.state as SettingsEntry) : null);
 
+/**
+ * Asked before the open Settings tab is left. Returns true to go on, or false to stay; it then calls
+ * `proceed` if the person agrees. Null: nothing to lose.
+ */
+type LeaveGuard = (proceed: () => void) => boolean;
+let leaveGuard: LeaveGuard | null = null;
+export function setLeaveGuard(fn: LeaveGuard | null) {
+  leaveGuard = fn;
+}
+/** Goes on now, or once the person agrees to lose what they typed. */
+function leaving(go: () => void) {
+  if (!leaveGuard || leaveGuard(() => (setLeaveGuard(null), go()))) go();
+}
+
 /** Goes to an address (pushing a history entry, or replacing the current one). */
 export function navigate(to: string | Route, { replace = false }: { replace?: boolean } = {}) {
   const url = typeof to === "string" ? to : href(to);
   const here = location.pathname + location.search;
   if (url === here) return;
+  leaving(() => go(url, here, replace));
+}
+
+function go(url: string, here: string, replace: boolean) {
   if (isSettings(url)) {
     if (isSettings(here)) history.replaceState(history.state, "", url);
     else if (replace) history.replaceState({ over: here, replaced: true }, "", url);
@@ -130,9 +157,13 @@ export function settingsBackground(): string {
 /** Closes Settings: back to the page it was opened on (or, opened from an address, a new chat). */
 export function closeSettings() {
   if (!isSettings(location.pathname)) return;
-  const entry = settingsEntry();
-  if (entry?.over && !entry.replaced) history.back();
-  else navigate(settingsBackground(), { replace: true });
+  leaving(() => {
+    // Agreed already: Back's own popstate must not ask a second time.
+    setLeaveGuard(null);
+    const entry = settingsEntry();
+    if (entry?.over && !entry.replaced) history.back();
+    else navigate(settingsBackground(), { replace: true });
+  });
 }
 
 /** Re-renders with the current route. */

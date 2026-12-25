@@ -177,6 +177,16 @@ export interface PublishResult {
 }
 
 const snap = (e: Entry): Snap => ({ data: e.data, slug: e.slug, removed: e.removed });
+const isUnsaved = (e: Entry) => !looseEqual(e.data, e.synced) || e.slug !== e.syncedSlug;
+/**
+ * An entry with one step's change (`from` to `to`) made or taken back: only what that change touched
+ * moves, and whatever somebody else has changed since stays as it is.
+ */
+const shifted = (cur: Snap, from: Snap, to: Snap): Snap => ({
+  data: looseEqual(cur.data, from.data) ? to.data : merge3(from.data, cur.data, to.data),
+  slug: cur.slug === from.slug ? to.slug : cur.slug,
+  removed: cur.removed === from.removed ? to.removed : cur.removed,
+});
 const sameSnap = (a: Snap, b: Snap) => a.slug === b.slug && a.removed === b.removed && (a.data === b.data || looseEqual(a.data, b.data));
 
 function readPinned(): boolean {
@@ -217,6 +227,14 @@ const INITIAL_UI: Ui = {
   drawer: false,
 };
 
+interface UndoGroup {
+  label: string;
+  at: number;
+  depth: number;
+  changes: Change[];
+  id?: string;
+}
+
 export class Store {
   user: User | null = null;
   config: StudioConfig = {};
@@ -255,7 +273,9 @@ export class Store {
 
   private undoStack: Step[] = [];
   private redoStack: Step[] = [];
-  private openGroup: { label: string; at: number; depth: number; changes: Change[]; id?: string } | null = null;
+  private openGroup: UndoGroup | null = null;
+  /** The views handed to running AI turns: closed when the site is. */
+  private writers = new Set<{ group: UndoGroup | null; open: boolean }>();
   /** Told when the tab, collection, item or settings section changes (the address follows). */
   onUiChange: ((before: Ui) => void) | null = null;
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -343,6 +363,8 @@ export class Store {
     this.undoStack = [];
     this.redoStack = [];
     this.openGroup = null;
+    for (const w of this.writers) Object.assign(w, { group: null, open: false });
+    this.writers.clear();
     this.entries.clear();
     this.order.clear();
     this.unreadable.clear();
@@ -398,27 +420,7 @@ export class Store {
       rememberAssetUrls(assets);
       this.manifest = readJSON<CanvasManifest>("manifest", {});
       this.model = buildSiteModel(schema, this.manifest);
-      this.entries.clear();
-      this.order.clear();
-      this.unreadable.clear();
-      const removed = new Set(readJSON<string[]>("removed", []));
-      const collections = schema.postTypes.filter((p) => p.kind !== "singleton");
-      const singletons = schema.postTypes.filter((p) => p.kind === "singleton");
-      // One list per collection holds every language (Core filters by locale only when asked).
-      const lists = await Promise.all(collections.map((pt) => api.content.list(pt.slug).catch((err: unknown) => this.unreadableOr(pt.slug, err, [] as AdminEntry[]))));
-      const singles = await Promise.all(singletons.map((pt) => this.loadSingleton(api, pt.slug)));
-      if (this.slug !== slug) return;
-      collections.forEach((pt, i) => {
-        const list = [...lists[i]!].filter((a) => a.status !== "trashed" && a.status !== "archived" && !a.trashedAt).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-        this.order.set(pt.slug, list.map((a) => a.id));
-        for (const a of list) this.entries.set(a.id, { ...this.ingest(a, false), removed: removed.has(a.id) });
-      });
-      singletons.forEach((pt, i) => {
-        const found = singles[i] ?? [];
-        if (!found.length) return;
-        this.order.set(pt.slug, found.map((a) => a.id));
-        for (const a of found) this.entries.set(a.id, this.ingest(a, true));
-      });
+      if (!(await this.readAll(api, slug, schema))) return;
       this.persistRemoved();
       this.ready = true;
       this.loadError = null;
@@ -446,35 +448,87 @@ export class Store {
       this.can("media:read") ? api.media.list().catch(() => []) : Promise.resolve([] as MediaAsset[]),
     ]);
     if (this.slug !== slug) return;
-    const collections = schema.postTypes.filter((p) => p.kind !== "singleton");
-    const singletons = schema.postTypes.filter((p) => p.kind === "singleton");
-    const [lists, singles] = await Promise.all([
-      Promise.all(collections.map((pt) => api.content.list(pt.slug).catch((err: unknown) => this.unreadableOr(pt.slug, err, [] as AdminEntry[])))),
-      Promise.all(singletons.map((pt) => this.loadSingleton(api, pt.slug))),
-    ]);
-    if (this.slug !== slug) return;
     this.schema = schema;
     this.site = site;
     this.visibility = visibility;
     this.assets = assets;
     rememberAssetUrls(assets);
     this.model = buildSiteModel(schema, this.manifest);
-    this.entries.clear();
-    this.order.clear();
-    this.unreadable.clear();
-    const removed = new Set(readJSON<string[]>("removed", []));
-    collections.forEach((pt, i) => {
-      const list = [...lists[i]!].filter((a) => a.status !== "trashed" && a.status !== "archived" && !a.trashedAt).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-      this.order.set(pt.slug, list.map((a) => a.id));
-      for (const a of list) this.entries.set(a.id, { ...this.ingest(a, false), removed: removed.has(a.id) });
-    });
-    singletons.forEach((pt, i) => {
-      const found = singles[i] ?? [];
-      if (!found.length) return;
-      this.order.set(pt.slug, found.map((a) => a.id));
-      for (const a of found) this.entries.set(a.id, this.ingest(a, true));
-    });
+    if (!(await this.readAll(api, slug, schema))) return;
     this.emit();
+  }
+
+  /**
+   * Reads every entry of the site again and takes Core's answer, with what is not saved yet laid over
+   * it. False when another site was opened meanwhile.
+   */
+  private async readAll(api: ReturnType<typeof siteApi>, slug: string, schema: Schema): Promise<boolean> {
+    const known = new Set(this.entries.keys());
+    this.unreadable.clear();
+    const collections = schema.postTypes.filter((p) => p.kind !== "singleton");
+    const singletons = schema.postTypes.filter((p) => p.kind === "singleton");
+    // One list per collection holds every language (Core filters by locale only when asked).
+    const [lists, singles] = await Promise.all([
+      Promise.all(collections.map((pt) => api.content.list(pt.slug).catch((err: unknown) => this.unreadableOr(pt.slug, err, [] as AdminEntry[])))),
+      Promise.all(singletons.map((pt) => this.loadSingleton(api, pt.slug))),
+    ]);
+    if (this.slug !== slug) return false;
+    const removed = new Set(readJSON<string[]>("removed", []));
+    const before = this.entries;
+    const entries = new Map<string, Entry>();
+    const order = new Map<string, string[]>();
+    const take = (postType: string, found: AdminEntry[], singleton: boolean) => {
+      order.set(postType, found.map((a) => a.id));
+      for (const a of found) entries.set(a.id, this.withLocalEdits(before.get(a.id), { ...this.ingest(a, singleton), removed: !singleton && removed.has(a.id) }));
+    };
+    collections.forEach((pt, i) =>
+      take(
+        pt.slug,
+        lists[i]!.filter((a) => a.status !== "trashed" && a.status !== "archived" && !a.trashedAt).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+        false,
+      ),
+    );
+    singletons.forEach((pt, i) => {
+      if (singles[i]?.length) take(pt.slug, singles[i], true);
+    });
+    const lost: string[] = [];
+    for (const e of before.values()) {
+      if (entries.has(e.id)) continue;
+      if (!known.has(e.id)) {
+        // Added here while the lists were on their way, so they could not name it.
+        entries.set(e.id, e);
+        order.set(e.postType, [...(order.get(e.postType) ?? []), e.id]);
+        continue;
+      }
+      if (isUnsaved(e) && !e.removed) lost.push(this.label(e));
+      clearTimeout(this.timers.get(e.id));
+      this.timers.delete(e.id);
+      this.errors.delete(e.id);
+    }
+    this.entries = entries;
+    this.order = order;
+    if (lost.length) this.toast(`${lost.join(", ")} was deleted somewhere else, so your unsaved changes to it could not be kept.`, "error");
+    // A change refused before waits for the person; one on its way out sends itself.
+    for (const e of this.unsaved) if (!this.timers.has(e.id) && !this.inflight.has(e.id) && !this.errors.has(e.id)) this.scheduleSave(e.id);
+    return true;
+  }
+
+  /** Core's copy of an entry with the changes made here and not saved yet laid over it. */
+  private withLocalEdits(cur: Entry | undefined, fresh: Entry): Entry {
+    if (!cur) return fresh;
+    // Read before our last save reached Core: what is here is newer.
+    if (cur.version > fresh.version) return cur;
+    const data = isUnsaved(cur) ? merge3(cur.synced, cur.data, fresh.data) : fresh.data;
+    const same = looseEqual(data, cur.data);
+    return {
+      ...fresh,
+      ...(cur.locale && !fresh.locale ? { locale: cur.locale } : {}),
+      ...(cur.translationGroupId && !fresh.translationGroupId ? { translationGroupId: cur.translationGroupId } : {}),
+      data: same ? cur.data : data,
+      slug: cur.slug !== cur.syncedSlug ? cur.slug : fresh.slug,
+      removed: cur.removed,
+      rev: same ? cur.rev : cur.rev + 1,
+    };
   }
 
   /**
@@ -840,7 +894,7 @@ export class Store {
     }
     const last = this.undoStack.at(-1);
     const now = Date.now();
-    const sameEntries = last && last.changes.length === changes.length && changes.every((c) => last.changes.some((l) => l.id === c.id));
+    const sameEntries = last && last.changes.length === changes.length && changes.every((c) => last.changes.some((l) => l.id === c.id && sameSnap(l.after, c.before)));
     if (key && last && last.key === key && now - last.at < 1500 && sameEntries) {
       for (const c of changes) last.changes.find((l) => l.id === c.id)!.after = c.after;
       last.at = now;
@@ -853,6 +907,28 @@ export class Store {
   }
 
   // Undo groups ---------------------------------------------------------------------------------
+
+  /**
+   * This store as one AI turn works on it: the same entries, with an undo group of its own. What the
+   * person or another chat changes meanwhile never joins it. Closed with the site: a turn that
+   * outlives it can send nothing to the site opened next.
+   */
+  writer(): Store {
+    const own: { group: UndoGroup | null; open: boolean } = { group: null, open: true };
+    this.writers.add(own);
+    return new Proxy(this, {
+      get: (target, key, view) => {
+        if (key === "openGroup") return own.group;
+        if (key === "api" && !own.open) throw new Error("The site this chat works on was closed.");
+        return Reflect.get(target, key, view);
+      },
+      set: (target, key, value, view) => {
+        if (key !== "openGroup") return Reflect.set(target, key, value, view);
+        own.group = value as UndoGroup | null;
+        return true;
+      },
+    });
+  }
 
   /**
    * Starts an undo group: every change until the matching `endGroup` is one undo step. Groups nest.
@@ -886,9 +962,17 @@ export class Store {
     return this.undoStack.some((st) => st.id === id);
   }
 
+  /** The entries of a step as they become when it is undone, or done again. */
+  private moved(step: Step, from: "before" | "after", to: "before" | "after"): [string, Snap][] {
+    return step.changes.flatMap((c): [string, Snap][] => {
+      const e = this.entries.get(c.id);
+      return e ? [[c.id, shifted(snap(e), c[from], c[to])]] : [];
+    });
+  }
+
   /**
    * Undoes the step named `id`, wherever it is in the history. Refused (false) when a later step
-   * changed one of the same entries: undoing it would throw that later work away.
+   * changed one of the same entries, or when nothing the step did is left to take back.
    */
   undoStep(id: string): boolean {
     const i = this.undoStack.findIndex((st) => st.id === id);
@@ -896,8 +980,10 @@ export class Store {
     const step = this.undoStack[i]!;
     const ids = new Set(step.changes.map((c) => c.id));
     if (this.undoStack.slice(i + 1).some((later) => later.changes.some((c) => ids.has(c.id)))) return false;
+    const back = this.moved(step, "after", "before");
+    if (back.every(([entry, to]) => sameSnap(snap(this.entries.get(entry)!), to))) return false;
     this.undoStack.splice(i, 1);
-    this.apply(step.changes.map((c) => [c.id, c.before]));
+    this.apply(back);
     this.redoStack.push({ ...step, key: undefined });
     this.emit();
     return true;
@@ -932,7 +1018,11 @@ export class Store {
     const g = this.openGroup!;
     for (const c of changes) {
       const known = g.changes.find((x) => x.id === c.id);
-      if (known) known.after = c.after;
+      if (known) {
+        // Changed by somebody else in between: that is not this group's to take back.
+        if (!sameSnap(known.after, c.before)) known.before = shifted(c.before, known.after, known.before);
+        known.after = c.after;
+      }
       else g.changes.push({ ...c });
     }
   }
@@ -976,7 +1066,7 @@ export class Store {
   undo() {
     const step = this.undoStack.pop();
     if (!step) return;
-    this.apply(step.changes.map((c) => [c.id, c.before]));
+    this.apply(this.moved(step, "after", "before"));
     this.redoStack.push({ ...step, key: undefined });
     this.toast(`Undid: ${step.label}`);
     this.emit();
@@ -985,7 +1075,7 @@ export class Store {
   redo() {
     const step = this.redoStack.pop();
     if (!step) return;
-    this.apply(step.changes.map((c) => [c.id, c.after]));
+    this.apply(this.moved(step, "before", "after"));
     this.undoStack.push({ ...step, key: undefined });
     this.toast(`Redid: ${step.label}`);
     this.emit();
@@ -1065,7 +1155,7 @@ export class Store {
 
   /** Entries with changes not yet sent to Core. */
   get unsaved(): Entry[] {
-    return [...this.entries.values()].filter((e) => !looseEqual(e.data, e.synced) || e.slug !== e.syncedSlug);
+    return [...this.entries.values()].filter(isUnsaved);
   }
 
   get saveState(): "saved" | "saving" | "unsaved" | "error" | "offline" {
@@ -1113,20 +1203,22 @@ export class Store {
           },
           this.loc(e),
         );
-        const cur = this.entries.get(id)!;
-        this.entries.set(id, {
-          ...cur,
-          version: a.version,
-          status: a.status,
-          synced: sentData,
-          syncedSlug: a.slug,
-          // Core may normalise the address; adopt it unless it was changed again meanwhile.
-          slug: cur.slug === sentSlug ? a.slug : cur.slug,
-          published: a.publishedData ? a.publishedData : cur.published,
-          displayLabel: a.displayLabel ?? cur.displayLabel,
-          publicUrl: a.publicUrl ?? cur.publicUrl,
-          updatedAt: a.updatedAt,
-        });
+        const cur = this.entries.get(id);
+        // Gone, or read again since with this save and more in it.
+        if (cur && cur.version <= a.version)
+          this.entries.set(id, {
+            ...cur,
+            version: a.version,
+            status: a.status,
+            synced: sentData,
+            syncedSlug: a.slug,
+            // Core may normalise the address; adopt it unless it was changed again meanwhile.
+            slug: cur.slug === sentSlug ? a.slug : cur.slug,
+            published: a.publishedData ? a.publishedData : cur.published,
+            displayLabel: a.displayLabel ?? cur.displayLabel,
+            publicUrl: a.publicUrl ?? cur.publicUrl,
+            updatedAt: a.updatedAt,
+          });
         this.errors.delete(id);
         this.retryCount.delete(id);
         this.offline = false;
@@ -1153,8 +1245,8 @@ export class Store {
       }
       this.saving.delete(id);
       this.emit();
-      const now = this.entries.get(id)!;
-      if (looseEqual(now.data, now.synced) && now.slug === now.syncedSlug) return;
+      const now = this.entries.get(id);
+      if (!now || !isUnsaved(now)) return;
     }
   }
 
@@ -1162,7 +1254,8 @@ export class Store {
   private async resolveConflict(id: string) {
     const e = this.entries.get(id)!;
     const fresh = e.singleton ? await this.api.content.singleton(e.postType, this.loc(e)) : await this.api.content.get(e.postType, id, this.loc(e));
-    const cur = this.entries.get(id)!;
+    const cur = this.entries.get(id);
+    if (!cur) return;
     const theirs = fresh.draftData ?? {};
     const merged = merge3(cur.synced, cur.data, theirs);
     this.entries.set(id, {
@@ -1545,7 +1638,8 @@ export class Store {
         order = order.filter((x) => x !== id);
         continue;
       }
-      if (this.entries.has(id)) this.adopt(a, false);
+      const cur = this.entries.get(id);
+      if (cur) this.entries.set(id, this.withLocalEdits(cur, this.ingest(a, cur.singleton)));
       else {
         this.entries.set(id, this.ingest(a, false));
         order.push(id);

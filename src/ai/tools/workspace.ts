@@ -6,7 +6,7 @@
  * alongside SSRF-safe `web_fetch` so the agent can design, edit, and debug entire static websites
  * seamlessly with OvertCMS Core.
  */
-import { desktop, desktopInfo, isDesktop } from "../../desktop/desktop";
+import { desktop, DesktopError, isDesktop, type LocalAccess } from "../../desktop/desktop";
 import { allows } from "../../lib/permissions";
 import { isWorkspaceAvailable, workspaceApi, type WorkspaceFileEdit, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
@@ -336,17 +336,30 @@ export const webFetchTool: ToolDef = {
   },
 };
 
-function parentFolderOf(p: string): string {
-  const clean = p.replace(/\/+$/, "");
-  const idx = clean.lastIndexOf("/");
-  return idx > 0 ? clean.slice(0, idx) : clean;
-}
-
-function isInsideWorkspacePath(rawPath: string): boolean {
-  const ws = desktopInfo()?.connection?.workspaceDir?.replace(/\/+$/, "");
-  if (!ws) return false;
-  const clean = rawPath.replace(/\/+$/, "");
-  return clean === ws || clean.startsWith(`${ws}/`);
+/**
+ * Reads outside the site folder, once the person allows it. Studio's server decides what is outside,
+ * on the real path (links and ".." followed), and the card names that path.
+ */
+async function readWithAccess<T>(env: ToolEnv, card: { title: string; label: string; folderOf: (path: string) => string }, read: (access: LocalAccess) => Promise<T>): Promise<T> {
+  const approved = env.approvedPaths?.() ?? [];
+  try {
+    return await read({ approved, ...(env.permissionMode === "full" ? { fullAccess: true } : {}) });
+  } catch (err) {
+    if (!(err instanceof DesktopError) || err.code !== "approval_required" || !err.path || !env.approveAction) throw err;
+    const { path } = err;
+    const folder = card.folderOf(path);
+    const ok = await env.approveAction({
+      title: card.title,
+      rows: [{ label: card.label, mono: path }, ...(folder !== path ? [{ label: "Folder", mono: folder }] : [])],
+      facts: [["Access", "Read-only"]],
+      action: "Allow once",
+      allowSession: true,
+      sessionLabel: "Allow folder for this chat",
+      sessionKey: `folder:${folder}`,
+    });
+    if (!ok) throw new ToolError("The person did not allow that. Continue without it.");
+    return read({ approved: [...approved, path] });
+  }
 }
 
 export const readLocalFileTool: ToolDef = {
@@ -371,26 +384,11 @@ export const readLocalFileTool: ToolDef = {
   async run(env, input) {
     const rawPath = text(input.path).trim();
     if (!rawPath) throw new ToolError("Provide an absolute path to a local file (e.g. ~/Documents/brief.pdf).");
-    const preApproved = env.permissionMode === "full" || isInsideWorkspacePath(rawPath) || Boolean(env.isLocalPathApproved?.(rawPath));
-    if (!preApproved && env.approveAction) {
-      const folder = parentFolderOf(rawPath);
-      const ok = await env.approveAction({
-        title: "Read a local file",
-        rows: [
-          { label: "File", mono: rawPath },
-          ...(folder && folder !== rawPath ? [{ label: "Folder", mono: folder }] : []),
-        ],
-        facts: [["Access", "Read-only"]],
-        action: "Allow once",
-        allowSession: true,
-        sessionLabel: "Allow folder for this chat",
-        sessionKey: `folder:${folder}`,
-      });
-      if (!ok) throw new ToolError("The person declined reading that local file. Continue without it.");
-    }
     const startLine = typeof input.startLine === "number" ? input.startLine : undefined;
     const endLine = typeof input.endLine === "number" ? input.endLine : undefined;
-    const res = await runWorkspace(() => desktop.readLocalFile(rawPath, startLine, endLine));
+    const res = await runWorkspace(() =>
+      readWithAccess(env, { title: "Read a local file", label: "File", folderOf: (p) => p.slice(0, p.lastIndexOf("/")) || "/" }, (access) => desktop.readLocalFile(rawPath, access, startLine, endLine)),
+    );
     const name = res.path.split("/").pop() || res.path;
     return {
       output: res,
@@ -420,21 +418,8 @@ export const listLocalDirTool: ToolDef = {
   async run(env, input) {
     const rawPath = text(input.path).trim();
     if (!rawPath) throw new ToolError("Provide an absolute folder path (e.g. ~/Documents).");
-    const preApproved = env.permissionMode === "full" || isInsideWorkspacePath(rawPath) || Boolean(env.isLocalPathApproved?.(rawPath));
-    if (!preApproved && env.approveAction) {
-      const ok = await env.approveAction({
-        title: "List a local folder",
-        rows: [{ label: "Folder", mono: rawPath }],
-        facts: [["Access", "Read-only"]],
-        action: "Allow once",
-        allowSession: true,
-        sessionLabel: "Allow folder for this chat",
-        sessionKey: `folder:${rawPath.replace(/\/+$/, "")}`,
-      });
-      if (!ok) throw new ToolError("The person declined listing that local folder. Continue without it.");
-    }
     const limit = typeof input.limit === "number" ? input.limit : undefined;
-    const res = await runWorkspace(() => desktop.listLocalDir(rawPath, limit));
+    const res = await runWorkspace(() => readWithAccess(env, { title: "List a local folder", label: "Folder", folderOf: (p) => p }, (access) => desktop.listLocalDir(rawPath, access, limit)));
     const name = res.path.split("/").pop() || res.path;
     return {
       output: res,

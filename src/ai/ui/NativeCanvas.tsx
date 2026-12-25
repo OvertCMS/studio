@@ -10,11 +10,13 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { frameOf } from "../../canvas/Canvas";
-import { canvasApi, freshStart, onDesktopEvent, setViewOpen, setViewRect, type Bounds } from "../../desktop/browser";
+import { canvasApi, freshStart, onDesktopEvent, setViewFailure, setViewOpen, setViewRect, type Bounds } from "../../desktop/browser";
+import { Button } from "../../ui/controls";
+import { Icon } from "../../ui/Icon";
 
 /** Studio's layers that sit over the page: menus, dialogs, the slide-over sidebar's scrim, help tips. */
-const OVER = ".popover, .modal-backdrop, .auth-overlay, .scrim, .helptip-text:not([hidden]), .plang-missing";
-/** Room beside the view for toasts (else they cover it like a menu). */
+const OVER = ".popover, .modal-backdrop, .auth-overlay, .scrim, .helptip-text:not([hidden]), .plang-missing, .lightbox-backdrop, .quote-popover, .quote-comment-pop";
+/** Room beside the view for toasts to move there; one still too wide covers the view like a menu. */
 const TOAST_ROOM = 380;
 
 const meets = (a: DOMRect, b: DOMRect) => a.width > 0 && a.height > 0 && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -64,15 +66,34 @@ export function samePage(a: string | null | undefined, b: string | null | undefi
 
 let toastOwner: string | null = null;
 
+/** The address Studio last asked each view for, while the app runs: a hidden view comes back where it was. */
+const asked = new Map<string, string>();
+
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "The page";
+  }
+};
+
 export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, reloadKey }: { id: string; url: string | null; front: boolean; device: number | "fill"; zoom: number; mobile: boolean; theme: "dark" | "light" | null; reloadKey: number }) {
   const area = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const [pane, setPane] = useState({ w: 800, h: 600 });
   const [cover, setCover] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const live = useRef({ front, url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null, epoch: 0 });
+  // Why the page is not on screen (the view did not open, or its first page did not load).
+  const [failed, setFailed] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const live = useRef({ front, url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, failed: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null, epoch: 0 });
   live.current.front = front;
   live.current.url = url;
+  live.current.failed = failed !== null;
+  useEffect(() => {
+    setViewFailure(id, failed);
+    return () => setViewFailure(id, null);
+  }, [id, failed]);
 
   useLayoutEffect(() => {
     const el = area.current;
@@ -169,7 +190,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       const el = stage.current;
       if (!el || !L.opened) return;
       const r = el.getBoundingClientRect();
-      const shown = L.front && el.isConnected && r.width > 4 && r.height > 4 && !el.closest("[inert]") && (typeof el.checkVisibility !== "function" || el.checkVisibility({ visibilityProperty: true } as CheckVisibilityOptions)) && document.visibilityState === "visible";
+      const shown = L.front && !L.failed && el.isConnected && r.width > 4 && r.height > 4 && !el.closest("[inert]") && (typeof el.checkVisibility !== "function" || el.checkVisibility({ visibilityProperty: true } as CheckVisibilityOptions)) && document.visibilityState === "visible";
       // Toasts: beside the view when there is room, else they cover it like a menu.
       let toastsOver = false;
       if (shown) {
@@ -177,10 +198,8 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         if (room >= TOAST_ROOM) {
           toastOwner = id;
           document.documentElement.style.setProperty("--toasts-left", `${Math.round(room / 2)}px`);
-        } else {
-          if (toastOwner === id) document.documentElement.style.removeProperty("--toasts-left");
-          for (const t of document.querySelectorAll(".toasts .toast")) if (meets(t.getBoundingClientRect(), r)) toastsOver = true;
-        }
+        } else if (toastOwner === id) document.documentElement.style.removeProperty("--toasts-left");
+        for (const t of document.querySelectorAll(".toasts .toast")) if (meets(t.getBoundingClientRect(), r)) toastsOver = true;
       } else if (toastOwner === id) {
         toastOwner = null;
         document.documentElement.style.removeProperty("--toasts-left");
@@ -295,13 +314,15 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         L.opening = false;
         L.opened = true;
         L.last = "";
+        setFailed(null);
         setViewOpen(id, true);
         setOpen(true);
         // Navigate to the latest requested URL if it changed while opening, or if reusing an existing view (B6).
         const want = live.current.url;
         if (want && !samePage(openUrl, want)) {
           void canvasApi.navigate(id, want).catch(() => undefined);
-        } else if (res.existing) {
+        } else if (res.existing && asked.get(id) !== want) {
+          // (A kept view asked for the same page as before stays where the person went from there.)
           void canvasApi
             .state(id)
             .then((st) => {
@@ -310,11 +331,39 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
             })
             .catch(() => undefined);
         }
-      } catch {
+        if (want) asked.set(id, want);
+      } catch (err) {
         L.opening = false;
+        if (mountedId.current === id) setFailed(err instanceof Error && err.message ? err.message : "The browser view did not open.");
       }
     })();
-  }, [id, hasUrl]);
+  }, [id, hasUrl, attempt]);
+
+  // WebKit tells nobody when a page cannot be reached: the view stops loading with no address.
+  useEffect(() => {
+    if (!open || !url) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let empty = 0;
+    const look = async () => {
+      const st = await canvasApi.state(id).catch(() => null);
+      if (!alive) return;
+      if (st && st.url && st.url !== "about:blank") return setFailed(null);
+      empty = st && !st.loading ? empty + 1 : 0;
+      if (empty >= 3) return setFailed(`${hostOf(url)} could not be reached.`);
+      timer = setTimeout(() => void look(), 500);
+    };
+    timer = setTimeout(() => void look(), 500);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [open, id, url, attempt]);
+  const retry = () => {
+    setFailed(null);
+    setAttempt((n) => n + 1);
+    if (open && url) void canvasApi.navigate(id, url).catch(() => undefined);
+  };
 
   // Goes where Studio says (a page picked in the address bar, a tool, a link in the chat), unless it is there.
   const lastUrl = useRef<string | null>(null);
@@ -326,6 +375,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     }
     if (url === lastUrl.current) return;
     lastUrl.current = url;
+    asked.set(id, url);
     void canvasApi
       .state(id)
       .then((st) => {
@@ -365,7 +415,9 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     if (!open || reloadKey === firstReload.current) return;
     firstReload.current = reloadKey;
     live.current.cacheAt = 0;
-    void canvasApi.reload(id).catch(() => undefined);
+    // A page that never loaded has nothing to load again: it is opened.
+    if (live.current.failed) retry();
+    else void canvasApi.reload(id).catch(() => undefined);
   }, [open, id, reloadKey]);
 
   // A fresh picture: when the pointer is on Studio (about to open a menu) and after each load.
@@ -408,7 +460,19 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
     <div className="canvas native-canvas" ref={area} data-native-canvas={id} data-zoom={Math.round(zoom * 100)}>
       <div className="stage" ref={stage} style={fill ? { width: "100%", height: "100%" } : { width: frame.stageW, height: frame.stageH }}>
         {cover && <img className="native-cover" src={cover} alt="" draggable={false} />}
-        {!open && (
+        {failed && (
+          <div className="dev-state dev-error" role="alert" data-canvas-failed="">
+            <Icon name="warning" size={20} />
+            <p className="dev-state-title">This page did not open</p>
+            <p className="dev-state-text">{failed}</p>
+            <div className="dev-state-actions">
+              <Button size="sm" kind="primary" onClick={retry} data-canvas-retry="">
+                Try again
+              </Button>
+            </div>
+          </div>
+        )}
+        {!open && !failed && (
           <div className="canvas-wait" aria-live="polite">
             <span className="spinner" />
           </div>

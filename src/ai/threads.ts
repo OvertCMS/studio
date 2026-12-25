@@ -6,7 +6,7 @@
  */
 import { useRef, useSyncExternalStore } from "react";
 import { activeCloudProject, isCloudMode } from "../lib/cloud";
-import { isDesktop } from "../desktop/desktop";
+import { desktopInfo, isDesktop } from "../desktop/desktop";
 import { redact } from "./keys";
 import type { ArtifactTab, Thread, ToolImage } from "./types";
 
@@ -27,9 +27,13 @@ export interface ChatSearchHit extends ThreadMeta {
   snippet?: string;
 }
 
-function activeScopeId(): string {
+/** Whose chats are open: a Cloud project's, another Core's the app is connected to, or this computer's. */
+export function activeScopeId(): string {
   const projectId = isCloudMode() ? activeCloudProject()?.id : null;
-  return projectId ? `cloud:${projectId}` : "local";
+  if (projectId) return `cloud:${projectId}`;
+  // Two Cores can each have a site of the same name: their chats are never mixed, nor deleted together.
+  const conn = desktopInfo()?.connection;
+  return conn?.kind === "core" && !conn.builtin ? `core:${conn.id}` : "local";
 }
 
 // Desktop SQLite cache (synchronized asynchronously with `/desktop-api/v1/chats`) ---------------------
@@ -145,9 +149,8 @@ function persistDesktopChat(scope: string, id: string, restore = false) {
 }
 
 /** Changes a chat's marks in the cache (once it is read) and in the database. */
-function markDesktopChat(id: string, patch: { title?: string; pinned?: boolean; renamed?: boolean }) {
+function markDesktopChat(id: string, patch: { title?: string; pinned?: boolean; renamed?: boolean }, scope = activeScopeId()) {
   if (!isDesktop()) return;
-  const scope = activeScopeId();
   const apply = () => {
     const cur = scopeMap(scope).get(id);
     if (!cur) return;
@@ -235,7 +238,8 @@ const local = (): Storage | null => {
 
 /** Isolates local chats per Cloud project when in Cloud mode without syncing anything to Cloud. */
 function scopePrefix(scope = activeScopeId()): string {
-  return scope.startsWith("cloud:") ? `${THREADS_PREFIX}${scope.slice("cloud:".length)}:` : THREADS_PREFIX;
+  if (scope === "local") return THREADS_PREFIX;
+  return `${THREADS_PREFIX}${scope.replace(/^cloud:/, "")}:`;
 }
 const storageKey = (site: string, scope = activeScopeId()) => `${scopePrefix(scope)}${site}`;
 
@@ -281,13 +285,12 @@ function readSiteLocal(site: string, scope = activeScopeId()): Thread[] {
   return readKey(storageKey(site, scope));
 }
 
-function readSite(site: string): Thread[] {
-  if (!isDesktop()) return readSiteLocal(site);
-  const scope = activeScopeId();
+function readSite(site: string, scope = activeScopeId()): Thread[] {
+  if (!isDesktop()) return readSiteLocal(site, scope);
   if (!hydratedScopes.has(scope)) void hydrateDesktopChats(scope);
   const known = [...(desktopChats.get(scope)?.values() ?? [])].filter((t) => t.site === site);
   // Until the database answers, what localStorage remembers stands in for the rest.
-  const rest = hydratedScopes.has(scope) ? [] : readSiteLocal(site).filter((t) => !known.some((k) => k.id === t.id));
+  const rest = hydratedScopes.has(scope) ? [] : readSiteLocal(site, scope).filter((t) => !known.some((k) => k.id === t.id));
   return [...known, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
@@ -301,15 +304,14 @@ function localSites(scope: string): string[] {
     const k = s.key(i);
     if (!k?.startsWith(prefix)) continue;
     const rest = k.slice(prefix.length);
-    // A Cloud project's chats carry its id before the site.
+    // A Cloud project's and another Core's chats carry an id before the site.
     if (prefix === THREADS_PREFIX && rest.includes(":")) continue;
     sites.push(rest);
   }
   return sites;
 }
 
-function sitesWithThreads(): string[] {
-  const scope = activeScopeId();
+function sitesWithThreads(scope = activeScopeId()): string[] {
   const known = isDesktop() ? [...(desktopChats.get(scope)?.values() ?? [])].map((t) => t.site) : [];
   return [...new Set([...known, ...localSites(scope)])];
 }
@@ -317,7 +319,7 @@ function sitesWithThreads(): string[] {
 /** Recent threads, newest first (of one site, or of all). */
 export function listThreads(site?: string): ThreadMeta[] {
   return (site ? [site] : sitesWithThreads())
-    .flatMap(readSite)
+    .flatMap((s) => readSite(s))
     .map(({ id, site: s, title, updatedAt, pinned }) => ({ id, site: s, title, updatedAt, ...(pinned ? { pinned: true } : {}) }))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
@@ -335,15 +337,15 @@ function useCache() {
   return useRef<{ site: string | null; v: number; list: ThreadMeta[] }>({ site: null, v: -1, list: [] }).current;
 }
 
-export function loadThread(id: string): Thread | null {
+export function loadThread(id: string, scope = activeScopeId()): Thread | null {
   if (isDesktop()) {
-    const hit = desktopChats.get(activeScopeId())?.get(id);
+    const hit = desktopChats.get(scope)?.get(id);
     if (hit) return normalizeThread(hit, hit.site);
     // A chat's address may be the first thing opened: nothing else has asked for the list yet.
-    if (!hydratedScopes.has(activeScopeId())) void hydrateDesktopChats();
+    if (!hydratedScopes.has(scope)) void hydrateDesktopChats(scope);
   }
-  for (const site of sitesWithThreads()) {
-    const t = readSite(site).find((x) => x.id === id);
+  for (const site of sitesWithThreads(scope)) {
+    const t = readSite(site, scope).find((x) => x.id === id);
     if (t) return normalizeThread(t, site);
   }
   return null;
@@ -474,10 +476,10 @@ function stripHeavyOutputs(t: Thread): Thread {
   };
 }
 
-function writeSite(site: string, list: Thread[]) {
+function writeSite(site: string, list: Thread[], scope = activeScopeId()) {
   const s = local();
   if (!s) return;
-  const key = storageKey(site);
+  const key = storageKey(site, scope);
   if (!list.length) {
     s.removeItem(key);
     return;
@@ -503,20 +505,20 @@ function writeSite(site: string, list: Thread[]) {
   tryWrite([stripHeavyOutputs(list[0]!)]);
 }
 
-export function saveThread(t: Thread) {
+/** Saves a chat where it belongs: `scope` is the project it was started in, whichever is open now. */
+export function saveThread(t: Thread, scope = activeScopeId()) {
   if (deletedIds.has(t.id)) return;
-  const prev = readSite(t.site).find((x) => x.id === t.id);
+  const prev = readSite(t.site, scope).find((x) => x.id === t.id);
   const merged = storable({ ...t, ...keptMarks(prev) });
   if (isDesktop()) {
-    const scope = activeScopeId();
     scopeMap(scope).set(merged.id, merged);
     persistDesktopChat(scope, merged.id);
   }
   if (local()) {
-    let list = [merged, ...readSiteLocal(t.site).filter((x) => x.id !== t.id)].sort((a, b) => b.updatedAt - a.updatedAt);
+    let list = [merged, ...readSiteLocal(t.site, scope).filter((x) => x.id !== t.id)].sort((a, b) => b.updatedAt - a.updatedAt);
     list[0] = trimThread(list[0]!, SITE_CAP);
     while (list.length > 1 && size(list) > SITE_CAP) list = list.slice(0, -1);
-    writeSite(t.site, list);
+    writeSite(t.site, list, scope);
   }
   changed();
 }
@@ -542,16 +544,17 @@ export function cleanAutoTitle(raw: string): string {
 }
 
 /** Updates a thread's title automatically (only if the user has not manually renamed it). */
-export function autoTitleThread(id: string, title: string): boolean {
+export function autoTitleThread(id: string, title: string, scope = activeScopeId()): boolean {
   const name = cleanAutoTitle(title);
   if (!name) return false;
-  const t = loadThread(id);
+  const t = loadThread(id, scope);
   if (!t || t.renamed || name === t.title) return false;
-  markDesktopChat(id, { title: name });
+  markDesktopChat(id, { title: name }, scope);
   if (local()) {
     writeSite(
       t.site,
-      readSiteLocal(t.site).map((x) => (x.id === id ? { ...x, title: name } : x)),
+      readSiteLocal(t.site, scope).map((x) => (x.id === id ? { ...x, title: name } : x)),
+      scope,
     );
   }
   changed();

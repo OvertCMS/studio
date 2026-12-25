@@ -3,6 +3,7 @@
  * tab or an action and go there; and the keyboard shortcuts sheet.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { isLocalCore } from "../desktop/desktop";
 import { listThreads, searchChats, type ChatSearchHit } from "../ai/threads";
 import { activeCloudProject, isCloudMode } from "../lib/cloud";
 import { allows } from "../lib/permissions";
@@ -13,6 +14,7 @@ import { aiSettingsFor, globalSettingsFor, siteSettingsFor } from "../lib/surfac
 import { navigate } from "../router";
 import { Modal, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
+import { openPublish, publishesToCloud } from "./openPublish";
 import { switchSite } from "./site";
 import { setUiTheme } from "./uiTheme";
 
@@ -27,7 +29,7 @@ interface Command {
   more?: boolean;
 }
 
-function commands(): Command[] {
+export function commands(): Command[] {
   const s = store;
   const out: Command[] = [];
   const go = (fn: () => void) => () => {
@@ -37,7 +39,9 @@ function commands(): Command[] {
   const noCloudSite = isCloudMode() && !activeCloudProject();
   if (!noCloudSite) {
     out.push({ id: "new-chat", label: "New chat", hint: "⌘N", icon: "plus", group: "Actions", run: go(() => navigate("/")) });
-    if (s.ready && s.pending.length) out.push({ id: "publish", label: `Publish ${s.pending.length} ${s.pending.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(() => s.setUi({ publishOpen: true })) });
+    // Going online also sends code and settings, which are not in the queue: it is always offered.
+    if (publishesToCloud()) out.push({ id: "publish", label: "Publish this site", hint: "⌘P", icon: "upload", group: "Actions", run: go(openPublish) });
+    else if (s.ready && s.pending.length) out.push({ id: "publish", label: `Publish ${s.pending.length} ${s.pending.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(openPublish) });
     if (s.slug)
       for (const t of listThreads(s.slug).slice(0, 30)) out.push({ id: `chat:${t.id}`, label: t.title, icon: "sparkle", group: "Chats", run: go(() => navigate(`/chat/${encodeURIComponent(t.id)}`)) });
     // A page of the site, on the canvas: beside the open chat, else beside a new one.
@@ -59,7 +63,7 @@ function commands(): Command[] {
   if (!noCloudSite) {
     out.push({ id: "media", label: "Media", icon: "media", group: "Go to", run: go(() => navigate("/media")) });
     if (allows(s.user, "forms.read")) out.push({ id: "forms", label: "Forms", icon: "forms", group: "Go to", run: go(() => navigate("/forms")) });
-    for (const sec of [...siteSettingsFor(s.user), ...aiSettingsFor(s.user), ...globalSettingsFor(s.user)]) out.push({ id: `settings:${sec.id}`, label: sec.label, hint: "Settings", icon: sec.icon, group: "Settings", run: go(() => navigate(`/settings/${sec.id}`)) });
+    for (const sec of [...siteSettingsFor(s.user, isLocalCore()), ...aiSettingsFor(s.user), ...globalSettingsFor(s.user, isLocalCore())]) out.push({ id: `settings:${sec.id}`, label: sec.label, hint: "Settings", icon: sec.icon, group: "Settings", run: go(() => navigate(`/settings/${sec.id}`)) });
   }
   out.push({ id: "theme:light", label: "Light theme", icon: "sun", group: "Look", run: go(() => setUiTheme("light")) });
   out.push({ id: "theme:dark", label: "Dark theme", icon: "moon", group: "Look", run: go(() => setUiTheme("dark")) });

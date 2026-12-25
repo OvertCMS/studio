@@ -490,6 +490,7 @@ export function WebhookSettings() {
         <Modal
           title="Signing secret"
           onClose={() => setSecret(null)}
+          keep
           width={480}
           footer={
             <Button kind="primary" onClick={() => setSecret(null)} data-secret-done="">

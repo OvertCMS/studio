@@ -12,7 +12,7 @@ import { offerDemo, retireDemo } from "./ai/keys";
 import { notifyThreadsChanged } from "./ai/threads";
 import { Connect } from "./desktop/Connect";
 import { canvasApi, onDesktopEvent, reloadCanvases } from "./desktop/browser";
-import { isDesktop, onShowConnect, startDesktop } from "./desktop/desktop";
+import { desktop, isDesktop, isLocalCore, onShowConnect, startDesktop } from "./desktop/desktop";
 import { useAppUpdate } from "./desktop/updates";
 import { ApiError, auth, loadConfig, onSignedOut, type AuthResult, type AuthStatus } from "./lib/api";
 import { CloudApiError, cloudAccessToken, cloudState, configureCloud, isCloudMode, loadCloudMe, loadCloudProjects, loadCloudStudioSites, onCloudSignedOut, pickInitialCloudStudioSite, refreshCloudSession, useCloud, type CloudStudioSite } from "./lib/cloud";
@@ -21,6 +21,7 @@ import { store, useStore } from "./lib/store";
 import { applyTheme, asThemePair } from "./lib/theme";
 import type { User } from "./lib/types";
 import { follow, navigate, parse, settingsBackground, useRoute, type Route } from "./router";
+import { openPublish } from "./shell/openPublish";
 import { AcceptInvite, CloudNoProjects, CloudPrivatePreview, CloudSignIn, EnrollTotp, ForgotPassword, ResetPassword, Setup, SignIn, Unreachable } from "./shell/Auth";
 import { bindCloudProjectTransport, clearCloudRuntime, hydrateCloudAccount } from "./shell/cloudSession";
 import { CommandPalette, HelpSheet } from "./shell/Command";
@@ -60,14 +61,6 @@ type Phase =
 /** The active site's accent (STUDIO_THEME, else its canvas manifest's) on Studio's own surfaces. */
 function useSiteAccent() {
   const s = useStore();
-  // Surface once if a previous auto-update did not take effect after restart (N24).
-  const appUpdate = useAppUpdate();
-  const warnedUpdate = useRef(false);
-  useEffect(() => {
-    if (warnedUpdate.current || appUpdate.status !== "error" || !appUpdate.message?.includes("was not applied")) return;
-    warnedUpdate.current = true;
-    store.toast(appUpdate.message, "error", { href: { label: "Releases", url: appUpdate.releasesUrl } });
-  }, [appUpdate.status, appUpdate.message, appUpdate.releasesUrl]);
   useEffect(() => {
     applyTheme(asThemePair(s.config.theme) ?? asThemePair(s.manifest.theme) ?? null);
   }, [s.config.theme, s.manifest.theme]);
@@ -320,7 +313,7 @@ function Shell() {
           if (!/^\/settings(\/|$)/.test(location.pathname)) navigate("/settings");
           break;
         case "open-publish":
-          store.setUi({ publishOpen: true });
+          openPublish();
           break;
         case "command-palette":
           store.setUi({ commandOpen: !store.ui.commandOpen });
@@ -478,8 +471,10 @@ export function App() {
     setPhase({ kind: "boot" });
     store.config = await loadConfig();
     // The desktop app: no connection yet means its first screen, where the person picks one.
+    // When the built-in Core did not start, they see why instead.
+    const coreError = store.config.desktop?.coreError;
     if ((await startDesktop(store.config)) && !store.config.desktop?.connection) {
-      setPhase({ kind: "connect" });
+      setPhase(coreError ? { kind: "error", message: coreError } : { kind: "connect" });
       return;
     }
     configureCloud(store.config.cloudApiUrl, store.config.cloudAppUrl);
@@ -534,7 +529,7 @@ export function App() {
       st = await auth.status();
       setStatus(st);
     } catch (err) {
-      setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS is not reachable." });
+      setPhase({ kind: "error", message: coreError ?? (err instanceof Error ? err.message : "OvertCMS is not reachable.") });
       return;
     }
     if (st.setupRequired) {
@@ -555,6 +550,15 @@ export function App() {
       else setPhase({ kind: "error", message: err instanceof Error ? err.message : "OvertCMS is not reachable." });
     }
   }, [enter]);
+
+  /** "Try again": the built-in Core is started afresh first. If it still can't, boot shows the new reason. */
+  const retry = async () => {
+    if (isLocalCore() || store.config.desktop?.coreError) {
+      setPhase({ kind: "boot" });
+      await desktop.restartCore().catch(() => undefined);
+    }
+    await boot();
+  };
 
   useEffect(() => {
     void boot();
@@ -654,7 +658,7 @@ export function App() {
       body = <EnrollTotp siteName={siteName} onDone={() => void enter()} />;
       break;
     case "error":
-      body = <Unreachable message={phase.message} onRetry={() => void boot()} onSwitch={onSwitch} />;
+      body = <Unreachable message={phase.message} local={isLocalCore() || Boolean(store.config.desktop?.coreError)} onRetry={() => void retry()} onSwitch={onSwitch} />;
       break;
     case "ready":
       body = <Shell />;

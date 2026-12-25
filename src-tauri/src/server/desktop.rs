@@ -38,6 +38,11 @@ pub fn studio_config(st: &Shared) -> Response {
             "connection": conn.as_ref().map(public_conn),
         }
     });
+    if conn.as_ref().is_none_or(|c| c.builtin) {
+        if let Some(e) = st.local_core.start_error() {
+            cfg["desktop"]["coreError"] = json!(e);
+        }
+    }
     if let Some(c) = &conn {
         match c.kind {
             ConnectionKind::Core => {
@@ -141,6 +146,18 @@ struct NewConnection {
     workspace_dir: Option<String>,
 }
 
+/// The path a chat asks to read, once it is inside the site folder or allowed by the person (`approved`,
+/// `fullAccess`). Refused with the real path, for the card that asks them.
+fn allowed_local_path(st: &Shared, body: &Value) -> Result<PathBuf, Response> {
+    let raw = body.get("path").and_then(Value::as_str).unwrap_or("");
+    let approved: Vec<String> = body.get("approved").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let full_access = body.get("fullAccess").and_then(Value::as_bool).unwrap_or(false);
+    let site = st.active().and_then(|c| c.active_workspace_dir()).map(PathBuf::from);
+    super::local_files::resolve_allowed_local_path(raw, site.as_deref(), &approved, full_access).map_err(|((status, code, msg), real)| {
+        json_response(status, json!({ "error": { "code": code, "message": msg, "path": real.map(|p| p.to_string_lossy().to_string()) } }))
+    })
+}
+
 pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
     let method = req.method().clone();
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
@@ -214,10 +231,13 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            let path = match allowed_local_path(st, &body) {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
             let start_line = body.get("startLine").and_then(Value::as_u64).map(|v| v as usize);
             let end_line = body.get("endLine").and_then(Value::as_u64).map(|v| v as usize);
-            match super::local_files::read_local_file(path, start_line, end_line).await {
+            match super::local_files::read_local_file(&path.to_string_lossy(), start_line, end_line).await {
                 Ok(v) => json_response(StatusCode::OK, v),
                 Err((status, code, msg)) => error(status, code, &msg),
             }
@@ -227,9 +247,12 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            let path = match allowed_local_path(st, &body) {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
             let limit = body.get("limit").and_then(Value::as_u64).map(|v| v as usize);
-            match super::local_files::list_local_dir(path, limit) {
+            match super::local_files::list_local_dir(&path.to_string_lossy(), limit) {
                 Ok(v) => json_response(StatusCode::OK, v),
                 Err((status, code, msg)) => error(status, code, &msg),
             }
@@ -304,6 +327,14 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             }
         }
         (Method::GET, ["state"]) => state(st),
+        // "Try again" when the local Core did not start or stopped.
+        (Method::POST, ["core", "restart"]) => match st.local_core.restart(&st.config_dir, &st.http).await {
+            Ok(core_url) => {
+                st.ensure_local_connection(core_url);
+                json_response(StatusCode::OK, json!({ "ok": true }))
+            }
+            Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, "core_start_failed", &e),
+        },
 
         (Method::POST, ["cloud-auth", "start"]) => {
             let body: Value = match read_json(req).await {
@@ -325,6 +356,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
         }
         (m, ["cloud-link"]) => super::sync::link(st, &m, req).await,
         (Method::POST, ["clone-site"]) => clone_site(st, req).await,
+        (Method::DELETE, ["clone-site", slug]) => discard_clone(st, slug).await,
         (Method::GET, ["templates"]) => json_response(StatusCode::OK, json!({ "templates": super::templates::list_live(&st.http).await })),
         (Method::POST, ["active-site"]) => set_active_site(st, req).await,
         (Method::POST, ["local-sites"]) => create_local_site(st, req).await,
@@ -612,21 +644,77 @@ async fn add_connection(st: &Shared, body: NewConnection) -> Response {
     state(st)
 }
 
+/// An import that has not finished: what to put back when it fails (`DELETE /clone-site/{slug}`).
+struct Import {
+    dest: PathBuf,
+    /// The folder was already there, empty: it stays when the import is taken back.
+    dest_existed: bool,
+    active: Option<String>,
+    active_site: Option<String>,
+}
+static IMPORTS: std::sync::Mutex<Vec<(String, Import)>> = std::sync::Mutex::new(Vec::new());
+
+fn is_empty_dir(p: &Path) -> bool {
+    std::fs::read_dir(p).map(|mut rd| rd.next().is_none()).unwrap_or(false)
+}
+
+/// Where an import's code goes: the chosen folder when it is empty, else a new one inside it.
+fn import_folder(parent: &Path, name: &str) -> PathBuf {
+    if is_empty_dir(parent) {
+        return parent.to_path_buf();
+    }
+    let mut dest = parent.join(name);
+    let mut n = 2usize;
+    while dest.exists() && !is_empty_dir(&dest) {
+        dest = parent.join(format!("{name}-{n}"));
+        n += 1;
+    }
+    dest
+}
+
+/// Removes what an import wrote. The folder was new or empty, so nothing of the person's is in it.
+fn clear_import_folder(dest: &Path, existed: bool) {
+    if !existed {
+        let _ = std::fs::remove_dir_all(dest);
+        return;
+    }
+    for ent in std::fs::read_dir(dest).into_iter().flatten().flatten() {
+        let p = ent.path();
+        let _ = if ent.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+    }
+}
+
+/// One request to the built-in Core as the app's own local session.
+async fn local_core_send(st: &Shared, build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    let cookie = st.local_core.ensure_fresh_auth(&st.http).await;
+    let send = |ck: Option<&str>| {
+        let rb = build().timeout(std::time::Duration::from_secs(20));
+        match ck {
+            Some(c) => rb.header("Cookie", c),
+            None => rb,
+        }
+        .send()
+    };
+    let res = send(cookie.as_deref()).await.map_err(|e| e.to_string())?;
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) = st.local_core.refresh_auth_if_stale(&st.http, cookie.as_deref()).await {
+            return send(Some(&fresh)).await.map_err(|e| e.to_string());
+        }
+    }
+    Ok(res)
+}
+
+/// The first half of importing a published site: its code in a folder, and a new, empty site for it
+/// in the built-in Core, opened. Studio then brings the content and the media, and saves the link to
+/// Cloud last (`importCloudSite` in `src/lib/sync/engine.ts`): until then nothing here can publish.
 async fn clone_site(st: &Shared, req: Request<Body>) -> Response {
     let q: std::collections::HashMap<String, String> = req
         .uri()
         .query()
         .map(|qs| url::form_urlencoded::parse(qs.as_bytes()).into_owned().collect())
         .unwrap_or_default();
-    let parent_raw = q.get("dir").map(String::as_str).unwrap_or("").trim();
-    let core_raw = q.get("coreUrl").map(String::as_str).unwrap_or("").trim().trim_end_matches('/');
-    let project_id = q.get("projectId").map(String::as_str).unwrap_or("").trim().to_string();
-    let project_name = q.get("projectName").map(String::as_str).unwrap_or("").trim().to_string();
-    let site_slug = q.get("siteSlug").map(String::as_str).unwrap_or("site").trim().to_string();
-    let site_name = q.get("siteName").map(String::as_str).unwrap_or(&site_slug).trim().to_string();
-    let live_url = q.get("liveUrl").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let delivery_url = q.get("deliveryUrl").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let org_id = q.get("orgId").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let param = |k: &str| q.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+    let (parent_raw, site_slug, mut site_name) = (param("dir"), param("siteSlug"), param("siteName"));
 
     if parent_raw.is_empty() {
         return error(StatusCode::BAD_REQUEST, "no_folder", "Choose a folder on this computer first.");
@@ -635,110 +723,122 @@ async fn clone_site(st: &Shared, req: Request<Body>) -> Response {
     if !parent.is_dir() {
         return error(StatusCode::BAD_REQUEST, "no_folder", "That folder does not exist.");
     }
-    let with_scheme = if core_raw.contains("://") { core_raw.to_string() } else { format!("http://{core_raw}") };
-    let Ok(u) = url::Url::parse(&with_scheme) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_url", "Enter a valid local Core address, like http://127.0.0.1:8080.");
+    let settings = st.snapshot();
+    let Some((conn, core)) = settings.connections.iter().find(|c| c.builtin).and_then(|c| Some((c.clone(), c.core_url.clone()?.trim_end_matches('/').to_string()))) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", "Studio's built-in Core is not running. Restart Studio and try again.");
     };
-    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        return error(StatusCode::BAD_REQUEST, "invalid_url", "Enter a valid local Core address, like http://127.0.0.1:8080.");
-    }
-    let core = with_scheme.trim_end_matches('/').to_string();
-    match st.http.get(format!("{core}/healthz")).timeout(std::time::Duration::from_secs(8)).send().await {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => return error(StatusCode::BAD_GATEWAY, "not_core", &format!("{core} answered, but not as an OvertCMS Core ({}).", r.status().as_u16())),
-        Err(_) => return error(StatusCode::BAD_GATEWAY, "unreachable", &format!("No Core answered at {core}.")),
-    }
-
     let bytes = match axum::body::to_bytes(req.into_body(), super::sync::MAX_REMOTE_ZIP).await {
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The Cloud site archive is too large."),
     };
-    let clean_slug: String = site_slug
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string();
-    let folder_name = if clean_slug.is_empty() { "site".to_string() } else { clean_slug };
-    let is_empty_dir = |p: &Path| std::fs::read_dir(p).map(|mut rd| rd.next().is_none()).unwrap_or(false);
-    let dest = if is_empty_dir(&parent) {
-        parent.clone()
-    } else {
-        let mut candidate = parent.join(&folder_name);
-        let mut n = 2usize;
-        while candidate.exists() && !is_empty_dir(&candidate) {
-            candidate = parent.join(format!("{folder_name}-{n}"));
-            n += 1;
-        }
-        candidate
-    };
+
+    // Every project's first site is "default" on Cloud; here that is another site already.
+    let base_slug = local_slug(if site_slug == "default" { &site_name } else { &site_slug }).unwrap_or_else(|| format!("site-{}", &new_id()[..4]));
+    if site_name.is_empty() {
+        site_name = base_slug.clone();
+    }
+    let dest = import_folder(&parent, &base_slug);
+    let dest_existed = dest.is_dir();
     if let Err(e) = std::fs::create_dir_all(&dest) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "mkdir_failed", &format!("Could not create folder: {e}"));
     }
     let (zip, d) = (bytes.to_vec(), dest.clone());
-    match tokio::task::spawn_blocking(move || super::sync::unpack(&zip, &d)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, "unpack_failed", &e),
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "unpack_failed", &e.to_string()),
+    let unpacked = tokio::task::spawn_blocking(move || super::sync::unpack(&zip, &d)).await.map_err(|e| e.to_string()).and_then(|r| r);
+    if let Err(e) = unpacked {
+        clear_import_folder(&dest, dest_existed);
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "unpack_failed", &e);
     }
     if !dest.join("package.json").is_file() {
+        clear_import_folder(&dest, dest_existed);
         return error(StatusCode::UNPROCESSABLE_ENTITY, "not_site", "The downloaded Cloud site did not contain a package.json.");
     }
-    let dest_str = dest.to_string_lossy().to_string();
-    let conn = Connection {
-        id: new_id(),
-        kind: ConnectionKind::Core,
-        name: site_name.clone(),
-        core_url: Some(core),
-        workspace_dir: Some(dest_str.clone()),
-        cloud_api_url: None,
-        cloud_app_url: None,
-        admin_url: None,
-        builtin: false,
-        site_folders: std::collections::HashMap::new(),
-        active_site: Some("default".into()),
+
+    // A site of its own, whatever is here already: the first free name.
+    let mut created: Result<String, String> = Err("Every name for this site is taken here.".into());
+    for n in 1..=50usize {
+        let slug = if n == 1 { base_slug.clone() } else { format!("{base_slug}-{n}") };
+        if conn.site_folders.contains_key(&slug) {
+            continue;
+        }
+        let res = local_core_send(st, || st.http.post(format!("{core}/admin-api/v1/sites")).header("Origin", &core).json(&json!({ "name": site_name, "slug": slug }))).await;
+        match res {
+            Ok(r) if r.status().is_success() => {
+                let v: Value = r.json().await.unwrap_or(Value::Null);
+                created = Ok(v["site"]["slug"].as_str().unwrap_or(&slug).to_string());
+                break;
+            }
+            Ok(r) if r.status() == reqwest::StatusCode::CONFLICT => continue,
+            Ok(r) => {
+                let v: Value = r.json().await.unwrap_or(Value::Null);
+                created = Err(v["error"]["message"].as_str().unwrap_or("Could not create the site in Studio's built-in Core.").to_string());
+                break;
+            }
+            Err(e) => {
+                created = Err(format!("Studio's built-in Core did not answer: {e}"));
+                break;
+            }
+        }
+    }
+    let slug = match created {
+        Ok(s) => s,
+        Err(msg) => {
+            clear_import_folder(&dest, dest_existed);
+            return error(StatusCode::BAD_GATEWAY, "create_site_failed", &msg);
+        }
     };
-    let mut final_id = conn.id.clone();
+
+    let dest_str = dest.to_string_lossy().to_string();
+    if let Ok(mut open) = IMPORTS.lock() {
+        open.retain(|(s, _)| *s != slug);
+        open.push((slug.clone(), Import { dest: dest.clone(), dest_existed, active: settings.active.clone(), active_site: conn.active_site.clone() }));
+    }
     switched(st);
     st.update(|s| {
-        let same = s.connections.iter().find(|c| c.kind == conn.kind && c.core_url == conn.core_url && c.workspace_dir == conn.workspace_dir).map(|c| c.id.clone());
-        match same {
-            Some(existing) => {
-                final_id = existing.clone();
-                s.active = Some(existing);
-            }
-            None => {
-                s.connections.push(conn);
-                s.active = Some(final_id.clone());
-            }
+        s.active = Some(conn.id.clone());
+        if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
+            c.site_folders.insert(slug.clone(), dest_str.clone());
+            c.active_site = Some(slug.clone());
         }
     });
     if let Ok(canon) = std::fs::canonicalize(&dest) {
-        super::workspace::Snapshots::of(st, &canon).ensure();
+        super::snapshots::Snapshots::of(st, &canon).ensure();
     }
-    if !project_id.is_empty() && !site_slug.is_empty() {
-        let now = chrono_like_now();
-        let mut link = json!({
-            "version": 1,
-            "projectId": project_id,
-            "projectName": project_name,
-            "siteSlug": site_slug,
-            "siteName": site_name,
-            "linkedAt": now,
-            "base": {},
-        });
-        if let Some(oid) = org_id {
-            link["orgId"] = json!(oid);
-        }
-        if let Some(u) = live_url {
-            link["liveUrl"] = json!(u);
-        }
-        if let Some(u) = delivery_url {
-            link["deliveryUrl"] = json!(u);
-        }
-        let _ = super::sync::save_link_for(st, &final_id, "default", &link);
+    json_response(StatusCode::OK, json!({ "ok": true, "folder": dest_str, "slug": slug }))
+}
+
+/// The link is an import's last step: from then on the site is the person's, and cannot be taken back.
+pub fn import_finished(slug: &str) {
+    if let Ok(mut open) = IMPORTS.lock() {
+        open.retain(|(s, _)| s != slug);
     }
-    json_response(StatusCode::OK, json!({ "ok": true, "folder": dest_str, "connectionId": final_id }))
+}
+
+/// Takes back an import that did not finish. Only those are known here, so no other site can be
+/// removed this way.
+async fn discard_clone(st: &Shared, slug: &str) -> Response {
+    let found = IMPORTS.lock().ok().and_then(|mut open| open.iter().position(|(s, _)| s == slug).map(|i| open.remove(i).1));
+    let Some(import) = found else {
+        return error(StatusCode::NOT_FOUND, "no_import", "There is no unfinished import of that site.");
+    };
+    let builtin = st.snapshot().connections.into_iter().find(|c| c.builtin);
+    if let Some(core) = builtin.as_ref().and_then(|c| c.core_url.as_deref()).map(|u| u.trim_end_matches('/').to_string()) {
+        for query in ["", "?permanent=true"] {
+            let _ = local_core_send(st, || st.http.delete(format!("{core}/admin-api/v1/sites/{slug}{query}")).header("Origin", &core)).await;
+        }
+    }
+    switched(st);
+    st.update(|s| {
+        if let Some(c) = s.connections.iter_mut().find(|c| c.builtin) {
+            c.site_folders.remove(slug);
+            c.active_site = import.active_site.clone();
+        }
+        s.active = import.active.clone();
+    });
+    if let Some(c) = builtin {
+        let _ = super::sync::forget_site_link(&st.config_dir, &c.id, slug);
+    }
+    clear_import_folder(&import.dest, import.dest_existed);
+    json_response(StatusCode::OK, json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
@@ -811,16 +911,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
         return error(StatusCode::BAD_REQUEST, "invalid_name", "Enter a site name.");
     }
     let raw_slug = body.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&name);
-    let clean_slug: String = raw_slug
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let slug = if clean_slug.len() < 2 { format!("site-{}", &new_id()[..4]) } else { clean_slug.chars().take(48).collect() };
+    let slug = local_slug(raw_slug).unwrap_or_else(|| format!("site-{}", &new_id()[..4]));
     let template = body.template.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("blank").to_string();
 
     // A failed creation removes the folder again, so it is only ever a new or empty one.
@@ -990,7 +1081,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
     }
 
     if let Ok(canon) = std::fs::canonicalize(&dest) {
-        super::workspace::Snapshots::of(st, &canon).ensure();
+        super::snapshots::Snapshots::of(st, &canon).ensure();
     }
     let dest_str = dest.to_string_lossy().to_string();
     let mut updated_conn: Option<Connection> = None;
@@ -1080,6 +1171,16 @@ async fn apply_starter_schema(
     Ok(())
 }
 
+/// A site's slug from its name: lowercase words joined by single hyphens, at most 48 characters and
+/// never ending in a hyphen (Core refuses one). None when too little of the name is left.
+fn local_slug(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let slug: String = words.join("-").chars().take(48).collect();
+    let slug = slug.trim_end_matches('-');
+    (slug.len() >= 2).then(|| slug.to_string())
+}
+
 fn valid_local_slug(slug: &str) -> bool {
     !slug.is_empty() && slug.len() <= 64 && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
@@ -1129,16 +1230,8 @@ async fn trash_local_site(st: &Shared, slug: &str) -> Response {
         st.dev.stop().await;
     }
 
-    let folder_opt = conn.site_folders.get(slug).cloned();
-    let trash_dir = st.sites_root_dir().join(".trash");
-    let _ = std::fs::create_dir_all(&trash_dir);
-    if let Some(src_str) = &folder_opt {
-        let src = PathBuf::from(src_str);
-        if src.exists() {
-            let dst = trash_dir.join(slug);
-            let _ = std::fs::remove_dir_all(&dst);
-            let _ = std::fs::rename(&src, &dst);
-        }
+    if let Some(src) = conn.site_folders.get(slug) {
+        park_folder(&st.sites_root_dir().join(".trash"), slug, Path::new(src));
     }
 
     let mut next_conn: Option<Connection> = None;
@@ -1205,27 +1298,7 @@ async fn restore_local_site(st: &Shared, slug: &str) -> Response {
         return error(StatusCode::BAD_REQUEST, "restore_failed", &format!("Could not restore site: {txt}"));
     }
 
-    let trash_src = st.sites_root_dir().join(".trash").join(slug);
-    let mut restored_dest: Option<std::path::PathBuf> = None;
-    if trash_src.exists() {
-        // Restore to a free folder name; never silently adopt an unrelated existing folder.
-        let mut dest = st.sites_root_dir().join(slug);
-        if dest.exists() {
-            let mut n = 1u32;
-            loop {
-                let candidate = st.sites_root_dir().join(if n == 1 { format!("{slug}-restored") } else { format!("{slug}-restored-{n}") });
-                if !candidate.exists() {
-                    dest = candidate;
-                    break;
-                }
-                n += 1;
-            }
-        }
-        if std::fs::rename(&trash_src, &dest).is_ok() {
-            restored_dest = Some(dest);
-        }
-    }
-    if let Some(dest) = restored_dest {
+    if let Some(dest) = unpark_folder(&st.sites_root_dir(), slug) {
         let dest_str = dest.to_string_lossy().to_string();
         st.update(|s| {
             if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
@@ -1276,21 +1349,83 @@ async fn purge_local_site(st: &Shared, slug: &str) -> Response {
         return error(StatusCode::BAD_REQUEST, "purge_failed", &format!("Could not permanently delete site: {txt}"));
     }
 
-    let trash_dir = st.sites_root_dir().join(".trash").join(slug);
-    if trash_dir.exists() {
-        let _ = std::fs::remove_dir_all(&trash_dir);
-    }
     st.update(|s| {
         if let Some(c) = s.connections.iter_mut().find(|c| c.id == conn.id) {
             c.site_folders.remove(slug);
         }
     });
-    json_response(StatusCode::OK, json!({ "ok": true, "purged": true, "slug": slug }))
+    // Everything else kept for the site goes with it, so a new site with this name starts clean and
+    // can never publish over this one's place online. Trash keeps all of it, for Restore.
+    let trash = st.sites_root_dir().join(".trash");
+    let mut left: Vec<String> = Vec::new();
+    let mut note = |what: &str, r: Result<(), String>| {
+        if let Err(e) = r {
+            left.push(format!("{what} ({e})"));
+        }
+    };
+    note("its publishing link", super::sync::forget_site_link(&st.config_dir, &conn.id, slug));
+    note("its environment variables", super::site_env::forget(&st.config_dir, &conn.id, slug));
+    if let Some(folder) = parked_from(&trash, slug) {
+        note("its undo history", super::snapshots::forget(&st.config_dir, &folder));
+    }
+    // After the history: where the site was kept is read from beside its code.
+    note("its code", remove_parked(&trash, slug));
+    let chats = st.chats.delete_site("local", slug).unwrap_or_else(|e| {
+        note("its chats", Err(e));
+        Vec::new()
+    });
+    if !left.is_empty() {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "purge_incomplete", &format!("The site was deleted, but some of its files could not be removed: {}.", left.join(", ")));
+    }
+    json_response(StatusCode::OK, json!({ "ok": true, "purged": true, "slug": slug, "chats": chats }))
 }
 
-fn chrono_like_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{secs}")
+// A trashed site's code is `.trash/<slug>`, beside `.trash/<slug>.path`: the folder it came from.
+
+fn parked_from(trash: &Path, slug: &str) -> Option<PathBuf> {
+    std::fs::read_to_string(trash.join(format!("{slug}.path"))).ok().map(PathBuf::from)
+}
+
+fn park_folder(trash: &Path, slug: &str, src: &Path) {
+    let _ = std::fs::create_dir_all(trash);
+    // The real path (no symlinks): the undo history is kept under it.
+    let from = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let _ = std::fs::write(trash.join(format!("{slug}.path")), from.to_string_lossy().as_bytes());
+    if src.exists() {
+        let dst = trash.join(slug);
+        let _ = std::fs::remove_dir_all(&dst);
+        // On another disk it can't be moved: it stays where it is, and Restore finds it there.
+        let _ = std::fs::rename(src, &dst);
+    }
+}
+
+/// Puts a trashed site's code back where it was (its undo history and links go by that folder), or
+/// in a free folder when something else is there now. Returns where it is.
+fn unpark_folder(sites_root: &Path, slug: &str) -> Option<PathBuf> {
+    let trash = sites_root.join(".trash");
+    let parked = trash.join(slug);
+    let original = parked_from(&trash, slug);
+    let dest = if parked.exists() {
+        let first = original.unwrap_or_else(|| sites_root.join(slug));
+        let more = (1u32..).map(|n| sites_root.join(if n == 1 { format!("{slug}-restored") } else { format!("{slug}-restored-{n}") }));
+        let dest = std::iter::once(first).chain(more).find(|p| !p.exists())?;
+        let _ = dest.parent().map(std::fs::create_dir_all);
+        std::fs::rename(&parked, &dest).ok()?;
+        dest
+    } else {
+        original.filter(|p| p.is_dir())?
+    };
+    let _ = std::fs::remove_file(trash.join(format!("{slug}.path")));
+    Some(dest)
+}
+
+fn remove_parked(trash: &Path, slug: &str) -> Result<(), String> {
+    let dir = trash.join(slug);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(trash.join(format!("{slug}.path")));
+    Ok(())
 }
 
 fn save_download(st: &Shared, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -1446,4 +1581,72 @@ fn oauth_page(ok: bool, text: &str) -> Response {
     h.insert(axum::http::header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
     h.insert(axum::http::header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_name_makes_a_slug_core_accepts() {
+        // 48 characters end right after "best", where a hyphen used to be left behind.
+        let slug = local_slug("The quarterly review of the very best new pizzas in town").unwrap();
+        assert!(slug.len() <= 48 && !slug.ends_with('-') && !slug.contains("--"), "{slug}");
+        let cut = local_slug(&format!("{} tail", "a".repeat(47))).unwrap();
+        assert_eq!(cut, "a".repeat(47));
+        assert_eq!(local_slug("  Café & Bar!  ").as_deref(), Some("caf-bar"));
+        assert_eq!(local_slug("日本"), None);
+        assert_eq!(local_slug("x"), None);
+    }
+
+    #[test]
+    fn an_import_never_writes_over_a_folder_and_takes_only_its_own_files_back() {
+        let root = std::env::temp_dir().join(format!("studio-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // An empty folder is used as it is, and stays when the import is taken back.
+        assert_eq!(import_folder(&root, "shop"), root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        clear_import_folder(&root, true);
+        assert!(is_empty_dir(&root));
+        // Anything in it: a new folder inside, never one that has files.
+        std::fs::create_dir_all(root.join("shop")).unwrap();
+        std::fs::write(root.join("shop/mine.txt"), "mine").unwrap();
+        let dest = import_folder(&root, "shop");
+        assert_eq!(dest, root.join("shop-2"));
+        std::fs::create_dir_all(&dest).unwrap();
+        clear_import_folder(&dest, false);
+        assert!(!dest.exists() && root.join("shop/mine.txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_trashed_site_goes_back_where_it_was_and_a_deleted_one_leaves_nothing() {
+        let root = std::env::temp_dir().join(format!("studio-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let sites = root.join("sites");
+        let trash = sites.join(".trash");
+        let src = root.join("work/my-site");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("package.json"), "{}").unwrap();
+
+        park_folder(&trash, "shop", &src);
+        assert!(!src.exists() && trash.join("shop/package.json").is_file());
+        assert_eq!(parked_from(&trash, "shop").as_deref(), Some(src.as_path()));
+        assert_eq!(unpark_folder(&sites, "shop").as_deref(), Some(src.as_path()));
+        assert!(src.join("package.json").is_file() && parked_from(&trash, "shop").is_none());
+
+        // Something else is there now: it is left alone.
+        park_folder(&trash, "shop", &src);
+        std::fs::create_dir_all(&src).unwrap();
+        assert_eq!(unpark_folder(&sites, "shop"), Some(sites.join("shop-restored")));
+
+        park_folder(&trash, "shop", &sites.join("shop-restored"));
+        remove_parked(&trash, "shop").unwrap();
+        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

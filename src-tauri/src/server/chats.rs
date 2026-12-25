@@ -177,6 +177,19 @@ impl ChatStore {
         self.sweep_attachments(now - ATTACHMENT_GRACE_MS)
     }
 
+    /// Deletes every chat of one site (when the site is permanently deleted). Returns their ids.
+    pub fn delete_site(&self, scope: &str, site: &str) -> Result<Vec<String>, String> {
+        let ids: Vec<String> = self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT id FROM chats WHERE scope = ?1 AND site = ?2").map_err(|e| e.to_string())?;
+            let ids = stmt.query_map(params![scope, site], |r| r.get(0)).map_err(|e| e.to_string())?.flatten().collect();
+            Ok(ids)
+        })?;
+        for id in &ids {
+            self.delete(id)?;
+        }
+        Ok(ids)
+    }
+
     /// Ids of the chats deleted here, which a copy left in the window's own storage must not bring back.
     pub fn deleted_ids(&self) -> Result<Vec<String>, String> {
         self.with_conn(|conn| {
@@ -702,6 +715,21 @@ mod tests {
         assert_eq!(store.deleted_ids().unwrap(), ["a"]);
         assert!(store.upsert("local", "a", &chat("Back", 20, "back"), true).unwrap());
         assert!(store.deleted_ids().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_site_deletes_only_its_own_chats() {
+        let (dir, store) = temp_store("site");
+        let of = |site: &str| json!({ "site": site, "title": "t", "createdAt": 1, "updatedAt": 5, "items": [{ "id": "u", "kind": "user", "text": "hello" }] });
+        store.upsert("local", "a1", &of("shop"), false).unwrap();
+        store.upsert("local", "a2", &of("blog"), false).unwrap();
+        store.upsert("cloud:p1", "a3", &of("shop"), false).unwrap();
+        assert_eq!(store.delete_site("local", "shop").unwrap(), ["a1"]);
+        assert!(store.get("a1").unwrap().is_none());
+        assert!(store.get("a2").unwrap().is_some() && store.get("a3").unwrap().is_some());
+        // A late save of a deleted site's chat does not bring it back.
+        assert!(!store.upsert("local", "a1", &of("shop"), false).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

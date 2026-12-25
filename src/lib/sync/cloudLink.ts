@@ -201,8 +201,9 @@ export const cloudLink = {
       setUser(res.user);
       return res.user;
     } catch (err) {
-      if (isOfflineError(err)) throw err;
-      return null;
+      // Only a refusal means "signed out": Cloud having trouble does not.
+      if (err instanceof CloudApiError && (err.status === 401 || err.status === 403)) return null;
+      throw err;
     }
   },
   async login(email: string, password: string): Promise<CloudUser> {
@@ -224,6 +225,10 @@ export const cloudLink = {
     setUser(res.user);
     return res.user;
   },
+  /**
+   * Signs out here even when Cloud cannot be reached: the app drops the saved session cookie itself
+   * then (`proxy.rs`), so the account does not come back by itself once the connection does.
+   */
   async logout(): Promise<void> {
     try {
       await fetch(`${base()}/v1/auth/logout`, {
@@ -254,14 +259,15 @@ export const cloudLink = {
   },
   listSiteEnvVars: (projectId: string, site: string) =>
     json<{ vars?: { key: string; isPublic: boolean; masked: string }[] }>(ws(projectId, site, "/env")).then((r) => r.vars ?? []),
-  syncSiteEnvVars: (projectId: string, site: string, vars: { key: string; value: string }[]) =>
+  syncSiteEnvVars: (projectId: string, site: string, vars: { key: string; value: string }[], signal?: AbortSignal) =>
     json<{ vars: { key: string; isPublic: boolean; masked: string }[] }>(ws(projectId, site, "/env"), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ site, vars }),
+      signal,
     }),
-  deleteSiteEnvVar: (projectId: string, site: string, key: string) =>
-    json<{ ok: boolean }>(ws(projectId, site, `/env/${encodeURIComponent(key)}`), { method: "DELETE" }),
+  deleteSiteEnvVar: (projectId: string, site: string, key: string, signal?: AbortSignal) =>
+    json<{ ok: boolean }>(ws(projectId, site, `/env/${encodeURIComponent(key)}`), { method: "DELETE", signal }),
 
   projects: () => json<{ projects: CloudProject[] }>("/v1/studio/projects").then((r) => r.projects ?? []),
   createProject: (input: { name: string; slug?: string }) =>
@@ -284,24 +290,25 @@ export const cloudLink = {
     if (!res.ok) throw await parseError(res);
     return res.blob();
   },
-  writeFile: (projectId: string, site: string, path: string, content: string) =>
-    json<{ path: string }>(ws(projectId, site, "/file"), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, content }) }),
+  writeFile: (projectId: string, site: string, path: string, content: string, signal?: AbortSignal) =>
+    json<{ path: string }>(ws(projectId, site, "/file"), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, content }), signal }),
   /** A binary file (an image, a font): needs Cloud's raw upload (see `capabilities`). */
-  writeRaw: (projectId: string, site: string, path: string, bytes: Blob) =>
-    json<{ path: string }>(ws(projectId, site, "/raw", { path }), { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: bytes }),
-  removeFile: (projectId: string, site: string, path: string) => json<{ path: string }>(ws(projectId, site, "/file", { path }), { method: "DELETE" }),
-  publish: (projectId: string, site: string) =>
-    json<CloudBuildResult>(ws(projectId, site, "/build"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "publish" }) }),
+  writeRaw: (projectId: string, site: string, path: string, bytes: Blob, signal?: AbortSignal) =>
+    json<{ path: string }>(ws(projectId, site, "/raw", { path }), { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: bytes, signal }),
+  removeFile: (projectId: string, site: string, path: string, signal?: AbortSignal) => json<{ path: string }>(ws(projectId, site, "/file", { path }), { method: "DELETE", signal }),
+  publish: (projectId: string, site: string, signal?: AbortSignal) =>
+    json<CloudBuildResult>(ws(projectId, site, "/build"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "publish" }), signal }),
   /** Publishes a locally compiled static site `.zip` directly to OvertCMS Cloud (no server build). */
-  publishStatic: (projectId: string, site: string, zip: Blob) =>
+  publishStatic: (projectId: string, site: string, zip: Blob, signal?: AbortSignal) =>
     json<CloudBuildResult>(ws(projectId, site, "/publish-static"), {
       method: "POST",
       headers: { "Content-Type": "application/zip" },
       body: zip,
+      signal,
     }),
 
   /** Lists media assets in Cloud's Core for a site (used to skip already-uploaded files). */
-  async listMedia(projectId: string, site: string): Promise<MediaAsset[]> {
+  async listMedia(projectId: string, site: string, signal?: AbortSignal): Promise<MediaAsset[]> {
     const out: MediaAsset[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 50; page++) {
@@ -309,6 +316,7 @@ export const cloudLink = {
       if (cursor) q.set("cursor", cursor);
       const res = await json<{ assets?: MediaAsset[]; nextCursor?: string; hasMore?: boolean }>(
         `/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media?${q.toString()}`,
+        { signal },
       );
       out.push(...(res.assets ?? []));
       if (!res.hasMore || !res.nextCursor) break;
@@ -317,12 +325,13 @@ export const cloudLink = {
     return out;
   },
   /** Uploads one media file into Cloud's Core media library for a site. */
-  async uploadMedia(projectId: string, site: string, bytes: Blob, filename: string): Promise<MediaAsset> {
+  async uploadMedia(projectId: string, site: string, bytes: Blob, filename: string, signal?: AbortSignal): Promise<MediaAsset> {
     const form = new FormData();
     form.append("file", bytes, filename);
     const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media`, {
       method: "POST",
       body: form,
+      signal,
     });
     if (!res.ok) throw await parseError(res);
     const data = (await res.json()) as { asset: MediaAsset };
@@ -330,13 +339,14 @@ export const cloudLink = {
   },
 
   /** Downloads one media file's bytes from Cloud's Core so pulled entries keep their images locally. */
-  async downloadMedia(projectId: string, site: string, asset: { id: string; url?: string }): Promise<Blob> {
+  async downloadMedia(projectId: string, site: string, asset: { id: string; url?: string }, signal?: AbortSignal): Promise<Blob> {
     const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/delivery/v1/media/${encodeURIComponent(asset.id)}`, {
       headers: { Accept: "*/*", "X-OvertCMS-Site": site },
+      signal,
     });
     if (res.ok) return res.blob();
     if (asset.url && /^https?:\/\//i.test(asset.url)) {
-      const direct = await fetch(asset.url);
+      const direct = await fetch(asset.url, { signal });
       if (direct.ok) return direct.blob();
     }
     throw await parseError(res);
@@ -352,13 +362,14 @@ export const cloudLink = {
   },
 
   /** The site's content into Cloud's Core (an NDJSON export from this computer's Core). */
-  async importContent(projectId: string, site: string, ndjson: Blob, dryRun: boolean): Promise<ContentImportResult> {
+  async importContent(projectId: string, site: string, ndjson: Blob, dryRun: boolean, signal?: AbortSignal): Promise<ContentImportResult> {
     const raw = await json<{ valid?: boolean; summary?: ContentImportResult } & Partial<ContentImportResult>>(
       `/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/import${dryRun ? "?dryRun=true" : ""}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/x-ndjson" },
         body: ndjson,
+        signal,
       },
     );
     const s = raw.summary ?? raw;
@@ -374,6 +385,12 @@ export const cloudLink = {
       warnings: s.warnings ?? [],
       errors: s.errors ?? [],
     };
+  },
+
+  /** Deletes a redirect of the live site. One that is already gone is fine. */
+  async deleteRedirect(projectId: string, site: string, id: string, signal?: AbortSignal): Promise<void> {
+    const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/redirects/${encodeURIComponent(id)}`, { method: "DELETE", signal });
+    if (!res.ok && res.status !== 404) throw await parseError(res);
   },
 
   /** Signed in to the admin of a Cloud project (a one-minute link). */

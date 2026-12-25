@@ -26,7 +26,7 @@ import { activeConfig, agentLabel, readSettings, redact, utilityConfig } from ".
 import { notifyBackground } from "./notify";
 import { fetchMediaAsToolImage } from "./providers/images";
 import { entryWords } from "./steps";
-import { autoTitleThread, cleanAutoTitle, newThread, onThreadDeleted, saveChatAttachment, saveThread } from "./threads";
+import { activeScopeId, autoTitleThread, cleanAutoTitle, newThread, onThreadDeleted, saveChatAttachment, saveThread } from "./threads";
 import { streamReply } from "./providers";
 import { pause, repairHistory, retryDelay, shortenHistory } from "./recover";
 import { entrySubject, envFor, runTool, specsOf, subjectOf, toolNamed, toolsFor, type ToolEnv } from "./tools";
@@ -65,8 +65,9 @@ export interface LoopDeps {
   user: () => Parameters<typeof toolsFor>[0];
   /** Opens a site before a prompt runs on it. */
   ready: (site: string) => Promise<boolean>;
-  beginGroup: (label: string, id: string) => void;
-  endGroup: () => string | undefined;
+  /** Opens and closes the turn's own undo step, on the store its `env` holds. */
+  beginGroup: (label: string, id: string, env: ToolEnv) => void;
+  endGroup: (env: ToolEnv) => string | undefined;
   hasStep: (id: string) => boolean;
   undoStep: (id: string) => boolean;
   save: (t: Thread) => void;
@@ -198,9 +199,12 @@ export class ChatRuntime {
   private approvals = new Map<string, (decision: { approved: boolean; scope: ApprovalScope }) => void>();
   private envRequests = new Map<string, (res: { saved: boolean; skipped?: boolean; key: string }) => void>();
   private questions = new Map<string, (answers: UserQuestionAnswers | null) => void>();
-  private approvedFolders = new Set<string>();
+  /** Files and folders outside the site the person let this chat read. */
+  private approvedPaths = new Set<string>();
   private approvedSessionKeys = new Set<string>();
-  private pendingSteer: { text: string; attachments: Attachment[] } | null = null;
+  /** The queued prompts that run even though the turn before them was stopped ("Steer now"). */
+  private steered = new Set<string>();
+  private steering: Promise<void> = Promise.resolve();
   private activeAgentRun: { agentId: string; runId: string } | null = null;
   private userStopped = false;
   private lastTurn: Turn | null = null;
@@ -278,6 +282,10 @@ export class ChatRuntime {
     const id = uid();
     this.push({ kind: "notice", id, text, tone });
     return id;
+  }
+  private noticeStopped() {
+    this.notice(this.stopNotice ?? "Stopped.");
+    this.stopNotice = null;
   }
   private drop(id: string) {
     this.thread.items = this.thread.items.filter((i) => i.id !== id);
@@ -432,30 +440,44 @@ export class ChatRuntime {
       void this.send(clean, attachments);
       return;
     }
-    if (this.activeAgentRun && attachments.length === 0) {
-      const { agentId, runId } = this.activeAgentRun;
-      void steerAgentTurn(agentId, runId, clean).then((delivered) => {
-        if (this.disposed) return;
-        if (delivered) {
-          // What the agent says from here on answers this message, so it goes below it.
-          this.endSegmentFn?.();
-          const id = uid();
-          this.push({ kind: "user", id, text: clean });
-          this.thread.messages = [...this.thread.messages, { role: "user", text: clean, itemId: id }];
-          this.touch();
-        } else if (this.status === "idle") {
-          // The turn ended while the agent was asked.
-          void this.send(clean, attachments);
-        } else {
-          this.pendingSteer = { text: clean, attachments: [...attachments] };
-          this.stop("Interrupted to follow your new instruction.");
-          this.emit();
-        }
-      });
+    if (!this.activeAgentRun) {
+      this.interruptWith(clean, attachments);
       return;
     }
-    this.pendingSteer = { text: clean, attachments: [...attachments] };
+    // One after the other, so several sent in a row reach the agent in the order they were written.
+    this.steering = this.steering.then(() => this.steerAgent(clean, attachments));
+  }
+
+  /** Hands the running agent a new instruction, or stops it and runs the instruction next. */
+  private async steerAgent(text: string, attachments: Attachment[]) {
+    const run = this.activeAgentRun;
+    const hadStopped = this.userStopped;
+    const delivered = run && !attachments.length && !this.abort?.signal.aborted ? await steerAgentTurn(run.agentId, run.runId, text).catch(() => false) : false;
+    if (this.disposed) return;
+    if (delivered) {
+      // What the agent says from here on answers this message, so it goes below it.
+      this.endSegmentFn?.();
+      const id = uid();
+      this.push({ kind: "user", id, text });
+      this.thread.messages = [...this.thread.messages, { role: "user", text, itemId: id }];
+      this.touch();
+    } else if (!hadStopped && this.userStopped && !this.steered.size) {
+      // The person pressed Stop meanwhile: it waits in the queue for them.
+      this.queuedPrompts = [{ id: uid(), text, attachments: [...attachments], createdAt: Date.now() }, ...this.queuedPrompts];
+      this.emit();
+    } else if (this.status === "idle") {
+      // The turn ended while the agent was asked.
+      void this.send(text, attachments);
+    } else this.interruptWith(text, attachments);
+  }
+
+  /** Stops the turn; this instruction runs next, after any sent the same way just before it. */
+  private interruptWith(text: string, attachments: Attachment[]) {
+    const steered = this.queuedPrompts.filter((q) => this.steered.has(q.id));
+    const next: QueuedPrompt = { id: uid(), text, attachments: [...attachments], createdAt: Date.now() };
+    this.queuedPrompts = [...steered, next, ...this.queuedPrompts.filter((q) => !this.steered.has(q.id))];
     this.stop("Interrupted to follow your new instruction.");
+    this.steered = new Set([...steered, next].map((q) => q.id));
     this.emit();
   }
 
@@ -488,7 +510,9 @@ export class ChatRuntime {
         await workspaceApi.revert(sha, null, false);
       } catch (err) {
         // The chat stays as it is: going back in it alone would leave files it no longer explains.
-        this.notice(`Your files could not be put back, so the chat was not rewound. ${redact(err instanceof Error ? err.message : String(err))}`, "error");
+        const why = redact(err instanceof Error ? err.message : String(err));
+        const edited = (err as { code?: string } | null)?.code === "revert_conflict";
+        this.notice(`${edited ? "You changed files after that message, so nothing was put back and the chat was not rewound." : "Your files could not be put back, so the chat was not rewound."} ${why}`, "error");
         return null;
       }
       await refreshPreview().catch(() => undefined);
@@ -612,6 +636,7 @@ export class ChatRuntime {
 
   stop(reason?: string) {
     this.userStopped = true;
+    this.steered.clear();
     if (reason) this.stopNotice = reason;
     this.abort?.abort();
     for (const resolve of this.approvals.values()) resolve({ approved: false, scope: "once" });
@@ -622,7 +647,6 @@ export class ChatRuntime {
   /** Releases timers, pending approvals, listeners and in-memory secrets when a runtime is evicted or deleted. */
   dispose() {
     this.disposed = true;
-    this.pendingSteer = null;
     this.queuedPrompts = [];
     this.stop();
     if (this.deltaTimer !== null) {
@@ -648,18 +672,9 @@ export class ChatRuntime {
       this.approvedSessionKeys.add(approval.sessionKey);
       if (approval.sessionKey.startsWith("folder:")) {
         const folder = approval.sessionKey.slice("folder:".length).trim();
-        if (folder) this.approvedFolders.add(folder);
+        if (folder) this.approvedPaths.add(folder);
       }
     }
-  }
-
-  private isLocalPathApproved(rawPath: string): boolean {
-    const clean = rawPath.replace(/\/+$/, "");
-    for (const dir of this.approvedFolders) {
-      const d = dir.replace(/\/+$/, "");
-      if (clean === d || clean.startsWith(`${d}/`)) return true;
-    }
-    return false;
   }
 
   /** Runs a prompt to the end (or to Stop). */
@@ -674,10 +689,45 @@ export class ChatRuntime {
     // Busy from here on: the pictures below take a moment, and a second prompt must not start meanwhile.
     this.status = "running";
     this.abort = new AbortController();
-    const signal = this.abort.signal;
     this.emit();
-    if (isDesktop()) void desktop.setBusy(true).catch(() => undefined);
-    const prompt = text.trim();
+    countRunning(1);
+    let ran = false;
+    try {
+      ran = await this.turn(cfg, this.abort.signal, text.trim(), attachments);
+    } finally {
+      this.settle(ran);
+    }
+  }
+
+  /** The turn is over, however it ended: the chat is free again, and what waits in the queue follows. */
+  private settle(ran: boolean) {
+    const stopped = Boolean(this.abort?.signal.aborted);
+    this.activeAgentRun = null;
+    this.abort = null;
+    this.approvals.clear();
+    this.questions.clear();
+    this.status = "idle";
+    countRunning(-1);
+    this.touch();
+    if (this.disposed) return;
+    const [next, ...rest] = this.queuedPrompts;
+    const follows = next && (this.steered.has(next.id) || (ran && !this.userStopped));
+    this.userStopped = false;
+    if (follows) {
+      this.queuedPrompts = rest;
+      this.steered.delete(next.id);
+      this.emit();
+      queueMicrotask(() => {
+        if (this.disposed) return;
+        // Sent by hand in the same moment: this one keeps its place.
+        if (this.status === "running") this.queuedPrompts = [next, ...this.queuedPrompts];
+        else void this.send(next.text, next.attachments);
+      });
+    } else if (ran && !stopped) notifyBackground("OvertCMS Studio", "Your reply is ready.", "done");
+  }
+
+  /** One prompt, from its line in the chat to the model's last word. False when the model was never asked. */
+  private async turn(cfg: ProviderConfig, signal: AbortSignal, prompt: string, attachments: Attachment[]): Promise<boolean> {
     const isFirstTurn = !this.thread.items.some((i) => i.kind === "user") && !this.thread.renamed;
     const userItemId = uid();
     const persistedImages: UserMediaAttachment[] = [];
@@ -685,7 +735,7 @@ export class ChatRuntime {
     for (const { image, ...a } of attachments) sent.push(a.textContent && a.textContent.length > MAX_KEPT_TEXT ? { ...a, textContent: a.textContent.slice(0, MAX_KEPT_TEXT) } : a);
     for (const [at, a] of attachments.entries()) {
       if (a.image) {
-        const savedUrl = await saveChatAttachment(this.thread.id, a.image).catch(() => null);
+        const savedUrl = signal.aborted ? null : await saveChatAttachment(this.thread.id, a.image).catch(() => null);
         if (savedUrl) {
           persistedImages.push({ url: savedUrl, label: a.label, mediaType: a.image.mediaType });
           sent[at]!.imageUrl = savedUrl;
@@ -696,13 +746,7 @@ export class ChatRuntime {
         persistedImages.push({ url: mediaSrc(a.id), label: a.label });
       }
     }
-    if (signal.aborted || this.disposed) {
-      this.status = "idle";
-      this.abort = null;
-      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
-      this.emit();
-      return;
-    }
+    if (this.disposed) return false;
     this.push({
       kind: "user",
       id: userItemId,
@@ -719,12 +763,8 @@ export class ChatRuntime {
     for (const a of attachments) {
       if (a.kind !== "file") continue;
       if (a.localPath) {
-        if (a.mimeType === "inode/directory") {
-          this.approvedFolders.add(a.localPath);
-        } else {
-          const parent = a.localPath.includes("/") ? a.localPath.slice(0, a.localPath.lastIndexOf("/")) : a.localPath;
-          if (parent) this.approvedFolders.add(parent);
-        }
+        // What was attached and nothing beside it: a file is not its folder.
+        this.approvedPaths.add(a.localPath);
         fileAttachments.push({ filename: a.label, localPath: a.localPath, mimeType: a.mimeType });
       } else if (a.textContent) {
         fileAttachments.push({ filename: a.label, textContent: a.textContent, mimeType: a.mimeType });
@@ -764,7 +804,7 @@ export class ChatRuntime {
       if (a.image) {
         userImages.push(a.image);
       } else if (a.kind === "media" && !a.reference) {
-        const asset = store.assets.find((x) => x.id === a.id && x.kind === "image");
+        const asset = signal.aborted ? undefined : store.assets.find((x) => x.id === a.id && x.kind === "image");
         if (asset) {
           const img = await fetchMediaAsToolImage(asset.id, asset.url || mediaSrc(asset.id)).catch(() => null);
           if (img) userImages.push(img);
@@ -772,32 +812,27 @@ export class ChatRuntime {
         }
       }
     }
-    if (signal.aborted || this.disposed) {
-      this.status = "idle";
-      this.abort = null;
-      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
-      this.touch();
-      return;
-    }
+    if (this.disposed) return false;
     if (unread) this.notice(`${unread === 1 ? "1 image" : `${unread} images`} could not be shown to the model${userImages.length >= MAX_IMAGES ? ` (at most ${MAX_IMAGES} go with one message)` : ""}.`);
     this.thread.messages = [
       ...this.thread.messages,
       { role: "user", itemId: userItemId, text: `${note}${prompt}${context}${inlineFilesBlock}`, ...(userImages.length ? { images: userImages } : {}) },
     ];
     this.touch();
+    // Stopped while the attachments were saved: the prompt is in the chat, and nothing runs for it.
+    if (signal.aborted) {
+      this.noticeStopped();
+      return false;
+    }
 
     if (!(await this.deps.ready(this.thread.site).catch(() => false))) {
       this.notice("This site could not be opened.", "error");
-      this.status = "idle";
-      this.abort = null;
-      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
-      this.touch();
-      return;
+      return false;
     }
     const turnId = `ai-${uid()}`;
     const turn: Turn = { compensations: [], changes: 0 };
     const env = this.deps.env((label, undo) => turn.compensations.push({ label, undo }));
-    this.deps.beginGroup(`AI: ${short(prompt, 40)}`, turnId);
+    this.deps.beginGroup(`AI: ${short(prompt, 40)}`, turnId, env);
     try {
       await this.loop(cfg, signal, turn, env, prompt, fileAttachments);
     } finally {
@@ -809,7 +844,7 @@ export class ChatRuntime {
       this.flushDeltaFn = null;
       this.endSegmentFn = null;
       const changed = safely(() => env.store.groupChanges(), []);
-      turn.stepId = this.deps.endGroup();
+      turn.stepId = this.deps.endGroup(env);
       const entries = turn.stepId ? safely(() => editedEntries(env, changed), []) : [];
       if (entries.length) {
         turn.edits = uid();
@@ -831,41 +866,12 @@ export class ChatRuntime {
       if (turn.needsPreviewRebuild && isWorkspaceAvailable()) {
         void refreshPreview({ content: Boolean(turn.contentChanged) });
       }
-      this.activeAgentRun = null;
-      this.abort = null;
-      this.approvals.clear();
-      this.questions.clear();
-      this.status = "idle";
-      if (isDesktop()) void desktop.setBusy(false).catch(() => undefined);
-      this.touch();
-
-      const steer = this.pendingSteer;
-      this.pendingSteer = null;
-      const stoppedManually = this.userStopped;
-      this.userStopped = false;
-
-      if (!this.disposed && steer) {
-        queueMicrotask(() => {
-          if (!this.disposed) void this.send(steer.text, steer.attachments);
-        });
-      } else if (!this.disposed && !stoppedManually && this.queuedPrompts.length > 0) {
-        const [next, ...rest] = this.queuedPrompts;
-        this.queuedPrompts = rest;
-        this.emit();
-        if (next) {
-          queueMicrotask(() => {
-            if (!this.disposed) void this.send(next.text, next.attachments);
-          });
-        }
-      } else if (!signal.aborted) {
-        notifyBackground("OvertCMS Studio", "Your reply is ready.", "done");
-      }
-
-      if (isFirstTurn && !signal.aborted && !this.thread.renamed && this.deps.generateTitle) {
-        const lastReply = [...this.thread.items].reverse().find((i): i is Extract<TranscriptItem, { kind: "assistant" }> => i.kind === "assistant" && Boolean(i.text.trim()))?.text ?? "";
-        if (lastReply) void this.retitlize(cfg, prompt, lastReply);
-      }
     }
+    if (isFirstTurn && !signal.aborted && !this.thread.renamed && this.deps.generateTitle) {
+      const lastReply = [...this.thread.items].reverse().find((i): i is Extract<TranscriptItem, { kind: "assistant" }> => i.kind === "assistant" && Boolean(i.text.trim()))?.text ?? "";
+      if (lastReply) void this.retitlize(cfg, prompt, lastReply);
+    }
+    return true;
   }
 
   private async retitlize(cfg: ProviderConfig, prompt: string, replyText: string) {
@@ -907,9 +913,7 @@ export class ChatRuntime {
     let retriedStaleSession = false;
     for (let step = 0; step < MAX_TURNS; step++) {
       if (signal.aborted) {
-        const msg = this.stopNotice ?? "Stopped.";
-        this.stopNotice = null;
-        this.notice(msg);
+        this.noticeStopped();
         return;
       }
       if (step === 24) {
@@ -1033,12 +1037,9 @@ export class ChatRuntime {
       const permissionMode: PermissionMode = settings.permissionMode ?? "ask";
       const agentId = cfg.provider === "agent" ? (cfg.agentId?.trim() || cfg.model) : "";
       const savedSess = agentId ? this.thread.providerSessions?.[agentId] : undefined;
-      const canResume =
-        Boolean(savedSess?.sessionId) &&
-        savedSess!.permissionMode === permissionMode &&
-        savedSess!.site === this.thread.site &&
-        this.thread.messages.length > 1 &&
-        !retriedStaleSession;
+      // The last words of that session: what follows them, another agent's turns included, it has not seen.
+      const heard = savedSess?.sessionId ? this.thread.messages.findLastIndex((m) => m.role === "assistant" && m.session === savedSess.sessionId) : -1;
+      const canResume = heard >= 0 && savedSess!.permissionMode === permissionMode && savedSess!.site === this.thread.site && !retriedStaleSession;
       const runId = cfg.provider === "agent" ? `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}` : "";
       if (cfg.provider === "agent" && agentId) {
         this.activeAgentRun = { agentId, runId };
@@ -1057,7 +1058,8 @@ export class ChatRuntime {
                     runId,
                     permissionMode,
                     resumeSessionId: canResume ? savedSess!.sessionId : null,
-                    extraDirs: [...this.approvedFolders],
+                    ...(canResume ? { resumeFrom: heard + 1 } : {}),
+                    extraDirs: [...this.approvedPaths],
                     ...(step === 0 && fileAttachments.length ? { fileAttachments } : {}),
                   },
                 }
@@ -1108,6 +1110,7 @@ export class ChatRuntime {
         if (abortedMeta?.coreChanged) {
           turn.contentChanged = true;
           turn.needsPreviewRebuild = true;
+          this.readCoreAgain();
         }
         if (retryNote) this.drop(retryNote);
         retryNote = null;
@@ -1135,9 +1138,7 @@ export class ChatRuntime {
         }
         if (streamed) this.thread.messages = [...this.thread.messages, { role: "assistant", text: streamed, toolCalls: [] }];
         if (e.kind === "aborted") {
-          const msg = this.stopNotice ?? "Stopped.";
-          this.stopNotice = null;
-          this.notice(msg);
+          this.noticeStopped();
         } else this.notice(redact(e.message, [cfg.key]), "error");
         return;
       }
@@ -1180,14 +1181,14 @@ export class ChatRuntime {
       if (reply.agentMeta?.coreChanged) {
         turn.contentChanged = true;
         turn.needsPreviewRebuild = true;
-        void store.load().catch(() => undefined);
+        this.readCoreAgain();
       }
       if (!streamed && reply.text) this.push({ kind: "assistant", id: uid(), text: reply.text });
       // A reply cut short or refused runs no tool: its calls are dropped from the history too.
       const runnable = reply.stop !== "max_tokens" && reply.stop !== "refusal";
       const calls = runnable ? reply.toolCalls : [];
       const native = runnable ? reply.native : withoutCalls(reply.native);
-      const message: ChatMessage = { role: "assistant", text: reply.text, toolCalls: calls, ...(native ? { native } : {}) };
+      const message: ChatMessage = { role: "assistant", text: reply.text, toolCalls: calls, ...(native ? { native } : {}), ...(reply.agentMeta?.sessionId ? { session: reply.agentMeta.sessionId } : {}) };
       if (reply.text || calls.length || native) this.thread.messages = [...this.thread.messages, message];
       this.touch();
       if (reply.stop === "refusal") {
@@ -1273,17 +1274,25 @@ export class ChatRuntime {
       this.thread.messages = [...this.thread.messages, { role: "tool", results }];
       this.touch();
       if (signal.aborted) {
-        const msg = this.stopNotice ?? "Stopped.";
-        this.stopNotice = null;
-        this.notice(msg);
+        this.noticeStopped();
         return;
       }
     }
     this.notice(`Stopped after ${MAX_TURNS} steps. Say "continue" to go on.`);
   }
 
+  /** An agent wrote to Core itself: the editor takes that over, keeping what the person has not saved yet. */
+  private readCoreAgain() {
+    if (store.slug === this.thread.site) void store.refreshInPlace().catch(() => undefined);
+  }
+
   /** Shows a local agent's question as the card an API-key model's call gets, and sends the answer back. */
   private async askFor(cfg: ProviderConfig, e: Extract<StreamEvent, { type: "ask" }>, env: ToolEnv, asks: Set<string>) {
+    // Stopped: a question still on its way gets no card.
+    if (this.abort?.signal.aborted !== false) {
+      e.answer(false);
+      return;
+    }
     const id = uid();
     const who = agentLabel(cfg.agentId ?? cfg.model);
     if (e.tool === "request_env_var") {
@@ -1374,6 +1383,7 @@ export class ChatRuntime {
 
   private async runCall(c: { id: string; name: string; input: Record<string, unknown>; invalid?: string }, env: ToolEnv, turn: Turn, started?: (itemId: string) => void): Promise<ToolResult> {
     const def = toolNamed(c.name);
+    const signal = this.abort?.signal;
     const id = uid();
     const label = def ? safeDescribe(() => def.describe(env, c.input), c.name) : c.name;
     const startedAt = Date.now();
@@ -1389,12 +1399,13 @@ export class ChatRuntime {
     const toolEnv: ToolEnv = {
       ...env,
       permissionMode,
-      isLocalPathApproved: (p: string) => this.isLocalPathApproved(p),
+      approvedPaths: () => [...this.approvedPaths],
       noteWorkspaceCommit: (prevCommit?: string, commit?: string) => {
         if (prevCommit && !turn.firstWorkspacePrevCommit) turn.firstWorkspacePrevCommit = prevCommit;
         if (commit) turn.lastWorkspaceCommit = commit;
       },
       approveAction: (approval: Approval) => {
+        if (signal?.aborted) return Promise.resolve(false);
         if (approval.sessionKey && this.approvedSessionKeys.has(approval.sessionKey)) {
           return Promise.resolve(true);
         }
@@ -1412,6 +1423,7 @@ export class ChatRuntime {
       },
       askUser: (req: UserQuestionRequest) =>
         new Promise<UserQuestionAnswers | null>((resolve) => {
+          if (signal?.aborted) return resolve(null);
           this.patch(id, (i) => ({ ...i, status: "awaiting", questionRequest: req }) as TranscriptItem);
           this.questions.set(id, (answers) => {
             this.questions.delete(id);
@@ -1426,6 +1438,7 @@ export class ChatRuntime {
         }),
       requestEnv: (req: EnvRequest) =>
         new Promise<{ saved: boolean; skipped?: boolean; key: string }>((resolve) => {
+          if (signal?.aborted) return resolve({ saved: false, skipped: true, key: req.key });
           this.patch(id, (i) => ({ ...i, status: "awaiting", envRequest: req }) as TranscriptItem);
           this.envRequests.set(id, (res) => {
             this.envRequests.delete(id);
@@ -1441,6 +1454,8 @@ export class ChatRuntime {
       schemaTier: effectiveSchemaTier,
       user: this.deps.user(),
       approve: (approval: Approval, tab?: ArtifactTab) => {
+        // Stopped while the card was being prepared.
+        if (signal?.aborted) return Promise.resolve(false);
         if (approval.sessionKey && this.approvedSessionKeys.has(approval.sessionKey)) {
           return Promise.resolve(true);
         }
@@ -1538,6 +1553,18 @@ function safeDescribe(fn: () => string, fallback: string): string {
 
 const MAX_LIVE_RUNTIMES = 12;
 const live = new Map<string, ChatRuntime>();
+/** The project each live chat belongs to: two projects may have a site of the same name. */
+const scopes = new Map<string, string>();
+
+let running = 0;
+let told: Promise<unknown> = Promise.resolve();
+/** Counts the chats at work, so quitting warns until the last of them is done. */
+function countRunning(by: 1 | -1) {
+  running += by;
+  if (!isDesktop()) return;
+  // In order: an answer overtaken by a later one would leave the wrong state behind.
+  told = told.then(() => desktop.setBusy(running > 0)).catch(() => undefined);
+}
 
 /** Disposes and removes a thread's runtime from memory (e.g. when the thread is deleted). */
 export function evictRuntime(id: string) {
@@ -1545,15 +1572,13 @@ export function evictRuntime(id: string) {
   if (!rt) return;
   rt.dispose();
   live.delete(id);
+  scopes.delete(id);
 }
 
-/** Stops any running chats belonging to other sites when switching sites so tool calls cannot land in the wrong site. */
-export function stopRuntimesExceptSite(activeSite: string) {
-  for (const rt of live.values()) {
-    if (rt.status === "running" && rt.thread.site !== activeSite) {
-      rt.stop("Stopped: switched to another site.");
-    }
-  }
+/** Stops the chats running anywhere but on `site` of the project open now, so none of them writes to what is opened next. */
+export function stopRuntimesElsewhere(site: string | null) {
+  const scope = activeScopeId();
+  for (const [id, rt] of live) if (rt.status === "running" && (rt.thread.site !== site || scopes.get(id) !== scope)) rt.stop(site === null ? "Stopped: switched to another project." : "Stopped: switched to another site.");
 }
 
 onThreadDeleted(evictRuntime);
@@ -1602,12 +1627,25 @@ async function loadFormsSnapshotForDigest(): Promise<{ forms?: import("../lib/ty
   }
 }
 
+/** The site's API for as long as that site is the one open: a turn that outlives it reaches nothing. */
+function onlyWhile<T extends object>(api: T, open: () => boolean): T {
+  return new Proxy(api, {
+    get(target, key, self) {
+      if (!open()) throw new Error("The site this chat works on is no longer open.");
+      return Reflect.get(target, key, self);
+    },
+  });
+}
+
 /** The real world: Studio's store and API, the saved provider settings, localStorage. */
-export function appDeps(): LoopDeps {
+export function appDeps(scope = activeScopeId()): LoopDeps {
   return {
     stream: streamReply,
     config: activeConfig,
-    env: (compensate) => envFor(store, siteApi(store.slug ?? "default"), compensate),
+    env: (compensate) => {
+      const site = store.slug ?? "default";
+      return envFor(store.writer(), onlyWhile(siteApi(site), () => activeScopeId() === scope && store.slug === site), compensate);
+    },
     system: async (latestPrompt = "") => {
       const formsResult = await loadFormsSnapshotForDigest();
       const base = systemPrompt(digestOf(store, formsResult));
@@ -1619,7 +1657,9 @@ export function appDeps(): LoopDeps {
     schemaTier: () => readSettings().schemaTier,
     user: () => store.user,
     ready: async (site) => {
+      if (activeScopeId() !== scope) return false;
       if (store.slug !== site || !store.ready) {
+        stopRuntimesElsewhere(site);
         if (isDesktop() && !isCloudMode()) {
           try {
             await desktop.setActiveSite(site);
@@ -1631,14 +1671,14 @@ export function appDeps(): LoopDeps {
       }
       return store.slug === site && store.ready;
     },
-    beginGroup: (label, id) => store.beginGroup(label, id),
-    endGroup: () => store.endGroup(),
+    beginGroup: (label, id, env) => env.store.beginGroup(label, id),
+    endGroup: (env) => env.store.endGroup(),
     hasStep: (id) => store.hasStep(id),
     undoStep: (id) => store.undoStep(id),
-    save: saveThread,
+    save: (t) => saveThread(t, scope),
     retryDelays: [2000, 6000, 15_000],
     generateTitle: generateAiThreadTitle,
-    applyAutoTitle: autoTitleThread,
+    applyAutoTitle: (id, title) => autoTitleThread(id, title, scope),
   };
 }
 
@@ -1651,14 +1691,17 @@ export function runtimeFor(thread: Thread): ChatRuntime {
     live.set(thread.id, rt);
     return rt;
   }
-  rt = new ChatRuntime(thread, appDeps());
+  const scope = activeScopeId();
+  rt = new ChatRuntime(thread, appDeps(scope));
   live.set(thread.id, rt);
+  scopes.set(thread.id, scope);
   if (live.size > MAX_LIVE_RUNTIMES) {
     for (const [id, candidate] of live) {
       if (live.size <= MAX_LIVE_RUNTIMES) break;
       if (id === thread.id || candidate.status === "running") continue;
       candidate.dispose();
       live.delete(id);
+      scopes.delete(id);
     }
   }
   return rt;

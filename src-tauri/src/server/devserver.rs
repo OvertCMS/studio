@@ -28,6 +28,8 @@ const FIRST_PORT: u16 = 47830;
 /// How long Astro may take to say it is listening.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LOG_LINES: usize = 600;
+/// How often a running server's folder is looked for.
+const FOLDER_CHECK: Duration = Duration::from_secs(2);
 
 /// Started with `node --input-type=module -e`: Astro's own `dev()`, with what Studio needs on top
 /// of the site's config (its address, no dev toolbar, the build folders not watched).
@@ -100,6 +102,8 @@ pub struct DevServer {
     logs: Mutex<VecDeque<LogLine>>,
     seq: AtomicU64,
     generation: AtomicU64,
+    /// Told whenever `generation` moves on, so a start that is no longer wanted gives up at once.
+    moved_on: tokio::sync::Notify,
 }
 
 impl DevServer {
@@ -113,21 +117,43 @@ impl DevServer {
             logs: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            moved_on: tokio::sync::Notify::new(),
         }
     }
 }
 
-/// The folder a connection's active site code is in, when it has one with Astro installed or not.
-pub fn folder_of(conn: &Connection) -> Option<PathBuf> {
-    if conn.kind != ConnectionKind::Core {
-        return None;
+/// Where a connection's active site keeps its code.
+#[derive(Debug, PartialEq)]
+enum Folder {
+    /// It has none (or is on Cloud).
+    NoCode,
+    /// It had one, and it cannot be used: which, and why, for the person.
+    Missing(PathBuf, String),
+    At(PathBuf),
+}
+
+fn folder_of(conn: &Connection) -> Folder {
+    let Some(dir) = conn.active_workspace_dir().filter(|_| conn.kind == ConnectionKind::Core).map(PathBuf::from) else {
+        return Folder::NoCode;
+    };
+    if dir.join("package.json").is_file() {
+        return Folder::At(dir);
     }
-    let dir = PathBuf::from(conn.active_workspace_dir()?);
-    dir.join("package.json").is_file().then_some(dir)
+    let why = if dir.is_dir() {
+        format!("The site's folder has no package.json, so it cannot be shown: {}", dir.display())
+    } else {
+        format!("The site's folder was moved or deleted. Put it back and try again: {}", dir.display())
+    };
+    Folder::Missing(dir, why)
 }
 
 fn key_of(conn: &Connection, root: &Path) -> String {
-    format!("{}|{}|{}|{}", conn.id, conn.active_site_slug(), root.display(), conn.core_url.clone().unwrap_or_default())
+    format!("{}{}", site_key(conn, root), conn.core_url.clone().unwrap_or_default())
+}
+
+/// The part of a key that says which site it is, wherever its Core is.
+fn site_key(conn: &Connection, root: &Path) -> String {
+    format!("{}|{}|{}|", conn.id, conn.active_site_slug(), root.display())
 }
 
 impl DevServer {
@@ -180,54 +206,112 @@ impl DevServer {
         matches!(self.status().state, "starting" | "ready")
     }
 
+    /// Whether this exact site is starting or ready.
+    fn serves(&self, key: &str) -> bool {
+        let same = self.active_key.lock().is_ok_and(|k| k.as_deref() == Some(key));
+        same && matches!(self.status().state, "starting" | "ready")
+    }
+
     /// Makes sure it runs for this connection: starts it, or keeps the one already running for it.
     pub async fn ensure(&self, st: &Shared, conn: &Connection) -> Status {
-        let Some(root) = folder_of(conn) else {
-            self.stop().await;
-            return self.status();
+        let root = match folder_of(conn) {
+            Folder::At(root) => root,
+            _ => return self.reconcile(st).await,
         };
         let key = key_of(conn, &root);
-        // Fast path: if this exact site is already starting (e.g. npm install in flight) or ready,
-        // return its current status immediately without spawning a duplicate.
-        {
-            let cur_key = self.active_key.lock().ok().and_then(|k| k.clone());
-            let state = self.status().state;
-            if cur_key.as_deref() == Some(key.as_str()) && matches!(state, "starting" | "ready") {
-                return self.status();
-            }
+        if self.serves(&key) {
+            return self.status();
+        }
+        // A site the person has left by now is not started (N11).
+        if !is_active(st, conn) {
+            return self.status();
+        }
+        // The site shown until now stops first, and so does its install or start if that is still
+        // going on: neither holds this one up, nor shows in its place.
+        if self.active_key.lock().is_ok_and(|k| k.as_ref().is_some_and(|k| *k != key)) {
+            self.stop().await;
         }
         let _guard = self.ensure_lock.lock().await;
-        // Verify this connection & site are still active after waiting on the lock so rapid site
-        // switches never boot a stale site's dev server (N11).
-        if let Some(current) = st.active() {
-            if current.id != conn.id || current.active_site_slug() != conn.active_site_slug() {
-                return self.status();
-            }
-        }
-        // Re-check under the lock in case another caller just started or finished starting the same site.
-        {
-            let cur_key = self.active_key.lock().ok().and_then(|k| k.clone());
-            let state = self.status().state;
-            if cur_key.as_deref() == Some(key.as_str()) && matches!(state, "starting" | "ready") {
-                return self.status();
-            }
+        if self.serves(&key) || !is_active(st, conn) {
+            return self.status();
         }
         self.start(st, conn.clone(), root, key).await
     }
 
     pub async fn restart(&self, st: &Shared, conn: &Connection) -> Status {
-        let _guard = self.ensure_lock.lock().await;
         self.stop().await;
-        let Some(root) = folder_of(conn) else {
-            return self.status();
-        };
-        let key = key_of(conn, &root);
-        self.start(st, conn.clone(), root, key).await
+        let _guard = self.ensure_lock.lock().await;
+        match folder_of(conn) {
+            Folder::At(root) => {
+                let key = key_of(conn, &root);
+                self.start(st, conn.clone(), root, key).await
+            }
+            _ => self.reconcile(st).await,
+        }
+    }
+
+    /// What runs and shows is the active site's or nothing: one that is no longer active is stopped,
+    /// and a folder that is gone is an error the person can read.
+    async fn reconcile(&self, st: &Shared) -> Status {
+        let folder = st.active().map(|c| (folder_of(&c), c));
+        self.settle(folder.as_ref().map(|(f, c)| (f, c))).await;
+        self.status()
+    }
+
+    async fn settle(&self, active: Option<(&Folder, &Connection)>) {
+        let key = self.active_key.lock().ok().and_then(|k| k.clone());
+        match active {
+            Some((Folder::At(root), conn)) => {
+                if key.is_some_and(|k| !k.starts_with(&site_key(conn, root))) {
+                    self.stop().await;
+                }
+            }
+            Some((Folder::Missing(dir, why), _)) => {
+                if key.is_some() {
+                    self.stop().await;
+                }
+                let folder = dir.file_name().map(|n| n.to_string_lossy().to_string());
+                self.set(|s| *s = Status { state: "error", folder, error: Some(why.clone()), generation: s.generation, ..Default::default() });
+            }
+            Some((Folder::NoCode, _)) | None => {
+                if key.is_some() || self.status().state == "error" {
+                    self.stop().await;
+                }
+            }
+        }
+    }
+
+    fn move_on(&self) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.moved_on.notify_waiters();
+        generation
+    }
+
+    /// Waits until this start is no longer the one wanted.
+    async fn superseded(&self, generation: u64) {
+        loop {
+            let moved = self.moved_on.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            moved.await;
+        }
+    }
+
+    /// The outcome of a step of a start, or `None` (the step is dropped) once the start is not wanted.
+    async fn unless_superseded<T>(&self, generation: u64, step: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.superseded(generation) => None,
+            out = step => Some(out),
+        }
     }
 
     /// Stops it (the whole process group: Vite's own helpers too).
     pub async fn stop(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.move_on();
         if let Ok(mut k) = self.active_key.lock() {
             *k = None;
         }
@@ -247,9 +331,10 @@ impl DevServer {
         });
     }
 
-    /// Stops it at once, for the app quitting or pre-update shutdown (N8).
+    /// Stops it at once, and any install or build, for the app quitting or pre-update shutdown (N8).
     pub fn stop_now(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.move_on();
+        super::workspace::stop_site_commands();
         if let Ok(mut k) = self.active_key.lock() {
             *k = None;
         }
@@ -273,7 +358,12 @@ impl DevServer {
         if let Ok(mut k) = self.active_key.lock() {
             *k = Some(key.clone());
         }
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.move_on();
+        // Studio may have moved to another site since: from here on, that supersedes this start.
+        if !is_active(st, &conn) {
+            self.stop().await;
+            return self.status();
+        }
         let folder = root.file_name().map(|n| n.to_string_lossy().to_string());
         let fail = |this: &Self, msg: String| {
             if let Ok(mut k) = this.active_key.lock() {
@@ -289,17 +379,17 @@ impl DevServer {
         if super::workspace::needs_install(&root) {
             self.set(|s| *s = Status { state: "starting", port: None, folder: folder.clone(), generation, ..Default::default() });
             self.log("out", "Installing site packages (npm install)…");
-            let install_res = {
+            let install = async {
                 let _lock = st.build_lock.lock().await;
                 if !super::workspace::needs_install(&root) {
                     Ok(String::new())
                 } else {
-                    super::workspace::install_packages(&root).await
+                    super::workspace::install_packages(&st.config_dir, &root).await
                 }
             };
-            if self.generation.load(Ordering::SeqCst) != generation {
+            let Some(install_res) = self.unless_superseded(generation, install).await else {
                 return self.status();
-            }
+            };
             if let Err(msg) = install_res {
                 return fail(self, msg);
             }
@@ -327,16 +417,8 @@ impl DevServer {
             Ok(v) => v,
             Err(e) => return fail(self, format!("Could not read this site's environment variables: {e}")),
         };
-        let mut cmd = tokio::process::Command::new(&node);
+        let mut cmd = super::workspace::site_command(&node, &root, &format!("{node_dir}:/usr/bin:/bin"), &tmp_home, &user_env);
         cmd.args(["--input-type=module", "-e", RUNNER])
-            .current_dir(&root)
-            // Scrubbed, as the build: nothing from this computer's environment reaches the site's code.
-            .env_clear();
-        for (k, v) in &user_env {
-            cmd.env(k, v);
-        }
-        cmd.env("PATH", format!("{node_dir}:/usr/bin:/bin"))
-            .env("HOME", &tmp_home)
             .env("NODE_ENV", "development")
             .env("ASTRO_TELEMETRY_DISABLED", "1")
             .env("ASTRO_DISABLE_UPDATE_CHECK", "true")
@@ -407,7 +489,24 @@ impl DevServer {
         drop(ready_tx);
         {
             let mut running = self.running.lock().await;
+            if self.generation.load(Ordering::SeqCst) != generation {
+                // Stopped while it was being started: `stop` could not see it yet.
+                if let Some(p) = pid {
+                    kill_group(p, true);
+                    crate::process_guard::unregister_child(&st.config_dir, p);
+                }
+                return self.status();
+            }
             *running = Some(Running { pid, _stdin: stdin });
+        }
+        // It may not outlast its folder, nor Studio's move to another site.
+        {
+            let (dev, st) = (dev.clone(), st.clone());
+            tokio::spawn(async move {
+                while dev.unless_superseded(generation, tokio::time::sleep(FOLDER_CHECK)).await.is_some() {
+                    dev.reconcile(&st).await;
+                }
+            });
         }
         // Watch it: an exit we did not ask for is an error, with its last words.
         {
@@ -444,15 +543,17 @@ impl DevServer {
         }
 
         let started = Instant::now();
-        let got = tokio::time::timeout(START_TIMEOUT, ready_rx.recv()).await;
-        if self.generation.load(Ordering::SeqCst) != generation {
+        let Some(got) = self.unless_superseded(generation, tokio::time::timeout(START_TIMEOUT, ready_rx.recv())).await else {
             return self.status();
-        }
+        };
         match got {
             Ok(Some(_)) => {
                 let url = format!("http://localhost:{port}");
                 // A first request warms it up (dependencies, the site's data) before the Canvas asks.
-                let _ = st.http.get(format!("http://127.0.0.1:{port}/")).timeout(Duration::from_secs(30)).send().await;
+                let warm_up = st.http.get(format!("http://127.0.0.1:{port}/")).timeout(Duration::from_secs(30)).send();
+                if self.unless_superseded(generation, warm_up).await.is_none() {
+                    return self.status();
+                }
                 let ms = started.elapsed().as_millis() as u64;
                 self.log("out", &format!("Ready at {url} in {:.1}s", ms as f64 / 1000.0));
                 self.set(|s| {
@@ -487,6 +588,10 @@ impl DevServer {
         }
         self.status()
     }
+}
+
+fn is_active(st: &Shared, conn: &Connection) -> bool {
+    st.active().is_some_and(|c| c.id == conn.id && c.active_site_slug() == conn.active_site_slug())
 }
 
 fn free_port(from: u16) -> Option<u16> {
@@ -525,7 +630,7 @@ pub async fn handle(st: &Shared, method: &axum::http::Method, segs: &[&str], que
     use axum::http::{Method, StatusCode};
     let conn = st.active();
     let res = match (method, segs) {
-        (&Method::GET, ["status"]) => json!(st.dev.status()),
+        (&Method::GET, ["status"]) => json!(st.dev.reconcile(st).await),
         (&Method::POST, ["start"]) => match conn {
             Some(c) => json!(st.dev.ensure(st, &c).await),
             None => return Some((StatusCode::NOT_FOUND, json!({ "error": { "code": "no_connection", "message": "Studio is not connected." } }))),
@@ -555,4 +660,69 @@ pub async fn handle(st: &Shared, method: &axum::http::Method, segs: &[&str], que
         _ => return None,
     };
     Some((StatusCode::OK, res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn site(dir: &Path) -> Connection {
+        let mut c = Connection::local("http://127.0.0.1:1".into());
+        c.active_site = Some("shop".into());
+        c.site_folders.insert("shop".into(), dir.to_string_lossy().to_string());
+        c
+    }
+
+    fn server() -> DevServer {
+        DevServer::new(tokio::sync::broadcast::channel(16).0)
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_an_error_and_the_site_shown_before_goes() {
+        let dir = std::env::temp_dir().join(format!("overtcms-dev-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dev = server();
+        *dev.active_key.lock().unwrap() = Some("another site".into());
+        dev.set(|s| *s = Status { state: "ready", url: Some("http://localhost:1".into()), ..Default::default() });
+
+        let conn = site(&dir);
+        let gone = folder_of(&conn);
+        dev.settle(Some((&gone, &conn))).await;
+        let s = dev.status();
+        assert_eq!((s.state, s.url, s.folder.is_some()), ("error", None, true));
+        assert!(s.error.unwrap().contains("moved or deleted"));
+        assert!(dev.active_key.lock().unwrap().is_none());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(matches!(folder_of(&conn), Folder::Missing(_, why) if why.contains("package.json")));
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        assert_eq!(folder_of(&conn), Folder::At(dir.clone()));
+
+        // A server of the active site stays; one of another site does not.
+        let here = folder_of(&conn);
+        *dev.active_key.lock().unwrap() = Some(key_of(&conn, &dir));
+        dev.set(|s| s.state = "ready");
+        dev.settle(Some((&here, &conn))).await;
+        assert_eq!(dev.status().state, "ready");
+        *dev.active_key.lock().unwrap() = Some("another site".into());
+        dev.settle(Some((&here, &conn))).await;
+        assert_eq!(dev.status().state, "idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn moving_to_another_site_ends_a_start_that_is_still_installing() {
+        let dev = Arc::new(server());
+        let generation = dev.move_on();
+        let d = dev.clone();
+        let install = tokio::spawn(async move { d.unless_superseded(generation, std::future::pending::<()>()).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        dev.stop().await;
+        let out = tokio::time::timeout(Duration::from_secs(2), install).await.expect("must not wait for the install").unwrap();
+        assert!(out.is_none());
+        // And one that is still wanted goes on.
+        let generation = dev.move_on();
+        assert_eq!(dev.unless_superseded(generation, async { 7 }).await, Some(7));
+    }
 }

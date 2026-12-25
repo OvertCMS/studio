@@ -6,13 +6,15 @@
  * in, no key. The agent discovery file (/.well-known/agent-cms.json) is linked for developers.
  */
 import { useEffect, useState } from "react";
-import { API_BASE, MCP_CLIENTS, coreHref, mcpEndpoint, mcpOAuthSnippet, mcpSnippet, oauthAvailable, type McpClient } from "../../lib/mcp";
+import { isLocalCore } from "../../desktop/desktop";
+import { API_BASE, desktopMcpEndpoint, mcpClients, mcpEndpoint, mcpOAuthSnippet, mcpSnippet, oauthAvailable, type McpClient } from "../../lib/mcp";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { Button, HelpTip, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 
 export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
-  const endpoint = mcpEndpoint(API_BASE, location.href);
+  const endpoint = desktopMcpEndpoint() ?? mcpEndpoint(API_BASE, location.href);
+  const local = isLocalCore();
   const [client, setClient] = useState<McpClient>("claude");
   const [copied, setCopied] = useState(false);
   const [oauth, setOauth] = useState(false);
@@ -46,7 +48,9 @@ export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
         </span>
         <h3 id="mcp-title">MCP server</h3>
         <HelpTip label="About this address">
-          Core serves MCP at /mcp. Studio passes it on from its own address, so this is where clients reach it. An agent key signs each request.
+          {local
+            ? "Assistants on this Mac reach your site here while Studio is open. An agent key signs each request."
+            : "Core serves MCP at /mcp, and this is where clients reach it. An agent key signs each request."}
         </HelpTip>
         <span className="mcp-fill" />
         {onNewKey && (
@@ -80,7 +84,7 @@ export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
         maxHeight={320}
         toolbar={
           <div className="code-tabs" role="tablist" aria-label="Client">
-            {MCP_CLIENTS.map((c) => (
+            {mcpClients(local).map((c) => (
               <button key={c} type="button" role="tab" aria-selected={c === client} className={cx("code-tab", c === client && "on")} onClick={() => setClient(c)} data-mcp-client={c}>
                 {snip(c).label}
               </button>
@@ -93,7 +97,7 @@ export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
       />
       <p className="mcp-foot muted small">
         Building an agent?{" "}
-        <a href={coreHref("/.well-known/agent-cms.json")} target="_blank" rel="noopener" data-agent-discovery="">
+        <a href={endpoint.replace(/\/mcp$/, "/.well-known/agent-cms.json")} target="_blank" rel="noopener" data-agent-discovery="">
           The discovery file <Icon name="external" size={12} />
         </a>{" "}
         lists every endpoint, scope and limit.
