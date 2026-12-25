@@ -422,6 +422,8 @@ export const cloudLink = {
   /** Signed in to the admin of a Cloud project (a one-minute link). */
   adminSignIn: (orgId: string, projectId: string) => json<{ url: string; expiresIn: number }>(`/v1/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}/admin-sso`, { method: "POST" }),
 
+  /** The signed-in person's role in an organization. */
+  loadOrgRole: (orgId: string) => json<{ role?: string }>(`/v1/orgs/${encodeURIComponent(orgId)}`).then((r) => r.role),
   /** Domains & routing for a published site (Settings → Domains in local Studio). */
   loadProjectDomains: (projectId: string, siteSlug?: string) => {
     const clean = siteSlug?.trim();

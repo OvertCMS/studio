@@ -25,6 +25,7 @@ import {
   DomainsController,
   billingUrl,
   cloudDashboardUrl,
+  defaultRoute,
   dnsRecordsOf,
   dnsSteps,
   domainStatus,
@@ -401,10 +402,12 @@ export function DomainsView({
   );
 }
 
-/** Add a custom domain: the hostname and what it serves (the site with Admin at /admin, unless changed). */
-function AddDomainDialog({ clients, hasPublishedSite, onAdd, onClose }: { clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; onAdd: (hostname: string, route: RouteTarget, clientId?: string) => Promise<void>; onClose: () => void }) {
+/** Add a custom domain: the hostname and what it serves (the site with Admin at /admin, unless changed; for a member, the site alone). */
+export function AddDomainDialog({ clients, hasPublishedSite, role, onAdd, onClose }: { clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; role?: string; onAdd: (hostname: string, route: RouteTarget, clientId?: string) => Promise<void>; onClose: () => void }) {
   const [hostname, setHostname] = useState("");
-  const [route, setRoute] = useState<RouteTarget>("client_with_admin");
+  // The role may be learned with the dialog open: only what the person chose is kept.
+  const [chosen, setRoute] = useState<RouteTarget | null>(null);
+  const route = chosen ?? defaultRoute(role);
   const [clientId, setClientId] = useState(defaultClientId(clients));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -457,7 +460,7 @@ function AddDomainDialog({ clients, hasPublishedSite, onAdd, onClose }: { client
           />
         </FieldShell>
         <FieldShell label="Serves" htmlFor="domain-route">
-          <Select<RouteTarget> id="domain-route" value={route} options={routeOptions(clients, route, hasPublishedSite)} onChange={setRoute} data-domain-add-route="" />
+          <Select<RouteTarget> id="domain-route" value={route} options={routeOptions(clients, route, hasPublishedSite, role)} onChange={setRoute} data-domain-add-route="" />
           <p className="domain-hint">{routeSummary(route, clients, hasPublishedSite)}</p>
         </FieldShell>
         {clients.length > 1 && route !== "admin" && (
@@ -472,12 +475,13 @@ function AddDomainDialog({ clients, hasPublishedSite, onAdd, onClose }: { client
 
 /** One project's domains: the controller, its dialogs, and the view. */
 function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }: { projectId: string; orgId?: string; appUrl: string; siteSlug?: string; siteBaseUrl?: string; api?: DomainsApi }) {
-  const c = useMemo(() => new DomainsController(projectId, siteSlug, api), [projectId, siteSlug, api]);
+  const c = useMemo(() => new DomainsController(projectId, siteSlug, api, orgId), [projectId, siteSlug, api, orgId]);
   const state = useSyncExternalStore(c.subscribe, () => c.state);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<CloudCustomDomain | null>(null);
   useEffect(() => {
     void c.load();
+    void c.loadRole();
   }, [c]);
   const actions: DomainsActions = {
     setPrimaryRoute: (target, clientId) => {
@@ -499,6 +503,7 @@ function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }
         <AddDomainDialog
           clients={state.overview?.clients ?? []}
           hasPublishedSite={Boolean(state.overview && hasLiveSiteDeployment(state.overview))}
+          role={state.role}
           onClose={() => setAdding(false)}
           onAdd={async (hostname, route, clientId) => {
             const d = await c.add(hostname, route, clientId);

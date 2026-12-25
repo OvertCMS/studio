@@ -552,6 +552,9 @@ export async function purgeCloudSite(projectId: string, siteSlug: string): Promi
 
 // --- Project Domains & Routing (Studio Site Settings › Domains) ---
 
+/** The signed-in person's role in an organization: owner, admin, member, billing or viewer. */
+export const loadOrgRole = (orgId: string) => cloudJson<{ role?: string }>(`/v1/orgs/${encodeURIComponent(orgId)}`).then((r) => r.role);
+
 export function loadProjectDomains(projectId: string, siteSlug?: string): Promise<CloudProjectDomainsOverview> {
   const cleanSite = siteSlug?.trim();
   const qs = cleanSite ? `?site=${encodeURIComponent(cleanSite)}` : "";

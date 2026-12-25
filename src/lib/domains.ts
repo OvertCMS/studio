@@ -9,6 +9,7 @@ import {
   addProjectDomain,
   deleteProjectDomain,
   getProjectDomainDNSSetup,
+  loadOrgRole,
   loadProjectDomains,
   updateCustomDomainRouting,
   updatePrimaryDomainRouting,
@@ -36,18 +37,30 @@ export const routeOf = (target: string | undefined): RouteTarget => (target === 
 export const runningSite = (clients: readonly CloudProjectClientSummary[]) => clients.some((c) => c.status === "running");
 
 /**
+ * Whether someone may choose where Admin is served: Cloud lets the organization's owners and admins,
+ * and other members only add addresses for the site alone. A role not known yet counts as yes: Cloud
+ * has the last word.
+ */
+export const canRouteAdmin = (role: string | undefined) => !role || role === "owner" || role === "admin";
+
+/** What a new domain serves unless changed. */
+export const defaultRoute = (role: string | undefined): RouteTarget => (canRouteAdmin(role) ? "client_with_admin" : "client");
+
+/**
  * The choices for an address. "Automatic" is offered only while the address is on it (Cloud's
  * default), so the list says what is true without inviting it. With no site deployed yet, "Site
  * only" would answer nothing, so it waits; "Site + Admin" serves Admin at / until the site runs.
+ * Who may not route Admin (`role`) has "Site only" alone.
  */
-export function routeOptions(clients: readonly CloudProjectClientSummary[], current: RouteTarget, hasPublishedSite = false): SelectOption<RouteTarget>[] {
+export function routeOptions(clients: readonly CloudProjectClientSummary[], current: RouteTarget, hasPublishedSite = false, role?: string): SelectOption<RouteTarget>[] {
+  const mayAdmin = canRouteAdmin(role);
   const hasSite = hasPublishedSite || clients.length > 0;
   const out: SelectOption<RouteTarget>[] = [];
   if (current === "auto") out.push({ value: "auto", label: ROUTE_LABEL.auto, meta: "Cloud decides" });
   out.push(
-    { value: "client_with_admin", label: ROUTE_LABEL.client_with_admin, meta: "Admin at /admin" },
-    { value: "client", label: ROUTE_LABEL.client, meta: hasSite ? "No Admin" : "Deploy the site first", disabled: !hasSite && current !== "client" },
-    { value: "admin", label: ROUTE_LABEL.admin, meta: "Admin at /" },
+    { value: "client_with_admin", label: ROUTE_LABEL.client_with_admin, meta: mayAdmin ? "Admin at /admin" : "Owners and admins only", disabled: !mayAdmin },
+    { value: "client", label: ROUTE_LABEL.client, meta: hasSite ? "No Admin" : "Deploy the site first", disabled: mayAdmin && !hasSite && current !== "client" },
+    { value: "admin", label: ROUTE_LABEL.admin, meta: mayAdmin ? "Admin at /" : "Owners and admins only", disabled: !mayAdmin },
   );
   return out;
 }
@@ -207,6 +220,7 @@ export function domainError(err: unknown): string {
   if (/admin panel reachable|admin_lockout/i.test(raw)) return "Admin has to stay reachable on at least one verified address. Route another address to Admin first.";
   if (code === "domain_already_registered" || /already attached/i.test(raw)) return "That domain is already attached to a site.";
   if (/TXT verification record not found|verification pending/i.test(raw)) return "The TXT record is not there yet. DNS can take a few minutes to an hour; try again shortly.";
+  if (code === "admin_origin_shared") return "Only an organization owner or admin can change where Admin is served. Choose Site only for a new domain.";
   if (err instanceof CloudApiError && err.status === 403) return "Your role in this organization cannot change its domains.";
   const text = raw.trim() || "Something went wrong.";
   const sentence = text.charAt(0).toUpperCase() + text.slice(1);
@@ -234,11 +248,14 @@ export interface DomainsState {
   /** Domains whose DNS setup is open, in the order they were opened. */
   open: string[];
   dns: Record<string, DnsState>;
+  /** The person's role in the site's organization, once known. */
+  role?: string;
 }
 
 export const EMPTY_DOMAINS: DomainsState = { overview: null, error: null, primary: { busy: false, error: null }, rows: {}, open: [], dns: {} };
 
 export interface DomainsApi {
+  loadOrgRole: (orgId: string) => Promise<string | undefined>;
   loadProjectDomains: (projectId: string, siteSlug?: string) => Promise<CloudProjectDomainsOverview>;
   updatePrimaryDomainRouting: (projectId: string, input: { target: string; targetClientId?: string }) => Promise<CloudProjectDomainsOverview>;
   updateCustomDomainRouting: (projectId: string, domainId: string, input: { target: string; targetClientId?: string }) => Promise<CloudCustomDomain>;
@@ -249,6 +266,7 @@ export interface DomainsApi {
 }
 
 const DEFAULT_DOMAINS_API: DomainsApi = {
+  loadOrgRole,
   loadProjectDomains,
   updatePrimaryDomainRouting,
   updateCustomDomainRouting,
@@ -268,6 +286,7 @@ export class DomainsController {
     readonly projectId: string,
     readonly siteSlug?: string,
     api?: DomainsApi,
+    readonly orgId?: string,
   ) {
     this.api = api ?? DEFAULT_DOMAINS_API;
   }
@@ -306,6 +325,12 @@ export class DomainsController {
     } catch (err) {
       if (!this.state.overview) this.set({ error: domainError(err) });
     }
+  }
+
+  /** Learns the person's role. Not known, everything is offered, and Cloud says no where it must. */
+  async loadRole(): Promise<void> {
+    const role = this.orgId ? await this.api.loadOrgRole(this.orgId).catch(() => undefined) : undefined;
+    if (role) this.set({ role });
   }
 
   /** Routes the default *.overtcms.app address. Cloud refuses a change that would leave Admin unreachable. */

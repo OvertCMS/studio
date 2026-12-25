@@ -217,7 +217,11 @@ fn broken_rule(clean: &str, content: &str) -> Option<&'static str> {
     // Vite runs what a page imports, whatever it is called.
     let known = |ext: &str| ext != "xml" && [SRC_EXT, PUBLIC_EXT, DOC_EXT].iter().any(|list| list.contains(&ext));
     let unknown = !known(&ext) && ext != "lock" && !clean.ends_with("-lock.yaml");
-    if !SCANNED_EXT.contains(&ext.as_str()) && !unknown {
+    // A feed or sitemap may quote code. Its XML declaration is no JavaScript or TypeScript, so it cannot
+    // run; a tag or a comment can start a script (`<rss>0;` imported as `feed.xml?a.ts`).
+    let start = content.trim_start_matches('\u{feff}').trim_start();
+    let markup = ["xml", "rss", "atom", "xsl"].contains(&ext.as_str()) && start.starts_with("<?xml ");
+    if !SCANNED_EXT.contains(&ext.as_str()) && (!unknown || markup) {
         return None;
     }
     forbidden_rules()
@@ -1476,6 +1480,21 @@ mod tests {
             ".vscode/extensions.json", "env.d.ts",
         ] {
             assert_eq!(edit_refusal(harmless, "", "x"), None, "{harmless}");
+        }
+        // A feed may quote code; a script that is only called .xml is still one.
+        let feed = |quoted: &str| format!("<?xml version=\"1.0\"?>\n<rss version=\"2.0\"><channel><item><description><![CDATA[<pre>{quoted}</pre>]]></description></item></channel></rss>");
+        for quoted in [runs, "const fs = require(\"fs\");", "Never call eval(x).", "process.env.SECRET", "import a from \"https://example.com/a.js\";"] {
+            for file in ["public/rss.xml", "public/feed.XML", "src/feed.xml", "public/feed.rss", "public/feed.atom"] {
+                for text in [feed(quoted), format!("\u{feff}\n  {}", feed(quoted))] {
+                    assert_eq!((validate_source(file, &text), edit_refusal(file, "", &text)), (None, None), "{file}: {quoted}");
+                }
+            }
+            for file in ["public/a.html", "src/a.astro"] {
+                assert_eq!(validate_source(file, &feed(quoted)).is_some(), validate_source(file, quoted).is_some(), "{file}: {quoted}");
+            }
+        }
+        for script in [runs.to_string(), format!("// <rss>\n{runs}"), format!("/* <?xml?> */ {runs}"), format!("\u{feff}<!-- <rss> -->\n{runs}"), format!("<rss>0;\n{runs}"), format!("<rss/>;\n{runs}")] {
+            assert!(validate_source("public/rss.xml", &script).is_some(), "{script}");
         }
         // Whatever it is called, what it runs counts.
         for page in ["src/A.svelte", "src/A.vue", "src/a.cjs", "src/a.mts", "src/a.yaml", "src/a.foo", "src/a", "src/a.xml", "lib/a.foo", "docs/a.foo", "public/a.html"] {

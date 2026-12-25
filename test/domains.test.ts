@@ -9,6 +9,7 @@ import { configureApiTransport } from "../src/lib/api";
 import { cloudState, configureCloud, setActiveCloudProject, type CloudCustomDomain, type CloudProject, type CloudProjectDomainsOverview } from "../src/lib/cloud";
 import {
   DomainsController,
+  defaultRoute,
   dnsRecordsOf,
   dnsSteps,
   domainError,
@@ -22,8 +23,14 @@ import {
 } from "../src/lib/domains";
 import { store } from "../src/lib/store";
 import { workspacePreviewState } from "../src/lib/workspace";
-import { DomainsLocalNote, DomainsView, type DomainsActions } from "../src/pages/settings/Domains";
+import { AddDomainDialog, DomainsLocalNote, DomainsView, type DomainsActions } from "../src/pages/settings/Domains";
 import { bindCloudProjectTransport, clearCloudRuntime } from "../src/shell/cloudSession";
+
+// A dialog and a field's help are drawn into the page's body, and there is no page here: their contents alone.
+vi.mock("../src/ui/controls", async (orig) => {
+  const inside = ({ children }: { children?: unknown }) => children;
+  return { ...(await orig<object>()), Modal: inside, FieldShell: inside };
+});
 
 class MemoryStorage implements Storage {
   private m = new Map<string, string>();
@@ -343,6 +350,51 @@ describe("Domains: verifying DNS", () => {
     expect(workspacePreviewState().previewUrl).toBe("https://www.example.com");
     expect(drawn).toHaveBeenCalled();
     unsubscribe();
+  });
+});
+
+describe("Domains: what a new domain serves, by role", () => {
+  /** Cloud's rule: only owners and admins choose where Admin is served. */
+  const asRole = async (role: string | null, orgId: string | undefined = "org_1") => {
+    const cloud = fakeCloud(overview({ clients: [] }));
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
+      const path = new URL(url).pathname;
+      const refuse = (code: string) => new Response(JSON.stringify({ error: { code, message: "only an organization owner or admin can change where the CMS Admin is served" } }), { status: 403 });
+      if (path === "/v1/orgs/org_1") return role ? new Response(JSON.stringify({ organization: {}, role })) : refuse("forbidden");
+      if (init.method === "POST" && role === "member" && (JSON.parse(String(init.body)) as { target: string }).target !== "client") return refuse("admin_origin_shared");
+      return answer(url, init);
+    });
+    const c = new DomainsController(PID, undefined, undefined, orgId);
+    await Promise.all([c.load(), c.loadRole()]);
+    return { c, ...cloud };
+  };
+  const dialog = (role: string | undefined) => text(renderToStaticMarkup(createElement(AddDomainDialog, { clients: [], hasPublishedSite: true, role, onAdd: async () => {}, onClose: () => {} })));
+
+  it("a member starts on Site only, which Cloud takes", async () => {
+    const { c, calls } = await asRole("member");
+    expect(c.state.role).toBe("member");
+    expect(dialog(c.state.role)).toContain("Site only");
+    expect(dialog(c.state.role)).not.toContain("Site + Admin");
+    expect((await c.add("www.example.com", defaultRoute(c.state.role))).target).toBe("client");
+    expect(calls.find((x) => x.method === "POST")?.body).toEqual({ hostname: "www.example.com", target: "client" });
+  });
+
+  it("owners and admins start on Site + Admin, as does a role that is not known", async () => {
+    for (const role of ["owner", "admin"]) expect(defaultRoute((await asRole(role)).c.state.role), role).toBe("client_with_admin");
+    const { c } = await asRole(null);
+    expect([c.state.role, c.state.error]).toEqual([undefined, null]);
+    expect(dialog(undefined)).toContain("Site + Admin");
+  });
+
+  it("a member can choose nothing Cloud would refuse, and is not locked out of Site only before the site is deployed", () => {
+    for (const current of ["client", "client_with_admin"] as const) expect(routeOptions([], current, false, "member").filter((o) => !o.disabled).map((o) => o.value), current).toEqual(["client"]);
+    expect(routeOptions([], "client_with_admin", false, "owner").filter((o) => !o.disabled).map((o) => o.value)).toEqual(["client_with_admin", "admin"]);
+  });
+
+  it("says who can route Admin when Cloud refuses it", async () => {
+    const { c } = await asRole("member");
+    await expect(c.add("www.example.com", "client_with_admin")).rejects.toThrow("Only an organization owner or admin can change where Admin is served. Choose Site only for a new domain.");
   });
 });
 
