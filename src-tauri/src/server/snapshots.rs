@@ -270,9 +270,14 @@ pub(super) fn respell(root: &Path, rel: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// These files under exactly these names; `None` for one that is not there, or is under another spelling.
+fn as_named(now: &Manifest, paths: impl IntoIterator<Item = String>) -> Changes {
+    paths.into_iter().map(|p| (p.clone(), now.get(&p).cloned())).collect()
+}
+
 /// The file at this path under the name the disk has for it.
 pub(super) fn spelled(root: &Path, rel: &str) -> Option<String> {
-    fs::canonicalize(root.join(rel)).ok()?.strip_prefix(root).ok()?.to_str().map(str::to_string)
+    fs::canonicalize(root.join(rel)).ok()?.strip_prefix(fs::canonicalize(root).ok()?).ok()?.to_str().map(str::to_string)
 }
 
 /// Writes a file whole or not at all.
@@ -649,13 +654,17 @@ impl Snapshots {
         self.open(&mut mem).map_err(not_saved)?;
         self.sweep(&mut mem, Owner::User, before).map_err(not_saved)?;
         // What is left of these files is a working agent's: a step of its own, so Undo returns to it.
-        let theirs = self.on_disk(&mut mem, paths).map_err(not_saved)?;
+        let theirs = self.scan(&mut mem).map(|now| self.on_disk(&now, paths)).map_err(not_saved)?;
+        let had: Vec<String> = theirs.keys().cloned().collect();
         for (chat, theirs) in self.turns.by_chat(&self.root, theirs) {
             self.by(chat).record(&mut mem, theirs, Owner::Agent, before).map_err(not_saved)?;
         }
         let prev = self.head();
         let done = change();
-        let after = self.on_disk(&mut mem, paths).and_then(|now| {
+        let after = self.scan(&mut mem).and_then(|all| {
+            let mut now = self.on_disk(&all, paths);
+            // A name that is gone since is a deletion, also when the file is there under another spelling.
+            now.extend(as_named(&all, had));
             self.turns.changed_outside(&self.root, &now);
             self.record(&mut mem, now, owner, message)
         });
@@ -664,9 +673,11 @@ impl Snapshots {
         Ok((done, prev, next))
     }
 
-    fn on_disk(&self, mem: &mut Memory, paths: &[String]) -> Result<Changes, String> {
-        let now = self.scan(mem)?;
-        Ok(paths.iter().map(|p| (p.clone(), now.get(p).cloned())).collect())
+    /// These files as they are now, under the names the disk has for them: where it does not tell cases
+    /// apart, a change to `header.astro` is one to the `Header.astro` that is there.
+    fn on_disk(&self, now: &Manifest, paths: &[String]) -> Changes {
+        let named = |p: &String| if now.contains_key(p) { None } else { spelled(&self.root, p).filter(|real| now.contains_key(real)) };
+        as_named(now, paths.iter().map(|p| named(p).unwrap_or_else(|| p.clone())))
     }
 
     // ------------------------------------------------------------------------------ going back
@@ -764,7 +775,7 @@ impl Snapshots {
                 }));
             }
         }
-        let done = self.on_disk(&mut mem, &targets).map_err(broken)?;
+        let done = as_named(&self.scan(&mut mem).map_err(broken)?, targets);
         self.turns.changed_outside(&self.root, &done);
         self.record(&mut mem, done, Owner::Studio, &format!("studio: revert to {}", &before_id[..7])).map_err(broken)?;
         Ok(())
@@ -1323,6 +1334,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_change_under_another_spelling_is_undone_under_the_disks_own() {
+        let (base, root, repo) = site("spelling");
+        fs::create_dir_all(root.join("src/Parts")).unwrap();
+        for f in ["src/Header.astro", "src/Parts/A.astro", "src/\u{e9}.astro"] {
+            fs::write(root.join(f), "mine\n").unwrap();
+        }
+        // Told apart by the disk, they are two files and there is nothing to test.
+        if root.join("src/header.astro").exists() {
+            let there = on_disk(&root);
+            let edit = |typed: &str, text: Option<&str>| {
+                let full = root.join(typed);
+                repo.change(&[typed.to_string()], Owner::Agent, "before", "edit", || Ok(text.map_or_else(|| fs::remove_file(&full), |t| fs::write(&full, t)).unwrap())).unwrap()
+            };
+            for (typed, real) in [("src/header.astro", "src/Header.astro"), ("src/parts/a.astro", "src/Parts/A.astro"), ("src/e\u{301}.astro", "src/\u{e9}.astro")] {
+                // Edited twice, then deleted: each step goes back on its own, and again after that.
+                for text in [Some("ai\n"), None, Some("ai again\n")] {
+                    let (_, prev, head) = edit(typed, text);
+                    assert_ne!(prev, head, "{typed}: a change is a step");
+                    assert_eq!(fs::read_to_string(root.join(real)).ok().as_deref(), text);
+                    repo.revert_turn(&prev, Some(&head), false, &[]).unwrap();
+                    assert_eq!((on_disk(&root), fs::read_to_string(root.join(real)).unwrap()), (there.clone(), "mine\n".to_string()), "{typed}");
+                }
+                // Two steps undone as one, and nothing of them taken for the person's.
+                let (_, prev, _) = edit(typed, Some("one\n"));
+                edit(typed, None);
+                repo.revert_turn(&prev, None, false, &[]).unwrap_err();
+                let chat = repo.by(Some("a".into()));
+                repo.revert_turn(&prev, None, true, &[]).unwrap();
+                let start = repo.head();
+                for t in ["two\n", "three\n"] {
+                    chat.change(&[typed.to_string()], Owner::Agent, "before", "edit", || Ok(fs::write(root.join(typed), t).unwrap())).unwrap();
+                }
+                chat.revert_turn(&start, None, false, &[]).unwrap();
+                assert_eq!((on_disk(&root), fs::read_to_string(root.join(real)).unwrap()), (there.clone(), "mine\n".to_string()), "{typed}");
+            }
+            // A new file lands in the folder that is there, and Undo removes it.
+            let (_, prev, head) = edit("src/parts/New.astro", Some("ai\n"));
+            assert!(on_disk(&root).contains(&"src/Parts/New.astro".to_string()));
+            repo.revert_turn(&prev, Some(&head), false, &[]).unwrap();
+            assert_eq!(on_disk(&root), there);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn undoing_a_rename_that_only_changes_case_keeps_the_files() {
         for (from, to) in [("Header.astro", "header.astro"), ("header.astro", "Header.astro"), ("Parts", "parts"), ("parts", "Parts"), ("\u{e9}.astro", "e\u{301}.astro"), ("e\u{301}.astro", "\u{e9}.astro")] {
             let (base, root, repo) = site("case");
@@ -1344,6 +1400,9 @@ pub(super) mod tests {
             repo.revert_turn(&before, Some(&after), false, &[]).unwrap();
             assert_eq!(on_disk(&root), was, "{from} -> {to}");
             assert!(files.iter().all(|f| read(&root, f) == *f));
+            // The undo is noted whole: nothing is left that would count as the person's.
+            let head = repo.head();
+            assert_eq!(repo.commit("nothing new").unwrap(), (head.clone(), head));
             let _ = fs::remove_dir_all(&base);
         }
     }

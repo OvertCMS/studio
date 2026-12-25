@@ -153,6 +153,17 @@ describe("what an approval binds", () => {
     return s;
   };
 
+  it("Publish everything leaves out a page that was taken down, unless its id is given", async () => {
+    const s = siteStore();
+    s.entries.set("e1", published("e1", "Old", "New"));
+    s.entries.set("gone", { ...draft("gone"), publishedAt: "2026-01-01T00:00:00Z" });
+    const publish = vi.spyOn(s, "publish").mockResolvedValue({ published: [], deleted: [], failed: [] });
+    for (const [input, ids] of [[{}, ["e1"]], [{}, ["e1"]], [{ ids: ["gone"] }, ["gone"]]] as const) {
+      await runTool("publish_entries", input as Record<string, unknown>, env(s), { schemaTier: "confirm", user: s.user, approve: async () => true });
+      expect([...publish.mock.lastCall![0]!]).toEqual(ids);
+    }
+  });
+
   it("Publish everything publishes only the changes the card listed: a draft added after the card appears is not published", async () => {
     const s = siteStore();
     s.entries.set("e1", published("e1", "Old", "New"));

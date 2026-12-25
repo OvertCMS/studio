@@ -41,7 +41,7 @@ export function commands(): Command[] {
     out.push({ id: "new-chat", label: "New chat", hint: "⌘N", icon: "plus", group: "Actions", run: go(() => navigate("/")) });
     // Going online also sends code and settings, which are not in the queue: it is always offered.
     if (publishesToCloud()) out.push({ id: "publish", label: "Publish this site", hint: "⌘P", icon: "upload", group: "Actions", run: go(openPublish) });
-    else if (s.ready && s.pending.length) out.push({ id: "publish", label: `Publish ${s.pending.length} ${s.pending.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(openPublish) });
+    else if (s.ready && s.changes.length) out.push({ id: "publish", label: `Publish ${s.changes.length} ${s.changes.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(openPublish) });
     if (s.slug)
       for (const t of listThreads(s.slug).slice(0, 30)) out.push({ id: `chat:${t.id}`, label: t.title, icon: "sparkle", group: "Chats", run: go(() => navigate(`/chat/${encodeURIComponent(t.id)}`)) });
     // A page of the site, on the canvas: beside the open chat, else beside a new one.

@@ -43,6 +43,10 @@ async function upload(s: Side, form: FormData) {
   return json({ asset: rec.data });
 }
 
+/** Core refuses an archive that gives a record it has the hash of another one. */
+const collides = (s: Side, ndjson: string) =>
+  ndjson.trim().split("\n").map((l) => JSON.parse(l) as Rec).some(({ type, data }) => type === "media" && of(s, "media").some((m) => m.id === data.id) && of(s, "media").some((m) => m.id !== data.id && m.sha256 === data.sha256));
+
 /** Core updates a media record it knows by id, and otherwise takes the one with the same hash; entries follow. */
 function take(s: Side, ndjson: string) {
   const ids: Record<string, string> = {};
@@ -87,7 +91,9 @@ async function serve(url: string, init: RequestInit): Promise<Response> {
   }
   if (/\/sites\/[^/]+\/export$/.test(u.pathname)) return new Response(text(s));
   if (/\/sites\/[^/]+\/import$/.test(u.pathname)) {
-    if (!u.searchParams.has("dryRun")) take(s, await (init.body as Blob).text());
+    const ndjson = await (init.body as Blob).text();
+    if (collides(s, ndjson)) return json({ error: { code: "validation_error", message: "sha256 collides with existing media" } }, 422);
+    if (!u.searchParams.has("dryRun")) take(s, ndjson);
     return json({ valid: true, summary: { entries: 1, errors: [] } });
   }
   const file = /\/delivery\/v1\/media\/([^/]+)$/.exec(u.pathname);
@@ -98,7 +104,7 @@ async function serve(url: string, init: RequestInit): Promise<Response> {
   if (one && method === "DELETE") return (s.records = s.records.filter((r) => r.data.id !== one[1])), json({});
   const act = /\/entries\/([^/]+)(\/publish)?$/.exec(u.pathname);
   if (act) {
-    if (act[2]) Object.assign(page(s), { status: "published", publishedData: page(s).draftData });
+    if (act[2]) Object.assign(page(s), { status: "published", publishedData: page(s).draftData, publishedAt: "2026-01-01T00:00:00Z", lastPublishedSlug: page(s).slug });
     return json({ entry: page(s) });
   }
   return json({});
@@ -242,6 +248,145 @@ describe("an entry unpublished here", () => {
   });
 });
 
+describe("an entry that was taken down", () => {
+  const was = { publishedAt: "2026-01-01T00:00:00Z", lastPublishedSlug: "home" };
+  /** Core drops the published data and keeps when the entry was published. */
+  const takeDown = (s: Side) => {
+    Object.assign(page(s), { status: "draft", ...was });
+    delete page(s).publishedData;
+  };
+  const statuses = () => [page(here).status, page(cloud).status];
+  const kinds = async () => {
+    const check = await checkSync(link);
+    return draftEntries(check.localContent, check.cloudContent).map((d) => d.kind);
+  };
+  const count = async () => {
+    await refreshSyncStatus();
+    return getSyncStatus().summary;
+  };
+
+  it("stays offline however often the site is published, and is no change to publish", async () => {
+    takeDown(here);
+    for (let i = 0; i < 3; i++) {
+      expect((await sync()).liveUrl).toBe("https://live.example");
+      expect(statuses()).toEqual(["draft", "draft"]);
+      expect(await kinds()).toEqual(["down"]);
+      expect(await count()).toMatchObject({ toCloud: 0, state: "in-sync" });
+    }
+  });
+
+  it("stays live with a sync only, whatever comes with it, and goes offline with the next publish", async () => {
+    takeDown(here);
+    of(cloud, "site")[0]!.name = "Renamed";
+    const base = link.contentBase![`entry:${PAGE}`];
+    expect(await sync({ publish: false, publishDrafts: [] })).toMatchObject({ contentPulled: 1 });
+    expect(statuses()).toEqual(["draft", "published"]);
+    expect(link.contentBase![`entry:${PAGE}`]).toBe(base);
+    expect(await kinds()).toEqual(["offline"]);
+    expect(await count()).toMatchObject({ toCloud: 1, toHere: 0, conflicts: 0 });
+    await sync();
+    await sync();
+    expect(statuses()).toEqual(["draft", "draft"]);
+  });
+
+  it.each(["trashed", "archived", "scheduled"])("%s here, it stays live with a sync only and is still offered", async (status) => {
+    Object.assign(page(here), { status, ...was });
+    of(cloud, "site")[0]!.name = "Renamed";
+    const base = link.contentBase![`entry:${PAGE}`];
+    for (let i = 0; i < 2; i++) {
+      await sync({ publish: false, publishDrafts: [] });
+      expect(page(cloud).status).toBe("published");
+      expect(link.contentBase![`entry:${PAGE}`]).toBe(base);
+      expect((await checkSync(link)).contentPlan.push.map((p) => p.key)).toEqual([`entry:${PAGE}`]);
+    }
+    await sync();
+    expect(page(cloud).status).toBe(status);
+  });
+
+  it("a new page at the address of one in Trash waits with it, and holds nothing else back", async () => {
+    Object.assign(page(here), { status: "trashed", ...was });
+    here.records.push(entry("New home", { id: "0198c1d2-aaaa-7000-8000-000000000021" }), entry("Other", { id: "0198c1d2-aaaa-7000-8000-000000000022", slug: "other" }));
+    const pages = () => of(cloud, "entry").map((e) => [e.slug, e.status, e.draftData.title]).sort();
+    await sync({ publish: false, publishDrafts: [] });
+    expect(pages()).toEqual([["home", "published", "Hi"], ["other", "published", "Other"]]);
+    await sync();
+    expect(pages()).toEqual([["home", "published", "New home"], ["home", "trashed", "Hi"], ["other", "published", "Other"]]);
+  });
+
+  it("kept live, it is offered again after a sync only, and is live after the publish", async () => {
+    takeDown(here);
+    await sync({ publish: false, publishDrafts: [PAGE] });
+    expect(statuses()).toEqual(["draft", "published"]);
+    expect(await kinds()).toEqual(["offline"]);
+    await sync({ publishDrafts: [PAGE] });
+    expect(statuses()).toEqual(["published", "published"]);
+    expect(await kinds()).toEqual([]);
+  });
+
+  it.each(["failed", "cancelled"])("stays offline when a %s publish is tried again", async (how) => {
+    takeDown(here);
+    const stop = new AbortController();
+    before = (url) => {
+      if (how === "cancelled" && url.endsWith("/workspace-api/v1/build")) stop.abort();
+      return url.includes("/publish-static") ? json({ ok: false, error: "No room." }) : undefined;
+    };
+    expect((await sync({ signal: stop.signal })).liveUrl).toBeUndefined();
+    before = () => undefined;
+    for (let i = 0; i < 2; i++) {
+      expect((await sync()).liveUrl).toBe("https://live.example");
+      expect(statuses()).toEqual(["draft", "draft"]);
+    }
+  });
+
+  it("on the live site, it comes here as taken down and stays that way", async () => {
+    takeDown(cloud);
+    for (let i = 0; i < 3; i++) {
+      await sync();
+      expect(statuses()).toEqual(["draft", "draft"]);
+      expect(await kinds()).toEqual(["down"]);
+    }
+  });
+
+  it("edited, its draft goes along; it is live again only when it is named", async () => {
+    takeDown(here);
+    await sync();
+    page(here).draftData = { title: "Better" };
+    await sync();
+    expect(page(cloud)).toMatchObject({ status: "draft", draftData: { title: "Better" } });
+    await sync({ publishDrafts: [PAGE] });
+    expect(page(cloud)).toMatchObject({ status: "published", publishedData: { title: "Better" } });
+  });
+
+  it("does not go live with the first publish to a new site", async () => {
+    takeDown(here);
+    cloud.records = cloud.records.filter((r) => r.type !== "entry");
+    link = { ...link, origin: "new", lastPublishAt: undefined, contentBase: undefined, contentSyncedAt: undefined, base: {} };
+    for (let i = 0; i < 2; i++) {
+      await sync();
+      expect(statuses()).toEqual(["draft", "draft"]);
+      expect(page(cloud)).toMatchObject(was);
+    }
+    // Known by another id there.
+    expect(page(cloud).id).not.toBe(PAGE);
+    expect(await kinds()).toEqual(["down"]);
+  });
+
+  it.each([
+    ["this computer", () => here, () => cloud],
+    ["the live site", () => cloud, () => here],
+  ])("when only %s knows, that is enough, and it is not lost with an edit from the other side", async (_where, knows, other) => {
+    for (const s of [here, cloud]) takeDown(s);
+    delete page(other()).publishedAt;
+    delete page(other()).lastPublishedSlug;
+    link.contentBase = parsePortableNDJSON(text(here)).hashes;
+    expect(await kinds()).toEqual(["down"]);
+    page(other()).draftData = { title: "Edited" };
+    await sync();
+    expect(statuses()).toEqual(["draft", "draft"]);
+    expect(page(knows())).toMatchObject({ ...was, draftData: { title: "Edited" } });
+  });
+});
+
 describe("media", () => {
   it("a download names the site where Cloud passes it on", async () => {
     cloud.records.push(picture(IMG_CLOUD, "cat"));
@@ -322,6 +467,134 @@ describe("media", () => {
     of(here, "site")[0]!.visibility = { aeo: { entity: { logoAssetId: IMG } } };
     expect((await sync()).mediaUploaded).toBe(1);
     expect([...cloud.files.values()]).toEqual(["logo"]);
+  });
+});
+
+describe("a media repair that breaks off", () => {
+  const OTHER = "0198c1d2-aaaa-7000-8000-000000000009";
+  const other = (s: Side) => s.records.find((r) => r.data.id === OTHER)!.data;
+  const fail = () => json({ error: { message: "Down." } }, 500);
+  const is = (at: Side, url: string) => url.startsWith("https://cloud.example") === (at === cloud);
+  /** Fails the request it broke off at, once Core did it (`done`) or before. */
+  const steps: [string, RegExp, number, boolean][] = [
+    ["marking the record", /^POST .*\/import(\?|$)(?!.*dryRun)/, 1, false],
+    ["the mark, its answer lost", /^POST .*\/import(\?|$)(?!.*dryRun)/, 1, true],
+    ["the upload", /^POST .*\/media(\?|$)/, 1, false],
+    ["the upload, its answer lost", /^POST .*\/media(\?|$)/, 1, true],
+    ["moving what uses it", /^POST .*\/import(\?|$)(?!.*dryRun)/, 2, false],
+    ["the move, its answer lost", /^POST .*\/import(\?|$)(?!.*dryRun)/, 2, true],
+    ["removing the old record", /^DELETE .*\/media\//, 1, false],
+  ];
+  const cases = steps.flatMap(([name, ...how]) => [["another id", name, IMG_CLOUD, ...how] as const, ["the same id", name, IMG, ...how] as const]);
+
+  /** As an image, and by its address in text. */
+  const withFile = (id: string) => {
+    const data = { title: "Hi", image: { assetId: id }, text: `![Cat](/delivery/v1/media/${id})` };
+    return { draftData: { ...data }, publishedData: { ...data } };
+  };
+  /** Two entries use one file; `lost` has its record only. */
+  const lose = (lost: Side, cloudId: string) => {
+    for (const [s, id] of [[here, IMG], [cloud, cloudId]] as const) {
+      s.records.push(picture(id, "cat"), entry("Other", { id: OTHER, slug: "other", ...withFile(id) }));
+      Object.assign(page(s), withFile(id));
+      if (s !== lost) s.files.set(id, "cat");
+    }
+    link.contentBase = parsePortableNDJSON(text(here)).hashes;
+  };
+  const breakOff = (at: Side, step: RegExp, nth: number, done: boolean) => {
+    let n = 0;
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (!is(at, url) || !step.test(`${init.method ?? "GET"} ${url}`) || ++n !== nth) return answer(input, init);
+      if (done) await answer(input, init);
+      return fail();
+    });
+    return () => n >= nth;
+  };
+  const healed = (s: Side) => {
+    for (const e of [page(s), other(s)]) for (const d of [e.draftData, e.publishedData]) {
+      expect(s.files.get(d.image.assetId)).toBe("cat");
+      expect(d.text).toBe(`![Cat](/delivery/v1/media/${d.image.assetId})`);
+    }
+    expect(of(s, "media")).toMatchObject([{ sha256: "sha-cat" }]);
+  };
+
+  it.each(cases)("on the live site, %s: %s", async (_id, _step, cloudId, step, nth, done) => {
+    lose(cloud, cloudId);
+    page(here).draftData.title = page(here).publishedData.title = "New";
+    const reached = breakOff(cloud, step, nth, done);
+    await sync();
+    expect(reached()).toBe(true);
+    for (let i = 0; i < 2; i++) expect((await sync()).liveUrl).toBe("https://live.example");
+    healed(cloud);
+    expect(page(cloud).publishedData.title).toBe("New");
+    expect(await agreed()).toBe(true);
+    expect((await checkSync(link)).mediaLost).toEqual([]);
+  });
+
+  it.each(cases)("on this computer, %s: %s", async (_id, _step, cloudId, step, nth, done) => {
+    lose(here, cloudId);
+    delete link.mediaChecked;
+    const reached = breakOff(here, step, nth, done);
+    await sync();
+    expect(reached()).toBe(true);
+    for (let i = 0; i < 2; i++) expect((await sync()).liveUrl).toBe("https://live.example");
+    healed(here);
+    expect(page(cloud).status).toBe("published");
+    expect(await agreed()).toBe(true);
+    expect((await checkSync(link)).mediaMissing).toEqual([]);
+  });
+
+  it.each([["another id", IMG_CLOUD], ["the same id", IMG]])("never keeps content from going live, also when the old record cannot be removed (%s)", async (_id, cloudId) => {
+    lose(cloud, cloudId);
+    before = (url, method) => (method === "DELETE" && is(cloud, url) ? fail() : undefined);
+    for (const title of ["One", "Two", "Three"]) {
+      edit(here, title);
+      Object.assign(page(here).draftData, { image: { assetId: IMG } });
+      Object.assign(page(here).publishedData, { image: { assetId: IMG } });
+      expect((await sync()).liveUrl).toBe("https://live.example");
+      expect(page(cloud).publishedData.title).toBe(title);
+      for (const e of [page(cloud), other(cloud)]) expect(cloud.files.get(e.publishedData.image.assetId)).toBe("cat");
+    }
+  });
+
+  it.each([
+    ["the live site", () => cloud, "mediaLost"],
+    ["this computer", () => here, "mediaMissing"],
+  ] as const)("on %s, a second file that did not come stays known, and comes with a later sync", async (_where, at, list) => {
+    const DOG = "0198c1d2-aaaa-7000-8000-00000000000d";
+    const [side, from] = [at(), at() === cloud ? here : cloud];
+    for (const s of [here, cloud]) {
+      s.records.push(picture(IMG, "cat"), picture(DOG, "dog"));
+      for (const d of [page(s).draftData, page(s).publishedData]) Object.assign(d, { image: { assetId: IMG }, second: { assetId: DOG } });
+    }
+    for (const m of of(side, "media")) m.sha256 = `missing:${m.sha256}`;
+    from.files.set(IMG, "cat");
+    link.contentBase = parsePortableNDJSON(text(here)).hashes;
+    for (let i = 0; i < 2; i++) {
+      await sync();
+      expect((await checkSync(link))[list]).toEqual(["dog.png"]);
+      expect(side.files.get(page(side).draftData.image.assetId)).toBe("cat");
+    }
+    await refreshSyncStatus();
+    expect(getSyncStatus().summary!.state).not.toBe("in-sync");
+    from.files.set(DOG, "dog");
+    await sync();
+    expect((await checkSync(link))[list]).toEqual([]);
+    expect(side.files.get(page(side).draftData.second.assetId)).toBe("dog");
+  });
+
+  it("is not in sync while an entry is on a record without its file", async () => {
+    lose(cloud, IMG_CLOUD);
+    of(cloud, "media")[0]!.sha256 = "missing:sha-cat";
+    await refreshSyncStatus();
+    expect(getSyncStatus().summary).toMatchObject({ toCloud: 1, state: "ahead" });
+    expect((await checkSync(link)).mediaLost).toEqual(["cat.png"]);
+    await sync();
+    healed(cloud);
+    await refreshSyncStatus();
+    expect(getSyncStatus().summary).toMatchObject({ toCloud: 0, state: "in-sync" });
   });
 });
 

@@ -598,8 +598,10 @@ export function resolveContent(plan: ContentSyncPlan, choices: Record<string, Si
  * `mediaUrls` (asset id here → its address there) moves the addresses Core's import leaves alone
  * (`<video poster>`, `<source src>`, links to a file) along with the images it does remap.
  * `target` is the site it goes to, as it is now: it keeps its own agent kill switch, which Core would
- * otherwise set from the record (and switch off without one). `media` adds media records by id, and
- * `missing` names those whose file does not come along.
+ * otherwise set from the record (and switch off without one), and its record that an entry was live
+ * once (see `wasPublished`). A file it has under another id, next to a record of its own with the id
+ * here, goes under that other id: Core refuses two records of one file. `media` adds media records by
+ * id, and `missing` names those whose file does not come along.
  */
 export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[], opts: { mediaUrls?: Record<string, string>; target?: ContentSnapshot; media?: readonly string[]; missing?: ReadonlySet<string> } = {}): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; forms: number; site: boolean } } {
   const keySet = new Set(keys);
@@ -642,22 +644,32 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
   for (const p of postTypes) lines.push(withoutId(p.raw));
 
   const mediaNeeded: PortableMediaRecord[] = [];
+  const urls = { ...opts.mediaUrls };
+  const sameFile: EntryIds = {};
   for (const mid of mediaIds) {
     const m = source.mediaById[mid];
     if (!m) continue;
+    const twin = opts.target?.mediaById[mid] && !opts.missing?.has(mid) ? opts.target.mediaBySha256[m.sha256] : undefined;
+    if (twin && !twin.missing && twin.id !== mid) {
+      sameFile[mid] = twin.id;
+      if (twin.url) urls[mid] = twin.url;
+    }
     mediaNeeded.push(m);
     lines.push(JSON.stringify(opts.missing?.has(mid) ? markMissing(m.raw) : m.raw));
   }
 
-  const urls = opts.mediaUrls ?? {};
   const mediaByUrl = new Map(Object.values(source.mediaById).filter((m) => m.url).map((m) => [m.url, m]));
   const moveUrls = (_key: string, v: unknown) => (typeof v === "string" ? replaceMediaUrls(v, source.mediaById, mediaByUrl, (m) => urls[m.id]) : v);
-  for (const e of entries) lines.push(JSON.stringify(e.raw, Object.keys(urls).length ? moveUrls : undefined));
+  for (const e of entries) {
+    const there = opts.target?.records[e.key]?.raw.data;
+    const rec = there && wasPublished(there) && !wasPublished(e.raw.data) ? { ...e.raw, data: { ...e.raw.data, publishedAt: there.publishedAt, lastPublishedSlug: there.lastPublishedSlug } } : e.raw;
+    lines.push(JSON.stringify(rec, Object.keys(urls).length ? moveUrls : undefined));
+  }
   for (const r of redirects) lines.push(withoutId(r.raw));
   for (const f of forms) lines.push(JSON.stringify(f.raw));
 
   return {
-    ndjson: `${lines.join("\n")}\n`,
+    ndjson: translateIds(`${lines.join("\n")}\n`, sameFile),
     mediaNeeded,
     counts: {
       site: Boolean(siteRec),
@@ -735,6 +747,18 @@ function entrySlot(rec: ContentRecordMeta, snap: ContentSnapshot): string | null
 }
 
 /**
+ * The plan without what would take a live page offline: one that is unpublished, scheduled, archived
+ * or in Trash here. What takes such a page's address waits with it: Core refuses two entries at one.
+ */
+export function withoutTakedowns(plan: ContentSyncPlan, here: ContentSnapshot, cloud: ContentSnapshot): ContentSyncPlan {
+  const isLive = (side: ContentSnapshot, key: string) => side.records[key]?.raw.data.status === "published";
+  const held = new Set(plan.push.map((i) => i.key).filter((key) => isLive(cloud, key) && !isLive(here, key)));
+  const taken = new Set([...held].flatMap((key) => entrySlot(cloud.records[key]!, cloud) ?? []));
+  const waits = (key: string) => held.has(key) || taken.has((here.records[key] && entrySlot(here.records[key], here)) ?? "");
+  return { ...plan, push: plan.push.filter((i) => !waits(i.key)) };
+}
+
+/**
  * The ids to compare with. `here` is this computer's export, already in Cloud's ids as far as `known`
  * goes. An entry that is only here takes the id of the one that is only on Cloud in the same place
  * (the same page made on both sides is one entry to choose a version of, not a slug clash). With
@@ -779,14 +803,22 @@ export interface DraftEntryInfo {
   locale: string;
   label: string;
   detail?: string;
-  /** "offline": unpublished here and still live, so publishing the site takes it offline. */
-  kind: "draft" | "changed" | "offline";
+  /**
+   * Taken down: "offline" is unpublished here and still live, so publishing the site takes it offline;
+   * "down" was live once and is no more, so publishing the site leaves it that way.
+   */
+  kind: "draft" | "changed" | "offline" | "down";
 }
+
+/** Core keeps on an entry when it was first published, also once it is a draft again. */
+export const wasPublished = (entry: { publishedAt?: unknown; lastPublishedSlug?: unknown }) => Boolean(str(entry.publishedAt) || str(entry.lastPublishedSlug));
+
+/** Only published again when the person asks for it. */
+export const isTakenDown = (d: DraftEntryInfo) => d.kind === "offline" || d.kind === "down";
 
 /**
  * Returns all entries with unpublished content: new drafts, published entries with modified draftData,
- * and those unpublished here that `cloud` still has live. The last are only published again when the
- * person asks for it.
+ * and those that were taken down, here or on the live site (`isTakenDown`).
  */
 export function draftEntries(snap: ContentSnapshot, cloud: ContentSnapshot): DraftEntryInfo[] {
   const out: DraftEntryInfo[] = [];
@@ -797,7 +829,8 @@ export function draftEntries(snap: ContentSnapshot, cloud: ContentSnapshot): Dra
     if (status === "trashed" || status === "archived" || status === "scheduled") continue;
     let kind: DraftEntryInfo["kind"] | null = null;
     if (status === "draft") {
-      kind = str(cloud.records[rec.key]?.raw.data.status) === "published" ? "offline" : "draft";
+      const there = cloud.records[rec.key]?.raw.data ?? {};
+      kind = str(there.status) === "published" ? "offline" : wasPublished(d) || wasPublished(there) ? "down" : "draft";
     } else if (status === "published") {
       const hasPublished = d.publishedData !== undefined && d.publishedData !== null;
       if (!hasPublished || stableStringify(d.draftData ?? {}) !== stableStringify(d.publishedData)) {
@@ -830,6 +863,17 @@ export function publishedEntryCount(snap: ContentSnapshot): number {
     if (str(rec.raw.data.status) === "published") n++;
   }
   return n;
+}
+
+/** Marked records whose file has a record of its own by now: a repair (`mediaRepair.ts`) that broke off, or the file was uploaded again. */
+export const replacedMedia = (snap: ContentSnapshot): PortableMediaRecord[] =>
+  Object.values(snap.mediaById).filter((m) => m.missing && m.sha256 && !snap.mediaBySha256[m.sha256]?.missing);
+
+/** Marked records that content uses, and whose file can be had: from `other`, or because it is there again already. */
+export function repairableMedia(snap: ContentSnapshot, other: ContentSnapshot): PortableMediaRecord[] {
+  const used = new Set(Object.values(snap.records).flatMap((r) => r.mediaIds));
+  const has = (s: ContentSnapshot, sha256: string) => Boolean(s.mediaBySha256[sha256] && !s.mediaBySha256[sha256]!.missing);
+  return Object.values(snap.mediaById).filter((m) => m.missing && m.sha256 && used.has(m.id) && (has(snap, m.sha256) || has(other, m.sha256)));
 }
 
 export function summarizeContent(plan: ContentSyncPlan): { toCloud: number; toHere: number; conflicts: number; state: "in-sync" | "ahead" | "behind" | "diverged" } {

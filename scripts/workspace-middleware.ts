@@ -31,7 +31,7 @@ const MAX_READ_LINES = 600;
 const MAX_WEB_FETCH_CHARS = 16_000;
 
 const ALLOWED_OUTPUT_EXT = new Set([".html", ".css", ".js", ".mjs", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"]);
-const SCANNED_CODE_EXT = new Set([".astro", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mdx", ".html"]);
+const SCANNED_CODE_EXT = new Set([".astro", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".svelte", ".vue", ".mdx", ".html"]);
 
 // The same rules as the desktop app's (`forbidden_rules` in src-tauri/src/server/workspace.rs).
 const GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*`;

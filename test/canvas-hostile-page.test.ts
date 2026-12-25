@@ -152,6 +152,19 @@ describe("the signed-in Admin", () => {
     expect(isAdminAddress("", admins)).toBe(false);
   });
 
+  it("is the same one over http and https, and only at its own port", () => {
+    expect(isAdminAddress("https://cms.example.com/entries", ["http://cms.example.com"])).toBe(true);
+    expect(isAdminAddress("http://cms.example.com/entries", ["https://cms.example.com/admin"])).toBe(true);
+    expect(isAdminAddress("https://CMS.example.com:443/entries", ["http://cms.example.com:80/"])).toBe(true);
+    for (const u of ["https://cms.example.com:8443/", "https://www.cms.example.com/", "https://example.com/"]) expect(isAdminAddress(u, ["http://cms.example.com"]), u).toBe(false);
+    // A live site with its admin at /admin is one origin with one sign-in, though Studio shows it as the site's own.
+    for (const u of ["https://site.example/admin/users", "https://site.example/"]) expect(isAdminAddress(u, ["https://site.example/admin"], ["https://site.example"]), u).toBe(true);
+    expect(isAdminAddress("https://site.example/", [], ["https://site.example"])).toBe(false);
+    // Only the site's own preview is exempt, not another service beside it.
+    expect(isAdminAddress("https://localhost:4321/entries", ["https://localhost:4321"], ["http://localhost:4321"])).toBe(true);
+    expect(isAdminAddress("http://localhost:4321/entries", ["https://localhost:4321"], ["http://localhost:4321"])).toBe(false);
+  });
+
   it("is still known after a restart, by its origin alone", async () => {
     const kept = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) });

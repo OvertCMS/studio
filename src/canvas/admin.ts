@@ -29,16 +29,19 @@ const inAdminFolder = (u: URL) => {
 
 /**
  * Whether an address is the signed-in Admin's: anywhere on the origin of a known admin (a page beside
- * `/admin` holds the same sign-in), or any site's `/admin`. Never the site's own dev server or preview.
+ * `/admin` holds the same sign-in), or any site's `/admin`. Never the site's own dev server or
+ * preview on this computer; online, a site and its admin can share one address.
  */
 export function isAdminAddress(url: string, admins: readonly string[], own: readonly (string | null | undefined)[] = []): boolean {
   const u = parse(url);
   if (!u || !/^https?:$/.test(u.protocol)) return false;
-  const here = (a: string | null | undefined) => {
+  const sameHost = (a: string | null | undefined) => {
     const b = parse(a);
-    return Boolean(b && b.protocol === u.protocol && hostOf(b) === hostOf(u));
+    return b && hostOf(b) === hostOf(u) ? b : null;
   };
-  return !own.some(here) && (admins.some(here) || inAdminFolder(u));
+  // An admin saved as `http://` usually sends the browser on to `https://`: it is the same one.
+  const mine = /^(?:localhost|127\.0\.0\.1)$/.test(u.hostname) && own.some((a) => sameHost(a)?.protocol === u.protocol);
+  return !mine && (admins.some(sameHost) || inAdminFolder(u));
 }
 
 /** Where the admins opened from Studio are, kept: their sign-in outlives a restart. */

@@ -50,7 +50,7 @@ pub const OUTPUT_EXT: &[&str] = &[
     "html", "css", "js", "mjs", "json", "xml", "txt", "md", "svg", "png", "jpg", "jpeg", "webp", "avif", "gif", "ico", "woff2", "woff", "ttf",
     "otf", "mp4", "webm", "mp3", "ogg", "wav", "pdf", "webmanifest", "map",
 ];
-const SCANNED_EXT: &[&str] = &["astro", "ts", "tsx", "js", "jsx", "mjs", "mdx", "html"];
+const SCANNED_EXT: &[&str] = &["astro", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "svelte", "vue", "mdx", "html"];
 
 /// What may stand between two parts of a statement: spaces and comments.
 const GAP: &str = r"(?:\s|/\*(?s:.*?)\*/|//[^\n]*\n)*";
@@ -213,7 +213,11 @@ pub(super) fn validate_source(clean: &str, content: &str) -> Option<String> {
 }
 
 fn broken_rule(clean: &str, content: &str) -> Option<&'static str> {
-    if !SCANNED_EXT.contains(&ext_of(clean).as_str()) {
+    let ext = ext_of(clean);
+    // Vite runs what a page imports, whatever it is called.
+    let known = |ext: &str| ext != "xml" && [SRC_EXT, PUBLIC_EXT, DOC_EXT].iter().any(|list| list.contains(&ext));
+    let unknown = !known(&ext) && ext != "lock" && !clean.ends_with("-lock.yaml");
+    if !SCANNED_EXT.contains(&ext.as_str()) && !unknown {
         return None;
     }
     forbidden_rules()
@@ -223,10 +227,37 @@ fn broken_rule(clean: &str, content: &str) -> Option<&'static str> {
         .or_else(|| loads_from_outside(clean, content).then_some("import from outside the site"))
 }
 
-/// Why Studio's own tools would not have made an agent's edit: a file they never write, or code the
-/// rules refuse that was not in the file `before`. What a site already does is not the edit's doing.
+/// Whether a file runs on this computer other than as the site's own page: when the site is shown or
+/// built, when its packages are installed, or when Git or an AI agent works in the folder. A README, a
+/// picture or a host's `_redirects` never does. So does the folder that holds such files, and the
+/// site's own folder (`""`).
+fn is_setup(clean: &str) -> bool {
+    const CODE: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "sh", "bash", "zsh", "command", "py", "rb", "pl"];
+    const FILES: &[&str] = &[
+        "package.json", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".postcssrc", ".postcssrc.json", ".postcssrc.yml", ".postcssrc.yaml", ".mcp.json", "opencode.json", "opencode.jsonc",
+        "makefile", "lefthook.yml", ".lintstagedrc", ".lintstagedrc.json",
+    ];
+    const FOLDERS: &[&str] = &["node_modules", ".git", ".husky", ".claude", ".codex", ".gemini", ".opencode", ".cursor", ".vscode"];
+    // In an agent's folder these are Markdown, and may name commands to run.
+    const RUN_BY_AGENTS: &[&str] = &["skills", "commands", "command", "agents", "agent"];
+    // The disk does not tell cases apart.
+    let clean = clean.to_ascii_lowercase();
+    let parts: Vec<&str> = clean.split('/').collect();
+    let ext = ext_of(&clean);
+    if parts.iter().any(|p| FOLDERS.contains(p)) {
+        let notes = DOC_EXT.contains(&ext.as_str()) && !parts.iter().any(|p| RUN_BY_AGENTS.contains(p));
+        return !notes && clean != ".vscode/extensions.json";
+    }
+    if ["src/", "public/", "docs/"].iter().any(|own| clean.starts_with(own)) {
+        return false;
+    }
+    clean.is_empty() || parts.last().is_some_and(|name| FILES.contains(name)) || (CODE.contains(&ext.as_str()) && !clean.ends_with(".d.ts"))
+}
+
+/// Why an agent's edit can do more on this computer than show a page: a file that decides what runs, or
+/// code the rules refuse that was not in the file `before`. What a site already does is not the edit's doing.
 pub(super) fn edit_refusal(clean: &str, before: &str, after: &str) -> Option<&'static str> {
-    if validate_writable(clean).is_some() {
+    if is_setup(clean) {
         return Some("a file of the site's setup");
     }
     broken_rule(clean, after).filter(|_| broken_rule(clean, before).is_none())
@@ -1431,8 +1462,24 @@ mod tests {
         assert_eq!(edit_refusal("src/pages/a.astro", "", "<h1>Hi</h1>"), None);
         assert_eq!(edit_refusal("public/robots.txt", "", "User-agent: *"), None);
         assert_eq!(edit_refusal("src/pages/a.astro", "", runs), Some("node system module"));
-        for setup in ["astro.config.mjs", "package.json", "scripts/a.mjs", "node_modules/astro/src/a.ts"] {
+        for setup in [
+            "astro.config.mjs", "Astro.config.TS", "package.json", "Package.JSON", ".npmrc", "tailwind.config.js", "postcss.config.cjs", ".postcssrc.json", "vite.config.ts",
+            "scripts/a.mjs", "integrations/a.ts", "deploy.sh", "node_modules/astro/src/a.ts", "node_modules/a/package.json", "Node_Modules/a/b.json", ".git/hooks/pre-commit", ".claude/settings.json", ".mcp.json",
+            // Whole folders, as an agent deletes or moves them.
+            "", ".git", "node_modules", ".husky", ".Claude", ".claude/skills/a/SKILL.md", ".claude/commands/a.md", ".opencode/command/a.md", "lefthook.yml",
+        ] {
             assert!(edit_refusal(setup, "", "x").is_some(), "{setup}");
+        }
+        for harmless in [
+            "README.md", "PLAN.md", "LICENSE", ".gitignore", ".env.example", "package-lock.json", "pnpm-lock.yaml", "tsconfig.json", "wrangler.toml", "public/_redirects", "public/_headers",
+            "public/CNAME", "public/index.html", "public/data.csv", "src/assets/hero.png", "src/assets/a.webp", "src/fonts/a.woff2", "src/styles/a.less", "src/data/a.yaml", "src/A.svelte", "src/A.vue", "docs/a.md", ".claude/notes.md",
+            ".vscode/extensions.json", "env.d.ts",
+        ] {
+            assert_eq!(edit_refusal(harmless, "", "x"), None, "{harmless}");
+        }
+        // Whatever it is called, what it runs counts.
+        for page in ["src/A.svelte", "src/A.vue", "src/a.cjs", "src/a.mts", "src/a.yaml", "src/a.foo", "src/a", "src/a.xml", "lib/a.foo", "docs/a.foo", "public/a.html"] {
+            assert_eq!(edit_refusal(page, "", runs), Some("node system module"), "{page}");
         }
         // Code that was there already may stay while the rest of its file changes.
         assert_eq!(edit_refusal("src/lib/source.ts", runs, &format!("{runs}\nexport const a = 1;")), None);

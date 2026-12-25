@@ -1395,7 +1395,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
     setExpanded(false);
     if (narrow) setView("chat");
   };
-  const drafts = s.ready && s.slug === site ? s.pending.length : 0;
+  const drafts = s.ready && s.slug === site ? s.changes.length : 0;
   // Away from a chat (the preview opened on a new one), closing the Canvas goes back to the new chat.
   const closeCanvas = () => {
     if (rt) {

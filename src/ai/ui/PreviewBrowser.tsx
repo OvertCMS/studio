@@ -812,7 +812,7 @@ function MissingTranslation({ view, onShow, onAsk }: { view: View; onShow: (v: V
 function PublishPill() {
   const s = useStore();
   const wsPreview = useWorkspacePreview();
-  const n = s.pending.length;
+  const n = s.changes.length;
   const codePending = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
   const total = n + (codePending ? 1 : 0);
   const building = wsPreview.building || Boolean(s.build.waitingSince && s.canvas.capabilities.buildInfo);
@@ -1928,7 +1928,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   const waitingForStaticPreview = isCloudMode() && !previewBase && (wsPreview.building || !matchesSite);
   const live = Boolean(previewBase);
   const codePending = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
-  const changes = s.pending.length + (codePending ? 1 : 0);
+  const changes = s.changes.length + (codePending ? 1 : 0);
   const dark = s.ui.canvasTheme === "dark";
   const publicLiveBase = liveBaseOf(s, wsPreview, expectedSiteKey);
   const liveHref = publicLiveBase ? `${publicLiveBase}${path}` : previewBase ? `${previewBase}${path}` : null;

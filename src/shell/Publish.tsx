@@ -160,19 +160,21 @@ export function PublishDialog() {
           )}
           {n > 0 && (
             <>
-              <div className="publish-select">
-                <label className="check-line">
-                  <input
-                    type="checkbox"
-                    checked={q.all && (!q.hasCodeChanges || q.includeCode)}
-                    ref={(el) => {
-                      if (el) el.indeterminate = selectedTotal > 0 && selectedTotal < totalChanges;
-                    }}
-                    onChange={q.toggleAll}
-                  />
-                  <span>{selectedTotal === totalChanges ? "All changes" : `${selectedTotal} chosen`}</span>
-                </label>
-              </div>
+              {q.all !== null && (
+                <div className="publish-select">
+                  <label className="check-line">
+                    <input
+                      type="checkbox"
+                      checked={q.all}
+                      ref={(el) => {
+                        if (el) el.indeterminate = !q.all && selectedTotal > 0;
+                      }}
+                      onChange={q.toggleAll}
+                    />
+                    <span>{q.all ? "All changes" : `${selectedTotal} chosen`}</span>
+                  </label>
+                </div>
+              )}
               <QueueList q={q} diff />
               <QueueOptions q={q} select={false} />
             </>

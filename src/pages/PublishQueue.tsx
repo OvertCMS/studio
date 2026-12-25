@@ -51,6 +51,23 @@ export function inADay(from?: string): string {
 
 export type QueueResult = PublishResult & { scheduled?: number; unpublished?: number; at?: string; codePublished?: boolean; codeError?: string };
 
+/**
+ * Chooses what is newly offered: a change starts chosen, a page that was taken down does not, also
+ * when that happened while the queue is open. `seen` keeps what the person chose since.
+ */
+export function offer(chosen: ReadonlySet<string>, seen: Map<string, boolean>, items: readonly PublishItem[]): Set<string> {
+  const next = new Set(chosen);
+  // Gone from the list, it may be live again: taken down once more, it starts unticked.
+  for (const [id, down] of seen) if (down && !items.some((i) => i.entry.id === id)) seen.delete(id);
+  for (const { entry, takenDown = false } of items) {
+    if (seen.get(entry.id) === takenDown) continue;
+    seen.set(entry.id, takenDown);
+    if (takenDown) next.delete(entry.id);
+    else next.add(entry.id);
+  }
+  return next;
+}
+
 /** The queue's state: what is chosen, when, the redirects offered, and publishing it. */
 export function usePublishQueue(active: boolean) {
   const s = useStore();
@@ -69,10 +86,10 @@ export function usePublishQueue(active: boolean) {
   const [until, setUntil] = useState("");
   const [note, setNote] = useState("");
   const [redirects, setRedirects] = useState<Set<string>>(new Set());
-  const ids = items.map((i) => i.entry.id).join(",");
+  const ids = items.map((i) => `${i.entry.id}${i.takenDown ? " down" : ""}`).join(",");
   const ready = s.ready;
   // Changes already offered: new ones start chosen, ones you unticked stay unticked.
-  const [seen] = useState(() => new Set<string>());
+  const [seen] = useState(() => new Map<string, boolean>());
   const seeded = useRef(false);
   const moved = useMemo(
     () =>
@@ -85,7 +102,7 @@ export function usePublishQueue(active: boolean) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ids, s.getTick()],
   );
-  // Every change starts chosen; redirects are offered for every moved address. Waits for the
+  // Every change but a page taken down starts chosen; redirects are offered for every moved address. Waits for the
   // site to load, so a queue opened on a fresh page does not start from an empty list.
   useEffect(() => {
     if (!active) {
@@ -94,31 +111,30 @@ export function usePublishQueue(active: boolean) {
     }
     if (!ready || seeded.current) return;
     seeded.current = true;
-    setChosen(new Set(items.map((i) => i.entry.id)));
+    seen.clear();
+    setChosen(offer(new Set(), seen, items));
     setIncludeCode(true);
     setRedirects(new Set(moved.map((m) => m.id)));
     setWhen("now");
     setAt(inAnHour(zone));
     setUntil("");
     setNote("");
-    for (const i of items) seen.add(i.entry.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, ready]);
   // New changes while the page is open start chosen too. Nothing is dropped from the set when a
   // change leaves the list for a moment (a reload): `selected` only counts what is listed.
   useEffect(() => {
     if (!active || !ready || !seeded.current) return;
-    setChosen((cur) => {
-      const next = new Set(cur);
-      for (const i of items) if (!seen.has(i.entry.id)) next.add(i.entry.id);
-      return next;
-    });
-    for (const i of items) seen.add(i.entry.id);
+    const before = new Map(seen);
+    setChosen((cur) => offer(cur, new Map(before), items));
+    offer(new Set(), seen, items);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ids]);
   const isImage = (id: string) => Boolean(s.assets.find((a) => a.id === id)?.mimeType.startsWith("image/"));
   const selected = items.filter((i) => chosen.has(i.entry.id));
-  const all = items.length > 0 && selected.length === items.length;
+  // "All" is every change; a page that was taken down is chosen on its own.
+  const changes = items.filter((i) => !i.takenDown);
+  const all = changes.length > 0 || hasCodeChanges ? changes.every((i) => chosen.has(i.entry.id)) && (!hasCodeChanges || includeCode) : null;
   const toggle = (id: string) => {
     const next = new Set(chosen);
     if (next.has(id)) next.delete(id);
@@ -127,9 +143,8 @@ export function usePublishQueue(active: boolean) {
   };
   const toggleCode = () => setIncludeCode((v) => !v);
   const toggleAll = () => {
-    const next = all && (!hasCodeChanges || includeCode);
-    setChosen(next ? new Set() : new Set(items.map((i) => i.entry.id)));
-    if (hasCodeChanges) setIncludeCode(!next);
+    setChosen(all ? new Set() : new Set([...chosen, ...changes.map((i) => i.entry.id)]));
+    if (hasCodeChanges) setIncludeCode(!all);
   };
   const toggleRedirect = (id: string) => {
     const next = new Set(redirects);
@@ -177,7 +192,7 @@ export function usePublishQueue(active: boolean) {
       }
       let r: QueueResult = { published: [], deleted: [], failed: [] };
       if (selected.length > 0) {
-        r = await s.publish(all ? undefined : new Set(selected.map((i) => i.entry.id)), { unpublishAt: down, commitMessage: note });
+        r = await s.publish(new Set(selected.map((i) => i.entry.id)), { unpublishAt: down, commitMessage: note });
         // Redirects for moved addresses, once the new address is live.
         const live = new Set(r.published.map((e) => e.id));
         for (const m of moved) {
@@ -285,8 +300,8 @@ export function QueueList({ q, onOpen, diff = false }: { q: Queue; onOpen?: (e: 
         return (
           <li key={entry.id} className={cx("publish-row", !q.chosen.has(entry.id) && "unchosen", expanded && "expanded")}>
             <div className="publish-line">
-              <input type="checkbox" checked={q.chosen.has(entry.id)} onChange={() => q.toggle(entry.id)} aria-label={`Publish ${s.label(entry)}`} data-publish-pick={entry.id} />
-              <Badge tone={kind === "deleted" ? "danger" : kind === "new" ? "draft" : "changed"}>{KIND_LABEL[kind]}</Badge>
+              <input type="checkbox" checked={q.chosen.has(entry.id)} onChange={() => q.toggle(entry.id)} aria-label={`Publish ${s.label(entry)}${item.takenDown ? " again" : ""}`} data-publish-pick={entry.id} />
+              <Badge tone={kind === "deleted" ? "danger" : kind === "new" ? "draft" : "changed"}>{item.takenDown ? "Taken down" : KIND_LABEL[kind]}</Badge>
               {diff && kind !== "deleted" ? (
                 <button
                   type="button"
@@ -354,7 +369,7 @@ export function QueueOptions({ q, select = true, schedule = true }: { q: Queue; 
   }, [schedule]);
   return (
     <>
-      {select && (
+      {select && q.all !== null && (
         <div className="publish-select">
           <label className="check-line">
             <input

@@ -12,10 +12,10 @@ vi.mock("../src/lib/store", async (orig) => {
 });
 import { syncTitle } from "../src/desktop/CloudSync";
 import { onKeyDown } from "../src/lib/shortcuts";
-import { store, type PublishResult } from "../src/lib/store";
+import { Store, store, type Entry, type PublishItem, type PublishResult } from "../src/lib/store";
 import { linkStore } from "../src/lib/sync/engine";
 import type { SiteInfo } from "../src/lib/types";
-import { QueueResultView } from "../src/pages/PublishQueue";
+import { offer, QueueResultView } from "../src/pages/PublishQueue";
 import { commands } from "../src/shell/Command";
 import { openPublish } from "../src/shell/openPublish";
 import { siteState } from "../src/shell/site";
@@ -56,6 +56,49 @@ describe("opening Publish", () => {
   });
 });
 
+describe("a page that was taken down", () => {
+  const entry = (id: string, over: Partial<Entry> = {}): Entry => ({ id, postType: "pages", singleton: false, slug: id, status: "draft", version: 1, data: { title: id }, synced: { title: id }, syncedSlug: id, published: null, createdAt: "", updatedAt: "", rev: 0, removed: false, ...over });
+  const down = entry("down", { publishedAt: "2026-01-01T00:00:00Z" });
+  const live = (id: string, title: string) => entry(id, { status: "published", publishedAt: "2026-01-01T00:00:00Z", publishedSlug: id, published: { title }, data: { title: `${title} edited` } });
+
+  it("is listed, but is no change waiting to go live", () => {
+    const s = new Store();
+    for (const e of [entry("fresh"), down, live("about", "About")]) s.entries.set(e.id, e);
+    expect(s.pending.map((i) => [i.entry.id, Boolean(i.takenDown)])).toEqual([["fresh", false], ["down", true], ["about", false]]);
+    expect(s.changes.map((i) => i.entry.id)).toEqual(["fresh", "about"]);
+  });
+
+  it("goes live again only when it is named, however often the rest is published", async () => {
+    const s = new Store();
+    s.user = { id: "u", email: "u@example.com", role: "owner" };
+    const sent: string[] = [];
+    // Refused on purpose: what matters is what was sent.
+    const { api } = s as unknown as { api: { content: object } };
+    Object.assign(s, { api: { ...api, content: { ...api.content, publish: async (_type: string, id: string) => (sent.push(id), Promise.reject(new Error("no"))) } } });
+    for (const e of [entry("fresh"), down]) s.entries.set(e.id, e);
+    await s.publish();
+    await s.publish();
+    expect(new Set(sent)).toEqual(new Set(["fresh"]));
+    await s.publish(new Set(["down"]));
+    expect(sent.at(-1)).toBe("down");
+  });
+
+  it("starts unticked in the queue, each time, and is unticked when it is taken down with the queue open", () => {
+    const item = (id: string, takenDown?: boolean): PublishItem => ({ entry: entry(id), kind: "new", ...(takenDown ? { takenDown } : {}) });
+    for (let time = 0; time < 3; time++) expect([...offer(new Set(), new Map(), [item("a"), item("down", true)])]).toEqual(["a"]);
+    const seen = new Map<string, boolean>();
+    let chosen = offer(new Set(), seen, [item("a"), item("b")]);
+    chosen.delete("a");
+    chosen = offer(chosen, seen, [item("a"), item("b", true), item("c")]);
+    expect([...chosen], "a stays unticked, b was taken down, c is new").toEqual(["c"]);
+    chosen.add("b");
+    expect([...offer(chosen, seen, [item("a"), item("b", true), item("c")])].sort(), "ticked by the person").toEqual(["b", "c"]);
+    // Published again, and taken down once more.
+    offer(chosen, seen, [item("a"), item("c")]);
+    expect([...offer(chosen, seen, [item("a"), item("b", true), item("c")])]).toEqual(["c"]);
+  });
+});
+
 describe("what is said about being online", () => {
   const result = { published: [{ id: "e1" }], deleted: [], failed: [] } as unknown as PublishResult;
   const text = () => renderToStaticMarkup(createElement(QueueResultView, { result }));
@@ -72,7 +115,7 @@ describe("what is said about being online", () => {
   it("a site is Live once it was published, not because an address was typed", async () => {
     Object.assign(where, { cloud, localCore: true });
     const site = { slug: "shop", name: "Shop", baseUrl: "https://shop.example" } as SiteInfo;
-    const s = { slug: "other", ready: true, pending: [] } as unknown as typeof store;
+    const s = { slug: "other", ready: true, changes: [] } as unknown as typeof store;
     expect(siteState(site, s)).toEqual({ tone: "none", text: "Not published yet" });
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ link: null, published: ["shop"] }), { headers: { "Content-Type": "application/json" } }));
     await linkStore.get();

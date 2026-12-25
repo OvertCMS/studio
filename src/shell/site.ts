@@ -91,8 +91,8 @@ function isLive(slug: string): boolean {
 }
 
 /** Live with nothing waiting, drafts waiting, or not known to be online. */
-export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready" | "pending">): { tone: "live" | "draft" | "none"; text: string } {
-  const drafts = s.slug === site.slug && s.ready ? s.pending.length : 0;
+export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready" | "changes">): { tone: "live" | "draft" | "none"; text: string } {
+  const drafts = s.slug === site.slug && s.ready ? s.changes.length : 0;
   if (drafts) return { tone: "draft", text: `${drafts} ${drafts === 1 ? "draft" : "drafts"}` };
   if (isLive(site.slug)) return { tone: "live", text: "Live" };
   // Studio cannot tell for a site someone hosts themselves: it says only where it belongs.

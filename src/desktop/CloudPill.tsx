@@ -49,7 +49,7 @@ export function CloudPill() {
     s.setUi({ cloudSyncOpen: true });
   };
 
-  const localDrafts = s.pending.length;
+  const localDrafts = s.changes.length;
   const localCodeDirty = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
   const localChanges = localDrafts + (localCodeDirty ? 1 : 0);
 

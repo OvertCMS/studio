@@ -2660,7 +2660,7 @@ const OPENCODE_ASKS: [&str; 4] = ["bash", "webfetch", "websearch", "external_dir
 /// The files that decide what runs when the site is shown or built, which Studio's own tools never
 /// write. In Ask mode OpenCode asks before it changes one, and Claude Code, which has no way to ask
 /// here, does not.
-const SETUP_FILES: [&str; 8] = ["astro.config.*", "package.json", "package-lock.json", ".npmrc", "postcss.config.*", "tailwind.config.*", "vite.config.*", "node_modules/**"];
+const SETUP_FILES: [&str; 7] = ["astro.config.*", "package.json", ".npmrc", "postcss.config.*", "tailwind.config.*", "vite.config.*", "node_modules/**"];
 
 /// The rules of a new OpenCode session. They come after the person's own settings, so they decide.
 fn opencode_session_rules(full_access: bool) -> Value {
@@ -3883,7 +3883,7 @@ struct TurnFiles {
     kept_files: Vec<String>,
 }
 
-/// The edits of a turn that Studio's own tools would have refused. Every CLI agent's turn ends here,
+/// The edits of a turn that can do more on this computer than show a page. Every CLI agent's turn ends here,
 /// however it wrote the files. Only what the turn added counts, not what the site already did.
 fn refused_edits(repo: &super::snapshots::Snapshots, outcome: &super::turns::Outcome) -> Vec<String> {
     let mut out = vec![];
@@ -3916,7 +3916,7 @@ async fn finish_turn_files(turn: Option<&Turn>, agent_name: &str, tx: &tokio::sy
     }
     let refused = refused_edits(turn.repo(), &outcome);
     if !refused.is_empty() {
-        let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name} added code that can do more on this Mac than show a page: {}. It runs when Studio shows or builds the site. Undo this turn if you did not ask for it.", refused.join(", ")) })).await;
+        let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name} added code that can do more on this Mac than show a page: {}. It can run when Studio shows or builds the site. Undo this turn if you did not ask for it.", refused.join(", ")) })).await;
     }
     let changed_docs: Vec<String> = outcome.files.iter().filter(|p| super::workspace::is_local_doc_path(p)).cloned().collect();
     TurnFiles {
@@ -5332,9 +5332,13 @@ opencode/old-model
         write("src/page.astro", "<h1>Hi</h1>\n");
         write("src/new.ts", runs);
         write("astro.config.mjs", "export default { base: \"/a\" };\n");
+        std::fs::create_dir_all(root.join("public")).unwrap();
+        for harmless in ["README.md", "PLAN.md", ".gitignore", "package-lock.json", "public/_redirects", "public/_headers", "src/logo.png", "src/a.woff2", "src/a.yaml"] {
+            write(harmless, "text\n");
+        }
         turn.touch(Touch::done("t"));
         let outcome = turn.finish("Agent").unwrap();
-        assert_eq!(outcome.files.len(), 4);
+        assert!(outcome.files.len() >= 12, "{:?}", outcome.files);
         assert_eq!(refused_edits(turn.repo(), &outcome), ["astro.config.mjs (a file of the site's setup)", "src/new.ts (node system module)"]);
         let _ = std::fs::remove_dir_all(&base);
     }

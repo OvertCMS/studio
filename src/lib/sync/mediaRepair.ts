@@ -4,10 +4,11 @@
  * record it has, so the file cannot simply be sent again. The record first gives its hash up
  * (`markMissing`), the file then gets a record of its own, and what used the old one moves to it.
  *
- * Broken off anywhere, the next try takes it up: a marked record still counts as the same file
- * (see `parsePortableNDJSON`), so nothing looks edited meanwhile.
+ * Broken off anywhere, the next try takes it up from what the site has: a marked record still counts
+ * as the same file (see `parsePortableNDJSON`), so nothing looks edited meanwhile, and one whose file
+ * has a record of its own is only left to be moved from.
  */
-import { buildPortablePatch, parsePortableNDJSON, translateIds, type PortableMediaRecord } from "./contentPlan";
+import { buildPortablePatch, parsePortableNDJSON, replacedMedia, type PortableMediaRecord } from "./contentPlan";
 
 /** One site of a Core, here or on Cloud. */
 export interface MediaSide {
@@ -20,25 +21,27 @@ export interface MediaSide {
 
 const archive = (ndjson: string) => new Blob([ndjson], { type: "application/x-ndjson" });
 
-/** Gives the records in `files` (by id) their file back. Answers with how many could not be. */
+/**
+ * Gives the records in `files` (by id) their file back, and finishes what an earlier repair of this
+ * site left. Answers with how many of `files` could not be.
+ */
 export async function repairMedia(side: MediaSide, files: Map<string, Blob>): Promise<number> {
-  const before = parsePortableNDJSON(await side.export());
-  const broken = [...files.keys()].flatMap((id) => before.mediaById[id] ?? []);
-  const unmarked = broken.filter((m) => !m.missing).map((m) => m.id);
-  if (unmarked.length) await side.import(archive(buildPortablePatch(before, [], { media: unmarked, missing: new Set(unmarked) }).ndjson));
+  if (files.size) {
+    const before = parsePortableNDJSON(await side.export());
+    const broken = [...files.keys()].flatMap((id) => before.mediaById[id] ?? []);
+    const unmarked = broken.filter((m) => !m.missing).map((m) => m.id);
+    if (unmarked.length) await side.import(archive(buildPortablePatch(before, [], { media: unmarked, missing: new Set(unmarked) }).ndjson));
+    for (const m of broken) await side.upload(files.get(m.id)!, m).catch(() => undefined);
+  }
 
-  const moved: Record<string, string> = {};
-  for (const m of broken) {
-    const made = await side.upload(files.get(m.id)!, m).catch(() => null);
-    if (made && made.id !== m.id && made.sha256 === m.sha256) moved[m.id] = made.id;
-  }
-  if (Object.keys(moved).length) {
-    // Read again: what is written back is what the site has now.
-    const now = parsePortableNDJSON(await side.export());
-    const users = Object.values(now.records).filter((r) => r.mediaIds.some((id) => moved[id]));
-    if (users.length) await side.import(archive(translateIds(buildPortablePatch(now, users.map((r) => r.key), { target: now }).ndjson, moved)));
-    // Refused while something still uses it: then it stays, and is tried again.
-    for (const id of Object.keys(moved)) await side.remove(id).catch(() => undefined);
-  }
-  return files.size - Object.keys(moved).length;
+  // Read again: what is written back is what the site has now.
+  const now = parsePortableNDJSON(await side.export());
+  const old = new Set(replacedMedia(now).map((m) => m.id));
+  const users = Object.values(now.records).filter((r) => r.mediaIds.some((id) => old.has(id)));
+  // They may use others whose file is still not there: those keep their mark.
+  const missing = new Set(Object.values(now.mediaById).filter((m) => m.missing && !old.has(m.id)).map((m) => m.id));
+  if (users.length) await side.import(archive(buildPortablePatch(now, users.map((r) => r.key), { target: now, missing }).ndjson));
+  // Refused while something still uses it: then it stays, and is tried again.
+  for (const id of old) await side.remove(id).catch(() => undefined);
+  return [...files.keys()].filter((id) => !old.has(id)).length;
 }

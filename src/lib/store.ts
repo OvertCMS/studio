@@ -27,6 +27,7 @@ import { buildSiteModel, postTypeOf, type CanvasManifest, type SiteModel } from 
 import { clone, diffPatch, isObject, looseEqual, merge3 } from "./patch";
 import { allows, can, canEditEntry, type Action, type Capability } from "./permissions";
 import { swapAsset, withoutReference } from "./refs";
+import { wasPublished } from "./sync/contentPlan";
 import type { AdminEntry, Data, EntryStatus, Issue, MediaAsset, PostType, PresenceEditor, Schema, SiteInfo, User } from "./types";
 
 const key = (name: string) => `studio:${currentSite()}:${name}`;
@@ -168,6 +169,8 @@ export interface Ui {
 export interface PublishItem {
   entry: Entry;
   kind: "new" | "changed" | "deleted";
+  /** Was live once and was taken down: it only goes live again when the person names it. */
+  takenDown?: boolean;
 }
 
 export interface PublishResult {
@@ -1315,6 +1318,11 @@ export class Store {
     return items;
   }
 
+  /** What publishing the site puts live: everything pending but the pages that were taken down. */
+  get changes(): PublishItem[] {
+    return this.pending.filter((i) => !i.takenDown);
+  }
+
   private computePending(): PublishItem[] {
     const items: PublishItem[] = [];
     for (const e of this.entries.values()) {
@@ -1323,7 +1331,7 @@ export class Store {
         continue;
       }
       if (e.status === "scheduled") continue;
-      if (e.status !== "published" || !e.published) items.push({ entry: e, kind: "new" });
+      if (e.status !== "published" || !e.published) items.push({ entry: e, kind: "new", ...(wasPublished(e) ? { takenDown: true } : {}) });
       else if (!looseEqual(e.data, e.published) || (e.publishedSlug !== undefined && e.slug !== e.publishedSlug)) items.push({ entry: e, kind: "changed" });
     }
     const order = this.model.publishOrder;
@@ -1337,12 +1345,12 @@ export class Store {
     return items.sort((a, b) => rank(a.entry) - rank(b.entry) || lrank(a.entry) - lrank(b.entry));
   }
 
-  /** Publishes everything pending, or only the entries in `only` (with a take-down time and a change note). */
+  /** Publishes all `changes`, or only the entries in `only` (with a take-down time and a change note). */
   async publish(only?: Set<string>, opts: { unpublishAt?: string; commitMessage?: string } = {}): Promise<PublishResult> {
     const extra = { ...(opts.unpublishAt ? { unpublishAt: opts.unpublishAt } : {}), ...(opts.commitMessage?.trim() ? { commitMessage: opts.commitMessage.trim() } : {}) };
     const result: PublishResult = { published: [], deleted: [], failed: [] };
     await this.flush();
-    const chosen = this.pending.filter((i) => !only || only.has(i.entry.id));
+    const chosen = only ? this.pending.filter((i) => only.has(i.entry.id)) : this.changes;
     for (const item of chosen) {
       const e = this.entries.get(item.entry.id)!;
       if (item.kind === "deleted") continue;

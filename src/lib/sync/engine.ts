@@ -29,14 +29,18 @@ import {
   draftEntries,
   idForSite,
   invertIds,
+  isTakenDown,
   matchEntryIds,
   nextContentBase,
   importedKeys,
   parsePortableNDJSON,
   planContentSync,
+  repairableMedia,
+  replacedMedia,
   resolveContent,
   summarizeContent,
   translateIds,
+  withoutTakedowns,
   type ContentBase,
   type ContentSnapshot,
   type PortableMediaRecord,
@@ -103,6 +107,8 @@ export interface SyncCheck {
   contentPlan: ContentSyncPlan;
   /** Media (file names) an earlier sync could not fetch from Cloud: a sync tries them again. */
   mediaMissing?: string[];
+  /** Media (file names) of the live site whose file did not get there in an earlier sync: a sync sends them again. */
+  mediaLost?: string[];
   /** Set when either local or Cloud content export failed; prevents overwriting edits against an empty export. */
   contentExportError?: string;
 }
@@ -334,8 +340,11 @@ export async function checkSync(link: CloudLinkRecord): Promise<SyncCheck> {
   const entryIds = matchEntryIds(parsePortableNDJSON(translateIds(localExportRes.text, known)), cloudContent, known, ownIds(link, site));
   const localContent = parsePortableNDJSON(translateIds(localExportRes.text, entryIds));
   const contentPlan = planContentSync(localContent, cloudContent, link.contentBase, { prefer: firstSide(link) });
-  const mediaMissing = Object.values(localContent.mediaById).filter((m) => m.missing && onCloud(m, cloudContent)).map((m) => m.filename || m.id);
-  return { site, link, here: mine, cloud, snapshot, plan, caps, localContent, cloudContent, localContentRaw: localExportRes.text, entryIds, contentPlan, mediaMissing };
+  const names = (list: PortableMediaRecord[]) => list.map((m) => m.filename || m.id);
+  const [toMove, replaced] = [repairableMedia(localContent, cloudContent), replacedMedia(localContent)];
+  const mediaMissing = names(Object.values(localContent.mediaById).filter((m) => toMove.includes(m) || (m.missing && !replaced.includes(m) && onCloud(m, cloudContent))));
+  const mediaLost = names(repairableMedia(cloudContent, localContent));
+  return { site, link, here: mine, cloud, snapshot, plan, caps, localContent, cloudContent, localContentRaw: localExportRes.text, entryIds, contentPlan, mediaMissing, mediaLost };
 }
 
 /** The site's files, here and on Cloud, as they are now. */
@@ -419,7 +428,7 @@ export interface SyncOptions {
   publish?: boolean;
   /**
    * Local drafts to publish first (all, or by the ids in `check.localContent`). Only when `publish` is
-   * on. An entry unpublished here is not a draft: it goes offline, unless it is named by its id.
+   * on. An entry that was taken down is not a draft: it goes, or stays, offline, unless it is named by its id.
    */
   publishDrafts?: boolean | string[];
   /** Keys of `contentPlan.deletedHere` the person confirmed to delete on the live site too. */
@@ -449,6 +458,8 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
   const plan = resolve(check.plan, opts.choices ?? {}, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload });
   let localContent = check.localContent;
   let contentPlan = resolveContent(check.contentPlan, opts.contentChoices ?? {}, localContent, check.cloudContent);
+  // Only publishing the site takes a page offline: until then it is still the person's to choose.
+  if (!opts.publish) contentPlan = withoutTakedowns(contentPlan, localContent, check.cloudContent);
   const result: SyncResult = { pushed: [], pulled: [], failed: [] };
   if (check.contentExportError && (opts.content ?? Boolean(opts.publish))) {
     result.contentPullError = check.contentExportError;
@@ -558,6 +569,8 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
     const pulledContentKeys: string[] = [];
     const deletedContentKeys: string[] = [];
 
+    await finishRepairs(check, opts);
+
     // 0. Optionally publish selected local drafts before syncing so they appear on the public Delivery API.
     if (drafts.length > 0) {
       opts.onProgress?.({
@@ -623,9 +636,7 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
               opts.onProgress?.({ step: "content", done: idx, total: missing.length, label: `Uploading media (${asset.filename})` });
               try {
                 if (opts.signal?.aborted) return;
-                const res = await fetch(mediaSrc(asset.id), { credentials: "same-origin", headers: forSite(check.site) });
-                if (!res.ok) throw new Error(res.status === 404 ? "the file is missing on this computer. Upload it again where it is used" : `HTTP ${res.status}`);
-                const bytes = await res.blob();
+                const bytes = await fileHere(check, asset);
                 const there = asset.sha256 && cloudBySha.get(asset.sha256);
                 if (there) lost.set(there, bytes);
                 else cloudAssets.push(await cloudLink.uploadMedia(link.projectId, link.siteSlug, bytes, asset.filename || asset.id, signal));
@@ -649,10 +660,12 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
               );
             }
           }
-          mediaUrls = mediaUrlsThere(patch.mediaNeeded, [...Object.values(check.cloudContent.mediaById), ...cloudAssets]);
         }
         if (opts.signal?.aborted) throw new Error("Cancelled.");
-        patch = buildPortablePatch(localContent, pushKeys, { mediaUrls, target: check.cloudContent });
+        // With the media as it is there now.
+        const there = await readCloud(link);
+        if (check.caps.mediaSync) mediaUrls = mediaUrlsThere(patch.mediaNeeded, Object.values(there.mediaById));
+        patch = buildPortablePatch(localContent, pushKeys, { mediaUrls, target: there });
 
         const patchBlob = new Blob([patch.ndjson], { type: "application/x-ndjson" });
         const dry = await cloudLink.importContent(link.projectId, link.siteSlug, patchBlob, true, signal);
@@ -892,10 +905,34 @@ class EditedMeanwhile extends Error {
   }
 }
 
-/** The drafts to publish with the site: those named, or all but what was unpublished here. */
+/** The drafts to publish with the site: those named, or all but what was taken down. */
 function draftsToPublish(here: ContentSnapshot, cloud: ContentSnapshot, plan: ContentSyncPlan, which: true | string[]) {
   const replaced = new Set(plan.pull.map((i) => i.key));
-  return draftEntries(here, cloud).filter((d) => (which === true ? d.kind !== "offline" : which.includes(d.id)) && !replaced.has(d.key));
+  return draftEntries(here, cloud).filter((d) => (which === true ? !isTakenDown(d) : which.includes(d.id)) && !replaced.has(d.key));
+}
+
+/** The bytes of a media file of this site, also when its record was replaced by one that has the file. */
+async function fileHere(check: SyncCheck, m: PortableMediaRecord): Promise<Blob> {
+  const { id } = check.localContent.mediaBySha256[m.sha256] ?? m;
+  const res = await fetch(mediaSrc(id), { credentials: "same-origin", headers: forSite(check.site) });
+  if (!res.ok) throw new Error(res.status === 404 ? "the file is missing on this computer. Upload it again where it is used" : `HTTP ${res.status}`);
+  return res.blob();
+}
+
+/** Media repairs that broke off in an earlier sync, on both sides. What cannot be done now is tried again with the next one. */
+async function finishRepairs(check: SyncCheck, opts: SyncOptions): Promise<void> {
+  const { link, localContent, cloudContent } = check;
+  if (replacedMedia(localContent).length) await repairMedia(localSide, new Map()).catch(() => undefined);
+  const replaced = replacedMedia(cloudContent);
+  const files = new Map<string, Blob>();
+  if (check.caps.mediaSync) {
+    await pool(repairableMedia(cloudContent, localContent).filter((m) => !replaced.includes(m)), 3, async (m) => {
+      if (opts.signal?.aborted) return;
+      const bytes = await fileHere(check, m).catch(() => null);
+      if (bytes) files.set(m.id, bytes);
+    });
+  }
+  if ((replaced.length || files.size) && !opts.signal?.aborted) await repairMedia(cloudSide(link, [], opts.signal), files).catch(() => undefined);
 }
 
 const missingIds = (ids: Iterable<string>, site: string) => Object.fromEntries([...ids].map((id) => [id, idForSite(id, `here/${site}`)]));
@@ -915,7 +952,8 @@ async function bringMissingMedia(check: SyncCheck, pulled: readonly string[], sa
   const now = parsePortableNDJSON(translateIds(await exportHere(), check.entryIds ?? link.entryIds ?? {}));
   const used = new Set((saved.mediaChecked ? pulled : Object.keys(now.records)).flatMap((k) => now.records[k]?.mediaIds ?? []));
   const missing: PortableMediaRecord[] = [];
-  await pool(Object.values(now.mediaById).filter((m) => onCloud(m, cloudContent)), 3, async (m) => {
+  const replaced = replacedMedia(now);
+  await pool(Object.values(now.mediaById).filter((m) => onCloud(m, cloudContent) && !replaced.includes(m)), 3, async (m) => {
     if (m.missing || (used.has(m.id) && !(await hasFileHere(check.site, m.id)))) missing.push(m);
   });
   const files = new Map<string, Blob>();
@@ -941,9 +979,9 @@ function unsure(result: SyncResult, err: unknown): string {
   return "The connection was lost after your site was sent, so it may already be live. Check the live site, then publish again.";
 }
 
-/** Asset id on the sending side -> the same file's address on the other side. */
-function mediaUrlsThere(needed: { id: string; sha256: string }[], there: { id: string; sha256?: string; url?: string }[]): Record<string, string> {
-  const bySha = new Map(there.filter((a) => a.sha256 && a.url).map((a) => [a.sha256!, a.url!]));
+/** Asset id on the sending side -> the same file's address on the other side, of the record that has the file if there are two. */
+function mediaUrlsThere(needed: { id: string; sha256: string }[], there: { id: string; sha256?: string; url?: string; missing?: boolean }[]): Record<string, string> {
+  const bySha = new Map([...there.filter((a) => a.missing), ...there.filter((a) => !a.missing)].filter((a) => a.sha256 && a.url).map((a) => [a.sha256!, a.url!]));
   return Object.fromEntries(needed.flatMap((m) => (m.sha256 && bySha.has(m.sha256) ? [[m.id, bySha.get(m.sha256)!]] : [])));
 }
 
@@ -1114,14 +1152,14 @@ export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void
       const contentSum = summarizeContent(check.contentPlan);
       const pushContentKeys = new Set(check.contentPlan.push.map((i) => i.key));
       const pullContentKeys = new Set(check.contentPlan.pull.map((i) => i.key));
-      const unpublishedDrafts = draftEntries(check.localContent, check.cloudContent).filter((d) => d.kind !== "offline" && !pushContentKeys.has(d.key) && !pullContentKeys.has(d.key)).length;
+      const unpublishedDrafts = draftEntries(check.localContent, check.cloudContent).filter((d) => !isTakenDown(d) && !pushContentKeys.has(d.key) && !pullContentKeys.has(d.key)).length;
       const deletions = check.contentPlan.deletedHere.filter(canDeleteLive).length;
       let envChanges = 0;
       if (check.caps.siteEnvVars) {
         envChanges = await getLocalSyncEnvVars().then((v) => envDiff(v, link).changed, () => 0);
       }
-      const toCloud = codeSum.toCloud + contentSum.toCloud + unpublishedDrafts + deletions + envChanges;
-      const toHere = codeSum.toHere + contentSum.toHere;
+      const toCloud = codeSum.toCloud + contentSum.toCloud + unpublishedDrafts + deletions + envChanges + (check.mediaLost?.length ?? 0);
+      const toHere = codeSum.toHere + contentSum.toHere + (check.mediaMissing?.length ?? 0);
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
       setState({ link, phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });

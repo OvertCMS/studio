@@ -465,20 +465,20 @@ fn path_in_site(raw: &str, root: &Path) -> Option<String> {
     Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// Whether Studio's own tools would make this edit too: the site's pages, never its setup, and no code
-/// their rules refuse.
-fn edits_as_studio_would(call: &Value, paths: &[String], workspace_root: Option<&Path>) -> bool {
+/// Whether this edit only changes what the site shows: never its setup or a whole folder, and no code
+/// the rules refuse.
+fn edits_only_the_site(call: &Value, paths: &[String], workspace_root: Option<&Path>) -> bool {
     let Some(root) = workspace_root else { return false };
     let refused = |path: &str, before: &str, after: &str| path_in_site(path, root).is_none_or(|rel| super::workspace::edit_refusal(&rel, before, after).is_some());
     let text = |part: &Value, key: &str| part.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    !paths.iter().any(|p| refused(p, "", ""))
+    !paths.iter().any(|p| root.join(p).is_dir() || refused(p, "", ""))
         && !call.get("content").and_then(Value::as_array).into_iter().flatten().any(|part| {
             part.get("type").and_then(Value::as_str) == Some("diff") && refused(&text(part, "path"), &text(part, "oldText"), &text(part, "newText"))
         })
 }
 
 /// What runs without asking: Studio's own tools (they ask for themselves), reads inside the site
-/// folder, edits there that Studio's tools would make, and reads (never edits) of what the person
+/// folder, edits there that only change what the site shows, and reads (never edits) of what the person
 /// already allowed outside it.
 fn acp_call_is_preapproved(call: &Value, workspace_root: Option<&Path>, approved_paths: &[PathBuf]) -> bool {
     let input = call.get("rawInput").unwrap_or(&Value::Null);
@@ -492,7 +492,7 @@ fn acp_call_is_preapproved(call: &Value, workspace_root: Option<&Path>, approved
             tool_call_paths(call).is_some_and(|paths| {
                 !paths.is_empty()
                     && paths.iter().all(|p| is_path_inside_workspace(p, workspace_root, outside))
-                    && (matches!(kind, "read" | "search") || edits_as_studio_would(call, &paths, workspace_root))
+                    && (matches!(kind, "read" | "search") || edits_only_the_site(call, &paths, workspace_root))
             })
         }
         _ => false,
@@ -1413,6 +1413,15 @@ mod tests {
         };
         let runs = "import { execSync } from \"node:child_process\";";
         assert!(edit("src/pages/index.astro", "", "<h1>Hi</h1>") && edit("public/a.css", "", "a{}"));
+        for folder in ["", ".", "src", "src/pages", ".git", "node_modules"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            for kind in ["delete", "move", "edit"] {
+                assert!(!acp_call_is_preapproved(&json!({ "kind": kind, "locations": [{ "path": root.join(folder) }] }), Some(&root), &[]), "{kind} {folder}");
+            }
+        }
+        for harmless in ["README.md", "package-lock.json", "public/_redirects", "src/assets/hero.png", "src/fonts/a.woff2"] {
+            assert!(edit(harmless, "", "x"), "{harmless}");
+        }
         assert!(!edit("astro.config.mjs", "", "export default {}") && !edit("package.json", "", "{}") && !edit("node_modules/a/index.js", "", ""));
         assert!(!edit("src/pages/index.astro", "", runs));
         assert!(edit("src/pages/index.astro", runs, &format!("{runs}\n<h1>Hi</h1>")));

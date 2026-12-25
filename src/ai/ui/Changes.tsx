@@ -290,7 +290,7 @@ function DraftRow({ item, open, onToggle, onShow }: { item: PublishItem; open: b
       meta={
         <>
           {path ? <span className="mono">{path}</span> : s.postType(e.postType)?.singularName}
-          {kind !== "changed" && <span className="chg-kind"> · {kind === "new" ? "New" : "Deleted"}</span>}
+          {kind !== "changed" && <span className="chg-kind"> · {item.takenDown ? "Taken down" : kind === "new" ? "New" : "Deleted"}</span>}
         </>
       }
       aside={<Counts words={words} />}

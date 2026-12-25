@@ -388,7 +388,7 @@ const TOOLS: ToolDef[] = [
     describe: (env) => `Read ${env.store.site?.name ?? "the site"}`,
     run: async (env) => {
       const s = await call(env.api.site.get());
-      return { output: { slug: s.slug, name: s.name, baseUrl: s.baseUrl, timezone: s.timezone, defaultLocale: s.defaultLocale, locales: s.locales, instruction: s.instruction, agentWritesPaused: s.agentWritesPaused, pending: env.store.pending.length }, summary: `Read ${s.name}` };
+      return { output: { slug: s.slug, name: s.name, baseUrl: s.baseUrl, timezone: s.timezone, defaultLocale: s.defaultLocale, locales: s.locales, instruction: s.instruction, agentWritesPaused: s.agentWritesPaused, pending: env.store.changes.length }, summary: `Read ${s.name}` };
     },
   },
   {
@@ -1041,7 +1041,7 @@ const TOOLS: ToolDef[] = [
     name: "publish_entries",
     tier: "high",
     description:
-      "Publishes drafts to the live site: the given entry ids, or every pending change when none are given. Optionally when they come down again (unpublishAt) and a note for their history (commitMessage). On a multilingual site, locale publishes those entries' versions in that language (without ids: every pending change in that language). The person approves first.",
+      "Publishes drafts to the live site: the given entry ids, or every pending change when none are given. A page that was taken down only goes live again when its id is given. Optionally when they come down again (unpublishAt) and a note for their history (commitMessage). On a multilingual site, locale publishes those entries' versions in that language (without ids: every pending change in that language). The person approves first.",
     input_schema: obj({
       ids: { type: "array", items: { type: "string" }, description: "Entry ids; omit for everything pending." },
       unpublishAt: str("When the published entries come down again (ISO 8601), e.g. the end of an offer."),
@@ -1050,7 +1050,7 @@ const TOOLS: ToolDef[] = [
     }),
     allowed: by("entries.publish"),
     describe: (env, i) => {
-      const n = Array.isArray(i.ids) ? i.ids.length : env.store.pending.length;
+      const n = Array.isArray(i.ids) ? i.ids.length : env.store.changes.length;
       return `Published ${n} ${n === 1 ? "change" : "changes"}`;
     },
     prepare: async (env, i) => {
@@ -1058,7 +1058,7 @@ const TOOLS: ToolDef[] = [
       const locale = localeArg(env, i.locale);
       // With a language, each id names that entry's version in it.
       const ids = Array.isArray(i.ids) ? new Set((i.ids as unknown[]).map((id) => (locale && s.get(text(id)) ? entryIn(env, id, locale).id : text(id)))) : null;
-      const items = s.pending.filter((p) => (!ids || ids.has(p.entry.id)) && (ids || !locale || s.localeOf(p.entry) === locale));
+      const items = ids ? s.pending.filter((p) => ids.has(p.entry.id)) : s.changes.filter((p) => !locale || s.localeOf(p.entry) === locale);
       if (ids) for (const id of ids) if (!items.some((p) => p.entry.id === id)) throw new ToolError(`Entry "${id}" has nothing to publish.`);
       if (!items.length) throw new ToolError("Nothing is waiting to be published.");
       const unpublishAt = i.unpublishAt ? futureTime(i.unpublishAt, "unpublishAt") : undefined;
