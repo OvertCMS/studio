@@ -220,7 +220,7 @@ function DockedEnvBanner({
       </p>
       <div className="env-req-keyline">
         <code className="mono small">{req.key}</code>
-        <span className="small muted">Saved encrypted · never shown to the AI</span>
+        <span className="small muted">Saved encrypted · not sent in chat</span>
       </div>
       <div className="env-req-field">
         <input

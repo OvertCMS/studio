@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error: a zero-dependency .mjs script without type declarations.
-import { rewriteManifest, verifyManifest } from "../scripts/updater-manifest.mjs";
+import { rewriteManifest, signingKeyId, verifyManifest } from "../scripts/updater-manifest.mjs";
 
 const repo = "OvertCMS/studio";
 const tag = "v1.2.3";
@@ -11,14 +11,21 @@ const assets = [
   { id: 12, name: "OvertCMS.Studio_x64.app.tar.gz", state: "uploaded", size: 9 },
   { id: 13, name: "latest.json", state: "uploaded", size: 9 },
 ];
-const release = { repo, tag, assets };
+/** A minisign file as Tauri writes it: base64 of a comment line and a line of base64. */
+const minisign = (keyId: number, bytes: number) => {
+  const data = Buffer.alloc(bytes, 7);
+  data.fill(keyId, 2, 10);
+  return Buffer.from(`untrusted comment: test\n${data.toString("base64")}\n`).toString("base64");
+};
+const signature = minisign(1, 74);
+const release = { repo, tag, assets, pubkey: minisign(1, 42) };
 const api = (id: number, r = repo) => `https://api.github.com/repos/${r}/releases/assets/${id}`;
-const manifest = (arm = api(11), intel = api(12)) => ({ version: "1.2.3", notes: "n", platforms: { "darwin-aarch64": { signature: "a", url: arm }, "darwin-x86_64": { signature: "b", url: intel } } });
+const manifest = (arm = api(11), intel = api(12)) => ({ version: "1.2.3", notes: "n", platforms: { "darwin-aarch64": { signature, url: arm }, "darwin-x86_64": { signature, url: intel } } });
 
 describe("latest.json", () => {
   it("turns the build's API addresses into public downloads that pass the check, keeping the rest", () => {
     const next = rewriteManifest(manifest(), release);
-    expect(next.platforms["darwin-aarch64"]).toEqual({ signature: "a", url: `https://github.com/${repo}/releases/download/${tag}/OvertCMS.Studio_aarch64.app.tar.gz` });
+    expect(next.platforms["darwin-aarch64"]).toEqual({ signature, url: `https://github.com/${repo}/releases/download/${tag}/OvertCMS.Studio_aarch64.app.tar.gz` });
     expect(next).toMatchObject({ version: "1.2.3", notes: "n" });
     expect(() => verifyManifest(next, release)).not.toThrow();
     // Run again (a job retried), it stays as it is.
@@ -40,9 +47,22 @@ describe("latest.json", () => {
     expect(() => verifyManifest(rewriteManifest(manifest(api(11), api(11)), release), release)).toThrow(/same file/);
   });
 
+  it("fails on a signature that is empty, not base64, cut short, or made with a key installed apps do not have", () => {
+    const good = rewriteManifest(manifest(), release);
+    const signed = (s: string) => ({ ...good, platforms: { ...good.platforms, "darwin-x86_64": { ...good.platforms["darwin-x86_64"], signature: s } } });
+    expect(() => verifyManifest(signed(""), release)).toThrow(/missing/);
+    for (const bad of ["not base64!", "YWJj", minisign(1, 40)]) expect(() => verifyManifest(signed(bad), release), bad).toThrow(/not a valid one/);
+    expect(() => verifyManifest(signed(minisign(2, 74)), release)).toThrow(/another key/);
+    expect(() => verifyManifest(good, { ...release, pubkey: "" })).toThrow(/public key/);
+    // The key in the app itself can be read.
+    const { pubkey } = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).plugins.updater;
+    expect(signingKeyId(pubkey, 42)).toMatch(/^[0-9a-f]{16}$/);
+  });
+
   it("the release only runs for a version tag, and rewrites before it verifies", () => {
     const yml = readFileSync(".github/workflows/release.yml", "utf8");
     expect(yml).toMatch(/\n  verify:\n[^]*?\n    if: startsWith\(github\.ref, 'refs\/tags\/v'\)\n    runs-on/);
+    expect(yml).toMatch(/uploadUpdaterJson: true\n[^]*?retryAttempts: [1-9]/);
     expect(yml.indexOf("updater-manifest.mjs rewrite")).toBeGreaterThan(yml.indexOf("needs: [verify, publish-tauri]"));
     expect(yml.indexOf("updater-manifest.mjs verify")).toBeGreaterThan(yml.indexOf("updater-manifest.mjs rewrite"));
   });

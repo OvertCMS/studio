@@ -13,7 +13,10 @@ const file = (path: string, sha256: string): FileInfo => ({ path, sha256, bytes:
 const header = '{"type":"header","data":{"format":"overtcms-ndjson","formatVersion":1}}\n';
 const entry = '{"type":"entry","data":{"id":"e1","postTypeSlug":"posts","locale":"en","status":"published","slug":"hi","draftData":{"title":"Hi"},"publishedData":{"title":"Hi"}}}\n';
 
-const mkCheck = (over: Partial<SyncCheck> = {}): SyncCheck => {
+/** What a sync finds when it looks again: by default nothing moved since the comparison. */
+let compared: SyncCheck;
+const mkCheck = (over: Partial<SyncCheck> = {}): SyncCheck => (compared = newCheck(over));
+const newCheck = (over: Partial<SyncCheck>): SyncCheck => {
   const here = { "src/a.astro": file("src/a.astro", "new"), "src/b.astro": file("src/b.astro", "old") };
   const cloud = { "src/a.astro": file("src/a.astro", "old"), "src/b.astro": file("src/b.astro", "theirs") };
   const localContent = parsePortableNDJSON(header + entry);
@@ -38,6 +41,8 @@ type Call = { url: string; method: string; headers: Headers; body: unknown };
 let calls: Call[];
 let answer: (c: Call) => Response | Promise<Response> | undefined;
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
+const onCloud = (c: Call) => c.url.includes("cloud.example");
+const isContentExport = (c: Call) => /\/sites\/[^/]+\/export/.test(c.url);
 const went = (part: string) => calls.filter((c) => c.url.includes(part));
 /** Not the preview builds a pull starts. */
 const publishBuilds = () => went("/workspace-api/v1/build").filter((c) => String(c.body).includes('"publish"'));
@@ -51,6 +56,12 @@ beforeEach(() => {
     calls.push(c);
     const custom = await answer(c);
     if (custom) return custom;
+    if (c.url.includes("/sync/manifest")) return json({ files: Object.values(compared.here) });
+    if (c.url.includes("/sync/remote")) return json({ snapshot: "f".repeat(16), files: Object.values(compared.cloud) });
+    if (isContentExport(c)) {
+      const snap = onCloud(c) ? compared.cloudContent : compared.localContent;
+      return new Response([{ type: "header", data: {} }, ...Object.values(snap.mediaById).map((m) => m.raw), ...Object.values(snap.records).map((r) => r.raw)].map((r) => JSON.stringify(r)).join("\n"));
+    }
     if (c.url.includes("/sync/raw")) return new Response("abc");
     if (c.url.includes("/sync/pull")) return json({ written: ["src/b.astro"], removed: [], skipped: [] });
     if (c.url.includes("/workspace-api/v1/build")) return json({ ok: true });
@@ -95,7 +106,8 @@ describe("publishing", () => {
       if (/\/media/.test(c.url)) return c.url.includes("delivery") ? new Response("img") : json({ assets: [{ id: "m1", filename: "a.png", byteSize: 3, mimeType: "image/png" }] });
       return undefined;
     };
-    const base = mkCheck();
+    const localContent = parsePortableNDJSON(`${header}{"type":"media","data":{"id":"m1","sha256":"s1","filename":"a.png","byteSize":3,"mimeType":"image/png"}}\n${entry.replaceAll('{"title":"Hi"}', '{"title":"Hi","image":{"assetId":"m1"}}')}`);
+    const base = mkCheck({ localContent, contentPlan: planContentSync(localContent, parsePortableNDJSON(header), {}) });
     const r = await runSync({ ...base, caps: { ...base.caps, mediaSync: true } }, { publish: true });
     expect(r.mediaFailed).toBe(1);
     expect(r.content?.errors?.[0]).toMatch(/1 media file could not be uploaded/);
@@ -139,7 +151,7 @@ describe("publishing", () => {
       if (c.url.includes("/posts/entries/e1")) {
         return json({ entry: { id: "e1", status: "draft", version: 1 } });
       }
-      if (/\/sites\/[^/]+\/export/.test(c.url)) {
+      if (isContentExport(c) && !onCloud(c)) {
         return new Response(header + (published ? published1 : draft1) + draft2);
       }
       return undefined;
@@ -246,7 +258,7 @@ describe("what a sync may do", () => {
     answer = (x) => {
       if (x.url.includes("/posts/entries/e1/publish")) return (done = true), json({ entry: { id: "e1", status: "published", version: 2 } });
       if (x.url.includes("/posts/entries/e1")) return json({ entry: { id: "e1", status: "draft", version: 1 } });
-      if (/\/sites\/[^/]+\/export/.test(x.url)) return new Response(header + (done ? entry : draft));
+      if (isContentExport(x) && !onCloud(x)) return new Response(header + (done ? entry : draft));
       return undefined;
     };
     const check = mkCheck({ ...c, cloudContent, link: { ...link, contentBase: old.hashes } });

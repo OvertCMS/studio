@@ -102,6 +102,9 @@ impl Tool {
 struct Running {
     id: u64,
     root: PathBuf,
+    chat: Option<String>,
+    /// The snapshot it started from.
+    start: String,
     /// Each file as it was when it was last known whose it is.
     known: Manifest,
     /// What this agent changed, as it left it.
@@ -151,6 +154,17 @@ impl Turns {
                 })
             })
             .collect()
+    }
+
+    /// These files by the chat of the agent at work on them; `None` where that is not known.
+    pub fn by_chat(&self, root: &Path, files: Changes) -> BTreeMap<Option<String>, Changes> {
+        let running = self.lock();
+        let mut out: BTreeMap<Option<String>, Changes> = BTreeMap::new();
+        for (p, e) in files {
+            let of = running.iter().filter(|t| t.root == root).find(|t| t.agent.contains_key(&p) || t.tools.values().any(|tool| tool.names(&p)));
+            out.entry(of.and_then(|t| t.chat.clone())).or_default().insert(p, e);
+        }
+        out
     }
 
     /// Contents a turn still needs though no snapshot may hold them.
@@ -205,9 +219,10 @@ impl Turn {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut mem = repo.lock();
+            repo.open(&mut mem)?;
             repo.sweep(&mut mem, Owner::User, &format!("studio: before {agent}"))?;
             let known = repo.scan(&mut mem)?;
-            repo.turns.lock().push(Running { id, root: repo.root.clone(), known, agent: Changes::new(), others: BTreeSet::new(), tools: HashMap::new() });
+            repo.turns.lock().push(Running { id, root: repo.root.clone(), chat: repo.chat.clone(), start: repo.head(), known, agent: Changes::new(), others: BTreeSet::new(), tools: HashMap::new() });
         }
         let cwd = repo.root.clone();
         Ok(Self(Arc::new(Inner { repo, id, cwd })))
@@ -320,7 +335,7 @@ impl Turn {
     /// What this tool changed is the agent's.
     fn claim(&self, mem: &mut Memory, now: &Manifest, tool: &Tool) {
         let repo = &self.0.repo;
-        let (mut mine, mut nobodys, mut overwritten) = (vec![], vec![], Changes::new());
+        let (mut mine, mut nobodys, mut overwritten) = (vec![], vec![], BTreeMap::<Option<String>, Changes>::new());
         {
             let mut running = repo.turns.lock();
             let Some(at) = running.iter().position(|t| t.id == self.0.id) else { return };
@@ -354,13 +369,15 @@ impl Turn {
                     t.agent.insert(p.clone(), entry.clone());
                     t.others.remove(&p);
                 } else {
-                    overwritten.extend(t.agent.remove_entry(&p));
+                    overwritten.entry(t.chat.clone()).or_default().extend(t.agent.remove_entry(&p));
                     t.not_mine(&p, entry.as_ref());
                 }
             }
         }
         // Another agent's version this one wrote over: what undoing this turn returns to.
-        let _ = repo.record(mem, overwritten, Owner::Agent, "studio: agent edit");
+        for (chat, files) in overwritten {
+            let _ = repo.by(chat).record(mem, files, Owner::Agent, "studio: agent edit");
+        }
     }
 
     /// Ends the turn: everyone else's changes are snapshotted first, then the agent's.
@@ -375,6 +392,12 @@ impl Turn {
     fn settle(&self, mem: &mut Memory, agent: &str) -> Result<Outcome, String> {
         let repo = &self.0.repo;
         let now = repo.scan(mem)?;
+        // Without the snapshot it started from, nothing says what was there before the agent.
+        let mut start = String::new();
+        self.with(|t| start = t.start.clone());
+        if !repo.descends_from(&start) {
+            return Err("The snapshot from before it started is no longer in the site's undo history.".into());
+        }
         // Tools the turn ended in the middle of.
         let mut open = vec![];
         self.with(|t| open = std::mem::take(&mut t.tools).into_values().collect());
@@ -390,9 +413,9 @@ impl Turn {
             mine = same;
             kept.extend(changed.into_keys());
         });
-        let before_sweep = repo.head_files();
+        let before_sweep = repo.head_files()?;
         repo.sweep(mem, Owner::User, &format!("studio: edits while {agent} worked"))?;
-        let swept = repo.head_files();
+        let swept = repo.head_files()?;
         kept.extend(changed_paths(&before_sweep, &swept));
         kept.retain(|p| !mine.contains_key(p));
         let files: Vec<String> = mine.iter().filter(|(p, e)| swept.get(*p) != e.as_ref()).map(|(p, _)| p.clone()).collect();
@@ -618,5 +641,63 @@ mod tests {
         let tool = Tool { started: SystemTime::now(), anything: false, paths: BTreeSet::from(["src/über".to_string()]) };
         assert!(tool.names("src/über/a.astro") && tool.names("src/über") && tool.names("SRC/über/a"));
         assert!(!tool.names("src/überall.astro") && !tool.names("src/ü"));
+    }
+
+    #[test]
+    fn a_turn_whose_first_snapshot_is_gone_has_no_undo() {
+        for forgotten in [true, false] {
+            let (base, root, repo) = site("turn-lost");
+            let turn = Turn::start(repo.clone(), "Agent").unwrap();
+            turn.touch(Touch::start("1", files("src/index.astro")));
+            fs::write(root.join("src/index.astro"), "agent\n").unwrap();
+            turn.touch(Touch::done("1"));
+            if forgotten {
+                super::super::snapshots::forget(&base, &root).unwrap();
+            } else {
+                fs::write(base.join("snapshots").join(fs::read_dir(base.join("snapshots")).unwrap().next().unwrap().unwrap().file_name()).join("HEAD"), "").unwrap();
+            }
+            repo.ensure();
+            assert!(turn.finish("Agent").unwrap_err().contains("no longer in the site's undo history"));
+            assert_eq!(read(&root, "src/index.astro").unwrap(), "agent\n");
+            // The next turn can be undone again, back to what is there now.
+            let turn = Turn::start(repo.clone(), "Agent").unwrap();
+            turn.touch(Touch::start("1", files("src/index.astro")));
+            fs::write(root.join("src/index.astro"), "agent again\n").unwrap();
+            turn.touch(Touch::done("1"));
+            let out = turn.finish("Agent").unwrap();
+            repo.revert_turn(&out.prev, Some(&out.commit), false, &out.kept).unwrap();
+            assert_eq!(read(&root, "src/index.astro").unwrap(), "agent\n");
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn rewinding_a_chat_leaves_another_chats_turns() {
+        let (base, root, repo) = site("turn-chats");
+        let (a, b) = (repo.by(Some("a".into())), repo.by(Some("b".into())));
+        let start = repo.head();
+        let work = |repo: &Snapshots, f: &str, text: &str| {
+            let turn = Turn::start(repo.clone(), "Agent").unwrap();
+            turn.touch(Touch::start("1", files(f)));
+            fs::write(root.join(f), text).unwrap();
+            turn.touch(Touch::done("1"));
+            turn
+        };
+        work(&a, "src/a.astro", "a\n").finish("Agent").unwrap();
+        // Still at work, then done: another chat's either way.
+        let other = work(&b, "src/b.astro", "b\n");
+        assert!(a.revert_turn(&start, None, false, &[]).unwrap_err().2.contains("Another chat changed these files since then: src/b.astro."));
+        other.finish("Agent").unwrap();
+        assert!(a.revert_turn(&start, None, false, &[]).unwrap_err().2.contains("Another chat changed these files since then: src/b.astro."));
+        assert_eq!((read(&root, "src/a.astro"), read(&root, "src/b.astro")), (Some("a\n".into()), Some("b\n".into())));
+
+        // An unfinished file another chat writes over is still noted as the first one's.
+        let before = repo.head();
+        let unfinished = work(&b, "src/index.astro", "b\n");
+        let file = root.join("src/index.astro");
+        a.change(&["src/index.astro".into()], Owner::Agent, "before", "write", || Ok(fs::write(&file, "a\n").unwrap())).unwrap();
+        assert!(a.revert_turn(&before, None, false, &[]).unwrap_err().2.contains("Another chat changed these files since then: src/index.astro."));
+        drop(unfinished);
+        let _ = fs::remove_dir_all(&base);
     }
 }

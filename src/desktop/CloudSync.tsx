@@ -625,13 +625,17 @@ function ReviewStep({
   const [contentChoices, setContentChoices] = useState<Record<string, Side>>({});
   const contentPlan = useMemo(() => resolveContent(check.contentPlan, contentChoices, check.localContent, check.cloudContent), [check, contentChoices]);
   // A draft whose live version replaces it is not one to publish.
-  const drafts = useMemo(() => {
+  const [drafts, unpublished] = useMemo(() => {
     const replaced = new Set(contentPlan.pull.map((i) => i.key));
-    return draftEntries(check.localContent).filter((d) => !replaced.has(d.key));
-  }, [check.localContent, contentPlan.pull]);
+    const all = draftEntries(check.localContent, check.cloudContent).filter((d) => !replaced.has(d.key));
+    return [all.filter((d) => d.kind !== "offline"), all.filter((d) => d.kind === "offline")];
+  }, [check.localContent, check.cloudContent, contentPlan.pull]);
   // All drafts are ON by default so publishing puts everything live unless toggled off to stay a draft.
   const [keepAsDraft, setKeepAsDraft] = useState<Record<string, boolean>>({});
   const selectedDraftIds = useMemo(() => drafts.filter((d) => !keepAsDraft[d.id]).map((d) => d.id), [drafts, keepAsDraft]);
+  // Unpublished here, still live: publishing takes them offline unless the person keeps them.
+  const [keepLive, setKeepLive] = useState<Record<string, boolean>>({});
+  const keptLiveIds = unpublished.filter((d) => keepLive[d.id]).map((d) => d.id);
   const allDraftsOn = drafts.length > 0 && selectedDraftIds.length === drafts.length;
   const plan = useMemo(() => resolve(check.plan, choices, check.here, check.cloud, { binaryUpload: check.caps.workspaceRawUpload }), [check, choices]);
   // Deleted here, still on the live site: nothing is deleted there unless the person says so.
@@ -654,11 +658,12 @@ function ReviewStep({
   }, [check]);
   const held = plan.blocked.filter((b) => !b.config);
   const open = plan.conflicts.length + contentPlan.conflicts.length;
-  const hasPull = plan.pull.length > 0 || contentPlan.pull.length > 0;
+  const mediaMissing = check.mediaMissing ?? [];
+  const hasPull = plan.pull.length > 0 || contentPlan.pull.length > 0 || mediaMissing.length > 0;
   const pushKeys = useMemo(() => new Set(contentPlan.push.map((i) => i.key)), [contentPlan.push]);
   const extraDraftPublishes = selectedDraftIds.filter((id) => !pushKeys.has(`entry:${id}`)).length;
   const totalContentPublish = contentPlan.push.length + extraDraftPublishes;
-  const nothing = !plan.push.length && !plan.pull.length && !totalContentPublish && !contentPlan.pull.length && !contentPlan.deletedHere.length && !envChanges && !open;
+  const nothing = !plan.push.length && !plan.pull.length && !totalContentPublish && !contentPlan.pull.length && !contentPlan.deletedHere.length && !mediaMissing.length && !envChanges && !open;
   const blockedHint = open > 0 ? "Choose Local or Live for each conflict above to continue" : undefined;
   const publishHint = blockedHint ?? (plan.unpublishable.length ? "Make the files over 10 MB smaller first" : undefined);
 
@@ -682,7 +687,7 @@ function ReviewStep({
               Sync only
             </Button>
           )}
-          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true, selectedDraftIds, deletions)} disabled={Boolean(publishHint)} data-tip={publishHint} data-cloud-sync-live="">
+          <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true, [...selectedDraftIds, ...keptLiveIds], deletions)} disabled={Boolean(publishHint)} data-tip={publishHint} data-cloud-sync-live="">
             {link.lastPublishAt ? "Publish updates" : "Publish now"}
           </Button>
         </>
@@ -707,6 +712,7 @@ function ReviewStep({
                 plan.pull.length && `${plural(plan.pull.length, "file")} to pull`,
                 totalContentPublish && `${plural(totalContentPublish, "content update")} to publish`,
                 contentPlan.pull.length && `${plural(contentPlan.pull.length, "live update")} to bring here`,
+                mediaMissing.length && `${plural(mediaMissing.length, "media file")} to bring here`,
                 contentPlan.deletedHere.length && `${contentPlan.deletedHere.length} deleted here`,
                 envChanges && `${plural(envChanges, "environment variable")} to update`,
                 open && `${plural(open, "conflict")} to choose`,
@@ -749,6 +755,27 @@ function ReviewStep({
                   </li>
                 );
               })}
+            </ul>
+          </section>
+        )}
+
+        {unpublished.length > 0 && (
+          <section className="sync-group" data-cloud-sync-unpublished="">
+            <div className="sync-group-head static">
+              <Icon name="cloud-off" size={14} />
+              <span>Unpublished here, still live</span>
+              <span className="sync-count">{unpublished.length}</span>
+            </div>
+            <ul className="sync-paths sync-draft-list">
+              {unpublished.map((d) => (
+                <li key={d.id}>
+                  <span className="sync-draft-label ellipsis" data-tip={d.detail ? `${d.label} (${d.detail})` : d.label} data-tip-overflow="">
+                    {d.label}
+                    <span className="muted small"> · {keepLive[d.id] ? "Will be published again" : "Will be taken offline"}</span>
+                  </span>
+                  <Switch checked={Boolean(keepLive[d.id])} onChange={(on) => setKeepLive((prev) => ({ ...prev, [d.id]: on }))} label={`Keep ${d.label} live`} />
+                </li>
+              ))}
             </ul>
           </section>
         )}
@@ -847,6 +874,7 @@ function ReviewStep({
 
         <PathList title="Content to publish" icon="upload" items={contentPlan.push.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
         <PathList title="Live content to bring here" icon="download" items={contentPlan.pull.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
+        <PathList title="Media files to bring here" icon="download" items={mediaMissing.map((path) => ({ path }))} />
         <PathList title="Files to publish" icon="upload" items={plan.push.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
         <PathList title="Files to bring here" icon="download" items={plan.pull.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
         <PathList title="Skipped files" icon="clock" tone="muted" defaultOpen={held.some((b) => /MB/.test(b.reason))} items={held.map((b) => ({ path: b.path, note: b.reason }))} />
@@ -980,6 +1008,7 @@ function DoneStep({ link, result, onClose, onCompare }: { link: CloudLinkRecord;
             ))}
           </ul>
         )}
+        {result.conflicts && result.conflicts.length > 0 && !result.publishError && <p className="muted small">Changed after you compared, so nothing was written over. Compare again and choose which version to keep.</p>}
         {result.publishError && !result.cancelled && (
           <p className="form-error" role="alert">
             {result.publishError}
@@ -997,7 +1026,7 @@ function DoneStep({ link, result, onClose, onCompare }: { link: CloudLinkRecord;
         )}
         {(result.mediaPullFailed ?? 0) > 0 && (
           <div className="form-error" role="alert">
-            {plural(result.mediaPullFailed ?? 0, "media file")} of the live content could not be brought here. Upload {result.mediaPullFailed === 1 ? "it" : "them"} again in Media.
+            {plural(result.mediaPullFailed ?? 0, "media file")} of the live content could not be brought here. The next sync tries again.
           </div>
         )}
         {formNotes.length > 0 && (

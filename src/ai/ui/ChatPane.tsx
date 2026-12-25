@@ -15,6 +15,7 @@
  */
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { onDesktopEvent, onOpenCanvas } from "../../desktop/browser";
+import { isDesktop } from "../../desktop/desktop";
 import { isCommandMod } from "../../lib/shortcuts";
 import { pageOf, viewKey } from "../../lib/routes";
 import { store, useStore, type Store } from "../../lib/store";
@@ -714,7 +715,7 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
             navigate("/");
           }}
         >
-          The chat is removed from this browser. Changes it made to the site stay.
+          The chat is removed from this {isDesktop() ? "computer" : "browser"}. Changes it made to the site stay.
         </Confirm>
       )}
     </>
@@ -1173,7 +1174,7 @@ function ChatPane({
             rewind(target, true);
           }}
         >
-          This takes the chat back to this message and puts your site files back to how they were before it. If you edited files yourself since then, nothing is changed and the chat says which files. Drafts and other CMS content stay as they are now.
+          This takes the chat back to this message and puts your site files back to how they were before it. If you or another chat changed files since then, nothing is changed and the chat says which files. Drafts and other CMS content stay as they are now.
         </Confirm>
       )}
       {keyModal !== null && (
@@ -1322,6 +1323,12 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const box = useRef<HTMLDivElement>(null);
   // The thread's site is the active one (UI + desktop server in lockstep, N2).
   useEffect(() => {
+    // Back to a chat whose site was trashed meanwhile: there is no site to open for it.
+    if (s.sitesLoaded && !s.sites.some((x) => x.slug === site)) {
+      s.toast("This chat’s site is not here any more. If it is in Trash, restore it to open the chat.", "info");
+      navigate("/", { replace: true });
+      return;
+    }
     if (s.slug !== site || (!s.ready && !s.loadError)) void switchSite(site, { keepRoute: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [site]);

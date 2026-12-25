@@ -465,9 +465,16 @@ describe("Rewind chat & files", () => {
     const sent = rt.thread.items.find((i) => i.kind === "user")!;
     const before = rt.thread.messages.length;
     expect(await rt.rewindToTurn(sent.id, true)).toBeNull();
-    expect(revert).toHaveBeenCalledWith("abc", null, false);
+    expect(revert).toHaveBeenCalledWith("abc", null, false, [], rt.thread.id);
     expect(rt.thread.messages.length).toBe(before);
-    expect(rt.thread.items.at(-1)).toMatchObject({ kind: "notice", tone: "error", text: expect.stringMatching(/You changed files after that message.*src\/pages\/index\.astro/) });
+    expect(rt.thread.items.at(-1)).toMatchObject({ kind: "notice", tone: "error", text: expect.stringMatching(/Files were changed outside this chat after that message.*src\/pages\/index\.astro/) });
+  });
+
+  it("tells a CLI agent's turn which chat it is part of", async () => {
+    const chats: (string | undefined)[] = [];
+    const rt = chat(async (_c, req) => (chats.push(req.agentOptions?.chatId), done("ok")), { config: () => agent("claude") });
+    await rt.send("Change the hero");
+    expect(chats).toEqual([rt.thread.id]);
   });
 });
 

@@ -1,19 +1,22 @@
 /**
  * Settings → Connect external AI: this deployment's MCP endpoint (worked out from the address
- * Studio's API calls reach Core at, never a fixed host) and copy-ready setups for Claude Desktop,
+ * Studio's API calls reach Core at, never a fixed host, and naming the open site) and copy-ready setups for Claude Desktop,
  * ChatGPT and Cursor, each with a placeholder for an agent key made below. When Core signs MCP
  * clients in with OAuth (it answers /.well-known/oauth-authorization-server), a second way: sign
  * in, no key. The agent discovery file (/.well-known/agent-cms.json) is linked for developers.
  */
 import { useEffect, useState } from "react";
 import { isLocalCore } from "../../desktop/desktop";
-import { API_BASE, desktopMcpEndpoint, mcpClients, mcpEndpoint, mcpOAuthSnippet, mcpSnippet, oauthAvailable, type McpClient } from "../../lib/mcp";
+import { API_BASE, cloudMcpEndpoint, desktopMcpEndpoint, KEY_PLACEHOLDER, mcpClients, mcpEndpoint, mcpOAuthSnippet, mcpSiteEndpoint, mcpSnippet, oauthAvailable, type McpClient } from "../../lib/mcp";
+import { useStore } from "../../lib/store";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { Button, HelpTip, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 
 export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
-  const endpoint = desktopMcpEndpoint() ?? mcpEndpoint(API_BASE, location.href);
+  const site = useStore().slug ?? "default";
+  const core = cloudMcpEndpoint() ?? desktopMcpEndpoint() ?? mcpEndpoint(API_BASE, location.href);
+  const endpoint = mcpSiteEndpoint(core, site);
   const local = isLocalCore();
   const [client, setClient] = useState<McpClient>("claude");
   const [copied, setCopied] = useState(false);
@@ -30,7 +33,7 @@ export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
       live = false;
     };
   }, []);
-  const snip = (c: McpClient) => (how === "oauth" ? mcpOAuthSnippet(c, endpoint) : mcpSnippet(c, endpoint));
+  const snip = (c: McpClient) => (how === "oauth" ? mcpOAuthSnippet(c, endpoint) : mcpSnippet(c, core, KEY_PLACEHOLDER, site));
   const snippet = snip(client);
   const copy = () =>
     void navigator.clipboard?.writeText(endpoint).then(
@@ -97,7 +100,7 @@ export function McpConnect({ onNewKey }: { onNewKey?: () => void }) {
       />
       <p className="mcp-foot muted small">
         Building an agent?{" "}
-        <a href={endpoint.replace(/\/mcp$/, "/.well-known/agent-cms.json")} target="_blank" rel="noopener" data-agent-discovery="">
+        <a href={core.replace(/\/mcp$/, "/.well-known/agent-cms.json")} target="_blank" rel="noopener" data-agent-discovery="">
           The discovery file <Icon name="external" size={12} />
         </a>{" "}
         lists every endpoint, scope and limit.

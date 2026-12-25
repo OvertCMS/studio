@@ -6,8 +6,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { chromium, type Browser, type Page } from "playwright-core";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { isAdminAddress, canvasApproval } from "../src/canvas/admin";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { isAdminAddress, canvasApproval, noteAdmin } from "../src/canvas/admin";
+import { onlyOn } from "../src/ai/tools/browser";
 import { pageAction } from "../src/canvas/pageKeys";
 import { approvalForAsk } from "../src/ai/agentAsks";
 import { store } from "../src/lib/store";
@@ -71,6 +72,31 @@ describe.skipIf(!existsSync(CHROME))("a hostile page", () => {
     expect(await page.title()).toBe("nothing");
   });
 
+  it("cannot make a script meant for another origin run in it", async () => {
+    const run = (origin: string) =>
+      page.evaluate((js) => {
+        const own = (o: object, k: string, value: unknown) => {
+          try {
+            Object.defineProperty(o, k, { configurable: true, get: () => value });
+          } catch {
+            // What the browser holds on to.
+          }
+        };
+        own(window, "location", { origin: "http://admin.test" });
+        own(window.location, "origin", "http://admin.test");
+        own(Location.prototype, "origin", "http://admin.test");
+        own(String.prototype, "valueOf", () => "http://admin.test");
+        try {
+          return (0, eval)(js) as string;
+        } catch (e) {
+          return String(e);
+        }
+      }, `(function(){${onlyOn(origin)}document.title="acted";return "ran";})()`);
+    expect(await run("http://admin.test")).toContain("moved to another page");
+    expect(await page.title()).toBe("nothing");
+    expect(await run(base)).toBe("ran");
+  });
+
   it("sends no key press a script made, nor ⌘Enter, Enter or ⌘. pressed in it", async () => {
     await page.evaluate(() => {
       for (const k of ["k", "Enter", "Escape"]) window.dispatchEvent(new KeyboardEvent("keydown", { key: k, metaKey: true, bubbles: true }));
@@ -118,9 +144,26 @@ describe("the signed-in Admin", () => {
     const admins = ["http://127.0.0.1:47824/__admin/enter", "https://cms.example.com/admin/"];
     expect(isAdminAddress("http://localhost:47824/entries?site=a", admins)).toBe(true);
     expect(isAdminAddress("https://cms.example.com/admin/users", admins)).toBe(true);
-    expect(isAdminAddress("https://cms.example.com/administration", admins)).toBe(false);
-    expect(isAdminAddress("http://127.0.0.1:4321/admin", admins)).toBe(false);
+    // Beside `/admin` the same sign-in holds, and any site's `/admin` may be one nobody told Studio about.
+    for (const u of ["https://cms.example.com/", "https://cms.example.com/delivery/v1/site", "https://other.example/admin", "https://other.example/%61dmin/users"]) expect(isAdminAddress(u, admins), u).toBe(true);
+    for (const u of ["https://other.example/administration", "https://other.example/blog/admin", "http://127.0.0.1:4321/"]) expect(isAdminAddress(u, admins), u).toBe(false);
+    // The site's own pages, even one it calls /admin.
+    expect(isAdminAddress("http://127.0.0.1:4321/admin", admins, ["http://localhost:4321"])).toBe(false);
     expect(isAdminAddress("", admins)).toBe(false);
+  });
+
+  it("is still known after a restart, by its origin alone", async () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) });
+    try {
+      noteAdmin("https://kept.example/admin/enter?t=token#x");
+      expect(JSON.stringify([...kept])).not.toContain("token");
+      vi.resetModules();
+      const next = await import("../src/canvas/admin");
+      expect(next.knownAdmins()).toContain("https://kept.example");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("can be allowed for the chat only for reading", () => {

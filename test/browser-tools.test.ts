@@ -3,11 +3,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   url: "http://127.0.0.1:4321/",
+  /** The page that is really there while `url` is still loading; and one a script moves to right after the check. */
+  committed: null as string | null,
+  movesTo: null as string | null,
   failure: null as string | null,
   controller: null as null | { view(): string | null; reveal(): void; mobile(): boolean; setMobile(m: boolean): void },
   opened: 0,
   did: [] as string[],
 }));
+
+/** As a page answers for itself: a script for another origin ends at its first statement. */
+const inPage = (js: string) => {
+  const here = new URL(h.movesTo ?? h.committed ?? h.url).origin;
+  const only = /if\(window\.location\.origin!==("[^"]*")\)throw new Error\(("[^"]*")\);/.exec(js);
+  if (only && JSON.parse(only[1]!) !== here) throw new Error(JSON.parse(only[2]!) as string);
+};
 
 vi.mock("../src/desktop/browser", () => ({
   hasNativeCanvas: () => true,
@@ -20,10 +30,12 @@ vi.mock("../src/desktop/browser", () => ({
   viewFailure: () => h.failure,
   openCanvas: () => void h.opened++,
   canvasApi: {
-    state: async () => ({ url: h.url, loading: false }),
+    state: async () => ({ url: h.url, committed: h.committed ?? h.url, loading: false }),
+    screenshot: async () => ((h.committed = h.movesTo), { mediaType: "image/jpeg", data: "" }),
     navigate: async (_id: string, url: string) => void h.did.push(`go ${url}`),
-    run: async () => (h.did.push("run"), 1),
+    run: async (_id: string, body: string) => (inPage(body), h.did.push("run"), 1),
     eval: async (_id: string, expr: string) => {
+      inPage(expr);
       const name = /return c\.(\w+)\(/.exec(expr)?.[1];
       if (name === "click" || name === "fill" || name === "outline") h.did.push(name);
       return expr.includes("idle") ? { ready: true } : name === "logs" ? [] : name === "outline" ? { title: "" } : null;
@@ -36,7 +48,7 @@ vi.mock("../src/desktop/desktop", async (real) => ({
   call: async () => ({ url: "http://127.0.0.1:47824/__admin/enter?t=token" }),
 }));
 
-import { browserClickTool, browserEvalTool, browserNavigateTool, browserSnapshotTool } from "../src/ai/tools/browser";
+import { browserClickTool, browserEvalTool, browserNavigateTool, browserScreenshotTool, browserSnapshotTool, browserWaitTool, reviewPageTool } from "../src/ai/tools/browser";
 import type { ToolEnv } from "../src/ai/tools/kit";
 import type { Approval } from "../src/ai/types";
 
@@ -46,7 +58,7 @@ const envWith = (yes: boolean, onAsk?: () => void) =>
 const ADMIN = "http://127.0.0.1:47824/entries?token=abc";
 
 beforeEach(() => {
-  Object.assign(h, { url: "http://127.0.0.1:4321/", failure: null, opened: 0, did: [], controller: { view: () => "v", reveal: () => undefined, mobile: () => false, setMobile: () => undefined } });
+  Object.assign(h, { url: "http://127.0.0.1:4321/", committed: null, movesTo: null, failure: null, opened: 0, did: [], controller: { view: () => "v", reveal: () => undefined, mobile: () => false, setMobile: () => undefined } });
   cards.length = 0;
 });
 afterEach(() => vi.useRealTimers());
@@ -92,6 +104,38 @@ describe("on the signed-in Admin", () => {
   it("asks before it goes there", async () => {
     await expect(browserNavigateTool.run(envWith(false), { url: "http://localhost:47824/users" })).rejects.toThrow(/declined/);
     expect(h.did).toEqual([]);
+  });
+
+  it("asks for the page that is there, not for the one still loading", async () => {
+    Object.assign(h, { url: "http://127.0.0.1:4321/slow", committed: ADMIN });
+    await expect(browserEvalTool.run(envWith(false), { script: "return 1" })).rejects.toThrow(/declined/);
+    await expect(browserSnapshotTool.run(envWith(false), {})).rejects.toThrow(/declined/);
+    expect(h.did).toEqual([]);
+  });
+
+  it("neither acts nor reads when the page turns into it after the check", async () => {
+    h.movesTo = ADMIN;
+    for (const [tool, input] of [
+      [browserClickTool, { label: "Delete" }],
+      [browserSnapshotTool, {}],
+      [browserEvalTool, { script: "return 1" }],
+      [browserScreenshotTool, {}],
+    ] as const) {
+      h.committed = null;
+      await expect(tool.run(envWith(true), input), tool.name).rejects.toThrow(/moved to another page/);
+    }
+    expect(h.did).toEqual([]);
+  });
+
+  it("stops waiting for a text, and reviews nothing, once the page is the Admin", async () => {
+    h.movesTo = ADMIN;
+    const wait = browserWaitTool.run(envWith(true), { text: "Published", timeoutMs: 3000 });
+    setTimeout(() => (h.committed = ADMIN), 50);
+    await expect(wait).rejects.toThrow(/moved to another page/);
+    h.committed = null;
+    const review = (await reviewPageTool.run(envWith(true), {})) as { output: { desktop: unknown }; images?: unknown[] };
+    expect(JSON.stringify(review.output.desktop)).toContain("moved to another page");
+    expect(review.images).toBeUndefined();
   });
 
   it("asks nothing on the site itself", async () => {

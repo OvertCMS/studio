@@ -7,7 +7,7 @@
  * prefix. Core asks for a fresh second step to make or revoke one.
  */
 import { useEffect, useState } from "react";
-import { apiKeys as api } from "../../lib/api";
+import { apiKeys as api, currentSite } from "../../lib/api";
 import { agentPrompt } from "../../lib/mcp";
 import { PRESET_SCOPES } from "../../lib/permissions";
 import { store, useStore } from "../../lib/store";
@@ -129,16 +129,16 @@ function Advanced({ value, onChange, writes }: { value: Limits; onChange: (l: Li
 }
 
 /** The prompt Core writes for a new key, while its secret is still here; nothing if it cannot. */
-function KeyPrompt({ secret }: { secret: string }) {
+function KeyPrompt({ secret, site }: { secret: string; site: string }) {
   const [prompt, setPrompt] = useState<string | null | undefined>(undefined);
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     let live = true;
-    void agentPrompt(secret).then((p) => live && setPrompt(p));
+    void agentPrompt(secret, site).then((p) => live && setPrompt(p));
     return () => {
       live = false;
     };
-  }, [secret]);
+  }, [secret, site]);
   if (prompt === undefined) return <p className="muted small">Writing the prompt for this key…</p>;
   if (!prompt) return null;
   return (
@@ -180,14 +180,15 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
   const [limits, setLimits] = useState<Limits>(NO_LIMITS);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [created, setCreated] = useState<{ key: string; name: string; prompt: boolean } | null>(null);
+  const [created, setCreated] = useState<{ key: string; name: string; site: string; prompt: boolean } | null>(null);
   const choose = (p: ApiKeyPreset) => setScopes([...PRESET_SCOPES[p]]);
   const submit = async () => {
     setBusy(true);
     setError(null);
+    const site = currentSite();
     try {
       const r = await api.create({ ...apiKeyInput(name, preset, scopes, env, expires || undefined), ...limitsInput(limits) });
-      setCreated({ key: r.plaintextKey, name: name.trim(), prompt: scopes.includes("schema:read") });
+      setCreated({ key: r.plaintextKey, name: name.trim(), site, prompt: scopes.includes("schema:read") });
       onCreated();
     } catch (err) {
       if (!cancelled(err)) setError(errorText(err));
@@ -210,7 +211,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
       >
         <div className="set-form" data-key-created>
           <OneTimeSecret value={created.key} label="API key" />
-          {created.prompt && <KeyPrompt secret={created.key} />}
+          {created.prompt && <KeyPrompt secret={created.key} site={created.site} />}
         </div>
       </Modal>
     );

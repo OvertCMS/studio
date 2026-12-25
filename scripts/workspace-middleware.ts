@@ -51,11 +51,40 @@ const FORBIDDEN_SOURCE_RULES: Array<{ name: string; re: RegExp }> = [
   { name: "shell execution", re: /\b(?:execSync|execFileSync|spawnSync|execFile|child_process)\b/ },
   { name: "process internals", re: /\bprocess\s*(?:\?\s*)?\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b/ },
   { name: "process internals", re: /\bgetBuiltinModule\b|\bprocess\s*(?:\?\s*\.\s*)?\[/ },
+  // Under another name, or taken apart: what is done with it then no longer says `process`.
+  { name: "process internals", re: /\b(?:const|let|var)\s+[\w$]+\s*(?::[^=;\n]+)?=\s*\(*\s*process\s*(?:[;,)!\n]|as\b|$)|[\w$\])]\s*=\s*\(*\s*process\s*(?:;|!|as\b)/ },
+  { name: "process internals", re: /\{[^{}]*(?:\[|\.\.\.|\b(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b)[^{}]*\}\s*=\s*\(*\s*process\b/ },
+  { name: "hidden name", re: /[\w$)\]]\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\+\s*["'`]/ },
   { name: "global process escape", re: /\b(?:globalThis|global|window)\s*(?:\?\s*\.\s*)?\[\s*["'`]process["'`]\s*\]|\bglobalThis\s*(?:\?\s*)?\.\s*process\b/ },
   { name: "non-node runtime", re: /\b(?:Deno|Bun)\s*\./ },
   { name: "dynamic code eval", re: /\b(?:eval\s*\(|new\s+Function\s*\(|Function\s*\(\s*["'`]|constructor\s*\(\s*["'`])/ },
   { name: "astro ssr prerender disable", re: /\bexport\s+const\s+prerender\s*=\s*false\b/i },
 ];
+
+// Folders of the computer itself, which no site has at its root: `/logo.svg` and `/src/a.ts` are the site's.
+const SYSTEM_PATH = /^(?:file:|[A-Za-z]:[\\/]|\/+(?:@fs|Users|Volumes|Applications|Library|System|private|etc|var|usr|opt|tmp|root|proc)\/)/;
+const LOADED = new RegExp(String.raw`(?:\bfrom${GAP}|\bimport${GAP}(?:\(${GAP})?)["'${TICK}]([^"'${TICK}\n]+)["'${TICK}]`, "g");
+const GLOB = /\bimport\s*\.\s*meta\s*\.\s*glob\w*\s*(?:<[^()]*>)?\s*\(([^)]*)\)/g;
+const GLOB_PATH = /["'`]!?([./][^"'`\n]*)["'`]/g;
+
+/** A file that code in `clean` loads from outside the site's folder, by its path. */
+function loadsFromOutside(clean: string, content: string): boolean {
+  const outside = (raw: string) => {
+    const path = raw.split("?")[0]!;
+    if (SYSTEM_PATH.test(path)) return true;
+    const relative = path.startsWith(".");
+    // How deep in the site it is; a package's own path may not climb at all.
+    let depth = relative ? clean.split("/").length - 1 : 0;
+    for (const part of path.split("/")) {
+      if (part === "" || part === ".") continue;
+      if (part !== "..") depth++;
+      else if (depth === 0 || !(relative || path.startsWith("/"))) return true;
+      else depth--;
+    }
+    return false;
+  };
+  return [...content.matchAll(LOADED)].some((m) => outside(m[1]!)) || [...content.matchAll(GLOB)].some((m) => [...m[1]!.matchAll(GLOB_PATH)].some((l) => outside(l[1]!)));
+}
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -157,6 +186,7 @@ export function validateSourceCode(clean: string, content: string): string | nul
       return `Blocked ${rule.name} in ${clean}: Studio workspaces are confined to static websites only.`;
     }
   }
+  if (loadsFromOutside(clean, content)) return `Blocked import from outside the site in ${clean}: Studio workspaces are confined to static websites only.`;
   return null;
 }
 

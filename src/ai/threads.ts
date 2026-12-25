@@ -543,17 +543,18 @@ export function cleanAutoTitle(raw: string): string {
   return cleaned;
 }
 
-/** Updates a thread's title automatically (only if the user has not manually renamed it). */
-export function autoTitleThread(id: string, title: string, scope = activeScopeId()): boolean {
+/** Updates a thread's title automatically: over a name given by hand only with `replace` (the person asked for a new one). */
+export function autoTitleThread(id: string, title: string, scope = activeScopeId(), replace = false): boolean {
   const name = cleanAutoTitle(title);
   if (!name) return false;
   const t = loadThread(id, scope);
-  if (!t || t.renamed || name === t.title) return false;
-  markDesktopChat(id, { title: name }, scope);
+  if (!t || (!replace && (t.renamed || name === t.title))) return false;
+  const marks = { title: name, ...(replace ? { renamed: false } : {}) };
+  markDesktopChat(id, marks, scope);
   if (local()) {
     writeSite(
       t.site,
-      readSiteLocal(t.site, scope).map((x) => (x.id === id ? { ...x, title: name } : x)),
+      readSiteLocal(t.site, scope).map((x) => (x.id === id ? { ...x, ...marks } : x)),
       scope,
     );
   }

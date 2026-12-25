@@ -17,30 +17,56 @@ const parse = (u: string | null | undefined): URL | null => {
 };
 const hostOf = (u: URL) => u.host.replace(/^127\.0\.0\.1(?=:|$)/, "localhost");
 
-/** Whether an address is on one of these admins: its whole site, or its folder for an admin at `/admin`. */
-export function isAdminAddress(url: string, admins: readonly string[]): boolean {
+const inAdminFolder = (u: URL) => {
+  let path = u.pathname;
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // Not an encoding: the path as it is.
+  }
+  return /^\/+admin(?:\/|$)/i.test(path);
+};
+
+/**
+ * Whether an address is the signed-in Admin's: anywhere on the origin of a known admin (a page beside
+ * `/admin` holds the same sign-in), or any site's `/admin`. Never the site's own dev server or preview.
+ */
+export function isAdminAddress(url: string, admins: readonly string[], own: readonly (string | null | undefined)[] = []): boolean {
   const u = parse(url);
-  if (!u) return false;
-  return admins.some((a) => {
+  if (!u || !/^https?:$/.test(u.protocol)) return false;
+  const here = (a: string | null | undefined) => {
     const b = parse(a);
-    if (!b || b.protocol !== u.protocol || hostOf(b) !== hostOf(u)) return false;
-    const folder = /^\/admin(?=\/|$)/.exec(b.pathname)?.[0];
-    return !folder || u.pathname === folder || u.pathname.startsWith(`${folder}/`);
-  });
+    return Boolean(b && b.protocol === u.protocol && hostOf(b) === hostOf(u));
+  };
+  return !own.some(here) && (admins.some(here) || inAdminFolder(u));
 }
 
-/** Admins opened from Studio since it started. */
+/** Where the admins opened from Studio are, kept: their sign-in outlives a restart. */
+const OPENED_KEY = "overtcms.studio.adminOrigins";
 const opened = new Set<string>();
-/** Remembers an admin's address, without its query (it may carry a sign-in token). */
+try {
+  const saved: unknown = JSON.parse(localStorage.getItem(OPENED_KEY) ?? "[]");
+  if (Array.isArray(saved)) for (const a of saved) if (typeof a === "string" && parse(a)) opened.add(a);
+} catch {
+  // Nothing readable was kept.
+}
+/** Remembers an admin's origin: never its path or query (it may carry a sign-in token). */
 export function noteAdmin(url: string) {
   const u = parse(url);
-  if (u) opened.add(`${u.origin}${u.pathname}`);
+  if (!u || opened.has(u.origin)) return;
+  opened.add(u.origin);
+  try {
+    localStorage.setItem(OPENED_KEY, JSON.stringify([...opened]));
+  } catch {
+    // Not kept, but known until Studio quits.
+  }
 }
 
 /** The admins known without asking: those opened, and the Cloud project's. */
 export function knownAdmins(): string[] {
   const cloud = isCloudMode() ? activeCloudProject()?.adminUrl : null;
-  return [...opened, ...(cloud ? [cloud] : [])];
+  if (cloud) noteAdmin(cloud);
+  return [...opened];
 }
 
 /** Sites whose admin was looked up, and when: finding there is none takes the app a few seconds. */

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { API_BASE, KEY_PLACEHOLDER, MCP_CLIENTS, coreHref, desktopMcpEndpoint, mcpClients, mcpEndpoint, mcpOAuthSnippet, mcpSnippet } from "../src/lib/mcp";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { API_BASE, KEY_PLACEHOLDER, MCP_CLIENTS, agentPrompt, cloudMcpEndpoint, coreHref, desktopMcpEndpoint, mcpClients, mcpEndpoint, mcpOAuthSnippet, mcpSiteEndpoint, mcpSnippet } from "../src/lib/mcp";
 
 describe("the MCP endpoint", () => {
   it("is the origin of a relative (proxied) API base, as the browser sees it, plus /mcp", () => {
@@ -92,5 +92,45 @@ describe("signing in with OAuth, and Core's other addresses", () => {
   it("finds /.well-known and /agent beside the API's origin", () => {
     expect(coreHref("/.well-known/agent-cms.json", "/admin-api/v1", "http://127.0.0.1:5191/settings/connect")).toBe("http://127.0.0.1:5191/.well-known/agent-cms.json");
     expect(coreHref("/agent/v1/prompt", "https://core.example.net/admin-api/v1", "https://studio.example.com/")).toBe("https://core.example.net/agent/v1/prompt");
+  });
+});
+
+describe("naming the site, since a key opens one site only", () => {
+  const endpoint = "https://studio.example.com/mcp";
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("each client gets it the way it can send it, the default site too", () => {
+    for (const site of ["default", "second"]) {
+      expect(JSON.parse(mcpSnippet("claude", endpoint, KEY_PLACEHOLDER, site).text).mcpServers.overtcms.env).toEqual({ OVERTCMS_URL: endpoint, OVERTCMS_API_KEY: KEY_PLACEHOLDER, OVERTCMS_SITE: site });
+      expect(JSON.parse(mcpSnippet("cursor", endpoint, KEY_PLACEHOLDER, site).text).mcpServers.overtcms).toEqual({ url: endpoint, headers: { Authorization: `Bearer ${KEY_PLACEHOLDER}`, "X-OvertCMS-Site": site } });
+      expect(JSON.parse(mcpSnippet("chatgpt", endpoint, KEY_PLACEHOLDER, site).text).headers).toEqual({ Authorization: `Bearer ${KEY_PLACEHOLDER}`, "X-OvertCMS-Site": site });
+    }
+  });
+
+  it("the address alone (copied, or for OAuth) carries it, encoded", () => {
+    expect(mcpSiteEndpoint(endpoint, "second")).toBe("https://studio.example.com/mcp?site=second");
+    expect(mcpSiteEndpoint(endpoint, "a&b c")).toBe("https://studio.example.com/mcp?site=a%26b%20c");
+    for (const c of MCP_CLIENTS) expect(mcpOAuthSnippet(c, mcpSiteEndpoint(endpoint, "second")).text).toContain("/mcp?site=second");
+  });
+
+  it("the card shows the open site's setups, and changes with it", () => {
+    const card = readFileSync(new URL("../src/pages/settings/McpConnect.tsx", import.meta.url), "utf8");
+    expect(card).toMatch(/const site = useStore\(\)\.slug/);
+    expect(card).toMatch(/const endpoint = mcpSiteEndpoint\(core, site\)/);
+    expect(card).toMatch(/mcpSnippet\(c, core, KEY_PLACEHOLDER, site\)/);
+  });
+
+  it("in Cloud, clients reach the project's own address", () => {
+    expect(cloudMcpEndpoint("https://field-notes.example.com/delivery/v1")).toBe("https://field-notes.example.com/mcp");
+    expect(cloudMcpEndpoint()).toBeNull();
+  });
+
+  it("asks Core for a key's prompt on the key's site", async () => {
+    vi.stubGlobal("location", { href: "https://studio.example.com/settings/connect" });
+    const fetched = vi.fn(async (_url: string, _init?: RequestInit) => new Response("# The site"));
+    vi.stubGlobal("fetch", fetched);
+    expect(await agentPrompt("ocms_test_key", "second")).toBe("# The site");
+    expect(fetched.mock.calls[0]![0]).toBe("https://studio.example.com/agent/v1/prompt");
+    expect(fetched.mock.calls[0]![1]!.headers).toMatchObject({ Authorization: "Bearer ocms_test_key", "X-OvertCMS-Site": "second" });
   });
 });

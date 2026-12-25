@@ -6,10 +6,12 @@
 import { useEffect } from "react";
 import { stopRuntimesElsewhere } from "../ai/runtime";
 import { desktop, desktopInfo, isDesktop, isLocalCore } from "../desktop/desktop";
-import { activeCloudProject, cloudState, isCloudMode, useCloud } from "../lib/cloud";
+import { loadConfig } from "../lib/api";
+import { activeCloudProject, cloudState, isCloudMode, setActiveCloudProject, trashCloudSite, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
 import { getSyncStatus, isSyncRunning, refreshSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
+import { dropUnsaved } from "../lib/unsaved";
 import { resetWorkspacePreview } from "../lib/workspace";
 import { navigate } from "../router";
 
@@ -98,19 +100,23 @@ export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready"
   return { tone: "none", text: "Not published yet" };
 }
 
-/** Switches the active site. False when a sync is running or the site open now has changes that could not be saved. */
-export async function switchSite(slug: string, options?: { keepRoute?: boolean }): Promise<boolean> {
-  if (isSyncRunning()) {
+/**
+ * Switches the active site, or, for the one already open, makes the app's server agree that it is.
+ * False when a sync is running or the site open now has changes that could not be saved. `gone`: the
+ * site open now was moved to Trash.
+ */
+export async function switchSite(slug: string, options?: { keepRoute?: boolean; gone?: boolean }): Promise<boolean> {
+  const prevSlug = store.slug;
+  const switchingAway = Boolean(prevSlug && prevSlug !== slug);
+  if (switchingAway && isSyncRunning()) {
     store.toast("Wait for Cloud sync to finish before switching sites.", "info");
     return false;
   }
-  const prevSlug = store.slug;
-  const switchingAway = Boolean(prevSlug && prevSlug !== slug);
   // Save/validate pending drafts BEFORE mutating the desktop server's active site (B4).
-  if (switchingAway) {
+  if (switchingAway && !options?.gone) {
     const saved = await store.flush().catch(() => false);
     if (!saved) {
-      store.toast("Some changes could not be saved yet. Fix or save them before switching sites.", "error");
+      store.toast(store.unsavedReason, "error");
       return false;
     }
   }
@@ -121,10 +127,11 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean }
       await desktop.setActiveSite(slug);
     } catch (err) {
       store.toast(err instanceof Error ? err.message : `Could not switch to site "${slug}".`, "error");
-      return false;
+      // Off a trashed site the window moves all the same: the server has left it already.
+      if (!options?.gone) return false;
     }
   }
-  const ok = await store.openSite(slug);
+  const ok = await store.openSite(slug, { gone: options?.gone });
   if (!ok && desktopSwitch && prevSlug && prevSlug !== slug) {
     // Roll back desktop active site so UI and server never diverge (B4).
     await desktop.setActiveSite(prevSlug).catch(() => undefined);
@@ -141,4 +148,39 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean }
     }
   }
   return ok;
+}
+
+/**
+ * Moves the open site to Trash, and the window with its chat, Canvas and agents to another one: on
+ * this computer the site the app's server went to, in Cloud another Studio site (or none, when it
+ * was the last). Rejects with the reason when the site was not moved.
+ */
+export async function trashOpenSite(slug: string): Promise<void> {
+  if (isSyncRunning()) throw new Error("Wait for Cloud sync to finish before moving a site to Trash.");
+  // What is typed but not sent goes to Trash with the site, for Restore.
+  if (!(await store.flush().catch(() => false))) throw new Error(store.unsavedReason);
+  const project = isCloudMode() ? activeCloudProject() : null;
+  if (project) await trashCloudSite(project.id, slug);
+  else await desktop.trashLocalSite(slug);
+  dropUnsaved();
+  await store.loadSites().catch(() => undefined);
+  if (project) {
+    const left = cloudState().studioSites.filter((x) => x.status === "running" && !(x.projectId === project.id && x.siteSlug === slug));
+    const next = left.find((x) => x.projectId === project.id) ?? left[0];
+    if (next?.projectId === project.id) await switchSite(next.siteSlug, { gone: true });
+    else {
+      const { clearCloudRuntime, openCloudStudioSite } = await import("./cloudSession");
+      if (next) await openCloudStudioSite(next);
+      else {
+        clearCloudRuntime();
+        setActiveCloudProject(null);
+        await store.resetProject();
+      }
+    }
+  } else {
+    const server = (await loadConfig()).desktop?.activeSite;
+    const next = chooseSite(store.sites.filter((x) => x.slug !== slug), [server], store.defaultSite);
+    if (next) await switchSite(next, { gone: true });
+  }
+  navigate("/sites");
 }

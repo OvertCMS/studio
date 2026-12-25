@@ -10,7 +10,7 @@
  * GH_TOKEN (used by `gh`). Zero dependencies; the unit test is test/updater-manifest.test.ts.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,13 +36,31 @@ export function rewriteManifest(manifest, release) {
   return { ...manifest, platforms };
 }
 
-/** Throws unless every platform can be downloaded from this release, and both Macs are there. */
-export function verifyManifest(manifest, { repo, tag, assets }) {
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const decode = (s) => (typeof s === "string" && s.trim() && BASE64.test(s.trim()) ? Buffer.from(s.trim(), "base64") : null);
+
+/** The id of the key in a minisign file (a public key or a signature), which Tauri keeps in base64; null if it is not one. */
+export function signingKeyId(file, bytes) {
+  const line = decode(file)?.toString("utf8").split(/\r?\n/)[1];
+  const data = decode(line);
+  // Two bytes of algorithm, then eight of key id.
+  return data?.length === bytes ? data.subarray(2, 10).toString("hex") : null;
+}
+const PUBLIC_KEY_BYTES = 42;
+const SIGNATURE_BYTES = 74;
+
+/** Throws unless every platform can be downloaded from this release, signed with the key apps check, and both Macs are there. */
+export function verifyManifest(manifest, { repo, tag, assets, pubkey }) {
+  const appKey = signingKeyId(pubkey, PUBLIC_KEY_BYTES);
+  if (!appKey) throw new Error("tauri.conf.json has no valid updater public key.");
   const version = tag.replace(/^v/, "");
   if (manifest.version !== version) throw new Error(`latest.json version "${manifest.version}" != "${version}"`);
   for (const name of new Set([...PLATFORMS, ...Object.keys(manifest.platforms ?? {})])) {
     const entry = manifest.platforms?.[name];
     if (!entry?.signature || !entry.url) throw new Error(`latest.json missing required platform "${name}"`);
+    const key = signingKeyId(entry.signature, SIGNATURE_BYTES);
+    if (!key) throw new Error(`latest.json: the signature for "${name}" is not a valid one.`);
+    if (key !== appKey) throw new Error(`latest.json: "${name}" was signed with another key than the one installed apps check, so they would refuse the update.`);
     const asset = assets.find((a) => downloadUrl(repo, tag, a.name) === entry.url);
     if (!asset) throw new Error(`latest.json URL for "${name}" is not a published download of ${tag}: ${entry.url}`);
     if ((asset.state && asset.state !== "uploaded") || !asset.size) throw new Error(`${asset.name} did not finish uploading.`);
@@ -58,7 +76,8 @@ function main(step) {
   const { REPO: repo, TAG: tag, RELEASE_ID: id } = process.env;
   if (!repo || !tag || !id || !["rewrite", "verify"].includes(step)) throw new Error("Usage: REPO=… TAG=… RELEASE_ID=… updater-manifest.mjs rewrite|verify");
   const assets = JSON.parse(gh("api", "--paginate", "--slurp", `repos/${repo}/releases/${id}/assets?per_page=100`)).flat();
-  const release = { repo, tag, assets };
+  const { pubkey } = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).plugins.updater;
+  const release = { repo, tag, assets, pubkey };
   const latest = assets.find((a) => a.name === "latest.json");
   if (!latest) throw new Error(`latest.json was not uploaded to draft release ${tag}`);
   const manifest = JSON.parse(gh("api", "-H", "Accept: application/octet-stream", `repos/${repo}/releases/assets/${latest.id}`));

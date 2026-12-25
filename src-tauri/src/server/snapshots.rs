@@ -9,6 +9,8 @@
 //!
 //! Everything is written to a temporary file and renamed, and checked against its SHA-256 when it is
 //! read back. The oldest snapshots are dropped when there are too many or they take too much space.
+//! A history that cannot be read back is never taken for an empty one: it is set aside, whole, and a
+//! new one starts from the files as they are.
 //!
 //! While an agent of the person's works in the folder, what it changed waits (`turns.rs`) until its
 //! turn ends, so another snapshot in between never passes its files off as the person's.
@@ -36,6 +38,9 @@ const MAX_STORE_BYTES: u64 = 1024 * 1024 * 1024;
 /// The store is tidied on the first snapshot after a launch, then each time this much was added.
 const TIDY_EVERY: usize = 50;
 const TIDY_BYTES: u64 = 64 * 1024 * 1024;
+/// Keys and passwords: their content is never kept, so they are in no snapshot and no Undo.
+const PRIVATE_EXT: &[&str] = &["pem", "key", "p12"];
+const PRIVATE_NAMES: &[&str] = &[".npmrc", ".netrc"];
 const MAX_DIFF_BYTES: usize = 64 * 1024;
 /// Text files past this are compared as binary ones.
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
@@ -78,7 +83,37 @@ struct Commit {
     owner: Owner,
     message: String,
     at: u64,
+    /// The chat whose work it is, when it is an agent's or an undo and that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<String>,
     files: Manifest,
+}
+
+/// Why the newest snapshot could not be read.
+#[derive(Debug)]
+enum Lost {
+    /// It is not there, or not what was written.
+    Damaged,
+    /// The disk did not give it: it may well be fine.
+    Unreadable(String),
+}
+
+impl From<Lost> for String {
+    fn from(lost: Lost) -> Self {
+        match lost {
+            Lost::Damaged => "The site's undo history is damaged.".into(),
+            Lost::Unreadable(e) => format!("The site's undo history could not be read: {e}"),
+        }
+    }
+}
+
+/// Who changed a file since a snapshot, other than the chat that asks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum By {
+    /// An agent, in a chat nobody noted.
+    Unknown,
+    OtherChat,
+    Person,
 }
 
 #[derive(Clone, PartialEq)]
@@ -113,6 +148,8 @@ pub struct Snapshots {
     dir: PathBuf,
     pub(super) root: PathBuf,
     pub(super) turns: Turns,
+    /// The chat this is used for: what it changes is noted as its work.
+    pub(super) chat: Option<String>,
     memory: Arc<Mutex<Memory>>,
 }
 
@@ -129,13 +166,19 @@ pub fn forget(config_dir: &Path, folder: &Path) -> Result<(), String> {
     let memory = memory_of(&dir);
     let mut mem = memory.lock().unwrap_or_else(|e| e.into_inner());
     *mem = Memory::default();
-    for d in [dir.with_extension("git"), dir] {
+    for d in set_aside(&dir).into_iter().chain([dir.with_extension("git"), dir]) {
         match fs::remove_dir_all(&d) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(format!("Could not delete the site's undo history: {e}")),
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Damaged histories of the same folder, kept beside its store.
+fn set_aside(dir: &Path) -> Vec<PathBuf> {
+    let beside = dir.parent().and_then(|d| fs::read_dir(d).ok());
+    beside.into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_stem() == dir.file_name() && p.extension().is_some_and(|e| e.to_string_lossy().starts_with("damaged-"))).collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -152,6 +195,11 @@ fn random_hex() -> String {
 fn ignored(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     IGNORED.contains(&low.as_str()) || low.starts_with(".preview-dist") || low == ".env" || low.starts_with(".env.") || low.starts_with(TEMP_PREFIX)
+}
+
+fn private(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    PRIVATE_NAMES.contains(&name.as_str()) || name.rsplit_once('.').is_some_and(|(_, ext)| PRIVATE_EXT.contains(&ext))
 }
 
 const TEMP_PREFIX: &str = ".studio-tmp-";
@@ -193,8 +241,42 @@ pub fn changed_at(root: &Path, rel: &str) -> Option<SystemTime> {
     }
 }
 
+/// Hands what was written to the disk. `sync_all` also has the disk empty its own cache, which is
+/// too slow for every file: one at the end covers those before it.
+fn flush(f: &fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    f.sync_all()
+}
+
+/// Gives a file, and the folders it is in, exactly the names in `rel`. Where the disk does not tell
+/// cases apart, writing `Header.astro` over `header.astro` may keep the old name.
+pub(super) fn respell(root: &Path, rel: &str) -> std::io::Result<()> {
+    let mut cur = root.to_path_buf();
+    for part in Path::new(rel).components() {
+        cur.push(part);
+        let real = fs::canonicalize(&cur)?;
+        if real.parent() == cur.parent() && real.file_name() != cur.file_name() {
+            fs::rename(&real, &cur)?;
+        }
+    }
+    Ok(())
+}
+
+/// The file at this path under the name the disk has for it.
+pub(super) fn spelled(root: &Path, rel: &str) -> Option<String> {
+    fs::canonicalize(root.join(rel)).ok()?.strip_prefix(root).ok()?.to_str().map(str::to_string)
+}
+
 /// Writes a file whole or not at all.
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
     let tmp = dir.join(format!("{TEMP_PREFIX}{}", random_hex()));
     let res = (|| {
@@ -207,6 +289,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
         }
         #[cfg(not(unix))]
         let _ = mode;
+        flush(&f)?;
         drop(f);
         fs::rename(&tmp, path)
     })();
@@ -227,8 +310,9 @@ fn not_saved(e: String) -> Fail {
     fail(StatusCode::INTERNAL_SERVER_ERROR, "snapshot_failed", format!("Studio could not save a snapshot of the site first, so nothing was changed. {e}"))
 }
 
-fn unknown_commit(what: &str, sha: &str) -> Fail {
-    fail(StatusCode::BAD_REQUEST, "invalid_commit", format!("{what} \"{sha}\" was not found."))
+/// A chat's id as Studio's window sent it.
+pub fn chat_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_string)
 }
 
 impl Snapshots {
@@ -238,7 +322,12 @@ impl Snapshots {
 
     pub fn at(config_dir: &Path, root: &Path, turns: Turns) -> Self {
         let dir = store_dir(config_dir, root);
-        Self { memory: memory_of(&dir), dir, root: root.to_path_buf(), turns }
+        Self { memory: memory_of(&dir), dir, root: root.to_path_buf(), turns, chat: None }
+    }
+
+    /// The same store, used for a chat.
+    pub fn by(&self, chat: Option<String>) -> Self {
+        Self { chat, ..self.clone() }
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, Memory> {
@@ -256,12 +345,70 @@ impl Snapshots {
         self.head_id().unwrap_or_default()
     }
 
-    fn load(&self, id: &str) -> Option<Commit> {
-        serde_json::from_slice(&fs::read(self.dir.join("commits").join(format!("{id}.json"))).ok()?).ok()
+    fn read_commit(&self, id: &str) -> Result<Commit, Lost> {
+        let bytes = fs::read(self.dir.join("commits").join(format!("{id}.json"))).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Lost::Damaged,
+            _ => Lost::Unreadable(e.to_string()),
+        })?;
+        let mut commit: Commit = serde_json::from_slice(&bytes).map_err(|_| Lost::Damaged)?;
+        // Earlier snapshots may hold them: they are followed no more, which is not a deletion.
+        commit.files.retain(|p, _| !private(p));
+        Ok(commit)
     }
 
-    pub(super) fn head_files(&self) -> Manifest {
-        self.head_id().and_then(|h| self.load(&h)).map(|c| c.files).unwrap_or_default()
+    fn load(&self, id: &str) -> Option<Commit> {
+        self.read_commit(id).ok()
+    }
+
+    /// The newest snapshot; `None` only when there never was one.
+    fn newest(&self) -> Result<Option<(String, Commit)>, Lost> {
+        let id = match fs::read(self.dir.join("HEAD")) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let any = fs::read_dir(self.dir.join("commits")).is_ok_and(|mut rd| rd.next().is_some());
+                return if any { Err(Lost::Damaged) } else { Ok(None) };
+            }
+            Err(e) => return Err(Lost::Unreadable(e.to_string())),
+        };
+        if id.len() != 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Lost::Damaged);
+        }
+        self.read_commit(&id).map(|c| Some((id, c)))
+    }
+
+    pub(super) fn head_files(&self) -> Result<Manifest, String> {
+        Ok(self.newest()?.map(|(_, c)| c.files).unwrap_or_default())
+    }
+
+    /// Whether the newest snapshot was made on top of this one.
+    pub(super) fn descends_from(&self, id: &str) -> bool {
+        let mut next = self.newest().ok().flatten();
+        while let Some((at, commit)) = next {
+            if at == id {
+                return true;
+            }
+            next = commit.parent.and_then(|p| self.load(&p).map(|c| (p, c)));
+        }
+        false
+    }
+
+    /// Before anything is changed: a damaged history is set aside, and a new one starts from what is
+    /// there. What the old one could undo is then not found, instead of undone wrongly.
+    pub(super) fn open(&self, mem: &mut Memory) -> Result<(), String> {
+        match self.newest() {
+            Ok(_) => return Ok(()),
+            Err(Lost::Damaged) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        fs::rename(&self.dir, self.dir.with_extension(format!("damaged-{now}"))).map_err(|e| format!("The site's undo history is damaged and could not be set aside: {e}"))?;
+        *mem = Memory::default();
+        self.sweep(mem, Owner::Studio, "studio: history started over, the earlier one was damaged").map(|_| ())
+    }
+
+    fn unknown_commit(&self, what: &str, sha: &str) -> Fail {
+        let why = if set_aside(&self.dir).is_empty() { "" } else { " The site's undo history was damaged and had to be started over, so earlier steps can no longer be undone." };
+        fail(StatusCode::BAD_REQUEST, "invalid_commit", format!("{what} \"{sha}\" was not found.{why}"))
     }
 
     /// The whole id of a snapshot named by it or by its first characters.
@@ -291,6 +438,11 @@ impl Snapshots {
         self.dir.join("blobs").join(&hash[..2]).join(hash)
     }
 
+    /// Whether a content is kept, whole. (Read back, it is checked against its SHA-256 as well.)
+    fn has_blob(&self, e: &Entry) -> bool {
+        fs::metadata(self.blob_path(&e.hash)).is_ok_and(|m| m.is_file() && m.len() == e.size)
+    }
+
     fn make_dirs(&self, dir: &Path) -> std::io::Result<()> {
         let mut b = fs::DirBuilder::new();
         b.recursive(true);
@@ -316,14 +468,14 @@ impl Snapshots {
 
     /// Keeps a file's content as it is on disk now, and says what that was.
     pub(super) fn keep(&self, mem: &mut Memory, rel: &str, seen: &Entry) -> Result<Entry, String> {
-        if !seen.stored() || self.blob_path(&seen.hash).is_file() {
+        if !seen.stored() || self.has_blob(seen) {
             return Ok(seen.clone());
         }
         let bytes = fs::read(self.root.join(rel)).map_err(|e| format!("Could not read {rel}: {e}"))?;
         // It may have been saved again since it was looked at: what is kept is what was read.
         let entry = Entry { hash: sha256_hex(&bytes), size: bytes.len() as u64, exec: seen.exec };
         let path = self.blob_path(&entry.hash);
-        if entry.stored() && !path.is_file() {
+        if entry.stored() && !self.has_blob(&entry) {
             self.make_dirs(path.parent().unwrap_or(&self.dir)).and_then(|_| write_atomic(&path, &bytes, 0o600)).map_err(|e| format!("Could not save the snapshot: {e}"))?;
             mem.bytes_since_tidy += entry.size;
         }
@@ -358,7 +510,7 @@ impl Snapshots {
                 };
                 if meta.is_dir() {
                     stack.push((ent.path(), rel));
-                } else if meta.is_file() {
+                } else if meta.is_file() && !private(name) {
                     let stat = stat_of(&meta);
                     let known = mem.hashes.get(&rel).filter(|(s, _)| *s == stat).map(|(_, e)| e.clone());
                     let entry = match known {
@@ -385,7 +537,7 @@ impl Snapshots {
     /// Makes the next snapshot: the newest one, with these files changed. None is made when that
     /// changes nothing. Returns the ids before and after.
     pub(super) fn record(&self, mem: &mut Memory, changes: Changes, owner: Owner, message: &str) -> Result<(String, String), String> {
-        let head = self.head_id().and_then(|id| self.load(&id).map(|c| (id, c.files)));
+        let head = self.newest()?.map(|(id, c)| (id, c.files));
         let is_first = head.is_none();
         let (prev, before) = head.unwrap_or_default();
         let mut files = before.clone();
@@ -399,12 +551,16 @@ impl Snapshots {
             return Ok((prev.clone(), prev));
         }
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let commit = Commit { parent: (!is_first).then(|| prev.clone()), owner, message: message.to_string(), at, files };
+        let chat = self.chat.clone().filter(|_| owner != Owner::User);
+        let commit = Commit { parent: (!is_first).then(|| prev.clone()), owner, message: message.to_string(), at, chat, files };
         let bytes = serde_json::to_vec(&commit).map_err(|e| e.to_string())?;
         let id = sha256_hex(&[bytes.as_slice(), random_hex().as_bytes()].concat())[..40].to_string();
         let commits = self.dir.join("commits");
+        let file = commits.join(format!("{id}.json"));
+        // On the disk, with the contents it names, before HEAD points at it.
         self.make_dirs(&commits)
-            .and_then(|_| write_atomic(&commits.join(format!("{id}.json")), &bytes, 0o600))
+            .and_then(|_| write_atomic(&file, &bytes, 0o600))
+            .and_then(|_| fs::File::open(&file)?.sync_all())
             .and_then(|_| write_atomic(&self.dir.join("HEAD"), id.as_bytes(), 0o600))
             .map_err(|e| format!("Could not save the snapshot: {e}"))?;
         mem.commits_since_tidy += 1;
@@ -424,7 +580,8 @@ impl Snapshots {
             if commits.len() >= max_commits || (commits.len() >= MIN_COMMITS && bytes >= max_bytes) {
                 break;
             }
-            let Some(c) = self.load(&id) else { break };
+            // Not all there: nothing is dropped on a guess.
+            let Some(c) = self.load(&id) else { return };
             for e in c.files.into_values().filter(Entry::stored) {
                 let size = e.size;
                 if blobs.insert(e.hash) {
@@ -456,19 +613,25 @@ impl Snapshots {
     /// Makes sure the folder has a first snapshot. If that fails, so does the next change to a file,
     /// which says why.
     pub fn ensure(&self) {
-        if self.head_id().is_none() {
+        let there = self.head_id().is_some_and(|id| self.dir.join("commits").join(format!("{id}.json")).is_file());
+        if !there {
             let mut mem = self.lock();
-            if self.head_id().is_none() {
+            if self.open(&mut mem).is_ok() && self.head_id().is_none() {
                 let _ = self.sweep(&mut mem, Owner::Studio, "studio: initial workspace");
             }
         }
     }
 
-    /// Snapshots every change on disk but those of agents still at work.
+    /// Snapshots every change on disk but those of agents still at work. The first snapshot holds
+    /// every file: one it left out would look like it had not been there.
     pub(super) fn sweep(&self, mem: &mut Memory, owner: Owner, message: &str) -> Result<(String, String), String> {
         let now = self.scan(mem)?;
-        let head = self.head_files();
-        let waiting = self.turns.waiting(&self.root, &now, &head);
+        let (is_first, head) = self.newest()?.map(|(_, c)| (false, c.files)).unwrap_or((true, Manifest::new()));
+        // Contents that went missing or were cut short are kept again while the file still has them.
+        for (rel, e) in now.iter().filter(|(rel, e)| head.get(*rel) == Some(*e) && !self.has_blob(e)) {
+            let _ = self.keep(mem, rel, e);
+        }
+        let waiting = if is_first { BTreeSet::new() } else { self.turns.waiting(&self.root, &now, &head) };
         let changes = changed_paths(&head, &now).into_iter().filter(|p| !waiting.contains(p)).map(|p| (p.clone(), now.get(&p).cloned())).collect();
         self.record(mem, changes, owner, message)
     }
@@ -483,10 +646,14 @@ impl Snapshots {
     /// changed), and only `paths` are in the step. Returns what `change` did, and the ids before and after.
     pub fn change<T>(&self, paths: &[String], owner: Owner, before: &str, message: &str, change: impl FnOnce() -> Result<T, Fail>) -> Result<(T, String, String), Fail> {
         let mut mem = self.lock();
+        self.open(&mut mem).map_err(not_saved)?;
         self.sweep(&mut mem, Owner::User, before).map_err(not_saved)?;
         // What is left of these files is a working agent's: a step of its own, so Undo returns to it.
         let theirs = self.on_disk(&mut mem, paths).map_err(not_saved)?;
-        let (_, prev) = self.record(&mut mem, theirs, Owner::Agent, before).map_err(not_saved)?;
+        for (chat, theirs) in self.turns.by_chat(&self.root, theirs) {
+            self.by(chat).record(&mut mem, theirs, Owner::Agent, before).map_err(not_saved)?;
+        }
+        let prev = self.head();
         let done = change();
         let after = self.on_disk(&mut mem, paths).and_then(|now| {
             self.turns.changed_outside(&self.root, &now);
@@ -507,43 +674,68 @@ impl Snapshots {
     /// Puts the files of a turn back as they were before it: all of them or none.
     ///
     /// With `after_sha` those are the files between the two snapshots; without it (rewinding a chat)
-    /// everything since `before_sha`. A file someone else changed since then is a conflict, and
-    /// nothing is touched unless `force`.
+    /// everything since `before_sha`. A file someone else changed since then, the person or another
+    /// chat, is a conflict, and nothing is touched unless `force`.
     pub fn revert_turn(&self, before_sha: &str, after_sha: Option<&str>, force: bool, keep: &[String]) -> Result<(), Fail> {
         let broken = |e: String| fail(StatusCode::INTERNAL_SERVER_ERROR, "revert_failed", e);
         let mut mem = self.lock();
-        let before_id = self.resolve(before_sha).ok_or_else(|| unknown_commit("Snapshot commit", before_sha))?;
+        self.open(&mut mem).map_err(not_saved)?;
+        let before_id = self.resolve(before_sha).ok_or_else(|| self.unknown_commit("Snapshot commit", before_sha))?;
         let before = self.files_of(&before_id).map_err(broken)?;
         let after = match after_sha {
-            Some(sha) => Some(self.files_of(sha).map_err(|_| unknown_commit("End-of-turn commit", sha))?),
+            Some(sha) => Some(self.files_of(sha).map_err(|_| self.unknown_commit("End-of-turn commit", sha))?),
             None => None,
         };
         // Whatever is there now can be gone back to.
         self.sweep(&mut mem, Owner::User, "studio: before undo").map_err(not_saved)?;
         let now = self.scan(&mut mem).map_err(not_saved)?;
-        let targets: Vec<String> = changed_paths(&before, after.as_ref().unwrap_or(&now))
+        let mut targets: Vec<String> = changed_paths(&before, after.as_ref().unwrap_or(&now))
             .into_iter()
             .filter(|p| !keep.contains(p) && before.get(p) != now.get(p))
             .collect();
         if targets.is_empty() {
             return Ok(());
         }
+        // Where the disk does not tell cases apart, a file to put back may be there under another
+        // spelling: it is the same file, so it goes when the old name comes back.
+        let respelled: Vec<String> = targets
+            .iter()
+            .filter(|p| !now.contains_key(*p) && self.check_place(p).is_ok())
+            .filter_map(|p| spelled(&self.root, p))
+            .filter(|p| now.contains_key(p) && !targets.contains(p))
+            .collect();
         if !force {
-            let conflicts: Vec<&str> = match &after {
-                Some(after) => targets.iter().filter(|p| after.get(*p) != now.get(*p)).map(String::as_str).collect(),
-                None => {
-                    let theirs = self.changed_by_others(&before_id, &now);
-                    targets.iter().filter(|p| theirs.as_ref().is_none_or(|t| t.contains(*p))).map(String::as_str).collect()
+            let (mut edited, mut other_chat, mut unknown) = (vec![], vec![], vec![]);
+            let theirs = if after.is_none() { self.changed_by_others(&before_id, &now) } else { None };
+            for p in &targets {
+                let by = match (&after, &theirs) {
+                    (Some(after), _) => (after.get(p) != now.get(p)).then_some(By::Person),
+                    (None, Some(theirs)) => theirs.get(p).copied(),
+                    (None, None) => Some(By::Unknown),
+                };
+                match by {
+                    Some(By::Person) => edited.push(p.as_str()),
+                    Some(By::OtherChat) => other_chat.push(p.as_str()),
+                    Some(By::Unknown) => unknown.push(p.as_str()),
+                    None => {}
                 }
-            };
-            if !conflicts.is_empty() {
-                return Err(fail(
-                    StatusCode::CONFLICT,
-                    "revert_conflict",
-                    format!("Cannot undo cleanly because these files were edited after that turn: {}. Your edits were kept safe.", conflicts.join(", ")),
-                ));
+            }
+            edited.extend(respelled.iter().map(String::as_str));
+            let mut why = vec![];
+            if !edited.is_empty() {
+                why.push(format!("Cannot undo cleanly because these files were edited after that turn: {}. Those edits were kept safe.", edited.join(", ")));
+            }
+            if !other_chat.is_empty() {
+                why.push(format!("Another chat changed these files since then: {}. Its work was kept.", other_chat.join(", ")));
+            }
+            if !unknown.is_empty() {
+                why.push(format!("These files were changed since then, and Studio did not note in which chat: {}. They were kept as they are.", unknown.join(", ")));
+            }
+            if !why.is_empty() {
+                return Err(fail(StatusCode::CONFLICT, "revert_conflict", why.join(" ")));
             }
         }
+        targets.extend(respelled);
         // Everything that could go wrong is looked at before the first file is written.
         let mut steps = Vec::new();
         for rel in &targets {
@@ -557,12 +749,19 @@ impl Snapshots {
             }
             steps.push((rel, back, load(now.get(rel))?));
         }
+        // Deleting comes first, here and when putting things back: two names that differ only in case
+        // may be one file, and the one written must be the one that stays.
+        steps.sort_by_key(|(_, back, _)| back.is_some());
         for (i, (rel, back, _)) in steps.iter().enumerate() {
             if let Err(e) = self.put(rel, back.as_ref()) {
-                for (rel, _, was) in &steps[..=i] {
-                    let _ = self.put(rel, was.as_ref());
-                }
-                return Err(broken(format!("Nothing was undone: could not restore {rel}: {e}")));
+                let mut undo: Vec<_> = steps[..=i].iter().map(|(rel, _, was)| (rel.as_str(), was.as_ref())).collect();
+                undo.sort_by_key(|(_, was)| was.is_some());
+                let stuck: Vec<&str> = undo.into_iter().filter(|(rel, was)| self.put(rel, *was).is_err()).map(|(rel, _)| rel).collect();
+                return Err(broken(if stuck.is_empty() {
+                    format!("Nothing was undone: could not restore {rel}: {e}")
+                } else {
+                    format!("Could not restore {rel}: {e}. These files could not be put back as they were either: {}. Studio still has their contents.", stuck.join(", "))
+                }));
             }
         }
         let done = self.on_disk(&mut mem, &targets).map_err(broken)?;
@@ -571,18 +770,23 @@ impl Snapshots {
         Ok(())
     }
 
-    /// Files the person changed since a snapshot, and those an agent is changing now. `None` when the
-    /// snapshots in between are not all there to tell.
-    fn changed_by_others(&self, since: &str, now: &Manifest) -> Option<HashSet<String>> {
-        let head = self.head_id()?;
-        let mut commit = self.load(&head)?;
-        let mut out: HashSet<String> = changed_paths(&commit.files, now).into_iter().collect();
-        let mut id = head;
+    /// Files changed since a snapshot by anyone but this chat: the person, other chats, and agents at
+    /// work now. `None` when the snapshots in between are not all there to tell.
+    fn changed_by_others(&self, since: &str, now: &Manifest) -> Option<HashMap<String, By>> {
+        let (mut id, mut commit) = self.newest().ok()??;
+        let mut out: HashMap<String, By> = changed_paths(&commit.files, now).into_iter().map(|p| (p, By::OtherChat)).collect();
         while id != since {
             let parent_id = commit.parent.clone()?;
             let parent = self.load(&parent_id)?;
-            if commit.owner == Owner::User {
-                out.extend(changed_paths(&parent.files, &commit.files));
+            let by = match (commit.owner, &commit.chat) {
+                (Owner::User, _) => Some(By::Person),
+                (_, None) => Some(By::Unknown),
+                (_, chat) => (*chat != self.chat).then_some(By::OtherChat),
+            };
+            if let Some(by) = by {
+                for p in changed_paths(&parent.files, &commit.files) {
+                    out.entry(p).and_modify(|b| *b = by.max(*b)).or_insert(by);
+                }
             }
             (id, commit) = (parent_id, parent);
         }
@@ -615,7 +819,8 @@ impl Snapshots {
                 if let Some(dir) = path.parent() {
                     fs::create_dir_all(dir)?;
                 }
-                write_atomic(&path, bytes, if *exec { 0o755 } else { 0o644 })
+                write_atomic(&path, bytes, if *exec { 0o755 } else { 0o644 })?;
+                respell(&self.root, rel)
             }
             None => {
                 match fs::remove_file(&path) {
@@ -956,6 +1161,7 @@ pub(super) mod tests {
     #[test]
     fn rewinding_stops_at_files_the_person_changed_since() {
         let (base, root, repo) = site("rewind");
+        let repo = repo.by(Some("chat".into()));
         let start = repo.head();
         let path = vec!["src/index.astro".to_string()];
         let write = |text: &'static str| {
@@ -1099,5 +1305,207 @@ pub(super) mod tests {
         let (x, y): (Vec<String>, Vec<String>) = (0..5000).map(|i| (format!("x{i}"), format!("y{i}"))).unzip();
         let (x, y): (Vec<&str>, Vec<&str>) = (x.iter().map(String::as_str).collect(), y.iter().map(String::as_str).collect());
         assert_eq!(diff_lines(&x, &y).len(), 10000);
+    }
+
+    /// Every file under `src`, by the names the disk has for them.
+    fn on_disk(root: &Path) -> Vec<String> {
+        let (mut out, mut stack) = (vec![], vec![root.join("src")]);
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                match e.file_type().unwrap().is_dir() {
+                    true => stack.push(e.path()),
+                    false => out.push(e.path().strip_prefix(root).unwrap().to_str().unwrap().to_string()),
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn undoing_a_rename_that_only_changes_case_keeps_the_files() {
+        for (from, to) in [("Header.astro", "header.astro"), ("header.astro", "Header.astro"), ("Parts", "parts"), ("parts", "Parts"), ("\u{e9}.astro", "e\u{301}.astro"), ("e\u{301}.astro", "\u{e9}.astro")] {
+            let (base, root, repo) = site("case");
+            let folder = !from.ends_with(".astro");
+            let files: Vec<String> = if folder { ["a", "b"].iter().map(|f| format!("src/{from}/{f}.astro")).collect() } else { vec![format!("src/{from}")] };
+            for f in &files {
+                fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+                fs::write(root.join(f), f).unwrap();
+            }
+            if folder {
+                // Never in a snapshot, so the folder is not empty when its files are gone.
+                fs::write(root.join("src").join(from).join(".DS_Store"), "x").unwrap();
+            }
+            let (_, before) = repo.commit("before").unwrap();
+            let was = on_disk(&root);
+            fs::rename(root.join("src").join(from), root.join("src").join(to)).unwrap();
+            let (_, after) = repo.commit("renamed").unwrap();
+            assert_ne!(on_disk(&root), was);
+            repo.revert_turn(&before, Some(&after), false, &[]).unwrap();
+            assert_eq!(on_disk(&root), was, "{from} -> {to}");
+            assert!(files.iter().all(|f| read(&root, f) == *f));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_undo_puts_a_rename_that_only_changes_case_back() {
+        use std::os::unix::fs::PermissionsExt;
+        for (from, to) in [("Header.astro", "header.astro"), ("header.astro", "Header.astro")] {
+            let (base, root, repo) = site("case-rollback");
+            fs::create_dir_all(root.join("z")).unwrap();
+            fs::write(root.join("z/f"), "old").unwrap();
+            fs::write(root.join("src").join(from), "header").unwrap();
+            let (_, before) = repo.commit("before").unwrap();
+            fs::rename(root.join("src").join(from), root.join("src").join(to)).unwrap();
+            fs::write(root.join("z/f"), "new").unwrap();
+            let (_, after) = repo.commit("turn").unwrap();
+            let is = on_disk(&root);
+            fs::set_permissions(root.join("z"), fs::Permissions::from_mode(0o555)).unwrap();
+            let e = repo.revert_turn(&before, Some(&after), false, &[]).unwrap_err();
+            fs::set_permissions(root.join("z"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(e.1, "revert_failed");
+            assert_eq!((on_disk(&root), read(&root, &format!("src/{to}"))), (is, "header".into()));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn a_file_the_person_renamed_by_case_since_is_a_conflict() {
+        let (base, root, repo) = site("case-person");
+        fs::write(root.join("src/Header.astro"), "header").unwrap();
+        // Only where the disk does not tell cases apart are they one file.
+        if root.join("src/HEADER.astro").exists() {
+            let (_, before) = repo.commit("before").unwrap();
+            fs::remove_file(root.join("src/Header.astro")).unwrap();
+            let (_, after) = repo.commit("turn").unwrap();
+            fs::write(root.join("src/HEADER.astro"), "person").unwrap();
+            for keep in [vec![], vec!["src/HEADER.astro".to_string()]] {
+                let e = repo.revert_turn(&before, Some(&after), false, &keep).unwrap_err();
+                assert!(e.1 == "revert_conflict" && e.2.contains("src/HEADER.astro"));
+            }
+            assert_eq!(read(&root, "src/HEADER.astro"), "person");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_damaged_history_is_set_aside_and_never_undone_into_a_deletion() {
+        let damages: [fn(&Snapshots); 4] = [
+            |r| fs::write(r.dir.join("HEAD"), "").unwrap(),
+            |r| fs::remove_file(r.dir.join("HEAD")).unwrap(),
+            |r| fs::write(r.dir.join("commits").join(format!("{}.json", r.head())), "{").unwrap(),
+            |r| fs::remove_file(r.dir.join("commits").join(format!("{}.json", r.head()))).unwrap(),
+        ];
+        for damage in damages {
+            let (base, root, repo) = site("damaged");
+            let before = repo.head();
+            fs::write(root.join("src/index.astro"), "agent\n").unwrap();
+            let (_, after) = repo.commit("turn").unwrap();
+            damage(&repo);
+            assert!(repo.commit("next").unwrap_err().contains("damaged"));
+
+            // The site can be worked on again, from the files as they are.
+            repo.ensure();
+            let e = repo.revert_turn(&before, Some(&after), false, &[]).unwrap_err();
+            assert!(e.1 == "invalid_commit" && e.2.contains("started over"), "{}", e.2);
+            assert_eq!(repo.head_files().unwrap().len(), 1);
+            assert!(set_aside(&repo.dir)[0].join("commits").join(format!("{before}.json")).is_file());
+            assert_eq!(read(&root, "src/index.astro"), "agent\n");
+            fs::write(root.join("src/index.astro"), "later\n").unwrap();
+            let (prev, next) = repo.commit("later").unwrap();
+            repo.revert_turn(&prev, Some(&next), false, &[]).unwrap();
+            assert_eq!(read(&root, "src/index.astro"), "agent\n");
+            forget(&base, &root).unwrap();
+            assert!(set_aside(&repo.dir).is_empty());
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn nothing_is_dropped_while_a_snapshot_cannot_be_read() {
+        let (base, root, repo) = site("tidy-damaged");
+        let first = repo.head();
+        let ids: Vec<String> = (0..5)
+            .map(|i| {
+                fs::write(root.join("src/index.astro"), format!("version {i}\n")).unwrap();
+                repo.commit("v").unwrap().1
+            })
+            .collect();
+        fs::write(repo.dir.join("commits").join(format!("{}.json", ids[2])), "").unwrap();
+        repo.tidy(20, u64::MAX);
+        assert!(repo.commit_exists(&first) && repo.commit_exists(&ids[0]));
+        repo.revert_turn(&first, Some(&ids[0]), true, &[]).unwrap();
+        assert_eq!(read(&root, "src/index.astro"), "one\ntwo\nthree\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_content_that_was_cut_short_is_kept_again() {
+        let (base, root, repo) = site("repair");
+        let e = repo.head_files().unwrap()["src/index.astro"].clone();
+        fs::write(repo.blob_path(&e.hash), "").unwrap();
+        let before = repo.commit("nothing changed").unwrap().1;
+        fs::write(root.join("src/index.astro"), "agent\n").unwrap();
+        let (_, after) = repo.commit("turn").unwrap();
+        repo.revert_turn(&before, Some(&after), false, &[]).unwrap();
+        assert_eq!(read(&root, "src/index.astro"), "one\ntwo\nthree\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewinding_a_chat_stops_at_what_another_chat_changed() {
+        let (base, root, repo) = site("rewind-chats");
+        let start = repo.head();
+        let write = |chat: Option<&str>, file: &str| {
+            let full = root.join(file);
+            let repo = repo.by(chat.map(str::to_string));
+            repo.change(&[file.to_string()], Owner::Agent, "before", "write", || Ok(fs::write(full, "agent\n").unwrap())).unwrap()
+        };
+        write(Some("a"), "src/a.astro");
+        write(Some("b"), "src/b.astro");
+        // Saved before chats were noted.
+        write(None, "src/old.astro");
+        let a = repo.by(Some("a".into()));
+        let e = a.revert_turn(&start, None, false, &[]).unwrap_err();
+        assert_eq!((e.0, e.1), (StatusCode::CONFLICT, "revert_conflict"));
+        assert!(e.2.contains("Another chat changed these files since then: src/b.astro.") && e.2.contains("did not note in which chat: src/old.astro."), "{}", e.2);
+        assert!(!e.2.contains("src/a.astro") && !e.2.to_lowercase().contains("your edits"));
+        assert!(root.join("src/a.astro").exists());
+        // Nobody's name for who asks is no reason to take anyone's work for theirs.
+        assert!(repo.revert_turn(&start, None, false, &[]).unwrap_err().2.contains("src/a.astro"));
+
+        a.revert_turn(&start, None, false, &["src/b.astro".into(), "src/old.astro".into()]).unwrap();
+        assert!(!root.join("src/a.astro").exists() && root.join("src/b.astro").exists() && root.join("src/old.astro").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keys_are_never_kept_and_never_deleted_by_an_undo() {
+        let (base, root, repo) = site("keys");
+        let keys = ["server.pem", "Server.KEY", "id.p12", ".npmrc", "src/.NETRC"];
+        for f in keys {
+            fs::write(root.join(f), "secret").unwrap();
+        }
+        assert_eq!(repo.commit("keys").unwrap().1, repo.head());
+        assert_eq!(repo.head_files().unwrap().into_keys().collect::<Vec<_>>(), ["src/index.astro"]);
+
+        // A history from before they were left out.
+        let id = repo.head();
+        let file = repo.dir.join("commits").join(format!("{id}.json"));
+        let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for f in keys {
+            old["files"][f] = json!({ "h": sha256_hex(b"earlier"), "n": 7 });
+        }
+        fs::write(&file, old.to_string()).unwrap();
+        assert_eq!(repo.commit("nothing changed").unwrap(), (id.clone(), id.clone()));
+        fs::write(root.join("src/index.astro"), "agent\n").unwrap();
+        let (_, after) = repo.commit("turn").unwrap();
+        assert_eq!(repo.diff_paths(&id, &after).unwrap(), ["src/index.astro"]);
+        repo.revert_turn(&id, Some(&after), false, &[]).unwrap();
+        repo.revert_turn(&id, None, false, &[]).unwrap();
+        assert!(keys.iter().all(|f| read(&root, f) == "secret"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

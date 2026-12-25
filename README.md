@@ -39,7 +39,7 @@
 
 ### Download the Desktop App
 
-Download the latest signed macOS installer (`.dmg`, Apple Silicon and Intel) from [GitHub Releases](https://github.com/OvertCMS/studio/releases).
+macOS installers (`.dmg`, Apple Silicon and Intel) will be published on [GitHub Releases](https://github.com/OvertCMS/studio/releases). Until the first release is there, run Studio from source.
 
 ### Run From Source
 

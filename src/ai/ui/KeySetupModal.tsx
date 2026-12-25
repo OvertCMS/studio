@@ -8,8 +8,10 @@ import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import { Button, FieldShell, HelpTip, Modal, Segmented, Switch, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Combobox } from "../../ui/Select";
+import { isDesktop } from "../../desktop/desktop";
 import { isCloudMode } from "../../lib/cloud";
 import { store } from "../../lib/store";
+import { useUnsaved } from "../../lib/unsaved";
 import { configuredProviders, listedProviders, getKey, hasKey, keyHintOf, keysVersion, providerInfo, readSettings, removeKey, saveKey, setProviderSettings, setSessionOnly, startDemo, stopDemo, subscribeKeys, wipeKeys, writeSettings } from "../keys";
 import { testConnection } from "../providers";
 import { agentsAvailable } from "../agents";
@@ -22,6 +24,8 @@ export function useAiSettings() {
   useSyncExternalStore(subscribeKeys, keysVersion);
   return readSettings();
 }
+
+const sessionOnlyHelp = () => isDesktop() ? "Keeps keys until Studio closes, instead of in this computer's keychain." : "Keeps keys until this tab closes, instead of in this browser.";
 
 type Test = { state: "idle" } | { state: "testing" } | { state: "ok"; models: number } | { state: "error"; message: string };
 
@@ -49,6 +53,10 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
     setTest({ state: "idle" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider]);
+
+  useUnsaved(Boolean(key.trim()) || baseUrl !== (saved.baseUrl ?? (provider === "custom" ? "http://localhost:11434/v1" : "")) || model !== (saved.model ?? info.defaultModel));
+
+  const keptIn = settings.session ? "this window" : isDesktop() ? "this computer's keychain" : "this browser";
 
   const cfg = (): ProviderConfig => ({ provider, key: key.trim() || savedKey, model: model.trim(), baseUrl: provider === "custom" ? baseUrl.trim() : undefined });
 
@@ -110,7 +118,7 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
       <FieldShell
         label="API key"
         htmlFor={`${id}-key`}
-        help={cloud ? "Encrypted at rest in your OvertCMS Cloud account and used only to proxy your model requests." : info.keyRequired ? "Stored in this browser only and sent only to the provider." : "Optional. Stored in this browser only."}
+        help={cloud ? "Encrypted at rest in your OvertCMS Cloud account and used only to proxy your model requests." : `${info.keyRequired ? "" : "Optional. "}Stored in ${keptIn} only${info.keyRequired ? " and sent only to the provider" : ""}.`}
         aside={
           info.keyUrl ? (
             <a className="link-btn" href={info.keyUrl} target="_blank" rel="noopener noreferrer" data-ai-key-link={provider}>
@@ -266,7 +274,7 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
           <label className="ai-session">
             <Switch checked={settings.session} onChange={setSessionOnly} label="Session only" />
             <span>Session only</span>
-            <HelpTip label="About Session only">Keeps keys until this tab closes, instead of in this browser.</HelpTip>
+            <HelpTip label="About Session only">{sessionOnlyHelp()}</HelpTip>
           </label>
         )}
       </div>
@@ -354,7 +362,7 @@ export function AiSettings() {
           <div className="ai-setting-row">
             <span className="ai-setting-label">
               Session only
-              <HelpTip label="About Session only">Keeps keys until this tab closes instead of in this browser. Turning it on or off moves the saved keys.</HelpTip>
+              <HelpTip label="About Session only">{sessionOnlyHelp()} Turning it on or off moves the saved keys.</HelpTip>
             </span>
             <Switch checked={settings.session} onChange={setSessionOnly} label="Session only" />
           </div>
@@ -362,7 +370,7 @@ export function AiSettings() {
         <div className="ai-setting-row">
           <span className="ai-setting-label">
             Saved keys <span className="muted num">{savedKeyCount}</span>
-            <HelpTip label="About wiping keys">{cloud ? "Wiping deletes every encrypted API key stored in your OvertCMS Cloud account. Models and addresses stay." : "Wiping removes every saved key from this browser. Models and addresses stay."}</HelpTip>
+            <HelpTip label="About wiping keys">{cloud ? "Wiping deletes every encrypted API key stored in your OvertCMS Cloud account. Models and addresses stay." : `Wiping removes every saved key from this ${isDesktop() ? "computer" : "browser"}. Models and addresses stay.`}</HelpTip>
           </span>
           <Button
             kind="danger"

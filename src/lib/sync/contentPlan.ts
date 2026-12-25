@@ -9,7 +9,8 @@
  *   matching media SHA-256 exists) so identical content across local and Cloud never false-diffs.
  * - Plans push (local -> Cloud), pull (Cloud -> local), and conflicts (both edited same item).
  * - Builds minimal surgical NDJSON patches containing ONLY the records that need to move,
- *   always stripping `baseUrl` so neither environment overwrites the other's domain.
+ *   always stripping `baseUrl` so neither environment overwrites the other's domain, and leaving
+ *   each side's agent kill switch (`agentWritesPaused`) as it is.
  *
  * Forms move as definitions only. What visitors sent (`form_submission`) belongs to the Core that
  * received it: it is never read from an export, planned or written to a patch, so test submissions
@@ -37,6 +38,8 @@ export interface PortableMediaRecord {
   byteSize: number;
   mimeType: string;
   url: string;
+  /** This Core has the record but not the file (see `markMissing`). */
+  missing?: boolean;
   raw: PortableRecord;
 }
 
@@ -160,6 +163,10 @@ function stableStringify(v: unknown): string {
 // Canonicalization & media reference tracking ------------------------------------------------------------
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
+const MISSING = "missing:";
+/** A media record that says its file is not there. Its hash is free then: Core takes the file as a new one instead of answering with this record. */
+const markMissing = (rec: PortableRecord): PortableRecord => ({ ...rec, data: { ...rec.data, sha256: `${MISSING}${str(rec.data.sha256)}` } });
 
 const mediaToken = (m: PortableMediaRecord) => (m.sha256 ? `media:sha256:${m.sha256}` : `media:id:${m.id}`);
 
@@ -382,17 +389,21 @@ export function parsePortableNDJSON(text: string): ContentSnapshot {
     if (rec.type === "media") {
       const id = str(rec.data.id);
       if (!id) continue;
+      const written = str(rec.data.sha256);
+      const missing = written.startsWith(MISSING);
+      const sha256 = missing ? written.slice(MISSING.length) : written;
       const m: PortableMediaRecord = {
         id,
-        sha256: str(rec.data.sha256),
+        sha256,
         filename: str(rec.data.filename),
         byteSize: typeof rec.data.byteSize === "number" ? rec.data.byteSize : 0,
         mimeType: str(rec.data.mimeType),
         url: str(rec.data.url),
-        raw: rec,
+        ...(missing ? { missing } : {}),
+        raw: missing ? { ...rec, data: { ...rec.data, sha256 } } : rec,
       };
       mediaById[id] = m;
-      if (m.sha256) mediaBySha256[m.sha256] = m;
+      if (sha256 && (!missing || !mediaBySha256[sha256])) mediaBySha256[sha256] = m;
       if (m.url) mediaByUrl.set(m.url, m);
       continue;
     }
@@ -492,7 +503,8 @@ export function planContentSync(here: ContentSnapshot, cloud: ContentSnapshot, b
     const hm = here.records[key];
     const cm = cloud.records[key];
 
-    if (firstSync) {
+    // Also what a first sync that broke off had not reached yet.
+    if (firstSync || (opts.prefer && b[key] === undefined)) {
       if (opts.prefer === "here") {
         if (hm) plan.push.push({ key, kind: hm.kind, label: hm.label, detail: hm.detail, change: c === undefined ? "added" : "changed" });
         continue;
@@ -585,14 +597,17 @@ export function resolveContent(plan: ContentSyncPlan, choices: Record<string, Si
  * ids are unique across all sites of a Core, so another site's would refuse the import.
  * `mediaUrls` (asset id here → its address there) moves the addresses Core's import leaves alone
  * (`<video poster>`, `<source src>`, links to a file) along with the images it does remap.
+ * `target` is the site it goes to, as it is now: it keeps its own agent kill switch, which Core would
+ * otherwise set from the record (and switch off without one). `media` adds media records by id, and
+ * `missing` names those whose file does not come along.
  */
-export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[], opts: { mediaUrls?: Record<string, string> } = {}): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; forms: number; site: boolean } } {
+export function buildPortablePatch(source: ContentSnapshot, keys: readonly string[], opts: { mediaUrls?: Record<string, string>; target?: ContentSnapshot; media?: readonly string[]; missing?: ReadonlySet<string> } = {}): { ndjson: string; mediaNeeded: PortableMediaRecord[]; counts: { components: number; postTypes: number; entries: number; redirects: number; forms: number; site: boolean } } {
   const keySet = new Set(keys);
   const lines: string[] = [];
   const header = source.header ?? { type: "header", data: { format: "overtcms-portable", formatVersion: 1 } };
   lines.push(JSON.stringify(header));
 
-  const mediaIds = new Set<string>();
+  const mediaIds = new Set<string>(opts.media);
   const siteRec = keySet.has("site:settings") ? source.records["site:settings"] : undefined;
   const components: ContentRecordMeta[] = [];
   const postTypes: ContentRecordMeta[] = [];
@@ -615,6 +630,7 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
     const cleanData = { ...siteRec.raw.data };
     // Never overwrite target Core's production/local baseUrl.
     delete cleanData.baseUrl;
+    cleanData.agentWritesPaused = opts.target?.records["site:settings"]?.raw.data.agentWritesPaused === true;
     lines.push(JSON.stringify({ type: "site", data: cleanData }));
   }
   const withoutId = (rec: PortableRecord) => {
@@ -630,7 +646,7 @@ export function buildPortablePatch(source: ContentSnapshot, keys: readonly strin
     const m = source.mediaById[mid];
     if (!m) continue;
     mediaNeeded.push(m);
-    lines.push(JSON.stringify(m.raw));
+    lines.push(JSON.stringify(opts.missing?.has(mid) ? markMissing(m.raw) : m.raw));
   }
 
   const urls = opts.mediaUrls ?? {};
@@ -763,20 +779,25 @@ export interface DraftEntryInfo {
   locale: string;
   label: string;
   detail?: string;
-  kind: "draft" | "changed";
+  /** "offline": unpublished here and still live, so publishing the site takes it offline. */
+  kind: "draft" | "changed" | "offline";
 }
 
-/** Returns all entries with unpublished content (new drafts or published entries with modified draftData). */
-export function draftEntries(snap: ContentSnapshot): DraftEntryInfo[] {
+/**
+ * Returns all entries with unpublished content: new drafts, published entries with modified draftData,
+ * and those unpublished here that `cloud` still has live. The last are only published again when the
+ * person asks for it.
+ */
+export function draftEntries(snap: ContentSnapshot, cloud: ContentSnapshot): DraftEntryInfo[] {
   const out: DraftEntryInfo[] = [];
   for (const rec of Object.values(snap.records)) {
     if (rec.kind !== "entry") continue;
     const d = rec.raw.data;
     const status = str(d.status) || "draft";
     if (status === "trashed" || status === "archived" || status === "scheduled") continue;
-    let kind: "draft" | "changed" | null = null;
+    let kind: DraftEntryInfo["kind"] | null = null;
     if (status === "draft") {
-      kind = "draft";
+      kind = str(cloud.records[rec.key]?.raw.data.status) === "published" ? "offline" : "draft";
     } else if (status === "published") {
       const hasPublished = d.publishedData !== undefined && d.publishedData !== null;
       if (!hasPublished || stableStringify(d.draftData ?? {}) !== stableStringify(d.publishedData)) {

@@ -127,10 +127,7 @@ function localCard(site: SiteInfo, s: ReturnType<typeof useStore>, cloudProjectI
     state: st.text,
     updatedAt: site.updatedAt,
     active,
-    open: () => {
-      if (active) return navigate("/");
-      void switchSite(site.slug).then((ok) => ok && navigate("/"));
-    },
+    open: () => void switchSite(site.slug).then((ok) => ok && navigate("/")),
     exportCode: cloudProjectId
       ? () => workspaceApi.downloadExportZip(site.slug, cloudProjectId, site.slug)
       : active && isWorkspaceAvailable()

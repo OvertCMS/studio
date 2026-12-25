@@ -6,6 +6,7 @@
  */
 
 import { desktopInfo, isDesktop } from "../desktop/desktop";
+import { activeCloudProject, isCloudMode } from "./cloud";
 import { ADMIN_API } from "./endpoints";
 
 /** Where Studio sends its API calls (the same base as every Admin API route). */
@@ -31,6 +32,17 @@ export function desktopMcpEndpoint(coreUrl = desktopInfo()?.connection?.coreUrl)
   return coreUrl ? `${coreUrl.replace(/\/+$/, "")}/mcp` : null;
 }
 
+/** In Cloud, clients reach the project's Core at the project's own address, not Studio's. Null elsewhere. */
+export function cloudMcpEndpoint(deliveryUrl = isCloudMode() ? activeCloudProject()?.deliveryUrl : undefined): string | null {
+  return deliveryUrl ? new URL("/mcp", deliveryUrl).href : null;
+}
+
+/** Tells Core which of its sites a request is for. A key opens one site only, and without this Core takes its default one. */
+const SITE_HEADER = "X-OvertCMS-Site";
+
+/** The endpoint for a client that is given an address and nothing else. */
+export const mcpSiteEndpoint = (endpoint: string, site: string) => `${endpoint}?site=${encodeURIComponent(site)}`;
+
 export type McpClient = "claude" | "chatgpt" | "cursor";
 
 export interface McpSnippet {
@@ -43,8 +55,9 @@ export interface McpSnippet {
 
 const json = (v: unknown) => JSON.stringify(v, null, 2);
 
-/** A ready-to-paste setup for one client; the key stays a placeholder unless one is given. */
-export function mcpSnippet(client: McpClient, endpoint: string, key = KEY_PLACEHOLDER): McpSnippet {
+/** A ready-to-paste setup for one client and one site; the key stays a placeholder unless one is given. */
+export function mcpSnippet(client: McpClient, endpoint: string, key = KEY_PLACEHOLDER, site?: string): McpSnippet {
+  const headers = { Authorization: `Bearer ${key}`, ...(site ? { [SITE_HEADER]: site } : {}) };
   switch (client) {
     case "claude":
       // Claude Desktop starts local (stdio) servers from its config; the zero-dependency
@@ -53,14 +66,14 @@ export function mcpSnippet(client: McpClient, endpoint: string, key = KEY_PLACEH
         client,
         label: "Claude Desktop",
         where: "claude_desktop_config.json",
-        text: json({ mcpServers: { overtcms: { command: "npx", args: ["-y", "@overtcms/mcp"], env: { OVERTCMS_URL: endpoint, OVERTCMS_API_KEY: key } } } }),
+        text: json({ mcpServers: { overtcms: { command: "npx", args: ["-y", "@overtcms/mcp"], env: { OVERTCMS_URL: endpoint, OVERTCMS_API_KEY: key, ...(site ? { OVERTCMS_SITE: site } : {}) } } } }),
       };
     case "cursor":
       return {
         client,
         label: "Cursor",
         where: ".cursor/mcp.json",
-        text: json({ mcpServers: { overtcms: { url: endpoint, headers: { Authorization: `Bearer ${key}` } } } }),
+        text: json({ mcpServers: { overtcms: { url: endpoint, headers } } }),
       };
     case "chatgpt":
       // ChatGPT's own connectors sign in with OAuth; with an agent key, the Responses API takes
@@ -69,7 +82,7 @@ export function mcpSnippet(client: McpClient, endpoint: string, key = KEY_PLACEH
         client,
         label: "ChatGPT",
         where: "Responses API · tools",
-        text: json({ type: "mcp", server_label: "overtcms", server_url: endpoint, headers: { Authorization: `Bearer ${key}` }, require_approval: "always" }),
+        text: json({ type: "mcp", server_label: "overtcms", server_url: endpoint, headers, require_approval: "always" }),
       };
   }
 }
@@ -83,7 +96,8 @@ export const mcpClients = (onThisComputer: boolean): McpClient[] => (onThisCompu
 const credentials = (): RequestCredentials => (isDesktop() ? "same-origin" : "omit");
 
 /**
- * Sign-in with OAuth (no key): clients that do the OAuth dance themselves only need the address.
+ * Sign-in with OAuth (no key): clients that do the OAuth dance themselves only need the address,
+ * the site's own (`mcpSiteEndpoint`).
  * Shown when Core answers `/.well-known/oauth-authorization-server`.
  */
 export function mcpOAuthSnippet(client: McpClient, endpoint: string): McpSnippet {
@@ -97,8 +111,8 @@ export function mcpOAuthSnippet(client: McpClient, endpoint: string): McpSnippet
   }
 }
 
-/** A Core address beside the API's own origin (`/.well-known/…`, `/agent/v1/…`). */
-export function coreHref(path: string, apiBase = API_BASE, pageHref = location.href): string {
+/** A Core address beside the API's own origin, or the Cloud project's (`/.well-known/…`, `/agent/v1/…`). */
+export function coreHref(path: string, apiBase = cloudMcpEndpoint() ?? API_BASE, pageHref = location.href): string {
   return new URL(path, new URL(apiBase, pageHref).origin).href;
 }
 
@@ -114,11 +128,11 @@ export async function oauthAvailable(): Promise<boolean> {
 
 /**
  * The prompt Core writes for one agent key (GET /agent/v1/prompt): what the site holds and how to
- * work with it, scoped to that key. Null when the key may not read the schema, or on any error.
+ * work with it, scoped to that key and the site it opens. Null when the key may not read the schema, or on any error.
  */
-export async function agentPrompt(secret: string): Promise<string | null> {
+export async function agentPrompt(secret: string, site: string): Promise<string | null> {
   try {
-    const r = await fetch(coreHref("/agent/v1/prompt"), { credentials: credentials(), headers: { Authorization: `Bearer ${secret}`, Accept: "text/markdown" } });
+    const r = await fetch(coreHref("/agent/v1/prompt"), { credentials: credentials(), headers: { Authorization: `Bearer ${secret}`, Accept: "text/markdown", [SITE_HEADER]: site } });
     if (!r.ok) return null;
     const text = await r.text();
     return text.trim() ? text : null;

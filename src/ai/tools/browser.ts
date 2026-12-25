@@ -8,11 +8,11 @@
  * Every tool waits for the page to settle first: just after a code change the dev server reloads
  * the page, so a look right away would show the old one.
  */
-import { adminAddresses, canvasApproval, isAdminAddress } from "../../canvas/admin";
+import { adminAddresses, canvasApproval, isAdminAddress, knownAdmins } from "../../canvas/admin";
 import { canvasApi, canvasController, canvasStateOf, devServer, hasDevServer, hasNativeCanvas, isViewOpen, openCanvas, viewFailure, type DevLogLine } from "../../desktop/browser";
 import { store } from "../../lib/store";
 import type { Data } from "../../lib/types";
-import { lastWorkspaceCodeChange } from "../../lib/workspace";
+import { lastWorkspaceCodeChange, workspacePreviewState } from "../../lib/workspace";
 import { int, obj, str, text, ToolError, type ToolDef, type ToolEnv } from "./kit";
 
 const unfit = () => (hasNativeCanvas() ? null : "The Canvas's browser tools need the OvertCMS Studio desktop app.");
@@ -59,27 +59,73 @@ interface Doing {
   reads?: boolean;
 }
 
-/** On the signed-in Admin (`to`: where it is about to go, else the page in front) the person is asked first, in every mode. */
-async function allowed(env: ToolEnv, id: string, doing: Doing, to?: string) {
-  const here = async () => {
-    try {
-      // The browser's own word for where it is: a page can claim another address in the state it reports.
-      return (await canvasApi.state(id)).url;
-    } catch (err) {
-      throw new ToolError(err instanceof Error ? err.message : String(err));
-    }
-  };
-  const page = to ?? (await here());
-  let admins: string[];
+/** The page a tool may use: the view that was looked at, and the origin it was on. */
+interface CanvasPage {
+  id: string;
+  origin: string;
+}
+
+const MOVED = "The Canvas moved to another page, so nothing was done there. Look at the page again first.";
+const isAdmin = (url: string, admins: string[]) => isAdminAddress(url, admins, [devServer.current().url, workspacePreviewState().previewUrl]);
+const originOf = (url: string) => {
   try {
-    admins = await adminAddresses();
+    return new URL(url).origin;
+  } catch {
+    return "null";
+  }
+};
+
+/**
+ * A script's first statement: it ends there unless the page it runs in is on `origin`. The page answers
+ * for itself in the same run, so nothing can move in between, and no script can replace `window.location`.
+ */
+export const onlyOn = (origin: string) => `if(window.location.origin!==${JSON.stringify(origin)})throw new Error(${JSON.stringify(MOVED)});`;
+
+/** The page that is there, in the browser's own words: a page can claim another address, and one still loading is not there yet. */
+async function addressOf(id: string): Promise<string> {
+  try {
+    const st: { url: string; committed?: string } = await canvasApi.state(id);
+    return st.committed ?? st.url;
+  } catch (err) {
+    throw new ToolError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function admins(): Promise<string[]> {
+  try {
+    return await adminAddresses();
   } catch {
     throw new ToolError("Studio could not check whether this page is the site's Admin, so nothing was done. Try again.");
   }
-  if (!isAdminAddress(page, admins)) return;
+}
+
+/** On the signed-in Admin (`to`: where it is about to go, else the page in front) the person is asked first, in every mode. */
+async function allowed(env: ToolEnv, id: string, doing: Doing, to?: string): Promise<CanvasPage> {
+  const page = to ?? (await addressOf(id));
+  const on = { id, origin: originOf(page) };
+  if (!isAdmin(page, await admins())) return on;
   const ok = await env.approveAction?.(canvasApproval({ page: page.replace(/[?#].*$/, ""), does: doing.does, detail: doing.detail, reads: doing.reads === true, admin: true }));
   if (!ok) throw new ToolError("The person declined this in the Admin, so nothing was done. Do not retry unless they ask.");
-  if (!to && (await here()) !== page) throw new ToolError("The Canvas moved to another page while this waited for approval, so nothing was done. Look at the page again first.");
+  if (!to && (await addressOf(id)) !== page) throw new ToolError(MOVED);
+  return on;
+}
+
+/** The page there now, when it may be read without asking: after a click it can be another one than `was`. */
+async function readable(id: string, was?: CanvasPage): Promise<CanvasPage | null> {
+  const page = await addressOf(id);
+  const origin = originOf(page);
+  return origin === was?.origin || !isAdmin(page, await admins()) ? { id, origin } : null;
+}
+
+/** A picture of the page, only while the Canvas is on it: before and after. */
+async function picture(page: CanvasPage, maxWidth: number, quality: number) {
+  const check = async () => {
+    if (originOf(await addressOf(page.id)) !== page.origin) throw new ToolError(MOVED);
+  };
+  await check();
+  const shot = await canvasApi.screenshot(page.id, maxWidth, quality);
+  await check();
+  return shot;
 }
 
 const READS: Doing = { does: "read the page", reads: true };
@@ -104,9 +150,9 @@ async function settle(id: string, max = 10_000) {
 export const argsOf = (arg: unknown) => (arg === undefined ? "" : Array.isArray(arg) ? arg.map((a) => JSON.stringify(a)).join(",") : JSON.stringify(arg));
 
 /** Runs one of the page's Canvas helpers (canvas.js) with JSON arguments. */
-async function helper<T>(id: string, name: string, arg?: unknown, timeoutMs = 8000): Promise<T> {
+async function helper<T>(page: CanvasPage, name: string, arg?: unknown, timeoutMs = 8000): Promise<T> {
   try {
-    return await canvasApi.eval<T>(id, `(function(){var c=window.__overtCanvas;if(!c)throw new Error("The page has not finished loading.");return c.${name}(${argsOf(arg)});})()`, timeoutMs);
+    return await canvasApi.eval<T>(page.id, `(function(){${onlyOn(page.origin)}var c=window.__overtCanvas;if(!c)throw new Error("The page has not finished loading.");return c.${name}(${argsOf(arg)});})()`, timeoutMs);
   } catch (err) {
     throw new ToolError(err instanceof Error ? err.message : String(err));
   }
@@ -114,7 +160,8 @@ async function helper<T>(id: string, name: string, arg?: unknown, timeoutMs = 80
 
 const where = (id: string) => {
   const st = canvasStateOf(id);
-  return st ? { url: st.url, title: st.title } : {};
+  if (!st) return {};
+  return isAdmin(st.url, knownAdmins()) ? { url: st.url.replace(/[?#].*$/, "") } : { url: st.url, title: st.title };
 };
 
 /** The element a tool acts on: a ref from browser_snapshot, a CSS selector or its visible text. */
@@ -133,11 +180,12 @@ const targetOf = (input: Data) => {
 const named = (input: Data) => text(input.label).trim() || text(input.ref).trim() || text(input.selector).trim() || "the element";
 
 /** After an action: the page settles; the tool says where it is now and what broke, if anything. */
-async function after(id: string, result: string) {
+async function after(id: string, result: string, was?: CanvasPage) {
   await sleep(80);
   await settle(id, 6000);
-  const overlay = await helper<string | null>(id, "errorOverlay").catch(() => null);
-  const errors = await helper<{ text: string }[]>(id, "logs", [0, "error"]).catch(() => []);
+  const page = await readable(id, was).catch(() => null);
+  const overlay = page && (await helper<string | null>(page, "errorOverlay").catch(() => null));
+  const errors = page ? await helper<{ text: string }[]>(page, "logs", [0, "error"]).catch(() => []) : [];
   return { result, ...where(id), ...(overlay ? { errorOverlay: overlay } : {}), ...(errors.length ? { consoleErrors: errors.slice(-5).map((e) => clip(e.text, 400)) } : {}) };
 }
 
@@ -153,24 +201,24 @@ export const browserScreenshotTool: ToolDef = {
   async run(env, input) {
     const id = await view();
     await settle(id);
-    await allowed(env, id, READS);
+    const page = await allowed(env, id, READS);
     const t = targetOf(input);
-    if (Object.keys(t).length) await helper(id, "scroll", { ...t, block: "center" });
-    else if (input.scroll === "top" || input.scroll === "bottom") await helper(id, "scroll", { to: input.scroll });
+    if (Object.keys(t).length) await helper(page, "scroll", { ...t, block: "center" });
+    else if (input.scroll === "top" || input.scroll === "bottom") await helper(page, "scroll", { to: input.scroll });
     if (Object.keys(t).length || input.scroll) await sleep(150);
     let shot;
     try {
-      shot = await canvasApi.screenshot(id, 1280, 0.75);
+      shot = await picture(page, 1280, 0.75);
     } catch (err) {
       throw new ToolError(err instanceof Error ? err.message : String(err));
     }
-    const page = await helper<{ viewport: { width: number; height: number; scrollY: number; scrollHeight: number }; errorOverlay: string | null }>(id, "where").catch(() => null);
-    const errors = await helper<{ text: string }[]>(id, "logs", [0, "error"]).catch(() => []);
+    const shown = await helper<{ viewport: { width: number; height: number; scrollY: number; scrollHeight: number }; errorOverlay: string | null }>(page, "where").catch(() => null);
+    const errors = await helper<{ text: string }[]>(page, "logs", [0, "error"]).catch(() => []);
     return {
       output: {
         ...where(id),
-        ...(page ? { viewport: page.viewport } : {}),
-        ...(page?.errorOverlay ? { errorOverlay: page.errorOverlay } : {}),
+        ...(shown ? { viewport: shown.viewport } : {}),
+        ...(shown?.errorOverlay ? { errorOverlay: shown.errorOverlay } : {}),
         ...(errors.length ? { consoleErrors: errors.slice(-5).map((e) => clip(e.text, 400)) } : {}),
         note: "The screenshot is attached as an image.",
       },
@@ -192,8 +240,8 @@ export const browserSnapshotTool: ToolDef = {
   async run(env, input) {
     const id = await view();
     await settle(id);
-    await allowed(env, id, READS);
-    const out = await helper<{ url: string; title: string; viewport: unknown; outline: string; errorOverlay: string | null }>(id, "outline", {
+    const page = await allowed(env, id, READS);
+    const out = await helper<{ url: string; title: string; viewport: unknown; outline: string; errorOverlay: string | null }>(page, "outline", {
       selector: text(input.selector).trim() || undefined,
       maxChars: typeof input.maxChars === "number" ? Math.min(60_000, input.maxChars) : 16_000,
       sources: true,
@@ -213,9 +261,9 @@ export const browserClickTool: ToolDef = {
   async run(env, input) {
     const id = await view();
     await settle(id, 4000);
-    await allowed(env, id, { does: `click “${clip(named(input), 80)}”` });
-    const result = await helper<string>(id, "click", { ...targetOf(input), double: input.double === true });
-    return { output: await after(id, result), summary: `Clicked ${clip(named(input), 40)}` };
+    const page = await allowed(env, id, { does: `click “${clip(named(input), 80)}”` });
+    const result = await helper<string>(page, "click", { ...targetOf(input), double: input.double === true });
+    return { output: await after(id, result, page), summary: `Clicked ${clip(named(input), 40)}` };
   },
 };
 
@@ -230,9 +278,9 @@ export const browserTypeTool: ToolDef = {
   async run(env, input) {
     const id = await view();
     await settle(id, 4000);
-    await allowed(env, id, { does: `type in “${clip(named(input), 80)}”`, detail: text(input.value) });
-    const result = await helper<string>(id, "fill", { ...targetOf(input), value: text(input.value), append: input.append === true, submit: input.submit === true });
-    return { output: await after(id, result), summary: `Typed in ${clip(named(input), 40)}` };
+    const page = await allowed(env, id, { does: `type in “${clip(named(input), 80)}”`, detail: text(input.value) });
+    const result = await helper<string>(page, "fill", { ...targetOf(input), value: text(input.value), append: input.append === true, submit: input.submit === true });
+    return { output: await after(id, result, page), summary: `Typed in ${clip(named(input), 40)}` };
   },
 };
 
@@ -248,9 +296,9 @@ export const browserPressKeyTool: ToolDef = {
     const key = text(input.key).trim();
     if (!key) throw new ToolError("Which key?");
     const id = await view();
-    await allowed(env, id, { does: `press ${clip(key, 20)}` });
-    const result = await helper<string>(id, "press", { ...targetOf(input), key, shift: input.shift === true, meta: input.meta === true, ctrl: input.ctrl === true, alt: input.alt === true });
-    return { output: await after(id, result), summary: `Pressed ${key}` };
+    const page = await allowed(env, id, { does: `press ${clip(key, 20)}` });
+    const result = await helper<string>(page, "press", { ...targetOf(input), key, shift: input.shift === true, meta: input.meta === true, ctrl: input.ctrl === true, alt: input.alt === true });
+    return { output: await after(id, result, page), summary: `Pressed ${key}` };
   },
 };
 
@@ -264,9 +312,9 @@ export const browserScrollTool: ToolDef = {
   describe: () => "Scrolling the page",
   async run(env, input) {
     const id = await view();
-    await allowed(env, id, READS);
+    const page = await allowed(env, id, READS);
     const t = targetOf(input);
-    const result = await helper<string>(id, "scroll", Object.keys(t).length ? t : { to: input.to, direction: input.direction, y: typeof input.pixels === "number" ? input.pixels * (input.direction === "up" ? -1 : 1) : undefined });
+    const result = await helper<string>(page, "scroll", Object.keys(t).length ? t : { to: input.to, direction: input.direction, y: typeof input.pixels === "number" ? input.pixels * (input.direction === "up" ? -1 : 1) : undefined });
     return { output: { result, ...where(id) }, summary: "Scrolled the page" };
   },
 };
@@ -281,9 +329,9 @@ export const browserHoverTool: ToolDef = {
   describe: (_e, input) => `Hovering ${clip(named(input), 40)}`,
   async run(env, input) {
     const id = await view();
-    await allowed(env, id, READS);
-    const result = await helper<string>(id, "hover", targetOf(input));
-    return { output: await after(id, result), summary: `Hovered ${clip(named(input), 40)}` };
+    const page = await allowed(env, id, READS);
+    const result = await helper<string>(page, "hover", targetOf(input));
+    return { output: await after(id, result, page), summary: `Hovered ${clip(named(input), 40)}` };
   },
 };
 
@@ -330,9 +378,9 @@ export const browserConsoleTool: ToolDef = {
   describe: () => "Reading the console",
   async run(env, input) {
     const id = await view();
-    await allowed(env, id, READS);
+    const page = await allowed(env, id, READS);
     const level = input.level === "errors" ? "error" : input.level === "warnings" ? "warn+" : undefined;
-    const logs = await helper<{ level: string; text: string; at: number }[]>(id, "logs", [0, level]);
+    const logs = await helper<{ level: string; text: string; at: number }[]>(page, "logs", [0, level]);
     const limit = typeof input.limit === "number" ? Math.min(400, input.limit) : 60;
     const shown = logs.slice(-limit).map((l) => ({ level: l.level, text: clip(l.text, 2000) }));
     const errors = logs.filter((l) => l.level === "error").length;
@@ -350,8 +398,8 @@ export const browserNetworkTool: ToolDef = {
   describe: () => "Reading network requests",
   async run(env, input) {
     const id = await view();
-    await allowed(env, id, READS);
-    const all = await helper<{ kind: string; method: string; url: string; status?: number; error?: string; ms: number; size?: number }[]>(id, "network", [0]);
+    const page = await allowed(env, id, READS);
+    const all = await helper<{ kind: string; method: string; url: string; status?: number; error?: string; ms: number; size?: number }[]>(page, "network", [0]);
     const filter = text(input.filter).trim();
     const rows = all.filter((r) => (!input.failed || r.status === 0 || (r.status ?? 0) >= 400 || r.error) && (!filter || r.url.includes(filter)));
     const limit = typeof input.limit === "number" ? Math.min(400, input.limit) : 80;
@@ -373,10 +421,10 @@ export const browserEvalTool: ToolDef = {
     const script = text(input.script);
     if (!script.trim()) throw new ToolError("Which script?");
     const id = await view();
-    await allowed(env, id, { does: "run a script", detail: script });
+    const page = await allowed(env, id, { does: "run a script", detail: script });
     let value: unknown;
     try {
-      value = await canvasApi.run(id, script, typeof input.timeoutMs === "number" ? Math.min(60_000, input.timeoutMs) : 10_000);
+      value = await canvasApi.run(id, `${onlyOn(page.origin)}return await (async function(){\n${script}\n})();`, typeof input.timeoutMs === "number" ? Math.min(60_000, input.timeoutMs) : 10_000);
     } catch (err) {
       throw new ToolError(err instanceof Error ? err.message : String(err));
     }
@@ -400,11 +448,14 @@ export const browserWaitTool: ToolDef = {
       await sleep(Math.min(10_000, typeof input.ms === "number" ? input.ms : 1000));
       return { output: { ...where(id) }, summary: "Waited" };
     }
-    await allowed(env, id, READS);
+    const page = await allowed(env, id, READS);
     const gone = input.gone === true;
     const until = Date.now() + Math.min(60_000, typeof input.timeoutMs === "number" ? input.timeoutMs : 10_000);
     while (Date.now() < until) {
-      const has = await canvasApi.eval<boolean>(id, `(document.body&&document.body.innerText||"").includes(${JSON.stringify(want)})`, 2000).catch(() => false);
+      // It may be waiting for another page: that one is read only if it needs no asking either.
+      const now = await readable(id, page);
+      if (!now) throw new ToolError(MOVED);
+      const has = await canvasApi.eval<boolean>(id, `(function(){${onlyOn(now.origin)}return (document.body&&document.body.innerText||"").includes(${JSON.stringify(want)});})()`, 2000).catch(() => gone);
       if (has !== gone) return { output: { found: !gone, ...where(id) }, summary: gone ? `“${clip(want, 30)}” went away` : `“${clip(want, 30)}” appeared` };
       await sleep(200);
     }
@@ -517,7 +568,7 @@ export const reviewPageTool: ToolDef = {
   unfit,
   describe: (_e, input) => (text(input.path).trim() ? `Reviewing ${clip(text(input.path).trim(), 40)}` : "Reviewing the page"),
   async run(env, input) {
-    let id = await view();
+    const id = await view();
     const rawPath = text(input.path).trim();
     if (rawPath) {
       const here = canvasStateOf(id)?.url;
@@ -531,24 +582,29 @@ export const reviewPageTool: ToolDef = {
       }
       await allowed(env, id, { does: "open a page" }, targetUrl);
       await canvasApi.navigate(id, targetUrl);
+      // Until it is there, the page before it still is.
       await sleep(300);
+      await settle(id);
     }
-    await allowed(env, id, READS);
+    const page = await allowed(env, id, READS);
     const c = canvasController();
     const wasMobile = Boolean(c?.mobile());
+    const same = async () => {
+      if ((await view()) !== id) throw new ToolError(MOVED);
+    };
     const images: { mediaType: string; data: string }[] = [];
 
     // 1. Desktop pass
     if (c && wasMobile) {
       c.setMobile(false);
       await sleep(500);
-      id = await view();
+      await same();
     }
     await settle(id);
-    await helper(id, "scroll", { to: "top" }).catch(() => undefined);
+    await helper(page, "scroll", { to: "top" }).catch(() => undefined);
     await sleep(120);
-    const desktop = await helper<Record<string, unknown>>(id, "review").catch((e) => ({ error: String(e) }));
-    const desktopShot = await canvasApi.screenshot(id, 1280, 0.72).catch(() => null);
+    const desktop = await helper<Record<string, unknown>>(page, "review").catch((e) => ({ error: String(e) }));
+    const desktopShot = await picture(page, 1280, 0.72).catch(() => null);
     if (desktopShot) images.push(desktopShot);
 
     // 2. Mobile (390px) pass
@@ -557,12 +613,12 @@ export const reviewPageTool: ToolDef = {
       try {
         c.setMobile(true);
         await sleep(550);
-        id = await view();
+        await same();
         await settle(id, 5000);
-        await helper(id, "scroll", { to: "top" }).catch(() => undefined);
+        await helper(page, "scroll", { to: "top" }).catch(() => undefined);
         await sleep(120);
-        mobile = await helper<Record<string, unknown>>(id, "review").catch((e) => ({ error: String(e) }));
-        const mobileShot = await canvasApi.screenshot(id, 780, 0.72).catch(() => null);
+        mobile = await helper<Record<string, unknown>>(page, "review").catch((e) => ({ error: String(e) }));
+        const mobileShot = await picture(page, 780, 0.72).catch(() => null);
         if (mobileShot) images.push(mobileShot);
       } finally {
         // Back to how the person had it, even when the page stopped answering.

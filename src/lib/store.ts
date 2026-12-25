@@ -313,18 +313,19 @@ export class Store {
 
   /**
    * Opens a site in the workspace. Pending changes of the site open now are sent first; when they
-   * cannot be (offline, refused), the switch does not happen and this returns false.
+   * cannot be (offline, refused), the switch does not happen and this returns false. `gone`: the site
+   * open now was moved to Trash, so there is nothing left to send to it.
    */
-  async openSite(slug: string): Promise<boolean> {
+  async openSite(slug: string, { gone = false } = {}): Promise<boolean> {
     if (slug === this.slug) {
       // The same site again (after signing in anew, say): reload it, keeping unsaved changes.
       if (!this.ready && !this.loading) await this.load();
       return true;
     }
-    if (this.slug) {
+    if (this.slug && !gone) {
       const saved = await this.flush().catch(() => false);
       if (!saved) {
-        this.toast("Some changes could not be saved yet. Try again in a moment.", "error");
+        this.toast(this.unsavedReason, "error");
         return false;
       }
     }
@@ -341,7 +342,7 @@ export class Store {
     if (this.slug) {
       const saved = await this.flush().catch(() => false);
       if (!saved) {
-        this.toast("Some changes could not be saved yet. Try again in a moment.", "error");
+        this.toast(this.unsavedReason, "error");
         return false;
       }
     }
@@ -1141,7 +1142,13 @@ export class Store {
 
   private scheduleSave(id: string, delay = 500) {
     const e = this.entries.get(id);
-    if (!e || (looseEqual(e.data, e.synced) && e.slug === e.syncedSlug)) return;
+    if (!e) return;
+    if (!isUnsaved(e)) {
+      // Undone, or edited back: what Core refused is gone, and so is its message.
+      this.errors.delete(id);
+      this.retryCount.delete(id);
+      return;
+    }
     clearTimeout(this.timers.get(id));
     this.timers.set(
       id,
@@ -1156,6 +1163,14 @@ export class Store {
   /** Entries with changes not yet sent to Core. */
   get unsaved(): Entry[] {
     return [...this.entries.values()].filter(isUnsaved);
+  }
+
+  /** Why the changes of this site are not all saved, for the person who wants to leave it. */
+  get unsavedReason(): string {
+    const refused = this.offline ? undefined : this.unsaved.find((e) => this.errors.has(e.id));
+    if (!refused) return "Some changes could not be saved yet. Try again in a moment.";
+    const name = this.label(refused);
+    return `“${name.length > 60 ? `${name.slice(0, 59)}…` : name}” could not be saved: ${this.errors.get(refused.id)!.message} Change it or undo it first.`;
   }
 
   get saveState(): "saved" | "saving" | "unsaved" | "error" | "offline" {
@@ -1238,7 +1253,9 @@ export class Store {
           this.scheduleSave(id, delay);
           return;
         }
-        this.errors.set(id, { message: err instanceof Error ? err.message : String(err), issues: err instanceof ApiError ? err.issues : undefined });
+        // Taken back while it was on its way: there is nothing left to fix.
+        const cur = this.entries.get(id);
+        if (cur && isUnsaved(cur)) this.errors.set(id, { message: err instanceof Error ? err.message : String(err), issues: err instanceof ApiError ? err.issues : undefined });
         this.saving.delete(id);
         this.emit();
         return;
@@ -1283,7 +1300,7 @@ export class Store {
     const ids = this.unsaved.map((e) => e.id);
     await Promise.all([...ids.map((id) => this.save(id)), ...this.inflight.values()]);
     if (this.inflight.size) await Promise.all(this.inflight.values());
-    return this.unsaved.length === 0 && this.errors.size === 0;
+    return this.unsaved.length === 0;
   }
 
   // Publishing ------------------------------------------------------------------------------

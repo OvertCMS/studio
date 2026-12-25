@@ -34,7 +34,11 @@ export interface UserMediaAttachment {
   mediaType?: string;
 }
 
-/** Execution permission mode for Studio turns: Ask prompts before sensitive/outside actions; Full access runs smoothly without routine prompts (credential paths stay blocked). */
+/**
+ * Execution permission mode for Studio turns: Ask prompts before sensitive/outside actions; Full access runs
+ * without routine prompts, and connected CLIs without their own checks (only Studio's file tools still refuse
+ * credential paths). In both, the site's code runs on this computer, with the person's access, when it is shown or built.
+ */
 export type PermissionMode = "ask" | "full";
 
 /** Scope of a user's approval decision. */
@@ -242,6 +246,8 @@ export interface ProviderRequest {
   /** Optional local-agent execution metadata (native session resume, permission mode, extra folders, attached files). */
   agentOptions?: {
     runId?: string;
+    /** The chat the turn is part of: the site's undo history notes whose work it is. */
+    chatId?: string;
     permissionMode?: PermissionMode;
     resumeSessionId?: string | null;
     /** The first of `messages` the resumed session has not seen. */
@@ -306,7 +312,7 @@ export interface Approval {
   sessionKey?: string;
 }
 
-/** Inline environment-variable request card: Studio stores the entered value encrypted without showing it to the AI. */
+/** Inline environment-variable request card: Studio stores the entered value encrypted and returns only its name. */
 export interface EnvRequest {
   key: string;
   label: string;
@@ -385,6 +391,8 @@ export interface Thread {
   pinned?: boolean;
   /** Named by hand: the name stays when the chat saves itself. */
   renamed?: boolean;
+  /** Saved in the middle of a turn: found on a chat being opened, Studio closed before the reply was finished. */
+  running?: true;
   /** Native CLI session IDs keyed by agent id so follow-up turns resume natively. */
   providerSessions?: Record<string, { sessionId: string; permissionMode: PermissionMode; site: string }>;
   /** Latest reported context window usage for this chat. */

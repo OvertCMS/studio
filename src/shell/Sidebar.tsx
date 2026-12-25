@@ -121,7 +121,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
                         onClick={() => {
                           setAt(null);
                           onPicked();
-                          if (site.slug !== s.slug) void switchSite(site.slug);
+                          void switchSite(site.slug);
                         }}
                         data-pick-site={site.slug}
                       >

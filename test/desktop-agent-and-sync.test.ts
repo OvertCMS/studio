@@ -9,6 +9,7 @@ import { buildOpenAiRequest } from "../src/ai/providers/openai";
 import { ProviderError, type StreamEvent, type Thread } from "../src/ai/types";
 import { ChatRuntime, type LoopDeps } from "../src/ai/runtime";
 import { markWorkspaceCodeDirty, resetWorkspacePreview, workspacePreviewState } from "../src/lib/workspace";
+import { store } from "../src/lib/store";
 import { isLocalDocPath } from "../src/lib/workspaceRules";
 
 function sseResponse(events: unknown[], status = 200): Response {
@@ -31,6 +32,7 @@ describe("Desktop local AI agent adapter", () => {
   });
 
   afterEach(() => {
+    store.config.workspaceEnabled = undefined;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -52,6 +54,8 @@ describe("Desktop local AI agent adapter", () => {
       ]),
     );
     vi.stubGlobal("fetch", fetchMock);
+    // The app says so when the site's code is on this computer, as it is for an agent that edits it.
+    store.config.workspaceEnabled = true;
 
     const seen: StreamEvent[] = [];
     const turn = await streamLocalAgent(

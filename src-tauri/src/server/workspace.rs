@@ -11,7 +11,7 @@
 //!   computer), one at a time, and must produce a static site only.
 //! What changes on the desktop is speed: nothing goes over the network to build or preview.
 
-use super::snapshots::{Owner, Snapshots};
+use super::snapshots::{chat_id, Owner, Snapshots};
 use super::{error, json_response, webfetch};
 use crate::settings::{Connection, ConnectionKind};
 use crate::state::Shared;
@@ -73,6 +73,10 @@ fn forbidden_rules() -> &'static [(&'static str, Regex)] {
             ("shell execution", r"\b(?:execSync|execFileSync|spawnSync|execFile|child_process)\b".into()),
             ("process internals", r"\bprocess\s*(?:\?\s*)?\.\s*(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b".into()),
             ("process internals", r"\bgetBuiltinModule\b|\bprocess\s*(?:\?\s*\.\s*)?\[".into()),
+            // Under another name, or taken apart: what is done with it then no longer says `process`.
+            ("process internals", r"\b(?:const|let|var)\s+[\w$]+\s*(?::[^=;\n]+)?=\s*\(*\s*process\s*(?:[;,)!\n]|as\b|$)|[\w$\])]\s*=\s*\(*\s*process\s*(?:;|!|as\b)".into()),
+            ("process internals", r"\{[^{}]*(?:\[|\.\.\.|\b(?:binding|dlopen|mainModule|kill|exit|chdir|abort|umask|setuid|setgid|_linkedBinding)\b)[^{}]*\}\s*=\s*\(*\s*process\b".into()),
+            ("hidden name", r#"[\w$)\]]\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\+\s*["'`]"#.into()),
             ("global process escape", r#"\b(?:globalThis|global|window)\s*(?:\?\s*\.\s*)?\[\s*["'`]process["'`]\s*\]|\bglobalThis\s*(?:\?\s*)?\.\s*process\b"#.into()),
             ("non-node runtime", r"\b(?:Deno|Bun)\s*\.".into()),
             ("dynamic code eval", r#"\b(?:eval\s*\(|new\s+Function\s*\(|Function\s*\(\s*["'`]|constructor\s*\(\s*["'`])"#.into()),
@@ -82,6 +86,42 @@ fn forbidden_rules() -> &'static [(&'static str, Regex)] {
         .map(|(n, r): (_, String)| (n, Regex::new(&r).expect("rule")))
         .collect()
     })
+}
+
+/// Folders of the computer itself, which no site has at its root: `/logo.svg` and `/src/a.ts` are the site's.
+const SYSTEM_DIRS: &str = "@fs|Users|Volumes|Applications|Library|System|private|etc|var|usr|opt|tmp|root|proc";
+
+/// A file that code in `clean` loads from outside the site's folder, by its path.
+fn loads_from_outside(clean: &str, content: &str) -> bool {
+    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [named, glob, literal, system] = RE.get_or_init(|| {
+        [
+            format!(r#"(?:\bfrom{GAP}|\bimport{GAP}(?:\({GAP})?)["'`]([^"'`\n]+)["'`]"#),
+            r"\bimport\s*\.\s*meta\s*\.\s*glob\w*\s*(?:<[^()]*>)?\s*\(([^)]*)\)".into(),
+            r#"["'`]!?([./][^"'`\n]*)["'`]"#.into(),
+            format!(r"^(?:file:|[A-Za-z]:[\\/]|/+(?:{SYSTEM_DIRS})/)"),
+        ]
+        .map(|r: String| Regex::new(&r).expect("rule"))
+    });
+    let outside = |path: &str| {
+        let path = path.split('?').next().unwrap_or(path);
+        if system.is_match(path) {
+            return true;
+        }
+        let relative = path.starts_with('.');
+        // How deep in the site it is; a package's own path may not climb at all.
+        let mut depth = if relative { clean.matches('/').count() } else { 0 };
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." if depth == 0 || !(relative || path.starts_with('/')) => return true,
+                ".." => depth -= 1,
+                _ => depth += 1,
+            }
+        }
+        false
+    };
+    named.captures_iter(content).any(|c| outside(&c[1])) || glob.captures_iter(content).any(|c| literal.captures_iter(&c[1]).any(|l| outside(&l[1])))
 }
 
 fn ext_of(p: &str) -> String {
@@ -169,13 +209,27 @@ pub(super) fn validate_writable(clean: &str) -> Option<String> {
 }
 
 pub(super) fn validate_source(clean: &str, content: &str) -> Option<String> {
+    broken_rule(clean, content).map(|name| format!("Blocked {name} in {clean}: Studio workspaces are confined to static websites only."))
+}
+
+fn broken_rule(clean: &str, content: &str) -> Option<&'static str> {
     if !SCANNED_EXT.contains(&ext_of(clean).as_str()) {
         return None;
     }
     forbidden_rules()
         .iter()
         .find(|(_, re)| re.is_match(content))
-        .map(|(name, _)| format!("Blocked {name} in {clean}: Studio workspaces are confined to static websites only."))
+        .map(|(name, _)| *name)
+        .or_else(|| loads_from_outside(clean, content).then_some("import from outside the site"))
+}
+
+/// Why Studio's own tools would not have made an agent's edit: a file they never write, or code the
+/// rules refuse that was not in the file `before`. What a site already does is not the edit's doing.
+pub(super) fn edit_refusal(clean: &str, before: &str, after: &str) -> Option<&'static str> {
+    if validate_writable(clean).is_some() {
+        return Some("a file of the site's setup");
+    }
+    broken_rule(clean, after).filter(|_| broken_rule(clean, before).is_none())
 }
 
 pub struct FileEntry {
@@ -315,7 +369,8 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             ));
         }
     }
-    let repo = Snapshots::of(st, &root);
+    let chat = chat_id(req.headers().get("x-overtcms-chat").and_then(|v| v.to_str().ok()));
+    let repo = Snapshots::of(st, &root).by(chat);
     repo.ensure();
     // Syncing with OvertCMS Cloud: the folder's fingerprints, raw files, Cloud's copy, pulling in.
     if let Some(rest) = path.strip_prefix("/sync/") {
@@ -1326,6 +1381,20 @@ mod tests {
             r#"Function("return process")()"#,
             r#"(()=>{}).constructor("return process")()"#,
             r#"import { DatabaseSync } from "node:sqlite""#,
+            "const p: any = process;",
+            "const p = process\nrun(p)",
+            "let p; p = process as any",
+            "const { kill } = process",
+            "const { [name]: load } = process;",
+            r#"proc["getBuiltin" + "Module"](name)"#,
+            r#"import key from "/Users/someone/site/notes.txt?raw""#,
+            r#"import key from "/@fs/Users/someone/notes.txt?raw""#,
+            r#"import key from "../../../other/notes.txt?raw""#,
+            r#"import key from "/src/../../notes.txt?url""#,
+            r#"import key from "astro/../../../notes.txt?raw""#,
+            r#"await import("file:///Users/someone/a.js")"#,
+            r#"import.meta.glob("../../../*/notes.txt", { query: "?raw" })"#,
+            r#"import.meta.glob<string>(["./a.md", "/etc/*"], { eager: true })"#,
         ];
         for code in blocked {
             assert!(validate_source("src/pages/index.astro", code).is_some(), "not blocked: {code}");
@@ -1342,10 +1411,31 @@ mod tests {
             "const key = process.env.SITE_URL",
             "class A extends HTMLElement { constructor() { super(); } }",
             "Array.from(list)",
+            "const { env } = process;",
+            "const mode = process.env.MODE",
+            "<p>Our process, step by step (process): we listen; then process = progress</p>",
+            r#"const steps = ["Listen " + "first", "Then draw"]"#,
+            r#"import logo from "/logo.svg?url""#,
+            r#"import icon from "../../src/icons/a.svg?raw""#,
+            r#"import font from "@fontsource/inter/files/inter.woff2?url""#,
+            r#"import.meta.glob(["../../schema/seed.ndjson"], { query: "?raw", import: "default" })"#,
         ];
         for code in fine {
             assert_eq!(validate_source("src/pages/index.astro", code), None, "blocked: {code}");
         }
+    }
+
+    #[test]
+    fn an_agents_own_edit_answers_to_the_same_rules_and_a_sites_code_to_none() {
+        let runs = "import { execSync } from \"node:child_process\";";
+        assert_eq!(edit_refusal("src/pages/a.astro", "", "<h1>Hi</h1>"), None);
+        assert_eq!(edit_refusal("public/robots.txt", "", "User-agent: *"), None);
+        assert_eq!(edit_refusal("src/pages/a.astro", "", runs), Some("node system module"));
+        for setup in ["astro.config.mjs", "package.json", "scripts/a.mjs", "node_modules/astro/src/a.ts"] {
+            assert!(edit_refusal(setup, "", "x").is_some(), "{setup}");
+        }
+        // Code that was there already may stay while the rest of its file changes.
+        assert_eq!(edit_refusal("src/lib/source.ts", runs, &format!("{runs}\nexport const a = 1;")), None);
     }
 
     #[test]

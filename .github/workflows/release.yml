@@ -226,6 +226,8 @@ jobs:
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true
+          # Both builds write latest.json: one that finds it changed meanwhile reads it again and merges.
+          retryAttempts: 3
           args: --target ${{ matrix.target }}
 
       - name: Verify macOS code signature and notarization ticket

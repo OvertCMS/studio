@@ -31,6 +31,7 @@ import {
   type CustomSkillSource,
   type ParsedSkill,
 } from "../../lib/customSkills";
+import { isDesktop } from "../../desktop/desktop";
 import { useStore } from "../../lib/store";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { Badge, Button, Empty, HelpTip, MenuButton, Modal, Switch, TextInput, cx } from "../../ui/controls";
@@ -135,7 +136,7 @@ function CustomSkills() {
     <section className="set-section" data-set-section="custom-skills" data-custom-skills={list.length}>
       <header className="set-head">
         <h3>Your skills</h3>
-        <span className="set-meta">Saved in this browser</span>
+        <span className="set-meta">Saved {isDesktop() ? "on this computer" : "in this browser"}</span>
         <HelpTip label="About your skills">
           Skills in the open Agent Skills format: a SKILL.md with a name and a description, then markdown. On desktop they stay on this device; in OvertCMS Cloud web they sync with your account across sessions. The assistant reads one only when a task matches it; only its text is added, never the scripts or files it mentions. They never change the assistant's rules or what needs your approval.
         </HelpTip>
@@ -206,7 +207,7 @@ function CustomSkills() {
             setRemoving(null);
           }}
         >
-          It is removed from this browser, and the assistant can no longer read it.
+          It is removed from this {isDesktop() ? "computer" : "browser"}, and the assistant can no longer read it.
         </Confirm>
       )}
     </section>

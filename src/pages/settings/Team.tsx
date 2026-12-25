@@ -9,6 +9,7 @@ import { useEffect, useState } from "react";
 import { org as orgApi, people } from "../../lib/api";
 import { ROLES } from "../../lib/permissions";
 import { store, useStore } from "../../lib/store";
+import { useUnsaved } from "../../lib/unsaved";
 import type { Invitation, MfaPolicy, Organization, SeatUsage, User } from "../../lib/types";
 import { Badge, Button, FieldShell, Modal, Switch, TextInput, cx } from "../../ui/controls";
 import { Select } from "../../ui/Select";
@@ -84,11 +85,12 @@ function OrganizationSection() {
     setPolicy(org.mfaPolicy);
     setNotes(noteOf(org));
   }, [org]);
+  const can = s.allows("org.update");
+  const notesDirty = Boolean(org) && JSON.stringify(notes) !== JSON.stringify(noteOf(org!));
+  const dirty = Boolean(org) && (name.trim() !== org!.name || policy !== org!.mfaPolicy || notesDirty);
+  useUnsaved(can && dirty);
   if (error) return <p className="field-error">{error}</p>;
   if (!org) return <Loading />;
-  const can = s.allows("org.update");
-  const notesDirty = JSON.stringify(notes) !== JSON.stringify(noteOf(org));
-  const dirty = name.trim() !== org.name || policy !== org.mfaPolicy || notesDirty;
   const save = async () => {
     setBusy(true);
     try {

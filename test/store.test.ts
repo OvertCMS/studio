@@ -139,4 +139,57 @@ describe("switching sites", () => {
     expect(s.unsaved.length).toBe(0);
     expect(calls.filter((c) => c.includes("/sites/") && calls.indexOf(c) > calls.indexOf(patch!)).every((c) => c.includes("/sites/beta"))).toBe(true);
   });
+
+  describe("with a draft Core refused", () => {
+    /** Two sites open; `alpha` refuses a title over ten characters. */
+    async function refused() {
+      const core = fakeCore([]);
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+        const sent = init?.method === "PATCH" ? String((JSON.parse(String(init.body)) as { data: { title: string } }).data.title) : "";
+        if (sent.length > 10) return new Response(JSON.stringify({ error: { code: "validation_failed", message: "The title is too long." } }), { status: 422, headers: { "Content-Type": "application/json" } });
+        return core(url, init);
+      }));
+      const s = new Store();
+      s.user = { id: "u1", email: "owner@example.com", role: "owner" };
+      await s.openSite("alpha");
+      s.update("alpha-1", (d) => ({ ...d, title: "Far too long for this" }), "Edit");
+      return s;
+    }
+
+    it("stays on the site while the draft is unsaved, and says which one and why", async () => {
+      const s = await refused();
+      expect(await s.openSite("beta")).toBe(false);
+      expect(s.slug).toBe("alpha");
+      expect(s.unsavedReason).toBe("“hello” could not be saved: The title is too long. Change it or undo it first.");
+      expect(s.toasts.at(-1)?.text).toBe(s.unsavedReason);
+    });
+
+    it("leaves once the change is undone, or edited back by hand", async () => {
+      for (const back of [(s: Store) => s.undo(), (s: Store) => s.update("alpha-1", (d) => ({ ...d, title: "Hello alpha" }), "Edit")]) {
+        const s = await refused();
+        expect(await s.flush()).toBe(false);
+        back(s);
+        expect(s.errors.size).toBe(0);
+        expect(s.saveState).toBe("saved");
+        expect(await s.openSite("beta")).toBe(true);
+        expect(s.slug).toBe("beta");
+      }
+    });
+
+    it("leaves when it was undone before Core's refusal arrived", async () => {
+      const s = await refused();
+      const flushed = s.flush();
+      s.undo();
+      expect(await flushed).toBe(true);
+      expect(s.errors.size).toBe(0);
+      expect(await s.openSite("beta")).toBe(true);
+    });
+
+    it("a site moved to Trash is left without sending anything to it", async () => {
+      const s = await refused();
+      expect(await s.openSite("beta", { gone: true })).toBe(true);
+      expect(s.slug).toBe("beta");
+      expect(s.unsaved).toHaveLength(0);
+    });
+  });
 });

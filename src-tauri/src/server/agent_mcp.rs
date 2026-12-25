@@ -340,7 +340,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "studio_request_env_var",
-            "description": "Ask the user to enter a build-time environment variable (API key, analytics ID, embed token) in a secure card in the chat. Studio stores the value encrypted; you never see it. Use the PUBLIC_ prefix for browser-exposed keys and no prefix for build-only secrets. Call studio_list_env_vars first.",
+            "description": "Ask the user to enter a build-time environment variable (API key, analytics ID, embed token) in a secure card in the chat. Studio stores the value encrypted and does not return it. Never print a value in a page, a log or an error. Use the PUBLIC_ prefix for browser-exposed keys and no prefix for build-only secrets. Call studio_list_env_vars first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -784,16 +784,38 @@ fn site_origins(st: &Shared) -> Vec<String> {
     own
 }
 
+/// The Canvas page a tool was let on: the view that was looked at, and the origin it was on. The tool
+/// goes through here, so it can neither read nor act anywhere else.
+struct CanvasPage<'a> {
+    canvas: &'a crate::canvas::Canvas,
+    id: String,
+    origin: String,
+}
+
+impl<'a> CanvasPage<'a> {
+    fn new(st: &'a Shared, id: String, address: &str) -> Self {
+        Self { canvas: &st.canvas, id, origin: crate::canvas::origin_of(address) }
+    }
+    async fn eval(&self, expr: &str, timeout: Duration) -> Result<Value, String> {
+        self.canvas.eval_on(&self.id, &self.origin, expr, timeout).await
+    }
+    async fn screenshot(&self, max_width: f64, quality: f64) -> Result<Vec<u8>, String> {
+        self.canvas.screenshot_on(&self.id, &self.origin, Some(max_width), quality).await
+    }
+}
+
 /// Holds a Canvas tool until the person allows it on this page (see `canvas_asks`). Reading may be
-/// allowed for the rest of the chat; each click and each text is asked for on its own.
-async fn canvas_allowed(st: &Shared, session: &AgentMcpSession, tool: &str, act: CanvasAct, args: &Value) -> Result<(), Value> {
-    let Some(canvas_id) = st.canvas.active_id() else { return Ok(()) };
-    // Where the browser itself says it is, never what the page says.
-    let page = st.canvas.read_state(&canvas_id).await.map_err(|e| tool_text(e, true))?.url;
-    let Some(origin) = canvas_asks(&page, &site_origins(st)) else { return Ok(()) };
+/// allowed for the rest of the chat; each click and each text is asked for on its own. `None`: no
+/// Canvas is open.
+async fn canvas_allowed<'a>(st: &'a Shared, session: &AgentMcpSession, tool: &str, act: CanvasAct, args: &Value) -> Result<Option<CanvasPage<'a>>, Value> {
+    let Some(canvas_id) = st.canvas.active_id() else { return Ok(None) };
+    // Where the browser itself says it is, never what the page says, nor what it is only loading yet.
+    let page = st.canvas.read_state(&canvas_id).await.map_err(|e| tool_text(e, true))?.committed;
+    let on = CanvasPage::new(st, canvas_id.clone(), &page);
+    let Some(origin) = canvas_asks(&page, &site_origins(st)) else { return Ok(Some(on)) };
     let kept = format!("canvas-read:{origin}");
     if act == CanvasAct::Read && session.approved_tools.lock().ok().is_some_and(|m| m.contains(&kept)) {
-        return Ok(());
+        return Ok(Some(on));
     }
     // Without its query: an address may carry a sign-in token, and the card stays in the chat.
     let shown = page.split(['?', '#']).next().unwrap_or(&page);
@@ -803,9 +825,9 @@ async fn canvas_allowed(st: &Shared, session: &AgentMcpSession, tool: &str, act:
         return Err(tool_text(a.result.unwrap_or_else(|| DECLINED.into()), true));
     }
     // The page may have moved while the card waited: the yes was for the page it named.
-    let now = st.canvas.read_state(&canvas_id).await.map_err(|e| tool_text(e, true))?.url;
+    let now = st.canvas.read_state(&canvas_id).await.map_err(|e| tool_text(e, true))?.committed;
     let moved = match act {
-        CanvasAct::Read => canvas_asks(&now, &site_origins(st)).is_some_and(|o| o != origin),
+        CanvasAct::Read => crate::canvas::origin_of(&now) != on.origin,
         CanvasAct::Act => now != page,
     };
     if moved || st.canvas.active_id().as_deref() != Some(canvas_id.as_str()) {
@@ -816,7 +838,7 @@ async fn canvas_allowed(st: &Shared, session: &AgentMcpSession, tool: &str, act:
             m.insert(kept);
         }
     }
-    Ok(())
+    Ok(Some(on))
 }
 
 fn local_path_preapproved(session: &AgentMcpSession, target: &Path) -> bool {
@@ -843,11 +865,13 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
     };
     // A review of a named page goes to the site's own page first: nothing is read where the Canvas is now.
     let opens_own_page = name == "studio_review_page" && args.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
-    if let Some(act) = canvas_act(name).filter(|_| !opens_own_page) {
-        if let Err(out) = canvas_allowed(st, session, name, act, &args).await {
-            return out;
-        }
-    }
+    let page = match canvas_act(name).filter(|_| !opens_own_page) {
+        Some(act) => match canvas_allowed(st, session, name, act, &args).await {
+            Ok(page) => page,
+            Err(out) => return out,
+        },
+        None => None,
+    };
     match name {
         "studio_request_env_var" => {
             let a = st.agent_mcp.ask(&session.chat, "request_env_var", &args).await;
@@ -1024,7 +1048,7 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             tool_text(parts.join("\n\n"), false)
         }
         "studio_browser_console" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
+            let Some(page) = page else {
                 return tool_text("No Canvas browser tab is open in Studio right now. Ask the user to open the Canvas or run studio_build_preview.".into(), true);
             };
             let level = match args.get("level").and_then(Value::as_str) {
@@ -1034,7 +1058,7 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             };
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(60).clamp(1, 400) as usize;
             let expr = format!("window.__overtCanvas ? window.__overtCanvas.logs(0, {level}) : []");
-            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+            match page.eval(&expr, Duration::from_secs(5)).await {
                 Ok(Value::Array(arr)) => {
                     let start = arr.len().saturating_sub(limit);
                     let out = json!({ "total": arr.len(), "entries": &arr[start..] });
@@ -1045,29 +1069,24 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             }
         }
         "studio_browser_screenshot" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
+            let Some(page) = page else {
                 return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
             };
             if let Some(scroll) = args.get("scroll").and_then(Value::as_str) {
                 if scroll == "top" || scroll == "bottom" {
-                    let _ = st
-                        .canvas
-                        .eval(&canvas_id, &format!("window.__overtCanvas && window.__overtCanvas.scroll({{\"to\":{}}})", json!(scroll)), Duration::from_secs(3))
-                        .await;
+                    let _ = page.eval(&format!("window.__overtCanvas && window.__overtCanvas.scroll({{\"to\":{}}})", json!(scroll)), Duration::from_secs(3)).await;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
-            let meta = st
-                .canvas
-                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.where() : null", Duration::from_secs(3))
+            let meta = page
+                .eval("window.__overtCanvas ? window.__overtCanvas.where() : null", Duration::from_secs(3))
                 .await
                 .unwrap_or(Value::Null);
-            let errors = st
-                .canvas
-                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.logs(0, \"error\").slice(-5) : []", Duration::from_secs(3))
+            let errors = page
+                .eval("window.__overtCanvas ? window.__overtCanvas.logs(0, \"error\").slice(-5) : []", Duration::from_secs(3))
                 .await
                 .unwrap_or_else(|_| json!([]));
-            match st.canvas.screenshot(&canvas_id, Some(1280.0), 0.75).await {
+            match page.screenshot(1280.0, 0.75).await {
                 Ok(bytes) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     let summary = serde_json::to_string_pretty(&json!({ "page": meta, "consoleErrors": errors })).unwrap_or_default();
@@ -1083,36 +1102,32 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             }
         }
         "studio_browser_snapshot" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
+            let Some(page) = page else {
                 return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
             };
-            match st
-                .canvas
-                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.outline() : null", Duration::from_secs(5))
-                .await
-            {
+            match page.eval("window.__overtCanvas ? window.__overtCanvas.outline() : null", Duration::from_secs(5)).await {
                 Ok(val) => tool_text(serde_json::to_string_pretty(&val).unwrap_or_default(), false),
                 Err(e) => tool_text(format!("Could not read Canvas snapshot: {e}"), true),
             }
         }
         "studio_browser_click" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
+            let Some(page) = page else {
                 return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
             };
             let arg_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
             let expr = format!("window.__overtCanvas ? window.__overtCanvas.click({arg_json}) : 'Canvas helper unavailable'");
-            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+            match page.eval(&expr, Duration::from_secs(5)).await {
                 Ok(val) => tool_text(val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()), false),
                 Err(e) => tool_text(format!("Click failed: {e}"), true),
             }
         }
         "studio_browser_type" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
+            let Some(page) = page else {
                 return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
             };
             let arg_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
             let expr = format!("window.__overtCanvas ? window.__overtCanvas.type({arg_json}) : 'Canvas helper unavailable'");
-            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+            match page.eval(&expr, Duration::from_secs(5)).await {
                 Ok(val) => tool_text(val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()), false),
                 Err(e) => tool_text(format!("Type failed: {e}"), true),
             }
@@ -1137,15 +1152,14 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
                 return tool_text(format!("Could not navigate to {target}: {e}"), true);
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
-            let meta = st
-                .canvas
-                .eval(&canvas_id, "window.__overtCanvas ? window.__overtCanvas.where() : null", Duration::from_secs(3))
+            let meta = CanvasPage::new(st, canvas_id, &target)
+                .eval("window.__overtCanvas ? window.__overtCanvas.where() : null", Duration::from_secs(3))
                 .await
                 .unwrap_or(Value::Null);
             tool_text(serde_json::to_string_pretty(&json!({ "navigated": target, "page": meta })).unwrap_or_default(), false)
         }
         "studio_browser_network" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
+            let Some(page) = page else {
                 return tool_text("No Canvas browser tab is open in Studio right now.".into(), true);
             };
             let failed_only = args.get("failedOnly").and_then(Value::as_bool).unwrap_or(false);
@@ -1154,7 +1168,7 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
                 "window.__overtCanvas ? window.__overtCanvas.net(0, {}) : []",
                 if failed_only { "true" } else { "false" }
             );
-            match st.canvas.eval(&canvas_id, &expr, Duration::from_secs(5)).await {
+            match page.eval(&expr, Duration::from_secs(5)).await {
                 Ok(Value::Array(arr)) => {
                     let start = arr.len().saturating_sub(limit);
                     tool_text(serde_json::to_string_pretty(&json!({ "total": arr.len(), "requests": &arr[start..] })).unwrap_or_default(), false)
@@ -1174,10 +1188,11 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             tool_text(json!({ "device": if mobile { "mobile" } else { "desktop" } }).to_string(), false)
         }
         "studio_review_page" => {
-            let Some(canvas_id) = st.canvas.active_id() else {
-                return tool_text("No Canvas browser tab is open in Studio right now. Run studio_build_preview to verify the build.".into(), true);
-            };
+            let mut page = page;
             if let Some(path) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(canvas_id) = st.canvas.active_id() else {
+                    return tool_text("No Canvas browser tab is open in Studio right now. Run studio_build_preview to verify the build.".into(), true);
+                };
                 let dev_url = st.dev.status().url;
                 let preview_url = st.preview_url();
                 let base = dev_url.unwrap_or(preview_url);
@@ -1195,23 +1210,32 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
                 if let Err(e) = st.canvas.navigate(&canvas_id, &target) {
                     return tool_text(format!("Could not navigate to {target}: {e}"), true);
                 }
-                tokio::time::sleep(Duration::from_millis(900)).await;
+                // A slow page is waited for: until it is there, the one before it still is.
+                for _ in 0..12 {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    if !st.canvas.read_state(&canvas_id).await.is_ok_and(|s| s.loading) {
+                        break;
+                    }
+                }
+                page = Some(CanvasPage::new(st, canvas_id, &target));
             }
+            let Some(page) = page else {
+                return tool_text("No Canvas browser tab is open in Studio right now. Run studio_build_preview to verify the build.".into(), true);
+            };
             let include_mobile = args.get("mobile").and_then(Value::as_bool).unwrap_or(true);
             let look = |mobile: bool| {
-                let canvas_id = &canvas_id;
+                let page = &page;
                 async move {
-                    let report = st
-                        .canvas
-                        .eval(canvas_id, "window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : null", Duration::from_secs(8))
+                    let report = page
+                        .eval("window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : null", Duration::from_secs(8))
                         .await
                         .unwrap_or_else(|e| json!({ "error": e }));
-                    let shot = st.canvas.screenshot(canvas_id, Some(if mobile { 420.0 } else { 1280.0 }), 0.72).await.ok();
+                    let shot = page.screenshot(if mobile { 420.0 } else { 1280.0 }, 0.72).await.ok();
                     (report, shot)
                 }
             };
-            let was_mobile = st.canvas.is_mobile(&canvas_id);
-            let (desktop, mobile) = look_at_viewports(was_mobile, include_mobile, |mobile| show_device(st, &canvas_id, mobile), look).await;
+            let was_mobile = st.canvas.is_mobile(&page.id);
+            let (desktop, mobile) = look_at_viewports(was_mobile, include_mobile, |mobile| show_device(st, &page.id, mobile), look).await;
             let Some((desktop_report, desktop_shot)) = desktop else {
                 return tool_text("The Canvas did not change to its desktop viewport: it may be closed or hidden. Ask the user to open the Canvas.".into(), true);
             };

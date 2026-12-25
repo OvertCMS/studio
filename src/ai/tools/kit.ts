@@ -35,6 +35,8 @@ export interface ToolEnv {
   approvedPaths?: () => string[];
   /** Prompts the user to approve an on-demand action (such as reading a local file outside the workspace). */
   approveAction?: (approval: Approval) => Promise<boolean>;
+  /** The chat this runs in: the site's undo history notes whose work a change is. */
+  chatId?: string;
   /** Records a workspace commit pair so API-key turns can build a per-turn diff summary. */
   noteWorkspaceCommit?: (prevCommit?: string, commit?: string) => void;
 }

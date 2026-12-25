@@ -66,6 +66,8 @@ const BOT_NAME = /^\S+$/;
 /** robots.txt rules per AI crawler: a user-agent and Allow or Disallow, one row each. */
 function BotRules({ value, onChange, disabled }: { value: Record<string, string>; onChange: (v: Record<string, string>) => void; disabled?: boolean }) {
   const [bot, setBot] = useState("");
+  // A name typed but not added yet is lost with the page too.
+  useUnsaved(Boolean(bot.trim()));
   const rows = Object.entries(value);
   const add = () => {
     const name = bot.trim();

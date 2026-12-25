@@ -266,7 +266,7 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
 
   if (incomplete)
     return (
-      <Frame title="Imported, with files missing" lead={`${incomplete.length === 1 ? "1 media file" : `${incomplete.length} media files`} could not be downloaded. Your live site still has them; here, upload them again where they are used.`}>
+      <Frame title="Imported, with files missing" lead={`${incomplete.length === 1 ? "1 media file" : `${incomplete.length} media files`} could not be downloaded. Your live site still has them. Studio tries again the next time you sync or publish.`}>
         <ul className="sync-paths" data-connect-incomplete="">
           {incomplete.slice(0, 20).map((name, i) => (
             <li key={i}>

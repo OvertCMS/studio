@@ -7,10 +7,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSControlStateValueOn, NSModalResponse, NSTextField, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSImageCompressionFactor};
-use objc2_foundation::{ns_string, NSDictionary, NSError, NSNumber, NSSize, NSString};
+use objc2_foundation::{ns_string, NSDictionary, NSError, NSNumber, NSSize, NSString, NSURL};
 use objc2_web_kit::{WKFrameInfo, WKSnapshotConfiguration, WKWebView};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CString};
 use std::sync::{Mutex, OnceLock};
 
 /// Brings OvertCMS Studio to the foreground on macOS even when the user is in another app (e.g. browser OAuth).
@@ -37,6 +37,8 @@ pub fn set_dock_badge(label: Option<&str>) {
 #[serde(rename_all = "camelCase")]
 pub struct NativeState {
     pub url: String,
+    /// The page that is there now: while another loads, `url` is already the next one's.
+    pub committed: String,
     pub title: String,
     pub loading: bool,
     pub progress: f64,
@@ -50,10 +52,48 @@ unsafe fn view<'a>(ptr: *mut c_void) -> &'a WKWebView {
     &*(ptr as *const WKWebView)
 }
 
+/// The address of the page in the view, not of the one it is loading.
+unsafe fn committed(wk: &WKWebView) -> Option<String> {
+    let list: Option<Retained<AnyObject>> = msg_send![wk, backForwardList];
+    let item: Option<Retained<AnyObject>> = msg_send![&*list?, currentItem];
+    let url: Option<Retained<NSURL>> = msg_send![&*item?, URL];
+    Some(url?.absoluteString()?.to_string())
+}
+
+#[link(name = "JavaScriptCore", kind = "framework")]
+extern "C" {
+    fn JSGlobalContextCreate(class: *const c_void) -> *mut c_void;
+    fn JSGlobalContextRelease(ctx: *mut c_void);
+    fn JSStringCreateWithUTF8CString(text: *const c_char) -> *mut c_void;
+    fn JSStringRelease(text: *mut c_void);
+    fn JSCheckScriptSyntax(ctx: *mut c_void, script: *mut c_void, source: *const c_void, line: i32, exception: *mut *const c_void) -> bool;
+}
+
+/// Whether `body` is the whole body of an async function, so that nothing in it can end the function
+/// it is put in and run outside it. After its closing brace a declaration can have no comma, and a
+/// method of an object nothing but one: no text that closes the function early parses as both.
+pub fn is_function_body(body: &str) -> bool {
+    let parses = |text: String| {
+        let Ok(text) = CString::new(text) else { return false };
+        // Only parsed, in a context of its own: nothing of it runs.
+        unsafe {
+            let ctx = JSGlobalContextCreate(std::ptr::null());
+            let script = JSStringCreateWithUTF8CString(text.as_ptr());
+            let ok = JSCheckScriptSyntax(ctx, script, std::ptr::null(), 1, std::ptr::null_mut());
+            JSStringRelease(script);
+            JSGlobalContextRelease(ctx);
+            ok
+        }
+    };
+    parses(format!("async function f(){{\n{body}\n}}")) && parses(format!("({{async f(){{\n{body}\n}}}})"))
+}
+
 pub unsafe fn state(ptr: *mut c_void) -> NativeState {
     let wk = view(ptr);
+    let url = wk.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
     NativeState {
-        url: wk.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default(),
+        committed: committed(wk).unwrap_or_else(|| url.clone()),
+        url,
         title: wk.title().map(|s| s.to_string()).unwrap_or_default(),
         loading: wk.isLoading(),
         progress: wk.estimatedProgress(),

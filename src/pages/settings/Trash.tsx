@@ -9,6 +9,7 @@ import { sites as sitesApi } from "../../lib/api";
 import { isCloudMode, loadStudioTrash, purgeCloudSite, restoreCloudSite, useCloud, type CloudTrashedSite } from "../../lib/cloud";
 import { store } from "../../lib/store";
 import type { SiteInfo } from "../../lib/types";
+import { switchSite } from "../../shell/site";
 import { Badge, Button, FieldShell, Modal, TextInput } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Loading, Section, Time, errorText, useLoad } from "./kit";
@@ -27,6 +28,8 @@ function LocalTrashSettings() {
     try {
       await desktop.restoreLocalSite(item.slug);
       await store.loadSites().catch(() => undefined);
+      // The window stays on its site, and the app's server with it.
+      if (store.slug) await switchSite(store.slug);
       store.toast(`Restored ${item.name}.`, "success");
       reload();
     } catch (err) {

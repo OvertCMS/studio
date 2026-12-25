@@ -38,6 +38,9 @@ export interface CloudCapabilities {
   siteEnvVars?: boolean;
 }
 
+/** A media record as Core lists it, with the hash of its file. */
+export type CloudMedia = MediaAsset & { sha256?: string };
+
 export interface CloudBuildResult {
   ok: boolean;
   liveUrl?: string;
@@ -192,6 +195,12 @@ const ws = (projectId: string, site: string, sub: string, extra: Record<string, 
   return `/v1/studio/projects/${encodeURIComponent(projectId)}/workspace${sub}?${q.toString()}`;
 };
 
+/** A media file of a site. The address names the site: Cloud's proxy passes the query on to Core, not the header. */
+const mediaFile = (projectId: string, site: string, id: string) =>
+  `/v1/studio/projects/${encodeURIComponent(projectId)}/core/delivery/v1/media/${encodeURIComponent(id)}?${new URLSearchParams({ site }).toString()}`;
+const MEDIA_UPLOAD_MS = 900_000;
+const mb = (bytes: number) => `${Number((bytes / 1024 / 1024).toFixed(1))} MB`;
+
 export const cloudLink = {
   /** The signed-in OvertCMS account, or null. Throws when offline / Cloud is unreachable. */
   async session(): Promise<CloudUser | null> {
@@ -308,13 +317,13 @@ export const cloudLink = {
     }),
 
   /** Lists media assets in Cloud's Core for a site (used to skip already-uploaded files). */
-  async listMedia(projectId: string, site: string, signal?: AbortSignal): Promise<MediaAsset[]> {
-    const out: MediaAsset[] = [];
+  async listMedia(projectId: string, site: string, signal?: AbortSignal): Promise<CloudMedia[]> {
+    const out: CloudMedia[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 50; page++) {
       const q = new URLSearchParams({ limit: "100" });
       if (cursor) q.set("cursor", cursor);
-      const res = await json<{ assets?: MediaAsset[]; nextCursor?: string; hasMore?: boolean }>(
+      const res = await json<{ assets?: CloudMedia[]; nextCursor?: string; hasMore?: boolean }>(
         `/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media?${q.toString()}`,
         { signal },
       );
@@ -324,23 +333,28 @@ export const cloudLink = {
     }
     return out;
   },
-  /** Uploads one media file into Cloud's Core media library for a site. */
-  async uploadMedia(projectId: string, site: string, bytes: Blob, filename: string, signal?: AbortSignal): Promise<MediaAsset> {
+  /** Uploads one media file into Cloud's Core media library for a site. Takes as long as a large file on a slow line needs. */
+  async uploadMedia(projectId: string, site: string, bytes: Blob, filename: string, signal?: AbortSignal): Promise<CloudMedia> {
     const form = new FormData();
     form.append("file", bytes, filename);
     const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media`, {
       method: "POST",
       body: form,
       signal,
-    });
-    if (!res.ok) throw await parseError(res);
-    const data = (await res.json()) as { asset: MediaAsset };
+    }, true, MEDIA_UPLOAD_MS);
+    if (!res.ok) {
+      const err = await parseError(res);
+      if (res.status !== 413 && err.code !== "media_too_large") throw err;
+      const limit = Number(/limit of (\d+) bytes/.exec(err.message)?.[1]);
+      throw new CloudApiError(`${mb(bytes.size)} is larger than ${limit ? `${mb(limit)}, the most` : "what"} this Cloud site takes for one media file. Make it smaller, or remove it where it is used`, res.status, "media_too_large");
+    }
+    const data = (await res.json()) as { asset: CloudMedia };
     return data.asset;
   },
 
   /** Downloads one media file's bytes from Cloud's Core so pulled entries keep their images locally. */
   async downloadMedia(projectId: string, site: string, asset: { id: string; url?: string }, signal?: AbortSignal): Promise<Blob> {
-    const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/delivery/v1/media/${encodeURIComponent(asset.id)}`, {
+    const res = await request(mediaFile(projectId, site, asset.id), {
       headers: { Accept: "*/*", "X-OvertCMS-Site": site },
       signal,
     });
@@ -350,6 +364,18 @@ export const cloudLink = {
       if (direct.ok) return direct.blob();
     }
     throw await parseError(res);
+  },
+
+  /** False when Cloud's Core has no file for this media record. Only looks: the file is not downloaded. */
+  async hasMediaFile(projectId: string, site: string, id: string, signal?: AbortSignal): Promise<boolean> {
+    const res = await request(mediaFile(projectId, site, id), { headers: { Accept: "*/*", "X-OvertCMS-Site": site }, cache: "no-store", signal });
+    void res.body?.cancel().catch(() => undefined);
+    return res.status !== 404;
+  },
+  /** Deletes a media file nothing uses. */
+  async deleteMedia(projectId: string, site: string, id: string): Promise<void> {
+    const res = await request(`/v1/studio/projects/${encodeURIComponent(projectId)}/core/admin-api/v1/sites/${encodeURIComponent(site)}/media/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!res.ok) throw await parseError(res);
   },
 
   /** Exports the Cloud site's content (secret-free NDJSON) for 3-way content comparison and pull. */

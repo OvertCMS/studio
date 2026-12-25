@@ -276,7 +276,7 @@ export function isWorkspaceAvailable(): boolean {
   return store.config.workspaceEnabled === true;
 }
 
-async function localJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function localJson<T>(path: string, init: RequestInit = {}, chat?: string): Promise<T> {
   const site = (store.slug || currentSite()).trim();
   const res = await fetch(`/workspace-api/v1${path}`, {
     ...init,
@@ -284,6 +284,7 @@ async function localJson<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers: {
       Accept: "application/json",
       ...(site ? { "X-OvertCMS-Site": site } : {}),
+      ...(chat ? { "X-OvertCMS-Chat": chat } : {}),
       ...(init.body ? { "Content-Type": "application/json" } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
@@ -309,7 +310,8 @@ function withSiteQuery(subpath: string, siteSlug?: string): string {
   return `${subpath}${sep}site=${encodeURIComponent(site)}`;
 }
 
-async function wsRequest<T>(subpath: string, init: RequestInit = {}): Promise<T> {
+/** `chat` is the chat a change is made for: this computer notes it, so rewinding one chat never undoes another's work. */
+async function wsRequest<T>(subpath: string, init: RequestInit = {}, chat?: string): Promise<T> {
   if (isCloudMode()) {
     const project = activeCloudProject();
     if (!project) throw new Error("No active Cloud project selected.");
@@ -321,7 +323,7 @@ async function wsRequest<T>(subpath: string, init: RequestInit = {}): Promise<T>
       },
     });
   }
-  return localJson<T>(subpath, init);
+  return localJson<T>(subpath, init, chat);
 }
 
 export const workspaceApi = {
@@ -345,34 +347,34 @@ export const workspaceApi = {
     const q = new URLSearchParams({ path, raw: "1" });
     return wsRequest<WorkspaceReadResult>(`/file?${q.toString()}`);
   },
-  writeFile: (path: string, content: string) =>
+  writeFile: (path: string, content: string, chat?: string) =>
     wsRequest<WorkspaceWriteResult>("/file", {
       method: "PUT",
       body: JSON.stringify({ path, content }),
-    }).then((res) => {
+    }, chat).then((res) => {
       markWorkspaceCodeDirty({ add: res.path });
       return res;
     }),
-  editFile: (path: string, target: string, replacement: string, replaceAll = false) =>
+  editFile: (path: string, target: string, replacement: string, replaceAll = false, chat?: string) =>
     wsRequest<WorkspaceWriteResult>("/file", {
       method: "PATCH",
       body: JSON.stringify({ path, target, replacement, replaceAll }),
-    }).then((res) => {
+    }, chat).then((res) => {
       markWorkspaceCodeDirty({ edited: res.path });
       return res;
     }),
-  editFileBatch: (path: string, edits: WorkspaceFileEdit[]) =>
+  editFileBatch: (path: string, edits: WorkspaceFileEdit[], chat?: string) =>
     wsRequest<WorkspaceWriteResult>("/file", {
       method: "PATCH",
       body: JSON.stringify({ path, edits }),
-    }).then((res) => {
+    }, chat).then((res) => {
       markWorkspaceCodeDirty({ edited: res.path });
       return res;
     }),
-  deleteFile: (path: string) =>
+  deleteFile: (path: string, chat?: string) =>
     wsRequest<WorkspaceWriteResult>(`/file?path=${encodeURIComponent(path)}`, {
       method: "DELETE",
-    }).then((res) => {
+    }, chat).then((res) => {
       markWorkspaceCodeDirty({ remove: res.path });
       return res;
     }),
@@ -394,11 +396,11 @@ export const workspaceApi = {
     const q = new URLSearchParams({ from: fromCommit, to: toCommit, path });
     return wsRequest<WorkspaceFileDiffResult>(`/diff?${q.toString()}`);
   },
-  revert: (commit: string, afterCommit?: string | null, force = false, keep: string[] = []) =>
+  revert: (commit: string, afterCommit?: string | null, force = false, keep: string[] = [], chat?: string) =>
     wsRequest<WorkspaceStatus>("/revert", {
       method: "POST",
       body: JSON.stringify({ commit, ...(afterCommit ? { afterCommit } : {}), ...(force ? { force: true } : {}), ...(keep.length ? { keep } : {}) }),
-    }).then((st) => {
+    }, chat).then((st) => {
       lastCodeChange = Date.now();
       previewState = {
         ...previewState,
@@ -499,6 +501,8 @@ export function refreshPreview(_opts: { content?: boolean } = {}): Promise<unkno
     reloadCanvases();
     return Promise.resolve();
   }
+  // Without the site's code there is nothing here to build.
+  if (!isWorkspaceAvailable()) return Promise.resolve();
   return workspaceApi
     .build("preview")
     .then((res) => {

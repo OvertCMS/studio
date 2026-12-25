@@ -103,3 +103,10 @@ it("a typed environment variable is not dropped without asking", () => {
   const src = readFileSync(new URL("../src/pages/settings/EnvVars.tsx", import.meta.url), "utf8");
   expect(src).toMatch(/useUnsaved\(Boolean\(keyInput \|\| valInput \|\| bulkText\.trim\(\)\)\)/);
 });
+
+it("nor is a typed AI key, an organization's changes, or a crawler's name", () => {
+  const src = (p: string) => readFileSync(new URL(`../src/${p}`, import.meta.url), "utf8");
+  expect(src("ai/ui/KeySetupModal.tsx")).toMatch(/useUnsaved\(Boolean\(key\.trim\(\)\) \|\| baseUrl !== .+ \|\| model !== /);
+  expect(src("pages/settings/Team.tsx")).toMatch(/useUnsaved\(can && dirty\)/);
+  expect(src("pages/settings/Visibility.tsx")).toMatch(/useUnsaved\(Boolean\(bot\.trim\(\)\)\)/);
+});

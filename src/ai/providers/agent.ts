@@ -178,6 +178,7 @@ export async function streamLocalAgent(
   const fileAttachments = req.agentOptions?.fileAttachments ?? [];
   const payload: Record<string, unknown> = {
     runId,
+    ...(req.agentOptions?.chatId ? { chatId: req.agentOptions.chatId } : {}),
     ...(activeSiteSlug ? { site: activeSiteSlug } : {}),
     system: buildAgentSystem(req.system, agentId),
     prompt,

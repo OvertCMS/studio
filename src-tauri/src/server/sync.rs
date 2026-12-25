@@ -16,7 +16,7 @@
 //!
 //! Nothing here talks to Cloud: Studio does, through `/cloud-api` and the person's Cloud session.
 
-use super::snapshots::{Owner, Snapshots};
+use super::snapshots::{respell, spelled, write_atomic, Owner, Snapshots};
 use super::workspace::{check_quota, fail, is_local_doc_path, safe_path, validate_source, validate_writable, verify_static_output, walk_files, Fail, MAX_FILE_BYTES, PUBLISH_DIST};
 use super::{error, json_response};
 use crate::state::Shared;
@@ -25,6 +25,7 @@ use axum::http::{header, HeaderValue, Method, Request, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -141,17 +142,44 @@ fn edited_since(full: &Path, path: &str, expected: &std::collections::HashMap<St
     expected.get(path).is_some_and(|want| fs::read(full).ok().map(|b| sha256_hex(&b)) != *want)
 }
 
+const NOT_REPLACED: &str = "Its renamed version could not be taken from Cloud, so this one was kept.";
+
+/// Replaces a file whole or not at all, so a write that fails leaves the one that was there.
+fn replace(full: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(full).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    write_atomic(full, data, mode)
+}
+
 /// Takes the files asked for from Cloud's copy, and removes the others asked for. What could not be
 /// done is skipped, with the reason.
 fn pull(root: &Path, snap: &Path, body: &PullBody) -> (Vec<String>, Vec<String>, Vec<Value>) {
     let (mut written, mut removed, mut skipped) = (vec![], vec![], vec![]);
+    // Where the disk does not tell cases apart, `header.astro` to take and `Header.astro` to remove
+    // are one file: a rename. Told before anything is written, by the new name: the old one.
+    let renamed: HashMap<&str, &str> = body
+        .paths
+        .iter()
+        .filter_map(|p| {
+            let (_, clean) = safe_path(root, p).ok()?;
+            let old = spelled(root, &clean).filter(|old| *old != clean)?;
+            let gone = body.remove.iter().find(|r| safe_path(root, r).is_ok_and(|(_, r)| r == old))?;
+            Some((p.as_str(), gone.as_str()))
+        })
+        .collect();
     for p in &body.paths {
         let step = (|| -> Result<String, String> {
             let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
             if let Some(e) = validate_writable(&clean) {
                 return Err(e);
             }
-            if edited_since(&full, p, &body.expected) {
+            let old = renamed.get(p.as_str()).copied();
+            if edited_since(&full, old.unwrap_or(p), &body.expected) {
                 return Err(EDITED_SINCE.into());
             }
             let data = fs::read(snap.join(&clean)).map_err(|_| "Cloud's copy has no such file.".to_string())?;
@@ -169,15 +197,25 @@ fn pull(root: &Path, snap: &Path, body: &PullBody) -> (Vec<String>, Vec<String>,
             if let Some(d) = full.parent() {
                 fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
-            fs::write(&full, &data).map_err(|e| e.to_string())?;
+            replace(&full, &data).map_err(|e| e.to_string())?;
+            if old.is_some() {
+                respell(root, &clean).map_err(|e| e.to_string())?;
+            }
             Ok(clean)
         })();
+        let old = renamed.get(p.as_str());
         match step {
-            Ok(c) => written.push(c),
-            Err(reason) => skipped.push(json!({ "path": p, "reason": reason })),
+            Ok(c) => {
+                written.push(c);
+                removed.extend(old.map(|o| o.to_string()));
+            }
+            Err(reason) => {
+                skipped.push(json!({ "path": p, "reason": reason }));
+                skipped.extend(old.map(|o| json!({ "path": o, "reason": NOT_REPLACED })));
+            }
         }
     }
-    for p in &body.remove {
+    for p in body.remove.iter().filter(|p| !renamed.values().any(|old| old == p)) {
         let step = (|| -> Result<String, String> {
             let (full, clean) = safe_path(root, p).map_err(|e| e.2)?;
             if let Some(e) = validate_writable(&clean) {
@@ -508,6 +546,86 @@ mod tests {
         assert_eq!(run().unwrap_err().1, "snapshot_failed");
         assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "one\ntwo\nthree\n");
         assert!(root.join("src/mine.astro").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_pull_that_only_changes_case_is_a_rename() {
+        use super::super::snapshots::tests::site;
+        let names = |dir: &Path| {
+            let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        for (old, new) in [("Parts", "parts"), ("parts", "Parts")] {
+            for cloud_text in ["same\n", "newer\n"] {
+                let (base, root, repo) = site("pull-case");
+                let cloud = base.join("cloud/src").join(new);
+                fs::create_dir_all(&cloud).unwrap();
+                fs::create_dir_all(root.join("src").join(old)).unwrap();
+                for f in ["a.astro", "b.astro", "mine.astro"] {
+                    fs::write(root.join("src").join(old).join(f), "same\n").unwrap();
+                }
+                // Told apart by the disk, they are two files and there is nothing to test.
+                if !root.join("src").join(new).exists() {
+                    return;
+                }
+                let of = |dir: &str| ["a.astro", "b.astro"].map(|f| format!("src/{dir}/{f}")).to_vec();
+                for f in ["a.astro", "b.astro"] {
+                    fs::write(cloud.join(f), cloud_text).unwrap();
+                }
+                let hash = Some(sha256_hex(b"same\n"));
+                let expected = of(new).into_iter().map(|p| (p, None)).chain(of(old).into_iter().map(|p| (p, hash.clone()))).collect();
+                let body = PullBody { paths: of(new), remove: of(old), expected, ..Default::default() };
+                let paths = [of(new), of(old)].concat();
+                let run = || repo.change(&paths, Owner::User, "before", "pull", || Ok(pull(&root, &base.join("cloud"), &body))).unwrap();
+
+                // Edited here since: kept, under the name it has.
+                fs::write(root.join("src").join(old).join("a.astro"), "edited\n").unwrap();
+                let ((_, _, skipped), prev, head) = run();
+                assert_eq!(skipped.iter().map(|s| s["path"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [of(new)[0].clone(), of(old)[0].clone()]);
+                assert_eq!(fs::read_to_string(root.join("src").join(old).join("a.astro")).unwrap(), "edited\n");
+                repo.revert_turn(&prev, Some(&head), false, &[]).unwrap();
+                assert_eq!(names(&root.join("src")), if old == "Parts" { ["Parts", "index.astro"] } else { ["index.astro", "parts"] });
+                fs::write(root.join("src").join(old).join("a.astro"), "same\n").unwrap();
+
+                // Cloud's copy cannot be read: nothing is removed for it.
+                fs::rename(cloud.join("a.astro"), base.join("away")).unwrap();
+                let one = PullBody { paths: vec![of(new)[0].clone()], remove: vec![of(old)[0].clone()], expected: body.expected.clone(), ..Default::default() };
+                let (written, removed, skipped) = pull(&root, &base.join("cloud"), &one);
+                assert_eq!((written.len(), removed.len(), skipped.len()), (0, 0, 2));
+                assert_eq!(fs::read_to_string(root.join("src").join(old).join("a.astro")).unwrap(), "same\n");
+                fs::rename(base.join("away"), cloud.join("a.astro")).unwrap();
+
+                let ((written, removed, skipped), prev, head) = run();
+                assert_eq!((written, removed, skipped.len()), (of(new), of(old), 0));
+                assert!(names(&root.join("src")).contains(&new.to_string()));
+                assert_eq!(names(&root.join("src").join(new)), ["a.astro", "b.astro", "mine.astro"]);
+                assert_eq!(fs::read_to_string(root.join("src").join(new).join("b.astro")).unwrap(), cloud_text);
+                repo.revert_turn(&prev, Some(&head), false, &[]).unwrap();
+                assert!(names(&root.join("src")).contains(&old.to_string()));
+                assert_eq!(fs::read_to_string(root.join("src").join(old).join("b.astro")).unwrap(), "same\n");
+                let _ = fs::remove_dir_all(&base);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_that_cannot_write_leaves_the_file_that_was_there() {
+        use super::super::snapshots::tests::site;
+        use std::os::unix::fs::PermissionsExt;
+        let (base, root, _) = site("pull-readonly");
+        fs::create_dir_all(base.join("cloud/src")).unwrap();
+        for f in ["index.astro", "Index.astro"] {
+            fs::write(base.join("cloud/src").join(f), "cloud\n").unwrap();
+        }
+        fs::set_permissions(root.join("src"), fs::Permissions::from_mode(0o555)).unwrap();
+        let plain = pull(&root, &base.join("cloud"), &PullBody { paths: vec!["src/index.astro".into()], ..Default::default() });
+        let renamed = pull(&root, &base.join("cloud"), &PullBody { paths: vec!["src/Index.astro".into()], remove: vec!["src/index.astro".into()], ..Default::default() });
+        fs::set_permissions(root.join("src"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((plain.0.len(), plain.2.len(), renamed.0.len(), renamed.1.len(), renamed.2.len()), (0, 1, 0, 0, 2));
+        assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "one\ntwo\nthree\n");
         let _ = fs::remove_dir_all(&base);
     }
 }

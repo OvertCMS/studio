@@ -62,7 +62,7 @@ export interface SyncPlan {
 }
 
 export interface PlanOptions {
-  /** First sync only: which side wins where the two differ. */
+  /** Which side wins where the two differ and never agreed. */
   prefer?: Side;
   /** Cloud takes images, fonts and other binary files from the app (its raw upload is on). */
   binaryUpload?: boolean;
@@ -101,13 +101,13 @@ export function planSync(here: Manifest, cloud: Manifest, base: Base | null, opt
     const f = here[path];
     const problem = pushProblem(f, path, opts);
     if (problem) plan.blocked.push({ path, to: "cloud", ...problem });
-    else plan.push.push({ path, change: changeOf(f?.sha256, firstSync ? cloud[path]?.sha256 : b[path]), bytes: f?.bytes ?? 0, binary: f?.binary ?? false });
+    else plan.push.push({ path, change: changeOf(f?.sha256, b[path] ?? cloud[path]?.sha256), bytes: f?.bytes ?? 0, binary: f?.binary ?? false });
   };
   const goPull = (path: string) => {
     const f = cloud[path];
     const problem = pullProblem(path);
     if (problem) plan.blocked.push({ path, to: "here", ...problem });
-    else plan.pull.push({ path, change: changeOf(f?.sha256, firstSync ? here[path]?.sha256 : b[path]), bytes: f?.bytes ?? 0, binary: f?.binary ?? false });
+    else plan.pull.push({ path, change: changeOf(f?.sha256, b[path] ?? here[path]?.sha256), bytes: f?.bytes ?? 0, binary: f?.binary ?? false });
   };
 
   for (const path of paths) {
@@ -117,8 +117,8 @@ export function planSync(here: Manifest, cloud: Manifest, base: Base | null, opt
       if (h !== undefined) plan.unchanged++;
       continue;
     }
-    if (firstSync) {
-      // No common past: the preferred side wins everywhere the two differ.
+    if (firstSync || (opts.prefer && b[path] === undefined)) {
+      // No common past (also what a first sync that broke off had not reached yet): the preferred side wins everywhere the two differ.
       const side = opts.prefer ?? (c === undefined ? "here" : h === undefined ? "cloud" : undefined);
       if (side === "here") goPush(path);
       else if (side === "cloud") goPull(path);

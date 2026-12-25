@@ -1365,7 +1365,8 @@ async fn purge_local_site(st: &Shared, slug: &str) -> Response {
     };
     note("its publishing link", super::sync::forget_site_link(&st.config_dir, &conn.id, slug));
     note("its environment variables", super::site_env::forget(&st.config_dir, &conn.id, slug));
-    if let Some(folder) = parked_from(&trash, slug) {
+    // Another site may be in that folder by now: the history there is its own.
+    if let Some(folder) = parked_from(&trash, slug).filter(|f| !in_use(&st.snapshot().connections, f)) {
         note("its undo history", super::snapshots::forget(&st.config_dir, &folder));
     }
     // After the history: where the site was kept is read from beside its code.
@@ -1384,6 +1385,13 @@ async fn purge_local_site(st: &Shared, slug: &str) -> Response {
 
 fn parked_from(trash: &Path, slug: &str) -> Option<PathBuf> {
     std::fs::read_to_string(trash.join(format!("{slug}.path"))).ok().map(PathBuf::from)
+}
+
+/// Whether a site of any connection has its code in this folder.
+fn in_use(connections: &[Connection], folder: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let folder = real(folder);
+    connections.iter().flat_map(|c| c.site_folders.values().chain(&c.workspace_dir)).any(|dir| real(Path::new(dir.trim())) == folder)
 }
 
 fn park_folder(trash: &Path, slug: &str, src: &Path) {
@@ -1647,6 +1655,24 @@ mod tests {
         park_folder(&trash, "shop", &sites.join("shop-restored"));
         remove_parked(&trash, "shop").unwrap();
         assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_another_site_uses_keeps_its_history() {
+        let root = std::env::temp_dir().join(format!("studio-in-use-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("shop")).unwrap();
+        let shop = std::fs::canonicalize(root.join("shop")).unwrap();
+        let mut a = Connection::local("http://127.0.0.1:1".into());
+        let b = a.clone();
+        assert!(!in_use(&[a.clone(), b.clone()], &shop));
+        // By its real path, however it was written down, in any connection.
+        a.site_folders.insert("shop-2".into(), root.join("./shop/").to_string_lossy().into_owned());
+        assert!(in_use(&[b.clone(), a], &shop));
+        let mut single = b;
+        single.workspace_dir = Some(shop.to_string_lossy().into_owned());
+        assert!(in_use(&[single.clone()], &shop) && !in_use(&[single], &root.join("gone")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

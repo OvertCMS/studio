@@ -6,12 +6,12 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { sites as sitesApi } from "../lib/api";
-import { isCloudMode, trashCloudSite, useCloud } from "../lib/cloud";
+import { isCloudMode, useCloud } from "../lib/cloud";
 import { store, useStore } from "../lib/store";
-import { navigate } from "../router";
+import { trashOpenSite } from "../shell/site";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
-import { dropUnsaved, rebaseDraft, useUnsaved } from "../lib/unsaved";
+import { rebaseDraft, useUnsaved } from "../lib/unsaved";
 import { isWorkspaceAvailable, refreshPreview, workspaceApi } from "../lib/workspace";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { useSyncStatus } from "../lib/sync/engine";
@@ -102,6 +102,20 @@ function General() {
       else store.toast(errorText(err), "error");
     } finally {
       setBusy(false);
+    }
+  };
+  const moveToTrash = async () => {
+    if (trashBusy || trashConfirmSlug.trim() !== site.slug) return;
+    setTrashBusy(true);
+    setTrashError(null);
+    try {
+      await trashOpenSite(site.slug);
+      store.toast(`Moved ${site.name} to Trash.`, "success");
+      setTrashStep("closed");
+    } catch (err) {
+      if (!cancelled(err)) setTrashError(errorText(err));
+    } finally {
+      setTrashBusy(false);
     }
   };
   return (
@@ -246,26 +260,7 @@ function General() {
                   <Button
                     kind="danger"
                     disabled={trashBusy || trashConfirmSlug.trim() !== site.slug}
-                    onClick={async () => {
-                      setTrashBusy(true);
-                      setTrashError(null);
-                      try {
-                        if (isLocalCore()) {
-                          await desktop.trashLocalSite(site.slug);
-                        } else {
-                          await trashCloudSite(cloud.activeProject!.id, site.slug);
-                        }
-                        await store.loadSites().catch(() => undefined);
-                        store.toast(`Moved ${site.name} to Trash.`, "success");
-                        setTrashStep("closed");
-                        dropUnsaved();
-                        navigate("/sites");
-                      } catch (err) {
-                        if (!cancelled(err)) setTrashError(errorText(err));
-                      } finally {
-                        setTrashBusy(false);
-                      }
-                    }}
+                    onClick={() => void moveToTrash()}
                     data-site-trash-confirm=""
                   >
                     {trashBusy ? "Moving…" : "Move to trash"}
@@ -274,27 +269,9 @@ function General() {
               }
             >
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  if (trashBusy || trashConfirmSlug.trim() !== site.slug) return;
-                  setTrashBusy(true);
-                  setTrashError(null);
-                  try {
-                    if (isLocalCore()) {
-                      await desktop.trashLocalSite(site.slug);
-                    } else {
-                      await trashCloudSite(cloud.activeProject!.id, site.slug);
-                    }
-                    await store.loadSites().catch(() => undefined);
-                    store.toast(`Moved ${site.name} to Trash.`, "success");
-                    setTrashStep("closed");
-                    dropUnsaved();
-                    navigate("/sites");
-                  } catch (err) {
-                    if (!cancelled(err)) setTrashError(errorText(err));
-                  } finally {
-                    setTrashBusy(false);
-                  }
+                  void moveToTrash();
                 }}
               >
                 <p className="muted">

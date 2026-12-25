@@ -3,7 +3,7 @@
  * - `list_env_vars` (read): returns configured variable names + scope (`public` vs `build-only`), NEVER values.
  * - `request_env_var` (draft/interactive): asks the user for a missing API key or embed variable via
  *   an inline masked card in Chat. Studio saves the value directly to the site's encrypted store and
- *   returns only `{ saved, key, scope }` — the AI model never sees the secret value itself.
+ *   returns only `{ saved, key, scope }`. The site's code can read the value: a page that prints it shows it to the AI too.
  */
 import { allows } from "../../lib/permissions";
 import { listSiteEnvVars, siteEnvAvailable, validateEnvKey } from "../../lib/siteEnv";
@@ -54,7 +54,7 @@ export const requestEnvVarTool: ToolDef = {
   name: "request_env_var",
   tier: "draft",
   description:
-    "Ask the user to enter a build-time environment variable (API key, analytics ID, embed token, etc.) via a secure inline input card in chat. Studio saves the value directly to encrypted storage without exposing it to the AI. Use PUBLIC_ prefix for browser-exposed keys (e.g. PUBLIC_POSTHOG_KEY) and no prefix for build-time-only secrets (e.g. GITHUB_TOKEN).",
+    "Ask the user to enter a build-time environment variable (API key, analytics ID, embed token, etc.) via a secure inline input card in chat. Studio saves the value directly to encrypted storage and does not return it. Never print a value in a page, a log or an error. Use PUBLIC_ prefix for browser-exposed keys (e.g. PUBLIC_POSTHOG_KEY) and no prefix for build-time-only secrets (e.g. GITHUB_TOKEN).",
   input_schema: obj(
     {
       key: str("Uppercase environment variable name (e.g. PUBLIC_POSTHOG_KEY or GITHUB_TOKEN). Must not start with OVERTCMS_."),

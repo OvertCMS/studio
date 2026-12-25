@@ -110,6 +110,20 @@ describe("chats kept in the app's database", () => {
     expect(writes().at(-1)!.body!.chat).toMatchObject({ title: "My name", pinned: true });
   });
 
+  it("a new title asked for replaces a name given by hand; one given after that stays", async () => {
+    const { open, threads, writes } = await app_([thread({ title: "My name", renamed: true })]);
+    open();
+    await threads.hydrateDesktopChats();
+    expect(threads.autoTitleThread("t1", "Automatic")).toBe(false);
+    expect(threads.autoTitleThread("t1", "Asked for", undefined, true)).toBe(true);
+    threads.saveThread(thread({ title: "Asked for", updatedAt: 20 }));
+    expect(threads.loadThread("t1")?.title).toBe("Asked for");
+    await vi.waitFor(() => expect(writes().find((c) => c.method === "PATCH")?.body).toEqual({ title: "Asked for", renamed: false }));
+    threads.renameThread("t1", "Mine again");
+    threads.saveThread(thread({ title: "Asked for", updatedAt: 30 }));
+    expect(threads.loadThread("t1")).toMatchObject({ title: "Mine again", renamed: true });
+  });
+
   it("a deleted chat stays deleted, whatever is still on its way", async () => {
     const { open, threads, writes } = await app_([thread(), thread({ id: "gone", title: "Gone" })], ["gone"]);
     open();

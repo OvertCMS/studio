@@ -218,3 +218,97 @@ describe("tool results and secrets", () => {
     expect(saved.at(-1)?.activeTab).toBe(rt.thread.activeTab);
   });
 });
+
+describe("a chat is saved while its turn runs", () => {
+  afterEach(() => vi.useRealTimers());
+  const wait = () => new Promise<void>(() => undefined);
+  /** Opens a saved chat as the next start of Studio does. */
+  const reopen = (t: Thread, script: Script) => {
+    const next = setup(script);
+    const deps = (next.rt as unknown as { deps: LoopDeps }).deps;
+    return { rt: new ChatRuntime(structuredClone(t), deps), requests: next.requests, saved: next.saved };
+  };
+
+  it("streamed text every few seconds, not with every word", async () => {
+    vi.useFakeTimers();
+    const { rt, saved } = setup(() => done());
+    let say!: (text: string) => void;
+    let finish!: () => void;
+    (rt as unknown as { deps: LoopDeps }).deps.stream = async (_c, _r, onEvent) => {
+      say = (text) => onEvent({ type: "text", text });
+      await new Promise<void>((r) => (finish = r));
+      return done("word ".repeat(100));
+    };
+    const sending = rt.send("Write");
+    await vi.advanceTimersByTimeAsync(0);
+    const before = saved.length;
+    for (let i = 0; i < 100; i++) {
+      say("word ");
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    // Ten seconds of streaming.
+    expect(saved.length - before).toBe(3);
+    const last = saved.at(-1)!;
+    expect(last.running).toBe(true);
+    const text = (last.items.at(-1) as { text: string }).text;
+    expect(text.length).toBeGreaterThan(400);
+    expect(last.messages.at(-1)).toMatchObject({ role: "assistant", text: expect.stringContaining(text), toolCalls: [] });
+    finish();
+    await sending;
+    const count = saved.length;
+    expect(saved.at(-1)!.running).toBeUndefined();
+    expect(saved.at(-1)!.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(saved).toHaveLength(count);
+  });
+
+  it("nothing more once the chat is deleted", async () => {
+    vi.useFakeTimers();
+    const { rt, saved } = setup(() => done());
+    (rt as unknown as { deps: LoopDeps }).deps.stream = async (_c, _r, onEvent) => (onEvent({ type: "text", text: "Half" }), wait() as never);
+    void rt.send("Write");
+    await vi.advanceTimersByTimeAsync(0);
+    const count = saved.length;
+    rt.dispose();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(saved).toHaveLength(count);
+  });
+
+  it("each finished tool, so after a crash the chat goes on from there", async () => {
+    let ran = 0;
+    const store = new Store();
+    store.entries.set("a", entry("a", "A"));
+    const input = { id: "a", data: { title: "B" } };
+    vi.spyOn(toolNamed("update_entry_draft")!, "run").mockImplementation(async () => (ran++ ? (wait() as never) : { output: { id: "a" }, summary: "Updated A" }));
+    const { rt, saved } = setup(() => toolTurn(call("1", "update_entry_draft", input), call("2", "update_entry_draft", input)), store);
+    void rt.send("Look");
+    await vi.waitFor(() => expect(ran).toBe(2));
+    const crashed = saved.at(-1)!;
+    expect(crashed.messages.at(-1)).toMatchObject({ role: "tool", results: [{ id: "1" }] });
+
+    const again = reopen(crashed, () => done("Went on."));
+    expect(again.rt.status).toBe("idle");
+    expect(again.rt.thread.running).toBeUndefined();
+    expect(again.rt.thread.items.at(-1)).toMatchObject({ kind: "notice", text: expect.stringContaining("closed before this reply was finished") });
+    expect(again.rt.thread.items.some((i) => i.kind === "tool" && i.status === "running")).toBe(false);
+    await again.rt.send("continue");
+    expect(again.requests[0]!.messages.find((m) => m.role === "tool")).toMatchObject({ results: [{ id: "1" }, { id: "2", isError: true }] });
+    expect(again.saved.at(-1)!.running).toBeUndefined();
+    expect(again.rt.thread.messages.at(-1)).toMatchObject({ role: "assistant", text: "Went on." });
+  });
+
+  it("an approval open at the crash cannot be answered afterwards", async () => {
+    const run = vi.spyOn(toolNamed("publish_entries")!, "run").mockResolvedValue({ output: {}, summary: "Published" });
+    const store = new Store();
+    store.entries.set("a", entry("a", "A"));
+    const { rt, saved } = setup(() => toolTurn(call("1", "publish_entries", { ids: ["a"] })), store);
+    void rt.send("Publish");
+    await vi.waitFor(() => expect(rt.pendingApprovals).toHaveLength(1));
+    const card = rt.pendingApprovals[0]!.id;
+    const again = reopen(saved.at(-1)!, () => done());
+    expect(again.rt.pendingApprovals).toHaveLength(0);
+    again.rt.approve(card);
+    expect(again.rt.thread.items.find((i) => i.id === card)).toMatchObject({ status: "cancelled" });
+    expect(run).not.toHaveBeenCalled();
+  });
+});

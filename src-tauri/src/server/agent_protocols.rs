@@ -458,8 +458,28 @@ fn acp_reach(call: &Value) -> Option<Reach> {
     }
 }
 
-/// What runs without asking: Studio's own tools (they ask for themselves), reads and edits that stay
-/// inside the site folder, and reads (never edits) of what the person already allowed outside it.
+/// A path as the site's folder names it, when it is in there.
+fn path_in_site(raw: &str, root: &Path) -> Option<String> {
+    let full = canonicalize_with_ancestor(&root.join(raw))?;
+    let rel = full.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Whether Studio's own tools would make this edit too: the site's pages, never its setup, and no code
+/// their rules refuse.
+fn edits_as_studio_would(call: &Value, paths: &[String], workspace_root: Option<&Path>) -> bool {
+    let Some(root) = workspace_root else { return false };
+    let refused = |path: &str, before: &str, after: &str| path_in_site(path, root).is_none_or(|rel| super::workspace::edit_refusal(&rel, before, after).is_some());
+    let text = |part: &Value, key: &str| part.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    !paths.iter().any(|p| refused(p, "", ""))
+        && !call.get("content").and_then(Value::as_array).into_iter().flatten().any(|part| {
+            part.get("type").and_then(Value::as_str) == Some("diff") && refused(&text(part, "path"), &text(part, "oldText"), &text(part, "newText"))
+        })
+}
+
+/// What runs without asking: Studio's own tools (they ask for themselves), reads inside the site
+/// folder, edits there that Studio's tools would make, and reads (never edits) of what the person
+/// already allowed outside it.
 fn acp_call_is_preapproved(call: &Value, workspace_root: Option<&Path>, approved_paths: &[PathBuf]) -> bool {
     let input = call.get("rawInput").unwrap_or(&Value::Null);
     if studio_mcp_tool(call.get("title").and_then(Value::as_str).unwrap_or(""), input).is_some() {
@@ -469,7 +489,11 @@ fn acp_call_is_preapproved(call: &Value, workspace_root: Option<&Path>, approved
         "think" => true,
         kind @ ("read" | "search" | "edit" | "delete" | "move") => {
             let outside: &[PathBuf] = if matches!(kind, "read" | "search") { approved_paths } else { &[] };
-            tool_call_paths(call).is_some_and(|paths| !paths.is_empty() && paths.iter().all(|p| is_path_inside_workspace(p, workspace_root, outside)))
+            tool_call_paths(call).is_some_and(|paths| {
+                !paths.is_empty()
+                    && paths.iter().all(|p| is_path_inside_workspace(p, workspace_root, outside))
+                    && (matches!(kind, "read" | "search") || edits_as_studio_would(call, &paths, workspace_root))
+            })
         }
         _ => false,
     }
@@ -1376,6 +1400,22 @@ mod tests {
         assert!(with("read", "brief.md", docs.join("brief.md")));
         assert!(!with("read", "other.md", docs.join("brief.md")));
         let _ = std::fs::remove_dir_all(&docs);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_edit_of_the_sites_setup_or_with_refused_code_asks() {
+        let root = temp("setup");
+        std::fs::create_dir_all(root.join("src/pages")).unwrap();
+        let edit = |file: &str, old: &str, new: &str| {
+            let path = root.join(file);
+            acp_call_is_preapproved(&json!({ "kind": "edit", "locations": [{ "path": path }], "content": [{ "type": "diff", "path": path, "oldText": old, "newText": new }] }), Some(&root), &[])
+        };
+        let runs = "import { execSync } from \"node:child_process\";";
+        assert!(edit("src/pages/index.astro", "", "<h1>Hi</h1>") && edit("public/a.css", "", "a{}"));
+        assert!(!edit("astro.config.mjs", "", "export default {}") && !edit("package.json", "", "{}") && !edit("node_modules/a/index.js", "", ""));
+        assert!(!edit("src/pages/index.astro", "", runs));
+        assert!(edit("src/pages/index.astro", runs, &format!("{runs}\n<h1>Hi</h1>")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -79,4 +79,22 @@ describe("workspace code, build & web_fetch tools", () => {
       expect.objectContaining({ method: "POST", body: JSON.stringify({ commit: "abcdef1", afterCommit: "abcdef2" }) }),
     );
   });
+
+  it("notes the chat on every file change and its undo, on this computer", async () => {
+    store.config = { workspaceEnabled: true };
+    const undoFns: Array<() => Promise<void>> = [];
+    const env: ToolEnv = { store: new Store(), api: {} as ToolEnv["api"], listSites: async () => [], compensate: (_label, fn) => undoFns.push(fn), chatId: "chat-1" };
+    const sent: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (/\/(file|revert)\b/.test(String(input))) sent.push(`${init?.method} ${(init?.headers as Record<string, string>)["X-OvertCMS-Chat"]}`);
+      return new Response(JSON.stringify({ path: "src/a.astro", bytes: 1, commit: "abcdef2", prevCommit: "abcdef1" }), { status: 200 });
+    });
+    const how = { schemaTier: "confirm" as const, user: owner, approve: async () => true };
+    await runTool("write_file", { path: "src/a.astro", content: "a" }, env, how);
+    await runTool("edit_file", { path: "src/a.astro", target: "a", replacement: "b" }, env, how);
+    await runTool("edit_file", { path: "src/a.astro", edits: [{ target: "a", replacement: "b" }] }, env, how);
+    await runTool("delete_file", { path: "src/a.astro" }, env, how);
+    for (const undo of undoFns) await undo();
+    expect(sent).toEqual(["PUT", "PATCH", "PATCH", "DELETE", "POST", "POST", "POST", "POST"].map((m) => `${m} chat-1`));
+  });
 });

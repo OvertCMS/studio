@@ -2483,6 +2483,9 @@ struct ChatFileAttachment {
 struct ChatBody {
     #[serde(default)]
     run_id: Option<String>,
+    /// The chat this turn is part of: its snapshots are noted as that chat's.
+    #[serde(default)]
+    chat_id: Option<String>,
     #[serde(default)]
     site: Option<String>,
     #[serde(default)]
@@ -2654,12 +2657,18 @@ fn write_ephemeral_claude_mcp_config(ep: &McpEndpoints<'_>) -> Option<TempFileGu
 /// What OpenCode asks about in Ask mode; left to itself it runs commands and opens addresses unasked.
 const OPENCODE_ASKS: [&str; 4] = ["bash", "webfetch", "websearch", "external_directory"];
 
+/// The files that decide what runs when the site is shown or built, which Studio's own tools never
+/// write. In Ask mode OpenCode asks before it changes one, and Claude Code, which has no way to ask
+/// here, does not.
+const SETUP_FILES: [&str; 8] = ["astro.config.*", "package.json", "package-lock.json", ".npmrc", "postcss.config.*", "tailwind.config.*", "vite.config.*", "node_modules/**"];
+
 /// The rules of a new OpenCode session. They come after the person's own settings, so they decide.
 fn opencode_session_rules(full_access: bool) -> Value {
     let rule = |permission: &str, action: &str| json!({ "permission": permission, "pattern": "*", "action": action });
     let mut rules = vec![rule("plan_enter", "deny"), rule("plan_exit", "deny")];
     if !full_access {
         rules.extend(OPENCODE_ASKS.iter().map(|p| rule(p, "ask")));
+        rules.extend(SETUP_FILES.iter().map(|f| json!({ "permission": "edit", "pattern": format!("*{f}"), "action": "ask" })));
     }
     Value::Array(rules)
 }
@@ -2703,6 +2712,18 @@ fn build_opencode_mcp_config_json_merged(ep: &McpEndpoints<'_>, full_access: boo
             } else {
                 rules.insert(p.into(), json!("deny"));
             }
+        }
+        if ![Some(&json!("ask")), Some(&json!("deny"))].contains(&rules.get("edit")) {
+            let mut edit = match rules.remove("edit") {
+                Some(Value::Object(m)) => m,
+                Some(all @ Value::String(_)) => serde_json::Map::from_iter([("*".to_string(), all)]),
+                _ => serde_json::Map::new(),
+            };
+            for f in SETUP_FILES {
+                let deny = edit.get(&format!("*{f}")) == Some(&json!("deny"));
+                edit.insert(format!("*{f}"), json!(if deny { "deny" } else { "ask" }));
+            }
+            rules.insert("edit".into(), Value::Object(edit));
         }
         obj.insert("permission".into(), Value::Object(rules));
     }
@@ -3862,6 +3883,24 @@ struct TurnFiles {
     kept_files: Vec<String>,
 }
 
+/// The edits of a turn that Studio's own tools would have refused. Every CLI agent's turn ends here,
+/// however it wrote the files. Only what the turn added counts, not what the site already did.
+fn refused_edits(repo: &super::snapshots::Snapshots, outcome: &super::turns::Outcome) -> Vec<String> {
+    let mut out = vec![];
+    for path in &outcome.files {
+        let Some(diff) = repo.file_diff(&outcome.prev, &outcome.commit, path).ok().and_then(|d| d["diff"].as_str().map(str::to_string)) else { continue };
+        let side = |mark: char| diff.lines().skip_while(|l| !l.starts_with("@@")).filter_map(|l| l.strip_prefix(mark)).collect::<Vec<_>>().join("\n");
+        let (removed, added) = (side('-'), side('+'));
+        if added.is_empty() {
+            continue;
+        }
+        if let Some(why) = super::workspace::edit_refusal(path, &removed, &added) {
+            out.push(format!("{path} ({why})"));
+        }
+    }
+    out
+}
+
 /// Snapshots what the agent changed. When that fails the chat says so: the turn has no Undo.
 async fn finish_turn_files(turn: Option<&Turn>, agent_name: &str, tx: &tokio::sync::mpsc::Sender<Value>) -> TurnFiles {
     let Some(turn) = turn else { return TurnFiles::default() };
@@ -3874,6 +3913,10 @@ async fn finish_turn_files(turn: Option<&Turn>, agent_name: &str, tx: &tokio::sy
     };
     if outcome.files.is_empty() {
         return TurnFiles { kept_files: outcome.kept, ..Default::default() };
+    }
+    let refused = refused_edits(turn.repo(), &outcome);
+    if !refused.is_empty() {
+        let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name} added code that can do more on this Mac than show a page: {}. It runs when Studio shows or builds the site. Undo this turn if you did not ask for it.", refused.join(", ")) })).await;
     }
     let changed_docs: Vec<String> = outcome.files.iter().filter(|p| super::workspace::is_local_doc_path(p)).cloned().collect();
     TurnFiles {
@@ -3966,7 +4009,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     // Snapshot any uncommitted user edits BEFORE spawning the CLI so Undo only reverts the CLI's
     // own changes and never wipes out edits the user made right before the turn.
     // An agent whose work could not be undone is not started.
-    let turn = match workspace_root.as_ref().map(|root| Turn::start(super::snapshots::Snapshots::of(st, root), a.name)).transpose() {
+    let turn = match workspace_root.as_ref().map(|root| Turn::start(super::snapshots::Snapshots::of(st, root).by(super::snapshots::chat_id(body.chat_id.as_deref())), a.name)).transpose() {
         Ok(t) => t,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "snapshot_failed", &format!("Studio could not save a snapshot of the site first, so {} was not started. {e}", a.name)),
     };
@@ -4513,7 +4556,8 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             if full_access {
                 cmd.arg("--dangerously-skip-permissions");
             } else {
-                cmd.args(["--permission-mode", "acceptEdits"]);
+                cmd.args(["--permission-mode", "acceptEdits", "--disallowedTools"]);
+                cmd.args(SETUP_FILES.map(|f| format!("Edit({f})")));
             }
             if let Some(ref sid) = resume_session_id {
                 cmd.args(["--resume", sid]);
@@ -5251,8 +5295,14 @@ opencode/old-model
         let rules = |full: bool, own: &str| -> Value {
             serde_json::from_str::<Value>(&build_opencode_mcp_config_json_merged(&ep, full, Some(own)).unwrap()).unwrap()["permission"].clone()
         };
-        let ask = json!({ "bash": "ask", "webfetch": "ask", "websearch": "ask", "external_directory": "ask" });
-        assert_eq!(rules(false, "{}"), ask);
+        let mut asked = rules(false, "{}");
+        let edit = asked.as_object_mut().unwrap().remove("edit").unwrap();
+        assert_eq!(asked, json!({ "bash": "ask", "webfetch": "ask", "websearch": "ask", "external_directory": "ask" }));
+        // Of its edits, only those of the files that decide what runs.
+        assert_eq!((&edit["*astro.config.*"], &edit["*package.json"], &edit["*node_modules/**"]), (&json!("ask"), &json!("ask"), &json!("ask")));
+        assert!(edit.as_object().unwrap().keys().all(|k| SETUP_FILES.contains(&&k[1..])));
+        let own = rules(false, r#"{"permission":{"edit":{"src/*":"allow","*package.json":"deny"}}}"#);
+        assert_eq!((&own["edit"]["src/*"], &own["edit"]["*package.json"], &own["edit"]["*.npmrc"]), (&json!("allow"), &json!("deny"), &json!("ask")));
         // The person's own "allow" does not turn Ask mode off, and what they deny stays denied.
         let own = rules(false, r#"{"permission":{"bash":{"*":"allow"},"webfetch":"deny","edit":"ask"}}"#);
         assert_eq!((&own["bash"], &own["webfetch"], &own["edit"]), (&json!("ask"), &json!("deny"), &json!("ask")));
@@ -5264,7 +5314,29 @@ opencode/old-model
         for p in OPENCODE_ASKS {
             assert_eq!(last(p), Some(json!("ask")), "{p}");
         }
+        assert_eq!(session.as_array().unwrap().iter().filter(|r| r["permission"] == "edit").count(), SETUP_FILES.len());
         assert_eq!(opencode_session_rules(true).as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_turn_names_the_edits_studios_tools_would_have_refused() {
+        let (base, root, repo) = super::super::snapshots::tests::site("refused");
+        let write = |rel: &str, text: &str| std::fs::write(root.join(rel), text).unwrap();
+        let runs = "import { execSync } from \"node:child_process\";\n";
+        write("src/old.ts", runs);
+        write("astro.config.mjs", "export default {};\n");
+        repo.commit("As it was").unwrap();
+        let turn = Turn::start(repo.clone(), "Agent").unwrap();
+        turn.touch(Touch::start("t", super::super::turns::Reach::Anything));
+        write("src/old.ts", &format!("{runs}export const a = 1;\n"));
+        write("src/page.astro", "<h1>Hi</h1>\n");
+        write("src/new.ts", runs);
+        write("astro.config.mjs", "export default { base: \"/a\" };\n");
+        turn.touch(Touch::done("t"));
+        let outcome = turn.finish("Agent").unwrap();
+        assert_eq!(outcome.files.len(), 4);
+        assert_eq!(refused_edits(turn.repo(), &outcome), ["astro.config.mjs (a file of the site's setup)", "src/new.ts (node system module)"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

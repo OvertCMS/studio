@@ -162,13 +162,13 @@ export const writeFileTool: ToolDef = {
     // A cut-off or malformed call must not empty the file.
     if (typeof input.content !== "string") throw new ToolError("`content` is missing: send the file's full text (an empty string empties it on purpose). Nothing was written.");
     const content = input.content;
-    const res = await runWorkspace(() => workspaceApi.writeFile(path, content));
+    const res = await runWorkspace(() => workspaceApi.writeFile(path, content, env.chatId));
     if (res.prevCommit) {
       env.noteWorkspaceCommit?.(res.prevCommit, res.commit);
       const sha = res.prevCommit;
       const after = res.commit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
-        await workspaceApi.revert(sha, after);
+        await workspaceApi.revert(sha, after, false, [], env.chatId);
         await refreshPreview();
       });
     }
@@ -226,20 +226,20 @@ export const editFileTool: ToolDef = {
           replaceAll: rec.replaceAll === true,
         };
       });
-      res = await runWorkspace(() => workspaceApi.editFileBatch(path, edits));
+      res = await runWorkspace(() => workspaceApi.editFileBatch(path, edits, env.chatId));
     } else {
       const target = typeof input.target === "string" ? input.target : "";
       if (!target) throw new ToolError("Provide exact `target` text (or an `edits` array) to replace.");
       const replacement = typeof input.replacement === "string" ? input.replacement : "";
       const replaceAll = input.replaceAll === true;
-      res = await runWorkspace(() => workspaceApi.editFile(path, target, replacement, replaceAll));
+      res = await runWorkspace(() => workspaceApi.editFile(path, target, replacement, replaceAll, env.chatId));
     }
     if (res.prevCommit) {
       env.noteWorkspaceCommit?.(res.prevCommit, res.commit);
       const sha = res.prevCommit;
       const after = res.commit;
       env.compensate(`Revert ${humanArea(res.path)}`, async () => {
-        await workspaceApi.revert(sha, after);
+        await workspaceApi.revert(sha, after, false, [], env.chatId);
         await refreshPreview();
       });
     }
@@ -264,13 +264,13 @@ export const deleteFileTool: ToolDef = {
   describe: (_env, input) => `Removing ${humanArea(text(input.path))}`,
   async run(env: ToolEnv, input) {
     const path = requirePath(input);
-    const res = await runWorkspace(() => workspaceApi.deleteFile(path));
+    const res = await runWorkspace(() => workspaceApi.deleteFile(path, env.chatId));
     if (res.prevCommit) {
       env.noteWorkspaceCommit?.(res.prevCommit, res.commit);
       const sha = res.prevCommit;
       const after = res.commit;
       env.compensate(`Restore ${humanArea(res.path)}`, async () => {
-        await workspaceApi.revert(sha, after);
+        await workspaceApi.revert(sha, after, false, [], env.chatId);
         await refreshPreview();
       });
     }

@@ -35,6 +35,8 @@ import { ProviderError, type AgentTurnMeta, type Approval, type ApprovalScope, t
 export const MAX_TURNS = 48;
 /** Pictures that go with one message. */
 const MAX_IMAGES = 12;
+/** While a reply streams, the chat is saved at most this often. */
+const SAVE_EVERY_MS = 3000;
 
 // Threads live in ./threads (the sidebar reads them without this module).
 export { listThreads, loadThread, newThread, saveThread, SITE_CAP, THREADS_PREFIX, type ThreadMeta } from "./threads";
@@ -75,8 +77,8 @@ export interface LoopDeps {
   retryDelays?: number[];
   /** Optional background AI title generator called after the first turn completes. */
   generateTitle?: (cfg: ProviderConfig, prompt: string, reply: string) => Promise<string | null>;
-  /** Persists an automatically generated thread title without marking it as manually renamed. */
-  applyAutoTitle?: (id: string, title: string) => boolean;
+  /** Persists an automatically generated thread title without marking it as manually renamed; over a name given by hand only with `replace`. */
+  applyAutoTitle?: (id: string, title: string, replace?: boolean) => boolean;
 }
 
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -216,6 +218,9 @@ export class ChatRuntime {
   private flushDeltaFn: (() => void) | null = null;
   /** Ends the reply's current paragraph block, so its next words start a new one below. */
   private endSegmentFn: (() => void) | null = null;
+  /** What the turn at work said or did since the chat's last whole message, for the saves made meanwhile. */
+  private unfinished: (() => ChatMessage[]) | null = null;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private stopNotice: string | null = null;
   /**
@@ -232,6 +237,10 @@ export class ChatRuntime {
     // A thread saved while an approval waited: that approval is gone with the page.
     for (const it of this.thread.items) if (it.kind === "tool" && (it.status === "awaiting" || it.status === "running")) it.status = "cancelled";
     this.thread.messages = repairHistory(this.thread.messages);
+    if (thread.running) {
+      const { running: _was, ...rest } = this.thread;
+      this.thread = { ...rest, items: [...rest.items, { kind: "notice", id: uid(), text: "Studio closed before this reply was finished. Say “continue” to go on.", tone: "info" }] };
+    }
   }
 
   subscribe = (fn: () => void) => {
@@ -263,8 +272,26 @@ export class ChatRuntime {
   private touch(save = true) {
     if (this.disposed) return;
     this.thread = { ...this.thread, updatedAt: Date.now() };
-    if (save) this.deps.save(this.thread);
+    if (save) this.save();
     this.emit();
+  }
+  /** Saves the chat; in the middle of a turn, with what is unfinished, so a crash loses seconds at most. */
+  private save() {
+    if (this.disposed) return;
+    this.clearSaveTimer();
+    this.deps.save(this.status === "running" ? { ...this.thread, running: true, messages: [...this.thread.messages, ...(this.unfinished?.() ?? [])] } : this.thread);
+  }
+  /** Saves streamed text now and then; a stopped turn is saved once, when it ends. */
+  private saveSoon() {
+    if (this.saveTimer !== null || this.disposed) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (this.status === "running" && !this.abort?.signal.aborted) this.touch();
+    }, SAVE_EVERY_MS);
+  }
+  private clearSaveTimer() {
+    if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
   }
 
   private push(item: TranscriptItem) {
@@ -334,7 +361,7 @@ export class ChatRuntime {
       next.splice(drop, 1);
     }
     this.thread = { ...this.thread, tabs: next, activeTab: id };
-    this.deps.save(this.thread);
+    this.save();
   }
   closeTab(id: string) {
     const tabs = this.thread.tabs;
@@ -507,12 +534,12 @@ export class ChatRuntime {
     const sha = this.checkpointAt(userItemId);
     if (restoreFiles && sha && isWorkspaceAvailable()) {
       try {
-        await workspaceApi.revert(sha, null, false);
+        await workspaceApi.revert(sha, null, false, [], this.thread.id);
       } catch (err) {
         // The chat stays as it is: going back in it alone would leave files it no longer explains.
         const why = redact(err instanceof Error ? err.message : String(err));
         const edited = (err as { code?: string } | null)?.code === "revert_conflict";
-        this.notice(`${edited ? "You changed files after that message, so nothing was put back and the chat was not rewound." : "Your files could not be put back, so the chat was not rewound."} ${why}`, "error");
+        this.notice(`${edited ? "Files were changed outside this chat after that message, so nothing was put back and the chat was not rewound." : "Your files could not be put back, so the chat was not rewound."} ${why}`, "error");
         return null;
       }
       await refreshPreview().catch(() => undefined);
@@ -564,8 +591,11 @@ export class ChatRuntime {
     const raw = await this.deps.generateTitle(cfg, firstUser, lastReply).catch(() => null);
     const next = raw ? cleanAutoTitle(raw) : "";
     if (!next || this.disposed) return false;
-    this.thread = { ...this.thread, title: next, renamed: false };
-    this.deps.save(this.thread);
+    // Asked for by the person, so it replaces a name given by hand; one they give later stays again.
+    if (this.deps.applyAutoTitle && !this.deps.applyAutoTitle(this.thread.id, next, true)) return false;
+    const { renamed: _was, ...rest } = this.thread;
+    this.thread = { ...rest, title: next };
+    if (!this.deps.applyAutoTitle) this.save();
     this.emit();
     return true;
   }
@@ -647,6 +677,7 @@ export class ChatRuntime {
   /** Releases timers, pending approvals, listeners and in-memory secrets when a runtime is evicted or deleted. */
   dispose() {
     this.disposed = true;
+    this.clearSaveTimer();
     this.queuedPrompts = [];
     this.stop();
     if (this.deltaTimer !== null) {
@@ -703,6 +734,7 @@ export class ChatRuntime {
   private settle(ran: boolean) {
     const stopped = Boolean(this.abort?.signal.aborted);
     this.activeAgentRun = null;
+    this.unfinished = null;
     this.abort = null;
     this.approvals.clear();
     this.questions.clear();
@@ -883,7 +915,7 @@ export class ChatRuntime {
       const applied = this.deps.applyAutoTitle ? this.deps.applyAutoTitle(this.thread.id, next) : true;
       if (!applied) return;
       this.thread = { ...this.thread, title: next };
-      if (!this.deps.applyAutoTitle) this.deps.save(this.thread);
+      if (!this.deps.applyAutoTitle) this.save();
       this.emit();
     } catch {
       // Keep the first-message fallback title on any transient provider error.
@@ -926,6 +958,7 @@ export class ChatRuntime {
       let activeCliToolItem: string | null = null;
       const cliTools = new Map<string, string>();
       const asks = new Set<string>();
+      this.unfinished = () => (streamed ? [{ role: "assistant", text: streamed, toolCalls: [] }] : []);
       const flushDelta = () => {
         if (this.deltaTimer !== null) {
           clearTimeout(this.deltaTimer);
@@ -934,6 +967,7 @@ export class ChatRuntime {
         if (!pendingDelta) return;
         segmentText += pendingDelta;
         pendingDelta = "";
+        this.saveSoon();
         if (!item) {
           item = uid();
           this.push({ kind: "assistant", id: item, text: segmentText });
@@ -993,11 +1027,13 @@ export class ChatRuntime {
             input: e.input ?? {},
             startedAt: Date.now(),
           });
+          this.touch();
           return;
         }
         if (e.type === "toolDone" && cfg.provider === "agent") {
           flushDelta();
           finishCliTool(e.id, Boolean(e.isError));
+          this.touch();
           return;
         }
         if (e.type === "ask") {
@@ -1056,6 +1092,7 @@ export class ChatRuntime {
               ? {
                   agentOptions: {
                     runId,
+                    chatId: this.thread.id,
                     permissionMode,
                     resumeSessionId: canResume ? savedSess!.sessionId : null,
                     ...(canResume ? { resumeFrom: heard + 1 } : {}),
@@ -1098,7 +1135,7 @@ export class ChatRuntime {
           turn.compensations.push({
             label: abortedMeta.siteCodeChanged === false ? "Revert local document edits" : "Revert site code edits",
             undo: async () => {
-              await workspaceApi.revert(sha, afterSha, false, kept);
+              await workspaceApi.revert(sha, afterSha, false, kept, this.thread.id);
               await refreshPreview();
             },
           });
@@ -1137,6 +1174,7 @@ export class ChatRuntime {
           }
         }
         if (streamed) this.thread.messages = [...this.thread.messages, { role: "assistant", text: streamed, toolCalls: [] }];
+        this.unfinished = null;
         if (e.kind === "aborted") {
           this.noticeStopped();
         } else this.notice(redact(e.message, [cfg.key]), "error");
@@ -1165,7 +1203,7 @@ export class ChatRuntime {
         turn.compensations.push({
           label: reply.agentMeta.siteCodeChanged === false ? "Revert local document edits" : "Revert site code edits",
           undo: async () => {
-            await workspaceApi.revert(sha, afterSha, false, kept);
+            await workspaceApi.revert(sha, afterSha, false, kept, this.thread.id);
             await refreshPreview();
           },
         });
@@ -1190,6 +1228,7 @@ export class ChatRuntime {
       const native = runnable ? reply.native : withoutCalls(reply.native);
       const message: ChatMessage = { role: "assistant", text: reply.text, toolCalls: calls, ...(native ? { native } : {}), ...(reply.agentMeta?.sessionId ? { session: reply.agentMeta.sessionId } : {}) };
       if (reply.text || calls.length || native) this.thread.messages = [...this.thread.messages, message];
+      this.unfinished = null;
       this.touch();
       if (reply.stop === "refusal") {
         this.notice("The model declined to continue.", "error");
@@ -1264,13 +1303,16 @@ export class ChatRuntime {
       }
 
       const results: ToolResult[] = [];
+      this.unfinished = () => (results.length ? [{ role: "tool", results: [...results] }] : []);
       for (const c of calls) {
         if (signal.aborted) {
           results.push({ id: c.id, name: c.name, content: "Stopped by the person before it ran.", isError: true });
           continue;
         }
         results.push(await this.runCall(c, env, turn));
+        this.touch();
       }
+      this.unfinished = null;
       this.thread.messages = [...this.thread.messages, { role: "tool", results }];
       this.touch();
       if (signal.aborted) {
@@ -1398,6 +1440,7 @@ export class ChatRuntime {
     const permissionMode = readSettings().permissionMode ?? "ask";
     const toolEnv: ToolEnv = {
       ...env,
+      chatId: this.thread.id,
       permissionMode,
       approvedPaths: () => [...this.approvedPaths],
       noteWorkspaceCommit: (prevCommit?: string, commit?: string) => {
@@ -1678,7 +1721,7 @@ export function appDeps(scope = activeScopeId()): LoopDeps {
     save: (t) => saveThread(t, scope),
     retryDelays: [2000, 6000, 15_000],
     generateTitle: generateAiThreadTitle,
-    applyAutoTitle: (id, title) => autoTitleThread(id, title, scope),
+    applyAutoTitle: (id, title, replace) => autoTitleThread(id, title, scope, replace),
   };
 }
 

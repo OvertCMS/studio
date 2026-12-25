@@ -50,6 +50,19 @@ pub fn entry_url(st: &Shared, site: Option<&str>) -> Option<String> {
 }
 
 pub async fn serve(State(st): State<Shared>, req: Request<Body>) -> Response {
+    only_framed_by_itself(answer(st, req).await)
+}
+
+/// No other page may show the signed-in Admin inside itself. Beside whatever policy the answer already has:
+/// a browser holds a page to every one it is sent.
+fn only_framed_by_itself(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.entry(header::X_FRAME_OPTIONS).or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'self'"));
+    res
+}
+
+async fn answer(st: Shared, req: Request<Body>) -> Response {
     if !host_ok(&st, req.headers()) {
         return error(StatusCode::MISDIRECTED_REQUEST, "wrong_host", "This server only answers to OvertCMS local Admin.");
     }
@@ -209,4 +222,26 @@ fn plain(status: StatusCode, text: &'static str) -> Response {
     *res.status_mut() = status;
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_other_site_can_frame_the_admin() {
+        let all = |res: &Response, name| res.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+        for plain in [error(StatusCode::UNAUTHORIZED, "admin_session", "No."), serve_asset("/entries", &Method::GET)] {
+            let res = only_framed_by_itself(plain);
+            assert_eq!(all(&res, header::X_FRAME_OPTIONS), ["SAMEORIGIN"]);
+            assert_eq!(all(&res, header::CONTENT_SECURITY_POLICY), ["frame-ancestors 'self'"]);
+        }
+        // What Core answers with stays as strict as it was.
+        let mut core = Response::new(Body::empty());
+        core.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        core.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'"));
+        let res = only_framed_by_itself(core);
+        assert_eq!(all(&res, header::X_FRAME_OPTIONS), ["DENY"]);
+        assert_eq!(all(&res, header::CONTENT_SECURITY_POLICY), ["default-src 'none'", "frame-ancestors 'self'"]);
+    }
 }

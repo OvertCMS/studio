@@ -38,6 +38,8 @@ pub struct Bounds {
 #[serde(rename_all = "camelCase")]
 pub struct ViewState {
     pub url: String,
+    /// The page that is there now: while another loads, `url` is already the next one's.
+    pub committed: String,
     pub title: String,
     pub loading: bool,
     pub progress: f64,
@@ -428,7 +430,7 @@ impl Canvas {
             let (tx, rx) = oneshot::channel();
             wv.with_webview(move |pw| {
                 let s = unsafe { crate::webkit::state(pw.inner()) };
-                let _ = tx.send(ViewState { url: s.url, title: s.title, loading: s.loading, progress: s.progress, can_back: s.can_back, can_forward: s.can_forward });
+                let _ = tx.send(ViewState { url: s.url, committed: s.committed, title: s.title, loading: s.loading, progress: s.progress, can_back: s.can_back, can_forward: s.can_forward });
             })
             .map_err(|e| e.to_string())?;
             tokio::time::timeout(Duration::from_secs(3), rx).await.map_err(|_| "The browser did not answer.".to_string())?.map_err(|_| "The browser did not answer.".to_string())
@@ -437,7 +439,7 @@ impl Canvas {
         {
             let url = wv.url().map(|u| u.to_string()).unwrap_or_default();
             let last = self.views.lock().ok().and_then(|v| v.get(id).map(|x| x.last.clone())).unwrap_or_default();
-            Ok(ViewState { url, can_back: true, can_forward: true, ..last })
+            Ok(ViewState { committed: url.clone(), url, can_back: true, can_forward: true, ..last })
         }
     }
 
@@ -524,8 +526,30 @@ impl Canvas {
         eval_in(&wv, expr, timeout).await
     }
 
+    /// As `eval`, only while the page is on `origin`: a page that moved is neither read nor touched.
+    pub async fn eval_on(&self, id: &str, origin: &str, expr: &str, timeout: Duration) -> Result<Value> {
+        self.eval(id, &only_on(origin, expr), timeout).await
+    }
+
+    /// As `screenshot`, only while the page is on `origin`, before and after.
+    pub async fn screenshot_on(&self, id: &str, origin: &str, max_width: Option<f64>, quality: f64) -> Result<Vec<u8>> {
+        self.is_on(id, origin).await?;
+        let shot = self.screenshot(id, max_width, quality).await?;
+        self.is_on(id, origin).await?;
+        Ok(shot)
+    }
+
+    async fn is_on(&self, id: &str, origin: &str) -> Result<()> {
+        let here = self.read_state(id).await?.committed;
+        (origin_of(&here) == origin).then_some(()).ok_or_else(|| MOVED.to_string())
+    }
+
     /// Runs an async function body in the page (`await` and `return` allowed) and waits for it.
     pub async fn run(&self, id: &str, body: &str, timeout: Duration) -> Result<Value> {
+        #[cfg(target_os = "macos")]
+        if !crate::webkit::is_function_body(body) {
+            return Err("The script has a syntax error: send the body of an async function.".into());
+        }
         let rid = format!("r{}", rand::random::<u32>());
         let start = format!(
             "(function(){{var c=window.__overtCanvas;if(!c)throw new Error('The page is still loading: try again in a moment.');c.start({rid},async function(){{\n{body}\n}});return c.page;}})()",
@@ -600,6 +624,20 @@ fn state_event(id: &str, s: &ViewState) -> Value {
     json!({ "type": "state", "canvas": id, "url": s.url, "title": s.title, "loading": s.loading, "progress": s.progress, "canBack": s.can_back, "canForward": s.can_forward })
 }
 
+/// What a tool says when the page is no longer the one it was allowed on.
+pub const MOVED: &str = "The Canvas moved to another page, so nothing was done there. Look at the page again first.";
+
+/// An address's origin, as the page itself names it in `location.origin`.
+pub fn origin_of(url: &str) -> String {
+    url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "null".into())
+}
+
+/// `expr`, evaluated only when the page it runs in is on `origin`. The page answers for itself, in the
+/// same run, so nothing can move in between; and no script can replace `window.location`.
+fn only_on(origin: &str, expr: &str) -> String {
+    format!("(function(){{if(window.location.origin!=={})throw new Error({});return ({expr});}})()", json!(origin), json!(MOVED))
+}
+
 /// An expression's value in a page (JSON), or the error it threw.
 pub async fn eval_in(wv: &Webview, expr: &str, timeout: Duration) -> Result<Value> {
     let js = format!("(function(){{try{{var __v=({expr});return JSON.stringify({{ok:true,value:__v===undefined?null:__v}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message||e)}});}}}})()");
@@ -628,6 +666,38 @@ mod tests {
 
     fn key(k: &str, meta: bool, alt: bool) -> Option<Value> {
         page_event(&json!({ "type": "key", "key": k, "meta": meta, "alt": alt }), "http://127.0.0.1:4321/")
+    }
+
+    #[test]
+    fn a_script_for_one_origin_checks_it_before_anything_else() {
+        assert_eq!(origin_of("http://127.0.0.1:47824/entries?t=a#b"), "http://127.0.0.1:47824");
+        assert_eq!(origin_of("https://Example.com:443/a"), "https://example.com");
+        assert_eq!((origin_of("about:blank"), origin_of("")), ("null".to_string(), "null".to_string()));
+        let js = only_on("http://localhost:4321", "act()");
+        let (check, act) = (js.find("window.location.origin!==\"http://localhost:4321\")throw").unwrap(), js.find("act()").unwrap());
+        assert!(check < act);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_script_cannot_leave_the_function_it_is_put_in() {
+        use crate::webkit::is_function_body;
+        for fine in ["return 1", "const a = await f(); return `${a}` // done", "for (const x of [1]) { if (x) return {x} }", "", "return /}/.test('}')"] {
+            assert!(is_function_body(fine), "{fine}");
+        }
+        for out in [
+            "}); act(); (async function(){",
+            "}, act(), async function(){",
+            "}, x: act(), async g(){",
+            "} act(); async function g(){",
+            "} (act()), async function(){",
+            "} [act().x] = async function(){",
+            "} /act()/, async function(){",
+            "return (",
+            "/*",
+        ] {
+            assert!(!is_function_body(out), "{out}");
+        }
     }
 
     #[test]

@@ -484,7 +484,7 @@ async function shellSuite(browser) {
         await page.waitForSelector(selector, { timeout: 20000 });
       }
       await page.goto(`${APP}/settings`);
-      await page.waitForURL(/\/settings\/ai$/);
+      await page.waitForURL(/\/settings\/site$/);
       // All sites: one card per site, the open one marked; a click on it opens its new chat.
       await page.goto(`${APP}/sites`);
       await page.waitForSelector('[data-page="sites"] [data-site-card="default"]', { timeout: 20000 });
@@ -1661,12 +1661,14 @@ async function settingsSuite(browser) {
       await page.click('[data-settings-tab="connect"]');
       await page.waitForSelector("[data-mcp-card]");
       const endpoint = await page.getAttribute("[data-mcp-endpoint]", "data-mcp-endpoint");
-      expect(endpoint === `${new URL(APP).origin}/mcp`, `the endpoint reads ${endpoint}`);
+      const core = `${new URL(APP).origin}/mcp`;
+      // A key opens one site, so every setup names it: in the address, a header or the bridge's settings.
+      expect(endpoint === `${core}?site=default`, `the endpoint reads ${endpoint}`);
       const seen = [];
       for (const client of ["claude", "chatgpt", "cursor"]) {
         await page.click(`[data-mcp-client="${client}"]`);
         const text = await page.locator("[data-mcp-card] .code-body").innerText();
-        expect(text.includes(endpoint) && text.includes("YOUR_AGENT_KEY"), `the ${client} snippet reads ${text.slice(0, 120)}`);
+        expect(text.includes(core) && /"(?:OVERTCMS_SITE|X-OvertCMS-Site)":\s*"default"/.test(text) && text.includes("YOUR_AGENT_KEY"), `the ${client} snippet reads ${text.slice(0, 120)}`);
         expect(!/overtcms\.app|ocms_[a-z0-9]{8}/i.test(text), `the ${client} snippet names a host or a key`);
         seen.push(`${client} (${await page.innerText("[data-mcp-where]")})`);
       }
