@@ -89,22 +89,19 @@ fn is_case_insensitive(dir: &Path) -> bool {
     insensitive
 }
 
-fn has_unsafe_ntfs_segment(rel: &Path) -> bool {
-    rel.components().any(|c| {
-        let seg = c.as_os_str().to_string_lossy();
-        crate::process_guard::is_windows_reserved_name(&seg)
-            || seg.split('.').next().is_some_and(|stem| crate::process_guard::is_windows_reserved_name(stem.trim_end_matches(' ')))
-            || crate::process_guard::has_invalid_ntfs_chars(&seg)
-            || seg.ends_with('.')
-            || seg.ends_with(' ')
-    })
+fn is_unsafe_ntfs_segment(seg: &str) -> bool {
+    crate::process_guard::is_windows_reserved_name(seg)
+        || seg.split('.').next().is_some_and(|stem| crate::process_guard::is_windows_reserved_name(stem.trim_end_matches(' ')))
+        || crate::process_guard::has_invalid_ntfs_chars(seg)
+        || seg.ends_with('.')
+        || seg.ends_with(' ')
 }
 
 /// Unpacks a site's export. Entries that would leave the folder, links, hidden and build folders
 /// are skipped; a single top folder (`my-site/…`) is taken off.
 pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| format!("Cloud's copy is not a readable .zip: {e}"))?;
-    let mut names: Vec<(usize, PathBuf)> = vec![];
+    let mut names: Vec<(usize, Vec<String>)> = vec![];
     for i in 0..archive.len() {
         let f = archive.by_index(i).map_err(|e| e.to_string())?;
         let is_link = f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000);
@@ -116,40 +113,37 @@ pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
             continue;
         }
         let norm = raw_name.replace('\\', "/");
-        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-        if parts.is_empty() || parts.iter().any(|s| *s == "..") {
+        let parts: Vec<String> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_string).collect();
+        if parts.is_empty() || parts.iter().any(|s| s == "..") {
             continue;
         }
         if parts[0].as_bytes().get(1) == Some(&b':') && parts[0].as_bytes()[0].is_ascii_alphabetic() {
             continue;
         }
-        let mut p = PathBuf::new();
-        for part in parts {
-            p.push(part);
-        }
-        names.push((i, p));
+        names.push((i, parts));
     }
-    // One folder around everything: strip it.
-    let top = names.first().and_then(|(_, p)| p.components().next()).map(|c| c.as_os_str().to_owned());
-    let strip = top.filter(|t| names.len() > 0 && names.iter().all(|(_, p)| p.components().count() > 1 && p.components().next().map(|c| c.as_os_str()) == Some(t.as_os_str())));
+    // One folder around everything: strip it (as raw segments, before PathBuf parses any Windows prefixes).
+    let top = names.first().and_then(|(_, p)| p.first()).cloned();
+    let strip = top.filter(|t| !names.is_empty() && names.iter().all(|(_, p)| p.len() > 1 && p.first() == Some(t)));
     let mut entries: Vec<(usize, PathBuf)> = vec![];
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut collision: Option<(String, String)> = None;
-    for (i, p) in names {
-        let rel: PathBuf = match &strip {
-            Some(t) => p.strip_prefix(t).map(Path::to_path_buf).unwrap_or(p),
-            None => p,
+    for (i, parts) in names {
+        let rel_parts: &[String] = match &strip {
+            Some(_) => &parts[1..],
+            None => &parts[..],
         };
-        let skip = rel.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            s.starts_with('.') || ["node_modules", "dist"].contains(&s.as_ref())
-        });
-        if skip || rel.as_os_str().is_empty() {
+        let skip = rel_parts.iter().any(|s| s.starts_with('.') || matches!(s.as_str(), "node_modules" | "dist"));
+        if skip || rel_parts.is_empty() {
             continue;
         }
-        let rel_str = crate::process_guard::to_slash_rel(&rel);
-        if has_unsafe_ntfs_segment(&rel) {
+        let rel_str = rel_parts.join("/");
+        if rel_parts.iter().any(|s| is_unsafe_ntfs_segment(s)) {
             return Err(format!("Cloud's copy contains a file name this computer cannot store ({rel_str})."));
+        }
+        let mut rel = PathBuf::new();
+        for seg in rel_parts {
+            rel.push(seg);
         }
         let low = rel_str.to_lowercase();
         if let Some(prev) = seen.insert(low, rel_str.clone()) {

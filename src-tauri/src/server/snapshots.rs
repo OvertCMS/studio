@@ -575,7 +575,7 @@ impl Snapshots {
         // On the disk, with the contents it names, before HEAD points at it.
         self.make_dirs(&commits)
             .and_then(|_| write_atomic(&file, &bytes, 0o600))
-            .and_then(|_| fs::File::open(&file)?.sync_all())
+            .and_then(|_| fs::OpenOptions::new().write(true).open(&file)?.sync_all())
             .and_then(|_| write_atomic(&self.dir.join("HEAD"), id.as_bytes(), 0o600))
             .map_err(|e| format!("Could not save the snapshot: {e}"))?;
         mem.commits_since_tidy += 1;

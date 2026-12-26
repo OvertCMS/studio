@@ -227,6 +227,11 @@ fn canonicalize_with_ancestor(path: &Path) -> Option<PathBuf> {
     if let Ok(c) = crate::process_guard::canonicalize_clean(path) {
         return Some(c);
     }
+    // Fail closed on parent-dir traversal in nonexistent paths: on Windows, GetFullPathNameW
+    // collapses `nonexistent\..` lexically before checking the filesystem.
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
     let mut cur = crate::process_guard::strip_windows_verbatim_prefix(path.to_path_buf());
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while let Some(name) = cur.file_name() {
