@@ -5,3 +5,5 @@ dist
 .env.*
 !.env.example
 e2e/out
+AGENTS.md
+CLAUDE.md
