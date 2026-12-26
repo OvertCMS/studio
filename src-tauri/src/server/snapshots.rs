@@ -156,8 +156,18 @@ pub struct Snapshots {
 }
 
 fn store_dir(config_dir: &Path, root: &Path) -> PathBuf {
-    // FNV-1a of the folder's path: one history per folder.
-    let id = root.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    // FNV-1a of the folder's path: one history per folder (normalized on Windows so `\\?\`,
+    // drive/path casing, and slash style always map to the same snapshot store and lock).
+    #[cfg(windows)]
+    let key = {
+        let stripped = crate::process_guard::strip_windows_verbatim_prefix(root.to_path_buf());
+        let s = stripped.to_string_lossy().replace('/', "\\");
+        let trimmed = if s.len() > 3 { s.trim_end_matches('\\') } else { s.as_str() };
+        trimmed.to_ascii_lowercase()
+    };
+    #[cfg(not(windows))]
+    let key = root.to_string_lossy().into_owned();
+    let id = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     config_dir.join("snapshots").join(format!("{id:016x}"))
 }
 
