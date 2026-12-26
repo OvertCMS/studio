@@ -904,6 +904,7 @@ fn eval_wrapper(expr: &str, cap: Option<&str>) -> String {
 }
 
 /// An expression's value in a page (JSON), or the error it threw.
+#[cfg(debug_assertions)]
 pub async fn eval_in(wv: &Webview, expr: &str, timeout: Duration) -> Result<Value> {
     eval_in_with_cap(wv, expr, timeout, None).await
 }

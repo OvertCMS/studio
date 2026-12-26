@@ -65,7 +65,7 @@ jobs:
 
       # Tracks OvertCMS/templates default branch; pin its resolved commit SHA so publish-tauri builds the exact verified templates.
       - name: Checkout OvertCMS Templates
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/templates
           path: _overt-cms-templates
@@ -151,19 +151,25 @@ jobs:
             target: aarch64-apple-darwin
             updater_platform: darwin-aarch64
             bundles: app,dmg
+            installer_glob: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            alias_name: OvertCMS-Studio-macOS-Apple-Silicon.dmg
           - platform: macos-15-intel
             target: x86_64-apple-darwin
             updater_platform: darwin-x86_64
             bundles: app,dmg
+            installer_glob: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            alias_name: OvertCMS-Studio-macOS-Intel.dmg
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             updater_platform: windows-x86_64
             bundles: nsis
+            installer_glob: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+            alias_name: OvertCMS-Studio-Windows-x64-setup.exe
     steps:
       - uses: actions/checkout@v7
 
       - name: Checkout OvertCMS Core (pinned v0.4.2)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/overt-cms-core
           ref: v0.4.2
@@ -171,7 +177,7 @@ jobs:
 
       # Pin to the exact OvertCMS/templates commit verified in the verify job.
       - name: Checkout OvertCMS Templates
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/templates
           ref: ${{ needs.verify.outputs.templates_sha }}
@@ -185,6 +191,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: _overt-cms-core/go.mod
+          cache-dependency-path: _overt-cms-core/go.sum
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -269,6 +276,24 @@ jobs:
           ls -la "$NSIS_DIR"
           test -n "$(find "$NSIS_DIR" -maxdepth 1 -name '*-setup.exe' -print -quit)"
           test -n "$(find "$NSIS_DIR" -maxdepth 1 -name '*-setup.exe.sig' -print -quit)"
+
+      - name: Upload version-free download alias to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          INSTALLER_GLOB: ${{ matrix.installer_glob }}
+          ALIAS_NAME: ${{ matrix.alias_name }}
+        run: |
+          SRC="$(compgen -G "$INSTALLER_GLOB" | head -n 1)"
+          if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
+            echo "Installer matching $INSTALLER_GLOB not found" >&2
+            exit 1
+          fi
+          ALIAS_PATH="$RUNNER_TEMP/$ALIAS_NAME"
+          cp "$SRC" "$ALIAS_PATH"
+          gh release upload "$TAG" "$ALIAS_PATH" --clobber --repo "$REPO"
 
   verify-updater-manifest:
     name: Publish and verify latest.json for macOS and Windows

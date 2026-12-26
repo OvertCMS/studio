@@ -18,10 +18,16 @@
   </p>
 
   <p>
+    <a href="https://github.com/OvertCMS/studio/releases/latest/download/OvertCMS-Studio-macOS-Apple-Silicon.dmg"><strong>Download for macOS (Apple Silicon)</strong></a> ·
+    <a href="https://github.com/OvertCMS/studio/releases/latest/download/OvertCMS-Studio-macOS-Intel.dmg"><strong>macOS (Intel)</strong></a> ·
+    <a href="https://github.com/OvertCMS/studio/releases/latest/download/OvertCMS-Studio-Windows-x64-setup.exe"><strong>Windows (x64)</strong></a>
+  </p>
+
+  <p>
     <a href="https://overtcms.com"><strong>Website</strong></a> ·
     <a href="https://docs.overtcms.com"><strong>Documentation</strong></a> ·
     <a href="https://x.com/overtcms"><strong>X (@overtcms)</strong></a> ·
-    <a href="https://github.com/OvertCMS/studio/releases"><strong>Releases</strong></a> ·
+    <a href="https://github.com/OvertCMS/studio/releases"><strong>All Releases</strong></a> ·
     <a href="./CONTRIBUTING.md"><strong>Contributing</strong></a>
   </p>
 </div>
@@ -39,7 +45,13 @@
 
 ### Download the Desktop App
 
-macOS installers (`.dmg`, Apple Silicon and Intel) will be published on [GitHub Releases](https://github.com/OvertCMS/studio/releases). Until the first release is there, run Studio from source.
+Install directly for your platform (signed and notarized on macOS; NSIS installer on Windows):
+
+- **macOS (Apple Silicon):** [Download `.dmg`](https://github.com/OvertCMS/studio/releases/latest/download/OvertCMS-Studio-macOS-Apple-Silicon.dmg)
+- **macOS (Intel):** [Download `.dmg`](https://github.com/OvertCMS/studio/releases/latest/download/OvertCMS-Studio-macOS-Intel.dmg)
+- **Windows (x64):** [Download installer `.exe`](https://github.com/OvertCMS/studio/releases/latest/download/OvertCMS-Studio-Windows-x64-setup.exe)
+
+All versions and release notes are also listed on [GitHub Releases](https://github.com/OvertCMS/studio/releases).
 
 ### Run From Source
 
@@ -67,7 +79,7 @@ For cross-architecture macOS builds (`TAURI_ENV_TARGET_TRIPLE`), set `STUDIO_NOD
 ## AI Providers
 
 - **Connected AI accounts (desktop):** Claude Code, OpenAI Codex, OpenCode 1.x, and Antigravity (site code edits). Studio drives the local CLI directly without reading or storing your subscription tokens, and gates CMS mutations through Studio's own MCP approval layer.
-- **Bring your own API key:** Anthropic, OpenAI (Responses API), Google Gemini, DeepSeek, OpenRouter, or any OpenAI-compatible endpoint (Ollama, LM Studio). Keys are stored locally in the macOS Keychain (desktop) or browser storage (web) and never sent to OvertCMS Core.
+- **Bring your own API key:** Anthropic, OpenAI (Responses API), Google Gemini, DeepSeek, OpenRouter, or any OpenAI-compatible endpoint (Ollama, LM Studio). Keys are stored locally in your OS keychain (macOS Keychain or Windows Credential Manager) on desktop or browser storage on web, and never sent to OvertCMS Core.
 - **External AI clients via MCP:** Connect Claude Desktop, Cursor, ChatGPT, or other MCP clients directly to your site's Core endpoint from **Settings › Connect external AI**.
 
 ## Development & Verification

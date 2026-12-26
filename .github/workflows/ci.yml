@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Checkout OvertCMS templates for starter zips
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: OvertCMS/templates
           path: _overt-cms-templates
