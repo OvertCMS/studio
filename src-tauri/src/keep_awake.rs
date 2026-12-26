@@ -5,9 +5,6 @@ use crate::state::Shared;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-const IDLE_GRACE: Duration = Duration::from_secs(60);
-
-#[cfg(target_os = "macos")]
 pub fn spawn(st: Shared) {
     tauri::async_runtime::spawn(async move {
         let mut child: Option<tokio::process::Child> = None;
@@ -53,5 +50,40 @@ fn spawn_caffeinate(pid: &str) -> Option<tokio::process::Child> {
     cmd.spawn().ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const IDLE_GRACE: Duration = Duration::from_secs(60);
+
+#[cfg(target_os = "windows")]
+pub fn spawn(st: Shared) {
+    use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+    // `SetThreadExecutionState` is per-OS-thread, so keep the set/clear loop on one dedicated thread.
+    std::thread::spawn(move || {
+        let mut holding = false;
+        let mut idle_since: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let active = st.has_active_work();
+            if active {
+                idle_since = None;
+                if !holding {
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                    }
+                    holding = true;
+                }
+            } else if holding {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= IDLE_GRACE {
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS);
+                    }
+                    holding = false;
+                    idle_since = None;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn spawn(_st: Shared) {}

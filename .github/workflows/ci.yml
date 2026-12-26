@@ -37,8 +37,12 @@ jobs:
       - run: node scripts/css-classes.mjs
 
   desktop:
-    name: Rust Check & Test (Desktop)
-    runs-on: macos-latest
+    name: Rust Check & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
@@ -63,6 +67,7 @@ jobs:
       - run: npm run build
 
       - name: Prepare embedded desktop assets for Rust compilation
+        shell: bash
         env:
           STUDIO_TEMPLATES_DIR: ${{ github.workspace }}/_overt-cms-templates
         run: |

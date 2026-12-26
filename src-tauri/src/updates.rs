@@ -88,9 +88,11 @@ fn record_pending_update(config_dir: &Path, target_version: &str) {
 /// Returns an explanatory error if the app is running from a mounted DMG or read-only folder.
 pub fn check_writable_install_location(exe_path: Option<&Path>) -> Result<(), String> {
     let Some(exe) = exe_path else { return Ok(()) };
-    let s = exe.to_string_lossy();
+    #[cfg(not(target_os = "macos"))]
+    let _ = exe;
     #[cfg(target_os = "macos")]
     {
+        let s = exe.to_string_lossy();
         if s.starts_with("/Volumes/") || s.contains("/AppTranslocation/") {
             return Err("Move OvertCMS Studio to your Applications folder to install updates.".into());
         }

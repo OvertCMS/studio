@@ -360,7 +360,14 @@ impl Canvas {
         {
             wv.with_webview(move |pw| unsafe { crate::webkit::go(pw.inner(), back) }).map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            wv.with_webview(move |pw| {
+                let _ = crate::webview2::go(&pw.controller(), back);
+            })
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             wv.eval(if back { "history.back()" } else { "history.forward()" }).map_err(|e| e.to_string())
         }
@@ -372,7 +379,15 @@ impl Canvas {
         {
             wv.with_webview(move |pw| unsafe { crate::webkit::reload(pw.inner(), hard) }).map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = hard;
+            wv.with_webview(move |pw| {
+                let _ = crate::webview2::reload(&pw.controller());
+            })
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let _ = hard;
             wv.reload().map_err(|e| e.to_string())
@@ -385,7 +400,14 @@ impl Canvas {
         {
             wv.with_webview(|pw| unsafe { crate::webkit::stop(pw.inner()) }).map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            wv.with_webview(|pw| {
+                let _ = crate::webview2::stop(&pw.controller());
+            })
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             wv.eval("window.stop()").map_err(|e| e.to_string())
         }
@@ -421,7 +443,14 @@ impl Canvas {
             })
             .map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            wv.with_webview(move |pw| {
+                let _ = crate::webview2::set_user_agent(&pw.controller(), mobile.then_some(MOBILE_UA));
+            })
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let _ = (wv, mobile);
             Ok(())
@@ -444,6 +473,13 @@ impl Canvas {
         {
             let dark = theme.as_deref().map(|t| t == "dark");
             let _ = wv.with_webview(move |pw| unsafe { crate::webkit::set_dark(pw.inner(), dark) });
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let dark = theme.as_deref().map(|t| t == "dark");
+            let _ = wv.with_webview(move |pw| {
+                let _ = crate::webview2::set_dark(&pw.controller(), dark);
+            });
         }
         if let Some(t) = theme {
             let _ = call_canvas_method(&wv, &self.cap, "theme", &json!(t));
@@ -468,10 +504,17 @@ impl Canvas {
         {
             wv.with_webview(|pw| unsafe { crate::webkit::show_inspector(pw.inner()) }).map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            wv.with_webview(|pw| {
+                let _ = crate::webview2::show_inspector(&pw.controller());
+            })
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let _ = wv;
-            Err("The inspector needs macOS for now.".into())
+            Err("The inspector is not available on this platform yet.".into())
         }
     }
 
@@ -492,7 +535,28 @@ impl Canvas {
             .map_err(|e| e.to_string())?;
             tokio::time::timeout(Duration::from_secs(3), rx).await.map_err(|_| "The browser did not answer.".to_string())?.map_err(|_| "The browser did not answer.".to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let (tx, rx) = oneshot::channel();
+            wv.with_webview(move |pw| {
+                let s = crate::webview2::state(&pw.controller());
+                let _ = tx.send(ViewState {
+                    url: s.url,
+                    committed: s.committed,
+                    title: s.title,
+                    loading: s.loading,
+                    progress: s.progress,
+                    can_back: s.can_back,
+                    can_forward: s.can_forward,
+                });
+            })
+            .map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(3), rx)
+                .await
+                .map_err(|_| "The browser did not answer.".to_string())?
+                .map_err(|_| "The browser did not answer.".to_string())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let url = wv.url().map(|u| u.to_string()).unwrap_or_default();
             let last = self.views.lock().ok().and_then(|v| v.get(id).map(|x| x.last.clone())).unwrap_or_default();
@@ -672,10 +736,28 @@ impl Canvas {
             .map_err(|e| e.to_string())?;
             tokio::time::timeout(Duration::from_secs(8), rx).await.map_err(|_| "The picture took too long.".to_string())?.map_err(|_| "No picture came back.".to_string())?
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (max_width, quality);
+            let (tx, rx) = oneshot::channel();
+            wv.with_webview(move |pw| {
+                crate::webview2::snapshot(
+                    &pw.controller(),
+                    Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
+                )
+            })
+            .map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(8), rx)
+                .await
+                .map_err(|_| "The picture took too long.".to_string())?
+                .map_err(|_| "No picture came back.".to_string())?
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let _ = (wv, max_width, quality);
-            Err("Pictures of the Canvas need macOS for now.".into())
+            Err("Pictures of the Canvas are not available on this platform yet.".into())
         }
     }
 

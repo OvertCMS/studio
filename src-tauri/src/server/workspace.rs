@@ -716,6 +716,20 @@ pub fn export_zip(root: &Path, folder: &str) -> Result<Vec<u8>, String> {
 
 // -------------------------------------------------------------------------------------- build
 
+pub(super) const PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
+
+pub(super) fn system_path_fallback() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+        format!(r"{root}\System32;{root}")
+    }
+    #[cfg(not(windows))]
+    {
+        "/usr/bin:/bin".into()
+    }
+}
+
 /// The app's own Node: bundled in `Contents/Resources/bin/` (outside `Contents/MacOS/` so macOS
 /// never gives spawned Node processes a bouncing Dock icon), else on this computer.
 pub fn node_binary() -> Option<PathBuf> {
@@ -740,6 +754,18 @@ pub fn node_binary() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(key) {
+                let p = PathBuf::from(base).join("nodejs").join("node.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         let p = Path::new(d).join("node");
         if p.is_file() {
@@ -798,7 +824,21 @@ pub(super) fn needs_install(root: &Path) -> bool {
 /// site's folder, with nothing of this computer's or Studio's environment but what is set here.
 pub(super) fn site_command(program: &Path, root: &Path, path: &str, home: &Path, site_env: &[(String, String)]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
+    crate::process_guard::hide_console_window(&mut cmd);
     cmd.current_dir(root).env_clear().envs(site_env.iter().map(|(k, v)| (k, v))).env("PATH", path).env("HOME", home);
+    #[cfg(windows)]
+    {
+        for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("USERPROFILE", home)
+            .env("APPDATA", home)
+            .env("LOCALAPPDATA", home)
+            .env("TEMP", home)
+            .env("TMP", home);
+    }
     cmd
 }
 
@@ -843,7 +883,11 @@ impl Drop for GroupGuard {
             // Nothing it started outlives it.
             unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        if mine {
+            crate::process_guard::terminate_process_group(self.pid, 0);
+        }
+        #[cfg(all(not(unix), not(target_os = "windows")))]
         let _ = mine;
         crate::process_guard::unregister_child(&self.config_dir, self.pid);
     }
@@ -897,7 +941,8 @@ pub(super) async fn install_packages(config_dir: &Path, root: &Path) -> Result<S
         }
     }
     path_parts.push(super::agents::search_path().to_string());
-    let mut cmd = site_command(&npm_prog, root, &path_parts.join(":"), &tmp_home, &[]);
+    let path_sep = PATH_SEP.to_string();
+    let mut cmd = site_command(&npm_prog, root, &path_parts.join(&path_sep), &tmp_home, &[]);
     cmd.args(&npm_prefix_args)
         .args(["install", "--no-audit", "--no-fund", "--prefer-offline"])
         .env("npm_config_cache", &npm_cache)
@@ -1013,7 +1058,8 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
             return done(false, e.clone(), Some(format!("Could not read this site's environment variables: {e}")), None);
         }
     };
-    let mut cmd = site_command(&node, root, &format!("{node_dir}:/usr/bin:/bin"), &tmp_home, &user_env);
+    let build_path = format!("{node_dir}{PATH_SEP}{}", system_path_fallback());
+    let mut cmd = site_command(&node, root, &build_path, &tmp_home, &user_env);
     cmd.arg(&astro)
         .args(["build", "--outDir"])
         .arg(&out_dir)

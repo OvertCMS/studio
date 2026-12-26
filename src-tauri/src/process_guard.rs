@@ -14,6 +14,71 @@ use std::time::{Duration, Instant};
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Prevents spawned background commands from flashing a console window on Windows.
+pub fn hide_console_window(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Prevents spawned `std::process::Command` background commands from flashing a console window on Windows.
+pub fn hide_console_window_std(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+#[cfg(target_os = "windows")]
+fn assign_to_studio_job(pid: u32) {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let Some(raw_job) = *JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else {
+            return None;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(job.0 as isize)
+    }) else {
+        return;
+    };
+
+    unsafe {
+        if let Ok(proc) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
+            let _ = AssignProcessToJobObject(HANDLE(raw_job as *mut std::ffi::c_void), proc);
+            let _ = CloseHandle(proc);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedChild {
@@ -78,7 +143,31 @@ pub fn process_start_time(pid: u32) -> Option<(i64, i64)> {
         }
         return None;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            return None;
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if !ok {
+            return None;
+        }
+        let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        // 100-nanosecond intervals since 1601-01-01 -> (seconds, microseconds)
+        let sec = (ticks / 10_000_000) as i64;
+        let usec = ((ticks % 10_000_000) / 10) as i64;
+        return Some((sec, usec));
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         #[cfg(unix)]
         {
@@ -131,6 +220,8 @@ pub fn reap_orphans(config_dir: &Path) -> usize {
                     libc::kill(-(ch.pid as i32), libc::SIGTERM);
                     libc::kill(ch.pid as i32, libc::SIGTERM);
                 }
+                #[cfg(target_os = "windows")]
+                terminate_process_group(ch.pid, 0);
                 to_kill.push(ch);
                 reaped += 1;
             }
@@ -171,6 +262,8 @@ pub fn register_child(config_dir: &Path, pid: u32, kind: &str) {
     if pid == 0 {
         return;
     }
+    #[cfg(target_os = "windows")]
+    assign_to_studio_job(pid);
     let Some((start_sec, start_usec)) = process_start_time(pid) else {
         return;
     };
@@ -283,7 +376,19 @@ pub fn terminate_process_group(pid: u32, grace_ms: u64) {
         libc::kill(group, libc::SIGKILL);
         libc::kill(pid as i32, libc::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = grace_ms;
+        let mut cmd = std::process::Command::new("taskkill");
+        hide_console_window_std(&mut cmd);
+        let _ = cmd
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     let _ = (pid, grace_ms);
 }
 
@@ -368,7 +473,24 @@ pub fn process_memory_bytes(pid: u32) -> Option<u64> {
         }
         return None;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            return None;
+        };
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(handle, &mut pmc, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32).as_bool()
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return ok.then_some(pmc.WorkingSetSize as u64);
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = pid;
         None
@@ -458,7 +580,27 @@ fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
         let total = (stat.f_blocks as u64).saturating_mul(frsize);
         return Some((free, total));
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail as *mut u64),
+                Some(&mut total as *mut u64),
+                Some(&mut total_free as *mut u64),
+            )
+            .is_ok()
+        };
+        return ok.then_some((free_avail, total));
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         let _ = path;
         None

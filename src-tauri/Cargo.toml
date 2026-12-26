@@ -58,6 +58,12 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAppearance", "NSView", "NSResponder", "NSGraphics", "NSWindow", "NSApplication", "NSDockTile", "NSAlert", "NSButton", "NSCell", "NSControl", "NSTextField", "NSPanel", "NSOpenPanel", "NSSavePanel", "block2"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "WKPreferences", "WKWebViewConfiguration", "WKFrameInfo", "WKSecurityOrigin", "block2", "objc2-app-kit"] }
 
+# Native Windows support: WebView2 Canvas parity (screenshots, DevTools, UA, dark mode) and Win32
+# process tree cleanup (Job Objects), disk space, memory, and keep-awake assertions.
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus"] }
+
 [profile.release]
 codegen-units = 1
 lto = true

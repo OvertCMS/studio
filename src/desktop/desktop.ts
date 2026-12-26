@@ -276,14 +276,14 @@ export const keychainStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"
   getItem: () => keychainValue,
   setItem: (_key, value) => {
     if (keychainUnreadable) {
-      throw new DesktopError("Could not save AI keys because macOS Keychain access was denied or unavailable. Unlock Keychain and restart Studio.", "keychain_unreadable");
+      throw new DesktopError("Could not save AI keys because system keychain access was denied or unavailable. Unlock your keychain and restart Studio.", "keychain_unreadable");
     }
     keychainValue = value;
     persistKeychain();
   },
   removeItem: () => {
     if (keychainUnreadable) {
-      throw new DesktopError("Could not clear AI keys because macOS Keychain access was denied or unavailable.", "keychain_unreadable");
+      throw new DesktopError("Could not clear AI keys because system keychain access was denied or unavailable.", "keychain_unreadable");
     }
     keychainValue = null;
     persistKeychain();

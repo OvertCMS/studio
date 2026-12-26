@@ -20,7 +20,9 @@ fn err(status: StatusCode, code: &'static str, msg: impl Into<String>) -> LocalF
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 /// Expands `~` and validates that the path is absolute and free of NUL bytes.
@@ -31,7 +33,7 @@ pub fn expand_user_path(raw: &str) -> Result<PathBuf, LocalFileErr> {
     }
     let expanded = if trimmed == "~" {
         home_dir().ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid_path", "Could not resolve home directory."))?
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
         home_dir()
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid_path", "Could not resolve home directory."))?
             .join(rest)

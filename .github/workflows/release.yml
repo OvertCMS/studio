@@ -150,9 +150,15 @@ jobs:
           - platform: macos-latest
             target: aarch64-apple-darwin
             updater_platform: darwin-aarch64
+            bundles: app,dmg
           - platform: macos-15-intel
             target: x86_64-apple-darwin
             updater_platform: darwin-x86_64
+            bundles: app,dmg
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            updater_platform: windows-x86_64
+            bundles: nsis
     steps:
       - uses: actions/checkout@v7
 
@@ -195,7 +201,7 @@ jobs:
         run: npm ci && npm run build
 
       - name: Import Apple Signing Certificate (before Core resource signing)
-        if: env.APPLE_CERTIFICATE != ''
+        if: startsWith(matrix.platform, 'macos') && env.APPLE_CERTIFICATE != ''
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -234,12 +240,12 @@ jobs:
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true
-          # Both builds write latest.json: one that finds it changed meanwhile reads it again and merges.
+          # All builds write latest.json: one that finds it changed meanwhile reads it again and merges.
           retryAttempts: 3
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Verify macOS code signature and notarization ticket
-        if: env.APPLE_SIGNING_IDENTITY != ''
+        if: startsWith(matrix.platform, 'macos') && env.APPLE_SIGNING_IDENTITY != ''
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
@@ -254,8 +260,17 @@ jobs:
           spctl --assess --type execute -vv "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
 
+      - name: Verify Windows NSIS installer and updater signature
+        if: startsWith(matrix.platform, 'windows')
+        shell: bash
+        run: |
+          NSIS_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/nsis"
+          ls -la "$NSIS_DIR"
+          test -n "$(find "$NSIS_DIR" -maxdepth 1 -name '*-setup.exe' -print -quit)"
+          test -n "$(find "$NSIS_DIR" -maxdepth 1 -name '*-setup.exe.sig' -print -quit)"
+
   verify-updater-manifest:
-    name: Publish and verify latest.json for both Mac architectures
+    name: Publish and verify latest.json for macOS and Windows
     needs: [verify, publish-tauri]
     runs-on: ubuntu-latest
     steps:

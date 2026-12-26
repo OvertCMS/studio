@@ -143,6 +143,7 @@ impl AppState {
     /// Default directory where local Studio sites live (`~/OvertCMS Studio`).
     pub fn sites_root_dir(&self) -> PathBuf {
         std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|| self.config_dir.clone())
             .join("OvertCMS Studio")

@@ -9,6 +9,7 @@ const tag = "v1.2.3";
 const assets = [
   { id: 11, name: "OvertCMS.Studio_aarch64.app.tar.gz", state: "uploaded", size: 9 },
   { id: 12, name: "OvertCMS.Studio_x64.app.tar.gz", state: "uploaded", size: 9 },
+  { id: 14, name: "OvertCMS.Studio_1.2.3_x64-setup.exe", state: "uploaded", size: 9 },
   { id: 13, name: "latest.json", state: "uploaded", size: 9 },
 ];
 /** A minisign file as Tauri writes it: base64 of a comment line and a line of base64. */
@@ -20,7 +21,15 @@ const minisign = (keyId: number, bytes: number) => {
 const signature = minisign(1, 74);
 const release = { repo, tag, assets, pubkey: minisign(1, 42) };
 const api = (id: number, r = repo) => `https://api.github.com/repos/${r}/releases/assets/${id}`;
-const manifest = (arm = api(11), intel = api(12)) => ({ version: "1.2.3", notes: "n", platforms: { "darwin-aarch64": { signature, url: arm }, "darwin-x86_64": { signature, url: intel } } });
+const manifest = (arm = api(11), intel = api(12), win = api(14)) => ({
+  version: "1.2.3",
+  notes: "n",
+  platforms: {
+    "darwin-aarch64": { signature, url: arm },
+    "darwin-x86_64": { signature, url: intel },
+    "windows-x86_64": { signature, url: win },
+  },
+});
 
 describe("latest.json", () => {
   it("turns the build's API addresses into public downloads that pass the check, keeping the rest", () => {
@@ -42,9 +51,10 @@ describe("latest.json", () => {
     expect(() => verifyManifest(manifest(), release)).toThrow(/not a published download/);
     expect(() => verifyManifest({ ...good, version: "1.2.2" }, release)).toThrow(/version/);
     expect(() => verifyManifest({ ...good, platforms: { "darwin-aarch64": good.platforms["darwin-aarch64"] } }, release)).toThrow(/darwin-x86_64/);
+    expect(() => verifyManifest({ ...good, platforms: { "darwin-aarch64": good.platforms["darwin-aarch64"], "darwin-x86_64": good.platforms["darwin-x86_64"] } }, release)).toThrow(/windows-x86_64/);
     expect(() => verifyManifest(good, { ...release, assets: assets.slice(1) })).toThrow(/darwin-aarch64/);
     expect(() => verifyManifest(good, { ...release, assets: assets.map((a) => ({ ...a, state: "starter" })) })).toThrow(/did not finish/);
-    expect(() => verifyManifest(rewriteManifest(manifest(api(11), api(11)), release), release)).toThrow(/same file/);
+    expect(() => verifyManifest(rewriteManifest(manifest(api(11), api(11), api(14)), release), release)).toThrow(/same file/);
   });
 
   it("fails on a signature that is empty, not base64, cut short, or made with a key installed apps do not have", () => {

@@ -2663,6 +2663,8 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "webview2-com",
+ "windows",
  "zip",
 ]
 

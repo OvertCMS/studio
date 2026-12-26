@@ -19,6 +19,7 @@ static LAST_CLOSE_TAB: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn install(app: &App) -> tauri::Result<()> {
     let handle = app.handle();
 
+    #[cfg(target_os = "macos")]
     let check_updates = MenuItemBuilder::with_id("check-updates", "Check for Updates…").build(handle)?;
     let settings = MenuItemBuilder::with_id("open-settings", "Settings…")
         .accelerator("CmdOrCtrl+,")

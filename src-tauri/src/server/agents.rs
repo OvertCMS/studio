@@ -151,9 +151,57 @@ fn agent(id: &str) -> Option<&'static Agent> {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }))
 }
 
+#[cfg(windows)]
+fn build_search_path() -> String {
+    let h = home();
+    let mut dirs: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut extras: Vec<PathBuf> = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        extras.push(PathBuf::from(&appdata).join("npm"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        extras.push(local.join("Programs"));
+        extras.push(local.join("pnpm"));
+        extras.push(local.join("Microsoft").join("WinGet").join("Links"));
+    }
+    extras.extend([
+        h.join(".npm-global"),
+        h.join(".npm-global").join("bin"),
+        h.join(".local").join("bin"),
+        h.join(".claude").join("local"),
+        h.join(".bun").join("bin"),
+        h.join(".opencode").join("bin"),
+        h.join(".volta").join("bin"),
+        h.join(".antigravity").join("antigravity").join("bin"),
+        h.join(".antigravity").join("bin"),
+        h.join(".agy").join("bin"),
+    ]);
+    if let Some(bundled) = super::workspace::node_binary().and_then(|n| n.parent().map(Path::to_path_buf)) {
+        extras.push(bundled);
+    }
+    for extra in extras {
+        let d = extra.to_string_lossy().to_string();
+        if !dirs.iter().any(|existing| existing.eq_ignore_ascii_case(&d)) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(";")
+}
+
+#[cfg(not(windows))]
 fn build_search_path() -> String {
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     let probe = |flag: &str, timeout_secs: u64| -> Option<String> {
@@ -281,11 +329,28 @@ fn is_executable_file(p: &Path) -> bool {
 pub(super) fn find_all_bins(names: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for dir in search_path().split(':') {
+    for dir in search_path().split(super::workspace::PATH_SEP) {
+        if dir.is_empty() {
+            continue;
+        }
         for n in names {
-            let p = Path::new(dir).join(n);
-            if is_executable_file(&p) && seen.insert(p.clone()) {
-                out.push(p);
+            #[cfg(windows)]
+            let candidates: Vec<PathBuf> = {
+                let d = Path::new(dir);
+                // Prefer Windows executables and npm .cmd/.bat shims before bare POSIX shell shims.
+                vec![
+                    d.join(format!("{n}.exe")),
+                    d.join(format!("{n}.cmd")),
+                    d.join(format!("{n}.bat")),
+                    d.join(n),
+                ]
+            };
+            #[cfg(not(windows))]
+            let candidates: Vec<PathBuf> = vec![Path::new(dir).join(n)];
+            for p in candidates {
+                if is_executable_file(&p) && seen.insert(p.clone()) {
+                    out.push(p);
+                }
             }
         }
     }
@@ -634,6 +699,7 @@ fn gemini_has_local_auth() -> bool {
 
 fn run_for_command(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
+    crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
     cmd.args(args)
         .env("PATH", search_path())
@@ -919,7 +985,11 @@ fn kill_pgid(pid: u32, hard: bool) {
         let sig = if hard { libc::SIGKILL } else { libc::SIGTERM };
         libc::kill(-(pid as i32), sig);
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::process_guard::terminate_process_group(pid, if hard { 0 } else { 1500 });
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     let _ = (pid, hard);
 }
 
@@ -928,7 +998,12 @@ fn pgid_alive(pid: u32) -> bool {
     unsafe { libc::kill(-(pid as i32), 0) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn pgid_alive(pid: u32) -> bool {
+    crate::process_guard::process_start_time(pid).is_some()
+}
+
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn pgid_alive(_pid: u32) -> bool {
     false
 }
@@ -1247,11 +1322,54 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
     json_response(StatusCode::OK, json!({ "started": true }))
 }
 
+fn platform_install_command(a: &'static Agent) -> &'static str {
+    #[cfg(windows)]
+    {
+        match a.id {
+            "claude" => "irm https://claude.ai/install.ps1 | iex",
+            "opencode" => "npm install -g opencode-ai",
+            _ => a.install,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a.install
+    }
+}
+
 fn install_flow_command(install_cmd: &str, path_parts: &[String], npm_prefix: &Path) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("/bin/bash");
+    let sep = super::workspace::PATH_SEP.to_string();
+    #[cfg(windows)]
+    let mut cmd = {
+        if let Some(pkg) = install_cmd.strip_prefix("npm install -g ") {
+            if let Some((npm_prog, npm_prefix_args)) = super::workspace::npm_command() {
+                let mut c = tokio::process::Command::new(npm_prog);
+                c.args(npm_prefix_args).args(["install", "-g", pkg.trim()]);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("cmd.exe");
+                c.args(["/C", install_cmd]);
+                c
+            }
+        } else if install_cmd.contains("irm ") || install_cmd.contains("iex") {
+            let mut c = tokio::process::Command::new("powershell.exe");
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", install_cmd]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.args(["/C", install_cmd]);
+            c
+        }
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("/bin/bash");
+        c.args(["-o", "pipefail", "-c", install_cmd]);
+        c
+    };
+    crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
-    cmd.args(["-o", "pipefail", "-c", install_cmd])
-        .env("PATH", path_parts.join(":"))
+    cmd.env("PATH", path_parts.join(&sep))
         .env("NO_COLOR", "1")
         .env("CI", "1")
         .stdin(Stdio::null())
@@ -1271,7 +1389,8 @@ async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
     if a.id == "antigravity" {
         return start_antigravity_managed_install(st, a).await;
     }
-    if a.install.is_empty() {
+    let install_cmd = platform_install_command(a);
+    if install_cmd.is_empty() {
         return error(StatusCode::BAD_REQUEST, "no_installer", &format!("{} must be installed from its website.", a.name));
     }
     if let Ok(inst) = st.agents.installs.lock() {
@@ -1281,14 +1400,14 @@ async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
     }
     let mut path_parts: Vec<String> = vec![search_path()];
     if let Some(node_dir) = super::workspace::node_binary().and_then(|n| n.parent().map(|p| p.to_string_lossy().to_string())) {
-        if !path_parts[0].split(':').any(|p| p == node_dir) {
+        if !path_parts[0].split(super::workspace::PATH_SEP).any(|p| p == node_dir) {
             path_parts.push(node_dir);
         }
     }
     let npm_prefix = home().join(".npm-global");
     let _ = std::fs::create_dir_all(npm_prefix.join("bin"));
 
-    let mut cmd = install_flow_command(a.install, &path_parts, &npm_prefix);
+    let mut cmd = install_flow_command(install_cmd, &path_parts, &npm_prefix);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1351,20 +1470,42 @@ async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
     json_response(StatusCode::OK, json!({ "started": true }))
 }
 
-/// Opens a command in Terminal (a `.command` file: no Apple Events permission needed). Only the
+/// Opens a command in the system terminal (`.command` on macOS, `.cmd` on Windows). Only the
 /// fixed commands in `AGENTS` are ever written here.
 fn open_in_terminal(st: &Shared, id: &str, command: &str) -> Result<(), String> {
     let dir = std::env::temp_dir().join("overtcms-studio-agents");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join(format!("{id}.command"));
-    let script = format!("#!/bin/zsh -il\n# OvertCMS Studio: sign in to an AI agent you use on this computer.\nclear\necho 'Running: {command}'\necho\n{command}\necho\necho 'You can close this window and go back to OvertCMS Studio.'\n");
-    std::fs::write(&file, script).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        let _ = st;
+        let file = dir.join(format!("{id}.cmd"));
+        let script = format!(
+            "@echo off\r\nREM OvertCMS Studio: sign in to an AI agent you use on this computer.\r\necho Running: {command}\r\necho.\r\n{command}\r\necho.\r\necho You can close this window and go back to OvertCMS Studio.\r\npause\r\n"
+        );
+        std::fs::write(&file, script).map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        crate::process_guard::hide_console_window_std(&mut cmd);
+        cmd.args(["/C", "start", "", &file.to_string_lossy()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
     }
-    use tauri_plugin_opener::OpenerExt;
-    st.app.opener().open_path(file.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+    #[cfg(not(windows))]
+    {
+        let file = dir.join(format!("{id}.command"));
+        let script = format!("#!/bin/zsh -il\n# OvertCMS Studio: sign in to an AI agent you use on this computer.\nclear\necho 'Running: {command}'\necho\n{command}\necho\necho 'You can close this window and go back to OvertCMS Studio.'\n");
+        std::fs::write(&file, script).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        }
+        use tauri_plugin_opener::OpenerExt;
+        st.app.opener().open_path(file.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+    }
 }
 
 /// Detects interactive CLI prompts asking the person to paste a one-time OAuth code on stdin
@@ -1400,6 +1541,7 @@ fn extract_sign_in_url(agent_id: &str, line: &str) -> Option<String> {
 
 fn oauth_flow_command(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
+    crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
     cmd.args(args)
         .env("PATH", search_path())
@@ -3865,6 +4007,7 @@ fn opencode_serve_command(
     mcp_json: Option<&str>,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
+    crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
     cmd.current_dir(cwd)
         .args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
@@ -4053,6 +4196,7 @@ fn unsupported_version(agent_id: &str, version: Option<&str>) -> Option<&'static
 /// where it has one, and never holding a Core key. It reaches Core through Studio only.
 fn agent_command(bin: &Path, cwd: &Path, config_dir: &Path, agent_id: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
+    crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
     cmd.current_dir(cwd)
         .env("PATH", search_path())

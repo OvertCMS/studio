@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const PLATFORMS = ["darwin-aarch64", "darwin-x86_64"];
+export const PLATFORMS = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"];
 
 export const downloadUrl = (repo, tag, name) => `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
 
@@ -65,9 +65,11 @@ export function verifyManifest(manifest, { repo, tag, assets, pubkey }) {
     if (!asset) throw new Error(`latest.json URL for "${name}" is not a published download of ${tag}: ${entry.url}`);
     if ((asset.state && asset.state !== "uploaded") || !asset.size) throw new Error(`${asset.name} did not finish uploading.`);
   }
-  // Each Mac gets its own build.
-  const [arm, intel] = PLATFORMS.map((p) => manifest.platforms[p].url);
-  if (arm === intel) throw new Error(`latest.json gives both Macs the same file: ${arm}`);
+  // Each platform must point to its own distinct build artifact.
+  const urls = PLATFORMS.map((p) => manifest.platforms[p].url);
+  if (new Set(urls).size !== urls.length) {
+    throw new Error(`latest.json gives multiple platforms the same file: ${urls.join(", ")}`);
+  }
 }
 
 const gh = (...args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });

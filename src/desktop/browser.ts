@@ -111,7 +111,7 @@ export type DesktopEvent =
 /** The Canvas is a real browser here: the desktop app, on a computer it can show it on. */
 export const hasNativeCanvas = () => {
   const d = desktopInfo();
-  return Boolean(d && d.platform === "macos");
+  return Boolean(d && (d.platform === "macos" || d.platform === "windows"));
 };
 /** The site runs on its dev server here (a Core with the site's folder on this computer). */
 export const hasDevServer = () => Boolean(desktopInfo()?.devServer);

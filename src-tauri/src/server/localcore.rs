@@ -326,10 +326,11 @@ impl LocalCore {
         let db_dsn = core_dir.join("overtcms.db").to_string_lossy().to_string();
 
         let mut cmd = tokio::process::Command::new(bin);
+        crate::process_guard::hide_console_window(&mut cmd);
         cmd.arg("serve")
             .current_dir(&core_dir)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", super::workspace::system_path_fallback())
             .env("HOME", &core_dir)
             .env("OVERTCMS_BIND", &bind)
             .env("OVERTCMS_DB_DRIVER", "sqlite")
@@ -349,6 +350,17 @@ impl LocalCore {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+            cmd.env("USERPROFILE", &core_dir)
+                .env("TEMP", &core_dir)
+                .env("TMP", &core_dir);
+        }
         #[cfg(unix)]
         cmd.process_group(0);
 

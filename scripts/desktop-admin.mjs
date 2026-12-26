@@ -16,7 +16,8 @@ const adminDist = join(adminRepo, "dist");
 
 if (existsSync(join(adminRepo, "package.json"))) {
   if (!existsSync(join(adminDist, "index.html"))) {
-    execFileSync("npm", ["run", "build"], { cwd: adminRepo, stdio: "inherit" });
+    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+    execFileSync(npm, ["run", "build"], { cwd: adminRepo, stdio: "inherit", shell: process.platform === "win32" });
   }
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });

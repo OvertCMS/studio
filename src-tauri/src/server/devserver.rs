@@ -417,7 +417,8 @@ impl DevServer {
             Ok(v) => v,
             Err(e) => return fail(self, format!("Could not read this site's environment variables: {e}")),
         };
-        let mut cmd = super::workspace::site_command(&node, &root, &format!("{node_dir}:/usr/bin:/bin"), &tmp_home, &user_env);
+        let dev_path = format!("{node_dir}{}{}", super::workspace::PATH_SEP, super::workspace::system_path_fallback());
+        let mut cmd = super::workspace::site_command(&node, &root, &dev_path, &tmp_home, &user_env);
         cmd.args(["--input-type=module", "-e", RUNNER])
             .env("NODE_ENV", "development")
             .env("ASTRO_TELEMETRY_DISABLED", "1")
@@ -612,7 +613,11 @@ fn kill_group(pid: u32, hard: bool) {
         let sig = if hard { libc::SIGKILL } else { libc::SIGTERM };
         libc::kill(-(pid as i32), sig);
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::process_guard::terminate_process_group(pid, if hard { 0 } else { 1500 });
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         let _ = (pid, hard);
     }

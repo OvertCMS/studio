@@ -15,6 +15,8 @@ mod state;
 mod updates;
 #[cfg(target_os = "macos")]
 mod webkit;
+#[cfg(target_os = "windows")]
+mod webview2;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -123,6 +125,11 @@ fn activation_socket_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("studio.sock")
 }
 
+#[cfg(windows)]
+fn activation_port_path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("studio.focus-port")
+}
+
 fn signal_existing_instance(config_dir: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -132,7 +139,18 @@ fn signal_existing_instance(config_dir: &std::path::Path) {
             let _ = stream.write_all(b"focus\n");
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        if let Ok(raw) = std::fs::read_to_string(activation_port_path(config_dir)) {
+            if let Ok(port) = raw.trim().parse::<u16>() {
+                if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    let _ = stream.write_all(b"focus\n");
+                }
+            }
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     let _ = config_dir;
 }
 
@@ -152,28 +170,65 @@ fn start_activation_listener(app: tauri::AppHandle, config_dir: std::path::PathB
             });
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+            if let Ok(addr) = listener.local_addr() {
+                let _ = std::fs::write(activation_port_path(&config_dir), addr.port().to_string());
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stream.is_ok() {
+                            reveal_main_window(&app);
+                        }
+                    }
+                });
+            }
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     let _ = (app, config_dir);
 }
 
 fn acquire_single_instance(config_dir: &std::path::Path) -> Option<SingleInstanceGuard> {
     let _ = std::fs::create_dir_all(config_dir);
     let path = config_dir.join("studio.lock");
-    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path).ok()?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::io::AsRawFd;
-        // After an update the old Studio is still quitting as the new one starts: give it a moment.
+        use std::os::windows::fs::OpenOptionsExt;
+        // Exclusive sharing (0) guarantees only one Studio process holds `studio.lock`, and Windows
+        // automatically releases the lock handle if the process crashes or is killed.
         let mut tries = 0;
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            tries += 1;
-            if tries > 30 {
-                return None;
+        loop {
+            match std::fs::OpenOptions::new().create(true).read(true).write(true).share_mode(0).open(&path) {
+                Ok(file) => return Some(SingleInstanceGuard(file)),
+                Err(_) => {
+                    tries += 1;
+                    if tries > 30 {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    Some(SingleInstanceGuard(file))
+    #[cfg(not(windows))]
+    {
+        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // After an update the old Studio is still quitting as the new one starts: give it a moment.
+            let mut tries = 0;
+            while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                tries += 1;
+                if tries > 30 {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        Some(SingleInstanceGuard(file))
+    }
 }
 
 fn bounds_visible_on_any_monitor(bounds: &settings::WindowBounds, window: &tauri::WebviewWindow) -> bool {

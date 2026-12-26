@@ -7,7 +7,7 @@
  * right (or "Connect AI key"). Images dropped or pasted onto it are uploaded to Media and attached.
  */
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { desktop, isDesktop } from "../../desktop/desktop";
+import { desktop, desktopInfo, isDesktop } from "../../desktop/desktop";
 import { mediaSrc } from "../../lib/api";
 import { setSiteEnvVar } from "../../lib/siteEnv";
 import { isCommandMod } from "../../lib/shortcuts";
@@ -499,6 +499,7 @@ function AttachButton({
   onFiles,
   onLocalFileInput,
   onPickLocal,
+  onPickLocalFolder,
   canUpload,
 }: {
   site: string;
@@ -506,6 +507,7 @@ function AttachButton({
   onFiles: (files: File[]) => void;
   onLocalFileInput: (files: File[]) => void;
   onPickLocal?: () => void;
+  onPickLocalFolder?: () => void;
   canUpload: boolean;
 }) {
   const s = useStore();
@@ -585,18 +587,34 @@ function AttachButton({
       {at && (
         <Popover anchor={at} onClose={() => setAt(null)} within={btn} className="menu attach-pop" placement="top-start" width={scaled(300)} label="Attach">
           {isDesktop() && onPickLocal ? (
-            <button
-              type="button"
-              className="menu-item"
-              onClick={() => {
-                setAt(null);
-                onPickLocal();
-              }}
-              data-attach-local-file=""
-            >
-              <Icon name="file" size={14} />
-              <span>Add files, images, or folders…</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  setAt(null);
+                  onPickLocal();
+                }}
+                data-attach-local-file=""
+              >
+                <Icon name="file" size={14} />
+                <span>{onPickLocalFolder ? "Add files or images…" : "Add files, images, or folders…"}</span>
+              </button>
+              {onPickLocalFolder && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    setAt(null);
+                    onPickLocalFolder();
+                  }}
+                  data-attach-local-folder=""
+                >
+                  <Icon name="folder" size={14} />
+                  <span>Add folder…</span>
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
@@ -1220,6 +1238,32 @@ export function Composer({
     }
   };
 
+  const pickLocalFolder = async () => {
+    try {
+      const res = await desktop.pickLocalFolder();
+      if (!here.current) return;
+      if (res.skippedSecret) {
+        s.toast("Skipped credential or secret folder for safety.", "info");
+        return;
+      }
+      if (res.folder) {
+        const id = `localdir:${res.folder.path}`;
+        onAttachments((list) =>
+          withAttachment(list, {
+            kind: "file",
+            id,
+            label: `${res.folder!.name}/`,
+            localPath: res.folder!.path,
+            mimeType: "inode/directory",
+          }),
+        );
+      }
+      ref.current?.focus();
+    } catch (err) {
+      s.toast(err instanceof Error ? err.message : "Could not open folder picker.", "error");
+    }
+  };
+
   /** Unified non-desktop file input: routes images to visual references and text/code files to file attachments. */
   const attachLocalInput = async (files: File[]) => {
     const images = files.filter((f) => f.type.startsWith("image/"));
@@ -1584,6 +1628,7 @@ export function Composer({
                 onFiles={(f) => void upload(f)}
                 onLocalFileInput={(f) => void attachLocalInput(f)}
                 onPickLocal={isDesktop() ? () => void pickLocal() : undefined}
+                onPickLocalFolder={isDesktop() && desktopInfo()?.platform !== "macos" ? () => void pickLocalFolder() : undefined}
                 canUpload={canUpload}
               />
             )}
