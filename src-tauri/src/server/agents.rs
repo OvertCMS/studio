@@ -167,24 +167,36 @@ fn build_search_path() -> String {
         .filter(|d| !d.is_empty())
         .map(str::to_string)
         .collect();
+    // Merge fresh Machine + User PATH from the Windows Registry so newly installed CLIs are
+    // discovered immediately without restarting Studio.
+    for reg_dir in crate::process_guard::read_windows_registry_path() {
+        if !dirs.iter().any(|existing| existing.eq_ignore_ascii_case(&reg_dir)) {
+            dirs.push(reg_dir);
+        }
+    }
     let mut extras: Vec<PathBuf> = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA") {
         extras.push(PathBuf::from(&appdata).join("npm"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local = PathBuf::from(local);
+        extras.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
+        extras.push(local.join("agy").join("bin"));
+        extras.push(local.join("Programs").join("nodejs"));
+        extras.push(local.join("Volta").join("bin"));
         extras.push(local.join("Programs"));
         extras.push(local.join("pnpm"));
         extras.push(local.join("Microsoft").join("WinGet").join("Links"));
     }
     extras.extend([
+        h.join(".local").join("bin"),
         h.join(".npm-global"),
         h.join(".npm-global").join("bin"),
-        h.join(".local").join("bin"),
         h.join(".claude").join("local"),
         h.join(".bun").join("bin"),
         h.join(".opencode").join("bin"),
         h.join(".volta").join("bin"),
+        h.join("scoop").join("shims"),
         h.join(".antigravity").join("antigravity").join("bin"),
         h.join(".antigravity").join("bin"),
         h.join(".agy").join("bin"),
@@ -199,6 +211,140 @@ fn build_search_path() -> String {
         }
     }
     dirs.join(";")
+}
+
+/// Resolved direct target for an npm-generated Windows `.cmd` shim, allowing Studio to spawn the
+/// real executable or Node script directly without an intermediate `cmd.exe` wrapper.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvedNpmShim {
+    Executable(PathBuf),
+    NodeScript(PathBuf),
+}
+
+/// Parses standard npm `cmd-shim` files (both native `.exe` shims and Node `.js`/`.mjs`/`.cjs`
+/// shims) into a direct target path relative to `shim_dir`. Returns `None` for any non-standard
+/// batch script so unknown `.cmd` files still run normally.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_npm_cmd_shim(shim_dir: &Path, content: &str) -> Option<ResolvedNpmShim> {
+    const PREFIX: &[&str] = &[
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+    ];
+    let lines: Vec<&str> = content
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < PREFIX.len() + 1 || !PREFIX.iter().enumerate().all(|(i, expected)| lines[i] == *expected) {
+        return None;
+    }
+    let last = *lines.last()?;
+    // Native executable shim: `"%dp0%\node_modules\...\tool.exe"   %*`
+    if lines.len() == PREFIX.len() + 1 {
+        if let Some(rest) = last.strip_prefix("\"%dp0%\\") {
+            if let Some((rel, tail)) = rest.split_once('"') {
+                if !rel.contains('%')
+                    && rel.to_ascii_lowercase().ends_with(".exe")
+                    && tail.trim() == "%*"
+                {
+                    let mut p = shim_dir.to_path_buf();
+                    for seg in rel.split('\\').filter(|s| !s.is_empty()) {
+                        p.push(seg);
+                    }
+                    return Some(ResolvedNpmShim::Executable(p));
+                }
+            }
+        }
+    }
+    // Node script shim: `"%_prog%"  "%dp0%\node_modules\...\cli.js" %*`
+    if let Some(after_prog) = last.strip_prefix("\"%_prog%\"") {
+        let after_prog = after_prog.trim_start();
+        if let Some(rest) = after_prog.strip_prefix("\"%dp0%\\") {
+            if let Some((rel, tail)) = rest.split_once('"') {
+                let lower = rel.to_ascii_lowercase();
+                if !rel.contains('%')
+                    && (lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs"))
+                    && tail.trim() == "%*"
+                {
+                    let mut p = shim_dir.to_path_buf();
+                    for seg in rel.split('\\').filter(|s| !s.is_empty()) {
+                        p.push(seg);
+                    }
+                    return Some(ResolvedNpmShim::NodeScript(p));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Builds a `tokio::process::Command` for an agent binary. On Windows, resolves npm `.cmd` shims
+/// and `.js`/`.mjs`/`.cjs` scripts to direct executable / `node.exe` invocations so arguments never
+/// pass through `cmd.exe` escaping or length limits and the child joins Studio's Job Object directly.
+fn command_for_bin(bin: &Path) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let ext = bin.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+            if let Some(node) = super::workspace::node_binary() {
+                let mut cmd = tokio::process::Command::new(node);
+                cmd.arg(bin);
+                return cmd;
+            }
+        }
+        if ext == "cmd" {
+            if let (Some(dir), Ok(content)) = (bin.parent(), std::fs::read_to_string(bin)) {
+                match parse_windows_npm_cmd_shim(dir, &content) {
+                    Some(ResolvedNpmShim::Executable(exe)) if exe.is_file() => {
+                        return tokio::process::Command::new(exe);
+                    }
+                    Some(ResolvedNpmShim::NodeScript(script)) if script.is_file() => {
+                        if let Some(node) = super::workspace::node_binary() {
+                            let mut cmd = tokio::process::Command::new(node);
+                            cmd.arg(script);
+                            return cmd;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    tokio::process::Command::new(bin)
+}
+
+/// Sets `PATH` while stripping case-variant `Path` keys on Windows so children never receive
+/// duplicate `Path` / `PATH` entries with conflicting values.
+fn set_env_path(cmd: &mut tokio::process::Command, path: &str) {
+    #[cfg(windows)]
+    {
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")) {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+    cmd.env("PATH", path);
+}
+
+/// Removes an environment variable and, on Windows, any differently-cased inherited alias.
+fn remove_env_ci(cmd: &mut tokio::process::Command, key: &str) {
+    cmd.env_remove(key);
+    #[cfg(windows)]
+    {
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(|s| s.eq_ignore_ascii_case(key)) {
+                cmd.env_remove(&k);
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -536,7 +682,7 @@ fn apply_agent_env(cmd: &mut tokio::process::Command, config_dir: &Path, agent_i
             "CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES",
             "ANTHROPIC_LOG",
         ] {
-            cmd.env_remove(key);
+            remove_env_ci(cmd, key);
         }
         return;
     }
@@ -562,12 +708,16 @@ fn apply_agent_env(cmd: &mut tokio::process::Command, config_dir: &Path, agent_i
         "CLOUDSDK_CORE_PROJECT",
         "AGY_ACP_CCPA_PROJECT",
     ] {
-        cmd.env_remove(key);
+        remove_env_ci(cmd, key);
     }
     cmd.env("GEMINI_HOME", &profile);
     cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    // Keeps Antigravity 1.5+ profile tokens isolated from interactive terminal/keyring sessions.
+    if std::env::var("SSH_CONNECTION").ok().filter(|s| !s.trim().is_empty()).is_none() {
+        cmd.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
+    }
 }
 
 /// Validates that an auto-opened sign-in URL belongs strictly to the provider's official auth hosts.
@@ -698,11 +848,11 @@ fn gemini_has_local_auth() -> bool {
 }
 
 fn run_for_command(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = command_for_bin(bin);
     crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
+    set_env_path(&mut cmd, &search_path());
     cmd.args(args)
-        .env("PATH", search_path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1191,7 +1341,11 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
 
             if asset.is_tar_gz {
                 push_install_line(&st2, &id, "Extracting Antigravity CLI…");
+                #[cfg(windows)]
+                let mut tar_cmd = tokio::process::Command::new(crate::process_guard::windows_system32("tar.exe"));
+                #[cfg(not(windows))]
                 let mut tar_cmd = tokio::process::Command::new("tar");
+                crate::process_guard::hide_console_window(&mut tar_cmd);
                 scrub_child_env(&mut tar_cmd);
                 let status = tar_cmd
                     .args(["-xzf"])
@@ -1327,6 +1481,7 @@ fn platform_install_command(a: &'static Agent) -> &'static str {
     {
         match a.id {
             "claude" => "irm https://claude.ai/install.ps1 | iex",
+            "codex" => "$env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex",
             "opencode" => "npm install -g opencode-ai",
             _ => a.install,
         }
@@ -1343,20 +1498,20 @@ fn install_flow_command(install_cmd: &str, path_parts: &[String], npm_prefix: &P
     let mut cmd = {
         if let Some(pkg) = install_cmd.strip_prefix("npm install -g ") {
             if let Some((npm_prog, npm_prefix_args)) = super::workspace::npm_command() {
-                let mut c = tokio::process::Command::new(npm_prog);
+                let mut c = command_for_bin(&npm_prog);
                 c.args(npm_prefix_args).args(["install", "-g", pkg.trim()]);
                 c
             } else {
-                let mut c = tokio::process::Command::new("cmd.exe");
+                let mut c = tokio::process::Command::new(crate::process_guard::windows_system32("cmd.exe"));
                 c.args(["/C", install_cmd]);
                 c
             }
         } else if install_cmd.contains("irm ") || install_cmd.contains("iex") {
-            let mut c = tokio::process::Command::new("powershell.exe");
-            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", install_cmd]);
+            let mut c = tokio::process::Command::new(crate::process_guard::windows_system32(r"WindowsPowerShell\v1.0\powershell.exe"));
+            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", install_cmd]);
             c
         } else {
-            let mut c = tokio::process::Command::new("cmd.exe");
+            let mut c = tokio::process::Command::new(crate::process_guard::windows_system32("cmd.exe"));
             c.args(["/C", install_cmd]);
             c
         }
@@ -1369,8 +1524,8 @@ fn install_flow_command(install_cmd: &str, path_parts: &[String], npm_prefix: &P
     };
     crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
-    cmd.env("PATH", path_parts.join(&sep))
-        .env("NO_COLOR", "1")
+    set_env_path(&mut cmd, &path_parts.join(&sep));
+    cmd.env("NO_COLOR", "1")
         .env("CI", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1483,7 +1638,7 @@ fn open_in_terminal(st: &Shared, id: &str, command: &str) -> Result<(), String> 
             "@echo off\r\nREM OvertCMS Studio: sign in to an AI agent you use on this computer.\r\necho Running: {command}\r\necho.\r\n{command}\r\necho.\r\necho You can close this window and go back to OvertCMS Studio.\r\npause\r\n"
         );
         std::fs::write(&file, script).map_err(|e| e.to_string())?;
-        let mut cmd = std::process::Command::new("cmd.exe");
+        let mut cmd = std::process::Command::new(crate::process_guard::windows_system32("cmd.exe"));
         crate::process_guard::hide_console_window_std(&mut cmd);
         cmd.args(["/C", "start", "", &file.to_string_lossy()])
             .stdin(Stdio::null())
@@ -1540,11 +1695,11 @@ fn extract_sign_in_url(agent_id: &str, line: &str) -> Option<String> {
 }
 
 fn oauth_flow_command(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = command_for_bin(bin);
     crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
+    set_env_path(&mut cmd, &search_path());
     cmd.args(args)
-        .env("PATH", search_path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -4006,12 +4161,12 @@ fn opencode_serve_command(
     studio_token: &str,
     mcp_json: Option<&str>,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = command_for_bin(bin);
     crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
+    set_env_path(&mut cmd, &search_path());
     cmd.current_dir(cwd)
         .args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
-        .env("PATH", search_path())
         .env("NO_COLOR", "1")
         .env("OPENCODE_SERVER_PASSWORD", password)
         .env("OPENCODE_PASSWORD", password)
@@ -4195,11 +4350,11 @@ fn unsupported_version(agent_id: &str, version: Option<&str>) -> Option<&'static
 /// The CLI as Studio starts it: found on the person's PATH, in the site folder, with its own profile
 /// where it has one, and never holding a Core key. It reaches Core through Studio only.
 fn agent_command(bin: &Path, cwd: &Path, config_dir: &Path, agent_id: &str) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = command_for_bin(bin);
     crate::process_guard::hide_console_window(&mut cmd);
     scrub_child_env(&mut cmd);
+    set_env_path(&mut cmd, &search_path());
     cmd.current_dir(cwd)
-        .env("PATH", search_path())
         .env("NO_COLOR", "1")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
@@ -6013,5 +6168,31 @@ claude-opus-5-5-high          Claude Opus 5.5 (High)\n";
             "opencode_serve_command",
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_standard_windows_npm_cmd_shims_and_rejects_custom_batch_scripts() {
+        let dir = Path::new("/shims");
+        let native_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.exe\"   %*\r\n";
+        assert_eq!(
+            parse_windows_npm_cmd_shim(dir, native_shim),
+            Some(ResolvedNpmShim::Executable(dir.join("node_modules").join("@openai").join("codex").join("bin").join("codex.exe")))
+        );
+
+        let node_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+        assert_eq!(
+            parse_windows_npm_cmd_shim(dir, node_shim),
+            Some(ResolvedNpmShim::NodeScript(dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js")))
+        );
+
+        // Arbitrary or tampered batch scripts must not be bypassed.
+        assert_eq!(parse_windows_npm_cmd_shim(dir, "@echo off\r\necho custom\r\n"), None);
+        assert_eq!(
+            parse_windows_npm_cmd_shim(
+                dir,
+                "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\tool.exe\" && calc.exe %*\r\n"
+            ),
+            None
+        );
     }
 }

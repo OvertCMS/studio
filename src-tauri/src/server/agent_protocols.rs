@@ -582,6 +582,13 @@ impl OpenPrompts {
     }
 }
 
+/// Antigravity 1.5+ returns JSON-RPC `-32603` with `"No browser is available here"` when no
+/// credentials are stored and headless auth cannot open a browser; treat it like `-32000`.
+fn is_antigravity_auth_error(err: &RpcError) -> bool {
+    err.code == Some(AUTH_REQUIRED)
+        || (err.code == Some(-32603) && err.message.starts_with("No browser is available here"))
+}
+
 pub struct AcpSession {
     process: AgentProcess,
     session_id: String,
@@ -652,10 +659,14 @@ impl AcpSession {
             }
             None => rpc.request("session/new", setup, Duration::from_secs(25)).await,
         };
-        let session = opened.map_err(|e| match e.code {
-            Some(AUTH_REQUIRED) => ConnectError::sign_in(NAME),
-            Some(_) if params.resume_session_id.is_some() => ConnectError::stale_session(e.message),
-            _ => ConnectError::fallback(e.message),
+        let session = opened.map_err(|e| {
+            if is_antigravity_auth_error(&e) {
+                ConnectError::sign_in(NAME)
+            } else if e.code.is_some() && params.resume_session_id.is_some() {
+                ConnectError::stale_session(e.message)
+            } else {
+                ConnectError::fallback(e.message)
+            }
         })?;
         let session_id = session
             .get("sessionId")
@@ -1357,6 +1368,22 @@ mod tests {
     async fn connect(agent: &str, h: &TurnHost, cmd: tokio::process::Command, p: &TurnParams) -> Result<AgentSession, ConnectError> {
         let (tx, _rx) = mpsc::channel(16);
         AgentSession::connect(agent, h, cmd, p, &tx).await
+    }
+
+    #[test]
+    fn antigravity_recognizes_headless_no_browser_error_as_sign_in_required() {
+        assert!(is_antigravity_auth_error(&RpcError {
+            code: Some(AUTH_REQUIRED),
+            message: "Authentication required".into(),
+        }));
+        assert!(is_antigravity_auth_error(&RpcError {
+            code: Some(-32603),
+            message: "No browser is available here to complete sign-in.".into(),
+        }));
+        assert!(!is_antigravity_auth_error(&RpcError {
+            code: Some(-32603),
+            message: "Internal server error".into(),
+        }));
     }
 
     #[test]

@@ -14,6 +14,122 @@ use std::time::{Duration, Instant};
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Resolves a built-in Windows system executable under `%SystemRoot%\System32\` so spawns never
+/// depend on `PATH` ordering or the current working directory.
+#[cfg(windows)]
+pub fn windows_system32(executable: &str) -> PathBuf {
+    let root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("SYSTEMROOT"))
+        .or_else(|_| std::env::var("windir"))
+        .unwrap_or_else(|_| r"C:\Windows".into());
+    PathBuf::from(root).join("System32").join(executable)
+}
+
+/// Expands Windows `%VAR%` placeholders using a case-insensitive environment lookup.
+/// Preserves literal `%` when the name between two `%` markers is not defined (e.g. `100%;%SystemRoot%`).
+pub fn expand_windows_percent_vars<F>(value: &str, mut lookup: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let parts: Vec<&str> = value.split('%').collect();
+    if parts.len() < 3 {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    out.push_str(parts[0]);
+    let mut i = 1usize;
+    while i < parts.len() {
+        let name = parts[i];
+        if i + 1 < parts.len() && !name.is_empty() {
+            if let Some(val) = lookup(name) {
+                out.push_str(&val);
+                i += 1;
+                out.push_str(parts[i]);
+                i += 1;
+                continue;
+            }
+        }
+        out.push('%');
+        out.push_str(name);
+        i += 1;
+    }
+    out
+}
+
+/// Reads Machine and User `Path` entries directly from the Windows Registry (with `REG_EXPAND_SZ`
+/// expansion) so newly installed CLIs are discovered immediately without spawning PowerShell.
+#[cfg(target_os = "windows")]
+pub fn read_windows_registry_path() -> Vec<String> {
+    use std::collections::HashMap;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_VALUE_TYPE,
+        RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    let env_upper: HashMap<String, String> = std::env::vars()
+        .map(|(k, v)| (k.to_ascii_uppercase(), v))
+        .collect();
+    let value_name = HSTRING::from("Path");
+    let flags = RRF_NOEXPAND | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let sources = [
+        (HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (HKEY_CURRENT_USER, "Environment"),
+    ];
+
+    let mut out = Vec::new();
+    for (root, subkey) in sources {
+        let subkey_w = HSTRING::from(subkey);
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut byte_len = 0u32;
+        let probe = unsafe {
+            RegGetValueW(
+                root,
+                &subkey_w,
+                &value_name,
+                flags,
+                Some(&mut kind as *mut REG_VALUE_TYPE),
+                None,
+                Some(&mut byte_len as *mut u32),
+            )
+        };
+        if probe != ERROR_SUCCESS || byte_len == 0 || byte_len > 256 * 1024 {
+            continue;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let read = unsafe {
+            RegGetValueW(
+                root,
+                &subkey_w,
+                &value_name,
+                flags,
+                Some(&mut kind as *mut REG_VALUE_TYPE),
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut byte_len as *mut u32),
+            )
+        };
+        if read != ERROR_SUCCESS {
+            continue;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let trimmed = &buf[..u16_len];
+        let end = trimmed.iter().position(|&c| c == 0).unwrap_or(trimmed.len());
+        let raw = String::from_utf16_lossy(&trimmed[..end]);
+        let expanded = if kind == REG_EXPAND_SZ {
+            expand_windows_percent_vars(&raw, |name| env_upper.get(&name.to_ascii_uppercase()).cloned())
+        } else {
+            raw
+        };
+        for entry in expanded.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(entry)) {
+                out.push(entry.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Prevents spawned background commands from flashing a console window on Windows.
 pub fn hide_console_window(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
@@ -39,14 +155,20 @@ pub fn hide_console_window_std(cmd: &mut std::process::Command) {
 
 #[cfg(target_os = "windows")]
 fn assign_to_studio_job(pid: u32) {
+    use std::collections::{HashMap, HashSet};
     use std::sync::OnceLock;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
     static JOB: OnceLock<Option<isize>> = OnceLock::new();
     let Some(raw_job) = *JOB.get_or_init(|| unsafe {
@@ -71,10 +193,75 @@ fn assign_to_studio_job(pid: u32) {
         return;
     };
 
+    let job_handle = HANDLE(raw_job as *mut std::ffi::c_void);
+    let creation_ticks = |handle: HANDLE| -> Option<u64> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()? };
+        Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    };
+
     unsafe {
-        if let Ok(proc) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
-            let _ = AssignProcessToJobObject(HANDLE(raw_job as *mut std::ffi::c_void), proc);
-            let _ = CloseHandle(proc);
+        let Ok(root_proc) = OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) else {
+            return;
+        };
+        let _ = AssignProcessToJobObject(job_handle, root_proc);
+        let root_created = creation_ticks(root_proc);
+        let _ = CloseHandle(root_proc);
+
+        // Also capture any descendants the child already spawned before joining the job,
+        // verifying creation timestamps >= root_created to guard against recycled parent PIDs.
+        let Some(root_created) = root_created else {
+            return;
+        };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut parents: HashMap<u32, u32> = HashMap::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        let mut held = HashSet::from([pid]);
+        let mut seen = HashSet::from([pid]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (&child_pid, &parent_pid) in &parents {
+                if seen.contains(&child_pid) || !held.contains(&parent_pid) {
+                    continue;
+                }
+                seen.insert(child_pid);
+                if let Ok(child_proc) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    child_pid,
+                ) {
+                    if creation_ticks(child_proc).is_some_and(|t| t >= root_created)
+                        && AssignProcessToJobObject(job_handle, child_proc).is_ok()
+                    {
+                        held.insert(child_pid);
+                        grew = true;
+                    }
+                    let _ = CloseHandle(child_proc);
+                }
+            }
         }
     }
 }
@@ -379,7 +566,7 @@ pub fn terminate_process_group(pid: u32, grace_ms: u64) {
     #[cfg(target_os = "windows")]
     {
         let _ = grace_ms;
-        let mut cmd = std::process::Command::new("taskkill");
+        let mut cmd = std::process::Command::new(windows_system32("taskkill.exe"));
         hide_console_window_std(&mut cmd);
         let _ = cmd
             .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -610,6 +797,24 @@ fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_windows_percent_vars_and_preserves_unknown_markers() {
+        let lookup = |name: &str| match name.to_ascii_uppercase().as_str() {
+            "SYSTEMROOT" => Some(r"C:\Windows".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\dev".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_windows_percent_vars(r"%SystemRoot%\System32;%USERPROFILE%\.local\bin", lookup),
+            r"C:\Windows\System32;C:\Users\dev\.local\bin"
+        );
+        // Literal percent signs before a known variable must not consume its opening %.
+        assert_eq!(
+            expand_windows_percent_vars(r"100%;%SystemRoot%\System32;%UNKNOWN%", lookup),
+            r"100%;C:\Windows\System32;%UNKNOWN%"
+        );
+    }
 
     #[test]
     fn samples_current_process_and_disk() {

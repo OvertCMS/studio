@@ -62,7 +62,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 # process tree cleanup (Job Objects), disk space, memory, and keep-awake assertions.
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1

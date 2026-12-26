@@ -518,10 +518,42 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
     st.app.restart();
 }
 
-/// Called from the native macOS/desktop menu bar "Check for Updates…".
+/// Called from the native desktop menu bar "Check for Updates…".
+/// Guards against overlapping menu dialogs and reports in-flight downloads or installs immediately.
 pub async fn check_from_menu(st: Shared) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static MENU_CHECK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    if MENU_CHECK_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MENU_CHECK_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard;
+
     let snap = check(&st, true).await;
     match snap.status {
+        "downloading" => {
+            let ver = snap.version.clone().unwrap_or_default();
+            let pct = snap.percent.map(|p| format!(" ({p}%)")).unwrap_or_default();
+            st.app
+                .dialog()
+                .message(format!("OvertCMS Studio v{ver} is already downloading{pct}."))
+                .title("Downloading Update")
+                .kind(MessageDialogKind::Info)
+                .show(|_| {});
+        }
+        "installing" => {
+            st.app
+                .dialog()
+                .message("An update is currently being installed. Studio will restart shortly.")
+                .title("Installing Update")
+                .kind(MessageDialogKind::Info)
+                .show(|_| {});
+        }
         "available" => {
             let ver = snap.version.clone().unwrap_or_default();
             let st_dl = st.clone();

@@ -32,6 +32,27 @@ pub fn allow_force_quit() {
     ALLOW_FORCE_QUIT.store(true, Ordering::SeqCst);
 }
 
+#[cfg(target_os = "windows")]
+fn activate_windows_foreground(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let attached = cur_tid != 0 && fg_tid != 0 && cur_tid != fg_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
 /// Unminimizes, shows, and brings the main Studio window to the foreground (even from background apps).
 pub fn reveal_main_window(app: &tauri::AppHandle) {
     let handle = app.clone();
@@ -40,6 +61,10 @@ pub fn reveal_main_window(app: &tauri::AppHandle) {
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                activate_windows_foreground(hwnd);
+            }
         }
         if let Some(wv) = handle.get_webview("main") {
             let _ = wv.set_focus();
