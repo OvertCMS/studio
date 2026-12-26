@@ -223,6 +223,8 @@ export function domainError(err: unknown): string {
   if (code === "domain_already_registered" || /already attached/i.test(raw)) return "That domain is already attached to a site.";
   if (/TXT verification record not found|verification pending/i.test(raw)) return "The TXT record is not there yet. DNS can take a few minutes to an hour; try again shortly.";
   if (code === "admin_origin_shared") return "Only an organization owner or admin can change where Admin is served. Choose Site only for a new domain.";
+  if (code === "studio_private_preview") return "OvertCMS Studio is currently in private preview for this account.";
+  if (code === "csrf_origin_mismatch" || code === "origin_not_allowed") return "OvertCMS Cloud rejected this request. Update Studio and try again.";
   if (err instanceof CloudApiError && err.status === 403) return "Your role in this organization cannot change its domains.";
   const text = raw.trim() || "Something went wrong.";
   const sentence = text.charAt(0).toUpperCase() + text.slice(1);

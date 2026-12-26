@@ -48,10 +48,12 @@ export interface PickedFolder {
 }
 
 export interface PickedLocalFile {
+  kind?: "file" | "folder" | "image";
   path: string;
   name: string;
   bytes: number;
   mimeType: string;
+  dataUrl?: string;
 }
 
 export interface LocalFileReadResult {

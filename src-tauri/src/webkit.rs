@@ -6,7 +6,7 @@ use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSControlStateValueOn, NSModalResponse, NSTextField, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSImageCompressionFactor};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSControlStateValueOn, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSImageCompressionFactor};
 use objc2_foundation::{ns_string, NSDictionary, NSError, NSNumber, NSSize, NSString, NSURL};
 use objc2_web_kit::{WKFrameInfo, WKSnapshotConfiguration, WKWebView};
 use std::collections::HashMap;
@@ -337,6 +337,37 @@ pub unsafe fn set_corner_radius(ptr: *mut c_void, radius: f64) {
     }
     let _: () = objc2::msg_send![layer, setCornerRadius: radius];
     let _: () = objc2::msg_send![layer, setMasksToBounds: radius > 0.0];
+}
+
+/// Opens a single native macOS panel that accepts files, images, and folders together (must run on main thread).
+pub fn pick_paths(title: &str, done: Box<dyn FnOnce(Vec<std::path::PathBuf>) + Send + 'static>) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        done(Vec::new());
+        return;
+    };
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(true);
+    panel.setTitle(Some(&NSString::from_str(title)));
+    let panel_ref = panel.clone();
+    let done = Mutex::new(Some(done));
+    let block = RcBlock::new(move |response: NSModalResponse| {
+        let Some(done) = done.lock().ok().and_then(|mut d| d.take()) else {
+            return;
+        };
+        let mut out = Vec::new();
+        if response == NSModalResponseOK {
+            let urls = panel_ref.URLs();
+            for url in urls.iter() {
+                if let Some(p) = url.path() {
+                    out.push(std::path::PathBuf::from(p.to_string()));
+                }
+            }
+        }
+        done(out);
+    });
+    panel.beginWithCompletionHandler(&block);
 }
 
 #[cfg(test)]

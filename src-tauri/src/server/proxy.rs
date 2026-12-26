@@ -6,7 +6,7 @@
 //! sets is stored by the window under the connection's prefix, without `Domain` or `Secure` (the
 //! window is on plain http://127.0.0.1), and only that connection's cookies go back to it.
 
-use crate::settings::{Connection, ConnectionKind, CLOUD_STUDIO_ORIGIN};
+use crate::settings::{Connection, ConnectionKind, CLOUD_APP_URL};
 use crate::state::Shared;
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame as AxClose, Message as AxMsg, WebSocket, WebSocketUpgrade};
@@ -49,7 +49,8 @@ impl Upstream {
         }
         let base = c.cloud_api();
         let origin = origin_of(&base)?;
-        Some(Self { origin, base, strip: "/cloud-api", present_origin: CLOUD_STUDIO_ORIGIN.to_string(), scope: c.cookie_scope(), builtin_core: false })
+        let present_origin = origin_of(&c.cloud_app()).unwrap_or_else(|| CLOUD_APP_URL.to_string());
+        Some(Self { origin, base, strip: "/cloud-api", present_origin, scope: c.cookie_scope(), builtin_core: false })
     }
 
     fn target(&self, path_and_query: &str) -> String {

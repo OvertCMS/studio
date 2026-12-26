@@ -662,7 +662,11 @@ impl LocalCore {
                     for item in items {
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                        if name == key_name && !id.is_empty() {
+                        let revoked = item
+                            .get("revokedAt")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if name == key_name && !id.is_empty() && !revoked {
                             let _ = http
                                 .delete(format!("{base}/admin-api/v1/sites/{slug}/api-keys/{id}"))
                                 .header("Cookie", &cookie)

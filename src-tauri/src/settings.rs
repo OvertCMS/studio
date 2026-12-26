@@ -13,8 +13,6 @@ pub const DEFAULT_PORT: u16 = 47821;
 pub const DEFAULT_PREVIEW_PORT: u16 = 47822;
 pub const CLOUD_API_URL: &str = "https://api.overtcms.com";
 pub const CLOUD_APP_URL: &str = "https://app.overtcms.com";
-/// The origin OvertCMS Cloud knows Studio by; its requests are presented from it.
-pub const CLOUD_STUDIO_ORIGIN: &str = "https://studio.overtcms.com";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -112,6 +110,11 @@ impl Connection {
     /// The OvertCMS Cloud API this connection talks to.
     pub fn cloud_api(&self) -> String {
         self.cloud_api_url.as_deref().unwrap_or(CLOUD_API_URL).trim().trim_end_matches('/').to_string()
+    }
+
+    /// The OvertCMS Cloud app origin this connection is associated with.
+    pub fn cloud_app(&self) -> String {
+        self.cloud_app_url.as_deref().unwrap_or(CLOUD_APP_URL).trim().trim_end_matches('/').to_string()
     }
 
     /// Prefix of the cookies this connection's server sets, so two Cores (or a Core and Cloud)

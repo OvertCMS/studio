@@ -21,6 +21,15 @@ import { Select } from "../../ui/Select";
 import { TagInput } from "../../ui/TagInput";
 import { Confirm, Loading, OneTimeSecret, Section, Time, cancelled, errorText, useLoad } from "./kit";
 
+/** Internal loopback keys minted by Studio's bundled Core for its own preview & assistant plumbing. */
+const STUDIO_INTERNAL_KEY_NAMES = new Set([
+  "OvertCMS Studio Draft Preview",
+  "OvertCMS Studio Local Agent",
+  "OvertCMS Studio Approved Actions",
+]);
+
+export const isStudioManagedKey = (k: Pick<ApiKey, "name">) => STUDIO_INTERNAL_KEY_NAMES.has(k.name);
+
 /** The scopes each of Core's presets may carry (lib/permissions.ts). */
 export { PRESET_SCOPES };
 
@@ -326,8 +335,9 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
         {error ? <p className="field-error">{error}</p> : <Loading />}
       </Section>
     );
-  const active = keys.filter((k) => !k.revokedAt);
-  const revoked = keys.filter((k) => k.revokedAt);
+  const visible = keys.filter((k) => !isStudioManagedKey(k));
+  const active = visible.filter((k) => !k.revokedAt);
+  const revoked = visible.filter((k) => k.revokedAt);
   const row = (k: ApiKey) => (
     <tr key={k.id} className={cx(k.revokedAt && "dim")} data-key-row={k.name}>
       <td>
@@ -361,7 +371,7 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
           </Button>
         }
       >
-        {keys.length === 0 ? (
+        {visible.length === 0 ? (
           <p className="muted set-empty" data-keys-empty="">
             No keys yet
           </p>

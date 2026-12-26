@@ -259,21 +259,49 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             }
         }
         (Method::POST, ["pick-files"]) => {
-            let app = st.app.clone();
-            let picked = tokio::task::spawn_blocking(move || {
-                app.dialog()
-                    .file()
-                    .set_title("Share files with OvertCMS Studio")
-                    .blocking_pick_files()
-            })
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+            #[cfg(target_os = "macos")]
+            let picked_paths: Vec<std::path::PathBuf> = {
+                let (tx, rx) = tokio::sync::oneshot::channel::<Vec<std::path::PathBuf>>();
+                let tx = std::sync::Mutex::new(Some(tx));
+                let scheduled = st.app.run_on_main_thread(move || {
+                    crate::webkit::pick_paths(
+                        "Add files, images, or folders",
+                        Box::new(move |paths| {
+                            if let Ok(mut g) = tx.lock() {
+                                if let Some(sender) = g.take() {
+                                    let _ = sender.send(paths);
+                                }
+                            }
+                        }),
+                    );
+                });
+                if scheduled.is_ok() {
+                    rx.await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let picked_paths: Vec<std::path::PathBuf> = {
+                let app = st.app.clone();
+                tokio::task::spawn_blocking(move || {
+                    app.dialog()
+                        .file()
+                        .set_title("Add files, images, or folders")
+                        .blocking_pick_files()
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| item.into_path().ok())
+                .collect()
+            };
             let mut files: Vec<Value> = Vec::new();
             let mut skipped_secrets: usize = 0;
-            for item in picked {
-                let Ok(path) = item.into_path() else { continue };
+            const MAX_INLINE_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+            for path in picked_paths {
                 if super::local_files::is_denied_secret_path(&path) {
                     skipped_secrets += 1;
                     continue;
@@ -284,11 +312,22 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
                     continue;
                 }
                 let meta = std::fs::metadata(&canon).ok();
-                let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
                 let name = canon
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".into());
+                    .unwrap_or_else(|| if is_dir { "folder".into() } else { "file".into() });
+                if is_dir {
+                    files.push(json!({
+                        "kind": "folder",
+                        "path": canon.to_string_lossy(),
+                        "name": name,
+                        "bytes": 0,
+                        "mimeType": "inode/directory",
+                    }));
+                    continue;
+                }
+                let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                 let ext = canon
                     .extension()
                     .and_then(|e| e.to_str())
@@ -307,7 +346,24 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
                     "svg" => "image/svg+xml",
                     _ => "text/plain",
                 };
+                let is_raster_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+                if is_raster_image && bytes > 0 && bytes <= MAX_INLINE_IMAGE_BYTES {
+                    if let Ok(raw) = std::fs::read(&canon) {
+                        use base64::Engine as _;
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+                        files.push(json!({
+                            "kind": "image",
+                            "path": canon.to_string_lossy(),
+                            "name": name,
+                            "bytes": bytes,
+                            "mimeType": mime,
+                            "dataUrl": format!("data:{mime};base64,{encoded}"),
+                        }));
+                        continue;
+                    }
+                }
                 files.push(json!({
+                    "kind": "file",
                     "path": canon.to_string_lossy(),
                     "name": name,
                     "bytes": bytes,

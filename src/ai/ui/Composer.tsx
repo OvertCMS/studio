@@ -492,30 +492,27 @@ export function PermissionPill() {
 
 // Attach ---------------------------------------------------------------------------------------------
 
-/** Upload images to Media, share local files/PDFs, attach a reference-only screenshot, or name a page, entry, component or file. */
+/** Upload images to Media, attach local files/images/folders, or name a page, entry, component or file. */
 function AttachButton({
   site,
   onPick,
   onFiles,
-  onReferenceFiles,
-  onPickLocalFiles,
-  onPickLocalFolder,
+  onLocalFileInput,
+  onPickLocal,
   canUpload,
 }: {
   site: string;
   onPick: (a: Attachment) => void;
   onFiles: (files: File[]) => void;
-  onReferenceFiles: (files: File[]) => void;
-  onPickLocalFiles?: () => void;
-  onPickLocalFolder?: () => void;
+  onLocalFileInput: (files: File[]) => void;
+  onPickLocal?: () => void;
   canUpload: boolean;
 }) {
   const s = useStore();
   const [at, setAt] = useState<Anchor | null>(null);
   const [q, setQ] = useState("");
   const input = useRef<HTMLInputElement>(null);
-  const refInput = useRef<HTMLInputElement>(null);
-  const docInput = useRef<HTMLInputElement>(null);
+  const localInput = useRef<HTMLInputElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (at && (s.slug !== site || !s.ready)) void store.openSite(site);
@@ -573,88 +570,47 @@ function AttachButton({
         data-attach-file=""
       />
       <input
-        ref={refInput}
+        ref={localInput}
         type="file"
-        accept="image/*"
+        accept="image/*,.md,.markdown,.txt,.json,.csv,.ts,.tsx,.js,.jsx,.css,.html,.xml,.yaml,.yml,.astro,.pdf"
         multiple
         hidden
         onChange={(e) => {
           const files = [...(e.target.files ?? [])];
           e.target.value = "";
-          if (files.length) onReferenceFiles(files);
-        }}
-        data-attach-reference-file=""
-      />
-      <input
-        ref={docInput}
-        type="file"
-        accept=".md,.markdown,.txt,.json,.csv,.ts,.tsx,.js,.jsx,.css,.html,.xml,.yaml,.yml,.astro,.pdf"
-        multiple
-        hidden
-        onChange={(e) => {
-          const files = [...(e.target.files ?? [])];
-          e.target.value = "";
-          if (files.length) onFiles(files);
+          if (files.length) onLocalFileInput(files);
         }}
         data-attach-doc-file=""
       />
       {at && (
         <Popover anchor={at} onClose={() => setAt(null)} within={btn} className="menu attach-pop" placement="top-start" width={scaled(300)} label="Attach">
-          {isDesktop() && onPickLocalFiles ? (
-            <>
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  setAt(null);
-                  onPickLocalFiles();
-                }}
-                data-attach-local-file=""
-              >
-                <Icon name="file" size={14} />
-                <span>Share local file (PDF, doc, code)…</span>
-              </button>
-              {onPickLocalFolder && (
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    setAt(null);
-                    onPickLocalFolder();
-                  }}
-                  data-attach-local-folder=""
-                >
-                  <Icon name="folder" size={14} />
-                  <span>Share local folder…</span>
-                </button>
-              )}
-            </>
+          {isDesktop() && onPickLocal ? (
+            <button
+              type="button"
+              className="menu-item"
+              onClick={() => {
+                setAt(null);
+                onPickLocal();
+              }}
+              data-attach-local-file=""
+            >
+              <Icon name="file" size={14} />
+              <span>Add files, images, or folders…</span>
+            </button>
           ) : (
             <button
               type="button"
               className="menu-item"
               onClick={() => {
                 setAt(null);
-                docInput.current?.click();
+                localInput.current?.click();
               }}
               data-attach-doc=""
             >
               <Icon name="file" size={14} />
-              <span>Attach document or code file</span>
+              <span>Add files or images…</span>
             </button>
           )}
-          <button
-            type="button"
-            className="menu-item"
-            onClick={() => {
-              setAt(null);
-              refInput.current?.click();
-            }}
-            data-attach-reference=""
-          >
-            <Icon name="image" size={14} />
-            <span>Attach reference image</span>
-          </button>
           {canUpload && (
             <button
               type="button"
@@ -1211,14 +1167,41 @@ export function Composer({
     ref.current?.focus();
   };
 
-  /** Native local file picker on desktop (supports PDFs, docs, code, images without copying). */
-  const pickLocalFiles = async () => {
+  /** Unified native picker on desktop: auto-detects folders, reference images, and local files. */
+  const pickLocal = async () => {
     try {
       const res = await desktop.pickFiles();
       if (res.skippedSecrets) {
-        s.toast("Skipped credential or secret file(s) for safety.", "info");
+        s.toast("Skipped credential or secret item(s) for safety.", "info");
       }
       for (const f of res.files ?? []) {
+        if (!here.current) return;
+        const kind = f.kind ?? (f.mimeType === "inode/directory" ? "folder" : "file");
+        if (kind === "folder") {
+          const id = `localdir:${f.path}`;
+          onAttachments((list) =>
+            withAttachment(list, {
+              kind: "file",
+              id,
+              label: `${f.name}/`,
+              localPath: f.path,
+              mimeType: "inode/directory",
+            }),
+          );
+          continue;
+        }
+        if (kind === "image" && f.dataUrl) {
+          const img = await fetch(f.dataUrl)
+            .then((r) => r.blob())
+            .then((blob) => downscaleImageFile(new File([blob], f.name, { type: f.mimeType })))
+            .catch(() => null);
+          if (!here.current) return;
+          if (img) {
+            const id = `ref:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            onAttachments((list) => withAttachment(list, { kind: "media", id, label: f.name, reference: true, image: img }));
+            continue;
+          }
+        }
         const id = `local:${f.path}`;
         onAttachments((list) =>
           withAttachment(list, {
@@ -1237,30 +1220,12 @@ export function Composer({
     }
   };
 
-  /** Native local folder picker on desktop (lets the assistant read any shared folder on disk). */
-  const pickLocalFolder = async () => {
-    try {
-      const res = await desktop.pickLocalFolder();
-      if (res.skippedSecret) {
-        s.toast("Skipped sensitive or credential folder for safety.", "info");
-        return;
-      }
-      if (res.folder) {
-        const id = `localdir:${res.folder.path}`;
-        onAttachments((list) =>
-          withAttachment(list, {
-            kind: "file",
-            id,
-            label: `${res.folder!.name}/`,
-            localPath: res.folder!.path,
-            mimeType: "inode/directory",
-          }),
-        );
-      }
-      ref.current?.focus();
-    } catch (err) {
-      s.toast(err instanceof Error ? err.message : "Could not open folder picker.", "error");
-    }
+  /** Unified non-desktop file input: routes images to visual references and text/code files to file attachments. */
+  const attachLocalInput = async (files: File[]) => {
+    const images = files.filter((f) => f.type.startsWith("image/"));
+    const docs = files.filter((f) => !f.type.startsWith("image/"));
+    if (images.length) await attachReference(images);
+    if (docs.length) await upload(docs);
   };
 
   /** Handles dropped or picked files: images go to Media (or reference), text/code files attach cleanly. */
@@ -1289,7 +1254,7 @@ export function Composer({
           }),
         );
       } else if (/\.pdf$/i.test(f.name) && isDesktop()) {
-        s.toast("Use Attach → Share local file… to read PDFs directly from disk.", "info");
+        s.toast("Use Attach → Add files, images, or folders… to share PDFs directly from disk.", "info");
       } else {
         s.toast(`${f.name}: attach images, text, Markdown, code files, or share a local PDF.`, "info");
       }
@@ -1617,9 +1582,8 @@ export function Composer({
                 site={site}
                 onPick={(a) => onAttachments((list) => withAttachment(list, a))}
                 onFiles={(f) => void upload(f)}
-                onReferenceFiles={(f) => void attachReference(f)}
-                onPickLocalFiles={isDesktop() ? () => void pickLocalFiles() : undefined}
-                onPickLocalFolder={isDesktop() ? () => void pickLocalFolder() : undefined}
+                onLocalFileInput={(f) => void attachLocalInput(f)}
+                onPickLocal={isDesktop() ? () => void pickLocal() : undefined}
                 canUpload={canUpload}
               />
             )}
