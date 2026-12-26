@@ -259,10 +259,10 @@ fn flush(f: &fs::File) -> std::io::Result<()> {
 /// Gives a file, and the folders it is in, exactly the names in `rel`. Where the disk does not tell
 /// cases apart, writing `Header.astro` over `header.astro` may keep the old name.
 pub(super) fn respell(root: &Path, rel: &str) -> std::io::Result<()> {
-    let mut cur = root.to_path_buf();
+    let mut cur = crate::process_guard::canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
     for part in Path::new(rel).components() {
         cur.push(part);
-        let real = fs::canonicalize(&cur)?;
+        let real = crate::process_guard::canonicalize_clean(&cur)?;
         if real.parent() == cur.parent() && real.file_name() != cur.file_name() {
             fs::rename(&real, &cur)?;
         }
@@ -275,9 +275,14 @@ fn as_named(now: &Manifest, paths: impl IntoIterator<Item = String>) -> Changes 
     paths.into_iter().map(|p| (p.clone(), now.get(&p).cloned())).collect()
 }
 
-/// The file at this path under the name the disk has for it.
+/// The file at this path under the name the disk has for it (always forward-slash POSIX keys).
 pub(super) fn spelled(root: &Path, rel: &str) -> Option<String> {
-    fs::canonicalize(root.join(rel)).ok()?.strip_prefix(fs::canonicalize(root).ok()?).ok()?.to_str().map(str::to_string)
+    fs::canonicalize(root.join(rel))
+        .ok()?
+        .strip_prefix(fs::canonicalize(root).ok()?)
+        .ok()?
+        .to_str()
+        .map(|s| s.replace('\\', "/"))
 }
 
 /// Writes a file whole or not at all.

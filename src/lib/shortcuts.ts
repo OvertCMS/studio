@@ -37,10 +37,24 @@ export interface ShortcutContext {
   sidebarOpen: boolean;
 }
 
+/** True when running on macOS / iOS (where ⌘ is the primary shortcut modifier). */
+export function isMacPlatform(): boolean {
+  return typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+}
+
+/** Formats a macOS-style shortcut label (`⌘K`, `⇧⌘B`) for the current OS (`Ctrl+K`, `Ctrl+Shift+B` on Windows/Linux). */
+export function formatShortcut(keys: string): string {
+  if (isMacPlatform()) return keys;
+  return keys
+    .replace(/⇧⌘/g, "Ctrl+Shift+")
+    .replace(/⌘/g, "Ctrl+")
+    .replace(/⇧/g, "Shift+")
+    .replace(/↵/g, "Enter");
+}
+
 /** True when the primary platform command modifier is pressed (⌘ only on macOS so Ctrl+P/N/K text editing stays native). */
 export function isCommandMod(e: Pick<KeyboardEvent, "metaKey" | "ctrlKey">): boolean {
-  const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-  return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  return isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
 
 export function onKeyDown(e: KeyboardEvent, ctx: ShortcutContext) {

@@ -12,6 +12,7 @@
  * the page beside it. Every tip wraps rather than run out of its box, and stays in the window.
  */
 import { onDesktopEvent, viewRects } from "../desktop/browser";
+import { formatShortcut } from "../lib/shortcuts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const DELAY = 400;
@@ -272,7 +273,7 @@ export function Tooltips() {
       data-tooltip=""
     >
       {tip.text}
-      {tip.kbd && <kbd className="tip-kbd">{tip.kbd}</kbd>}
+      {tip.kbd && <kbd className="tip-kbd">{formatShortcut(tip.kbd)}</kbd>}
     </div>
   );
 }

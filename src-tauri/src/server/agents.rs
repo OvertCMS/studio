@@ -3023,8 +3023,15 @@ fn claude_read_rules(approved: &[PathBuf]) -> Vec<String> {
         .iter()
         .take(12)
         .filter_map(|p| {
-            let raw = p.to_str().filter(|s| s.starts_with('/') && !s.contains(['(', ')', ',', '*', '?', '[', ']', '{', '}', '!', '\\']))?;
-            let clean = if raw == "/" { "/" } else { raw.trim_end_matches('/') };
+            let raw = p.to_str()?;
+            let normalized = raw.replace('\\', "/");
+            let bytes = normalized.as_bytes();
+            let is_abs = normalized.starts_with('/')
+                || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/');
+            if !is_abs || normalized.contains(['(', ')', ',', '*', '?', '[', ']', '{', '}', '!']) {
+                return None;
+            }
+            let clean = if normalized == "/" { "/" } else { normalized.trim_end_matches('/') };
             Some(if p.is_dir() {
                 if clean == "/" { "Read(/**)".to_string() } else { format!("Read({clean}/**)") }
             } else {
@@ -4414,7 +4421,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     let workspace_root: Option<PathBuf> = active_conn
         .as_ref()
         .and_then(|c| c.active_workspace_dir())
-        .and_then(|d| std::fs::canonicalize(d).ok())
+        .and_then(|d| crate::process_guard::canonicalize_clean(d).ok())
         .filter(|p| p.is_dir());
 
     // Snapshot any uncommitted user edits BEFORE spawning the CLI so Undo only reverts the CLI's
@@ -6194,5 +6201,12 @@ claude-opus-5-5-high          Claude Opus 5.5 (High)\n";
             ),
             None
         );
+
+        // Windows drive paths are accepted in Claude read rules alongside POSIX paths.
+        assert_eq!(
+            claude_read_rules(&[PathBuf::from(r"C:\Users\dev\brief.pdf"), PathBuf::from("/tmp/notes.md")]),
+            vec!["Read(C:/Users/dev/brief.pdf)".to_string(), "Read(/tmp/notes.md)".to_string()]
+        );
+        assert!(claude_read_rules(&[PathBuf::from(r"C:\Users\dev\bad*(glob).txt")]).is_empty());
     }
 }

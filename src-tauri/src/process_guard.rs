@@ -14,6 +14,30 @@ use std::time::{Duration, Instant};
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) returned by `std::fs::canonicalize` so paths
+/// passed to Node/Vite/Astro, AI CLIs, and the UI stay clean and interoperable.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// Canonicalizes `path` and removes any Windows `\\?\` verbatim prefix.
+pub fn canonicalize_clean(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+}
+
 /// Resolves a built-in Windows system executable under `%SystemRoot%\System32\` so spawns never
 /// depend on `PATH` ordering or the current working directory.
 #[cfg(windows)]
@@ -797,6 +821,22 @@ fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_cleanly() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\dev\site")),
+            PathBuf::from(r"C:\Users\dev\site")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\fileserver\share\site")),
+            PathBuf::from(r"\\fileserver\share\site")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/Users/dev/site")),
+            PathBuf::from("/Users/dev/site")
+        );
+    }
 
     #[test]
     fn expands_windows_percent_vars_and_preserves_unknown_markers() {

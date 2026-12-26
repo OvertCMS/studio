@@ -9,6 +9,7 @@ import { activeConfig, keysVersion, subscribeKeys } from "../ai/keys";
 import { deleteThread, groupThreads, pinThread, renameThread, useThreads, type ThreadMeta } from "../ai/threads";
 import { isDesktop, isLocalCore } from "../desktop/desktop";
 import { isCloudMode, useCloud } from "../lib/cloud";
+import { formatShortcut } from "../lib/shortcuts";
 import { store, useStore } from "../lib/store";
 import { useSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
@@ -338,7 +339,7 @@ export function Sidebar({
             <a href="/" className="nav-row new-chat" onClick={follow} aria-current={route.name === "home" ? "page" : undefined} data-new-chat="">
               <Icon name="plus" size={16} />
               <span>New chat</span>
-              <kbd>⌘N</kbd>
+              <kbd>{formatShortcut("⌘N")}</kbd>
             </a>
             <a href="/media" className={cx("nav-row", route.name === "media" && "on")} aria-current={route.name === "media" ? "page" : undefined} onClick={follow} data-nav="media">
               <Icon name="media" size={16} />

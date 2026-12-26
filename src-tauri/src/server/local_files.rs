@@ -131,7 +131,7 @@ pub fn resolve_safe_local_path(raw: &str) -> Result<PathBuf, LocalFileErr> {
     if is_denied_secret_path(&expanded) {
         return Err(err(StatusCode::FORBIDDEN, "secret_path_blocked", "Access to credential and secret files is blocked for your safety."));
     }
-    let canonical = fs::canonicalize(&expanded)
+    let canonical = crate::process_guard::canonicalize_clean(&expanded)
         .map_err(|_| err(StatusCode::NOT_FOUND, "not_found", format!("Path \"{}\" was not found.", expanded.display())))?;
     if is_denied_secret_path(&canonical) {
         return Err(err(StatusCode::FORBIDDEN, "secret_path_blocked", "Access to credential and secret files is blocked for your safety."));

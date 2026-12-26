@@ -11,6 +11,7 @@ import { checkForUpdates, downloadUpdate, installUpdate, useAppUpdate } from "..
 import { auth, ApiError, type WebAuthnCredential } from "../lib/api";
 import { isCloudMode, logoutCloud, useCloud } from "../lib/cloud";
 import { ROLES } from "../lib/permissions";
+import { formatShortcut } from "../lib/shortcuts";
 import { store, useStore } from "../lib/store";
 import { cloudLink, useCloudLinkUser } from "../lib/sync/cloudLink";
 import { refreshSyncStatus } from "../lib/sync/engine";
@@ -130,7 +131,7 @@ export function AccountMenu() {
             >
               <Icon name="settings" size={16} />
               <span>Settings</span>
-              <kbd>⌘,</kbd>
+              <kbd>{formatShortcut("⌘,")}</kbd>
             </button>
           )}
           {/* Appearance in the row itself: System, Light and Dark side by side; the menu stays open to show the change. */}

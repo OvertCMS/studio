@@ -197,6 +197,7 @@ jobs:
       - run: npm ci
 
       - name: Build Default Admin UI
+        shell: bash
         working-directory: _overt-cms-templates/admins/default
         run: npm ci && npm run build
 

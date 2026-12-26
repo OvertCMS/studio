@@ -306,7 +306,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
                     skipped_secrets += 1;
                     continue;
                 }
-                let Ok(canon) = std::fs::canonicalize(&path) else { continue };
+                let Ok(canon) = crate::process_guard::canonicalize_clean(&path) else { continue };
                 if super::local_files::is_denied_secret_path(&canon) {
                     skipped_secrets += 1;
                     continue;
@@ -523,7 +523,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             if super::local_files::is_denied_secret_path(&path) {
                 return json_response(StatusCode::OK, json!({ "folder": null, "skippedSecret": true }));
             }
-            let Ok(canon) = std::fs::canonicalize(&path) else {
+            let Ok(canon) = crate::process_guard::canonicalize_clean(&path) else {
                 return json_response(StatusCode::OK, json!({ "folder": null }));
             };
             if super::local_files::is_denied_secret_path(&canon) {
@@ -858,7 +858,7 @@ async fn clone_site(st: &Shared, req: Request<Body>) -> Response {
             c.active_site = Some(slug.clone());
         }
     });
-    if let Ok(canon) = std::fs::canonicalize(&dest) {
+    if let Ok(canon) = crate::process_guard::canonicalize_clean(&dest) {
         super::snapshots::Snapshots::of(st, &canon).ensure();
     }
     json_response(StatusCode::OK, json!({ "ok": true, "folder": dest_str, "slug": slug }))
@@ -872,7 +872,7 @@ pub fn import_finished(slug: &str) {
 }
 
 fn cleanup_import_files(config_dir: &Path, dest: &Path, dest_existed: bool) {
-    let folder = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let folder = crate::process_guard::canonicalize_clean(dest).unwrap_or_else(|_| dest.to_path_buf());
     let _ = super::snapshots::forget(config_dir, &folder);
     clear_import_folder(dest, dest_existed);
 }
@@ -1144,7 +1144,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
         }
     }
 
-    if let Ok(canon) = std::fs::canonicalize(&dest) {
+    if let Ok(canon) = crate::process_guard::canonicalize_clean(&dest) {
         super::snapshots::Snapshots::of(st, &canon).ensure();
     }
     let dest_str = dest.to_string_lossy().to_string();
@@ -1453,7 +1453,7 @@ fn parked_from(trash: &Path, slug: &str) -> Option<PathBuf> {
 
 /// Whether a site of any connection has its code in this folder.
 fn in_use(connections: &[Connection], folder: &Path) -> bool {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| crate::process_guard::canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
     let folder = real(folder);
     connections.iter().flat_map(|c| c.site_folders.values().chain(&c.workspace_dir)).any(|dir| real(Path::new(dir.trim())) == folder)
 }
@@ -1461,7 +1461,7 @@ fn in_use(connections: &[Connection], folder: &Path) -> bool {
 fn park_folder(trash: &Path, slug: &str, src: &Path) {
     let _ = std::fs::create_dir_all(trash);
     // The real path (no symlinks): the undo history is kept under it.
-    let from = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let from = crate::process_guard::canonicalize_clean(src).unwrap_or_else(|_| src.to_path_buf());
     let _ = std::fs::write(trash.join(format!("{slug}.path")), from.to_string_lossy().as_bytes());
     if src.exists() {
         let dst = trash.join(slug);

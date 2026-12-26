@@ -423,7 +423,8 @@
     const file = el.getAttribute("data-astro-source-file");
     if (!file) return null;
     const loc = el.getAttribute("data-astro-source-loc");
-    return `${file.replace(ROOT || "\u0000", "").replace(/^\/+/, "")}${loc ? `:${loc.split(":")[0]}` : ""}`;
+    const norm = file.replace(/\\/g, "/");
+    return `${norm.replace(ROOT || "\u0000", "").replace(/^\/+/, "")}${loc ? `:${loc.split(":")[0]}` : ""}`;
   };
   /** The file and line that rendered an element: its own tag, else (once, where it changes) its nearest tagged parent's. */
   function sourceTag(el, opts) {

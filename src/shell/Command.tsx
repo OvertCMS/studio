@@ -8,7 +8,7 @@ import { listThreads, searchChats, type ChatSearchHit } from "../ai/threads";
 import { activeCloudProject, isCloudMode } from "../lib/cloud";
 import { allows } from "../lib/permissions";
 import { siteRoutes } from "../lib/routes";
-import { SHORTCUTS } from "../lib/shortcuts";
+import { formatShortcut, SHORTCUTS } from "../lib/shortcuts";
 import { store, useStore } from "../lib/store";
 import { aiSettingsFor, globalSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import { navigate } from "../router";
@@ -157,7 +157,7 @@ export function CommandPalette() {
                 <button type="button" role="option" id={`cmd-${i}`} aria-selected={i === index} data-index={i} className={cx("menu-item", i === index && "on")} onMouseEnter={() => setIndex(i)} onClick={c.run}>
                   <Icon name={c.icon} size={16} />
                   <span>{c.label}</span>
-                  {c.hint && <kbd>{c.hint}</kbd>}
+                  {c.hint && <kbd>{formatShortcut(c.hint)}</kbd>}
                 </button>
               </li>
             );
@@ -177,13 +177,12 @@ export function HelpSheet() {
         {SHORTCUTS.map((k) => (
           <div key={k.keys}>
             <dt>
-              <kbd>{k.keys}</kbd>
+              <kbd>{formatShortcut(k.keys)}</kbd>
             </dt>
             <dd>{k.what}</dd>
           </div>
         ))}
       </dl>
-      <p className="muted small">Ctrl for ⌘ on Windows and Linux.</p>
     </Modal>
   );
 }

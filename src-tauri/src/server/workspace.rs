@@ -140,7 +140,7 @@ pub(super) fn root_of(st: &Shared) -> Result<(PathBuf, Connection), Fail> {
     let dir = conn
         .active_workspace_dir()
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "workspace_unavailable", "This site has no local code folder yet."))?;
-    let root = fs::canonicalize(&dir).map_err(|_| fail(StatusCode::NOT_FOUND, "workspace_unavailable", format!("The site folder {dir} is not there any more.")))?;
+    let root = crate::process_guard::canonicalize_clean(&dir).map_err(|_| fail(StatusCode::NOT_FOUND, "workspace_unavailable", format!("The site folder {dir} is not there any more.")))?;
     Ok((root, conn))
 }
 
