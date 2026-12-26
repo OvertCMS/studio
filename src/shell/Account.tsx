@@ -13,6 +13,7 @@ import { isCloudMode, logoutCloud, useCloud } from "../lib/cloud";
 import { ROLES } from "../lib/permissions";
 import { store, useStore } from "../lib/store";
 import { cloudLink, useCloudLinkUser } from "../lib/sync/cloudLink";
+import { refreshSyncStatus } from "../lib/sync/engine";
 import { fromB64, toB64, webauthnSupported } from "../lib/webauthn";
 import { navigate } from "../router";
 import { Confirm } from "../pages/settings/kit";
@@ -28,6 +29,7 @@ export const DOCS_URL = "https://docs.overtcms.com";
 export async function signOut() {
   if (isLocalCore()) {
     await cloudLink.logout();
+    void refreshSyncStatus();
     store.toast("Signed out.", "success");
     return;
   }

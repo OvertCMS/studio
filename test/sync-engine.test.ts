@@ -7,7 +7,7 @@ import { CloudApiError, type CloudStudioSite } from "../src/lib/cloud";
 import { store } from "../src/lib/store";
 import { isOfflineError } from "../src/lib/sync/cloudLink";
 import { parsePortableNDJSON, planContentSync } from "../src/lib/sync/contentPlan";
-import { checkSync, envDiff, getSyncStatus, importCloudSite, isSyncRunning, notReadyToPublish, refreshSyncStatus, runSync, unlinkSite, useSyncStatus, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
+import { accountMismatchText, checkSync, envDiff, getSyncStatus, importCloudSite, isAccessDeniedError, isAccountMismatch, isSyncRunning, notReadyToPublish, refreshSyncStatus, runSync, unlinkSite, useSyncStatus, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
 import { planSync, type FileInfo } from "../src/lib/sync/plan";
 import { resetWorkspacePreview, setWorkspacePreviewStatus, workspaceApi, workspacePreviewState } from "../src/lib/workspace";
 
@@ -467,7 +467,7 @@ describe("site isolation, preview status, and draft publish recovery", () => {
     setSite("site-a");
     await refreshSyncStatus();
     expect(getSyncStatus().siteKey).toBe("site-a");
-    expect(getSyncStatus().link).toEqual(link);
+    expect(getSyncStatus().link).toEqual({ ...link, accountEmail: "a@b.com", accountUserId: "u1" });
     expect(getSyncStatus().summary).not.toBeNull();
 
     activeSlug = "site-b";
@@ -485,7 +485,7 @@ describe("site isolation, preview status, and draft publish recovery", () => {
     activeSlug = "site-a";
     setSite("site-a");
     await refreshSyncStatus();
-    expect(getSyncStatus().link).toEqual(link);
+    expect(getSyncStatus().link).toEqual({ ...link, accountEmail: "a@b.com", accountUserId: "u1" });
     activeSlug = "none";
     await unlinkSite();
     expect(getSyncStatus().phase).toBe("unlinked");
@@ -555,5 +555,30 @@ describe("site isolation, preview status, and draft publish recovery", () => {
     await workspaceApi.revert("abc1234");
     await vi.advanceTimersByTimeAsync(450);
     expect(went("/cloud-link").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("detects account mismatch upfront and on legacy not_org_member 403s", async () => {
+    expect(isAccountMismatch({ accountEmail: "owner@example.com", accountUserId: "u1" }, { id: "u2", email: "other@example.com" })).toBe(true);
+    expect(isAccountMismatch({ accountEmail: "Owner@Example.com", accountUserId: "u1" }, { id: "u1", email: "owner@example.com" })).toBe(false);
+    expect(isAccountMismatch({}, { id: "u1", email: "owner@example.com" })).toBe(false);
+    expect(isAccessDeniedError(new CloudApiError("no access", 403, "not_org_member"))).toBe(true);
+    expect(isAccessDeniedError(new CloudApiError("role error", 403, "insufficient_role"))).toBe(false);
+
+    expect(accountMismatchText({ siteName: "Bytenary", accountEmail: "owner@example.com" }, "other@example.com")).toContain("published under owner@example.com");
+    expect(accountMismatchText({ siteName: "Bytenary" }, "other@example.com")).toContain("other@example.com does not have access to Bytenary");
+
+    // Upfront mismatch on saved link with accountEmail/accountUserId sets phase="wrong-account" without calling checkSync.
+    setSite("site-mismatch");
+    store.slug = "site-mismatch";
+    const ownedLink: CloudLinkRecord = { ...link, siteName: "Bytenary", accountEmail: "owner@example.com", accountUserId: "u-owner" };
+    answer = (c) => {
+      if (c.url.includes("/cloud-link")) return json({ link: ownedLink });
+      if (c.url.includes("/v1/auth/refresh")) return json({ accessToken: "tok", user: { id: "u-other", email: "other@example.com", name: "Other" } });
+      if (c.url.includes("/v1/auth/me")) return json({ user: { id: "u-other", email: "other@example.com", name: "Other" } });
+      return undefined;
+    };
+    await refreshSyncStatus();
+    expect(getSyncStatus().phase).toBe("wrong-account");
+    expect(calls.some((c) => c.url.includes("/workspace/export"))).toBe(false);
   });
 });

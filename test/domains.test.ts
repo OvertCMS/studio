@@ -250,7 +250,7 @@ describe("Domains: loading the overview", () => {
     expect(page(c.state)).toContain("data-domains-retry");
   });
 
-  it("distinguishes private-preview and origin 403s from organization role errors", async () => {
+  it("distinguishes private-preview, not_org_member, and origin 403s from organization role errors", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ error: { code: "studio_private_preview", message: "OvertCMS Studio is currently in private preview." } }), { status: 403 })),
@@ -258,14 +258,25 @@ describe("Domains: loading the overview", () => {
     const c1 = new DomainsController(PID);
     await c1.load();
     expect(c1.state.error).toBe("OvertCMS Studio is currently in private preview for this account.");
+    expect(c1.state.accountMismatch).toBe(false);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: { code: "not_org_member", message: "you do not have access to this project" } }), { status: 403 })),
+    );
+    const c2 = new DomainsController(PID);
+    await c2.load();
+    expect(c2.state.error).toContain("Switch to the account that owns it");
+    expect(c2.state.accountMismatch).toBe(true);
 
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify({ error: { code: "csrf_origin_mismatch", message: "cross-origin request rejected" } }), { status: 403 })),
     );
-    const c2 = new DomainsController(PID);
-    await c2.load();
-    expect(c2.state.error).toBe("OvertCMS Cloud rejected this request. Update Studio and try again.");
+    const c3 = new DomainsController(PID);
+    await c3.load();
+    expect(c3.state.error).toBe("OvertCMS Cloud rejected this request. Update Studio and try again.");
+    expect(c3.state.accountMismatch).toBe(false);
   });
 
   it("outside OvertCMS Cloud, says where the site's address is set instead", () => {

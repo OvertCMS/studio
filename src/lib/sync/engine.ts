@@ -17,12 +17,12 @@
  */
 import { useSyncExternalStore } from "react";
 import { configureApiTransport, content as contentApi, currentSite, media, mediaSrc, onCoreMutation, portable, siteApi, sites as sitesApi } from "../api";
-import { CloudApiError, type CloudProject, type CloudStudioSite } from "../cloud";
+import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../cloud";
 import { DIRECT_UPLOAD_LIMIT, store } from "../store";
 import { getLocalSyncEnvVars, type SyncEnvVar } from "../siteEnv";
 import { markWorkspaceCodeDirty, onWorkspaceRevert, refreshPreview, setWorkspacePreviewStatus, workspacePreviewState } from "../workspace";
 import { call as desktopCall, desktop, DesktopError } from "../../desktop/desktop";
-import { cloudLink, cloudLinkAvailable, isOfflineError, type CloudCapabilities, type CloudMedia, type ContentImportResult } from "./cloudLink";
+import { cloudLink, cloudLinkAvailable, cloudLinkUser, isOfflineError, type CloudCapabilities, type CloudMedia, type ContentImportResult } from "./cloudLink";
 import {
   buildPortablePatch,
   canDeleteLive,
@@ -57,6 +57,9 @@ export interface CloudLinkRecord {
   projectName: string;
   siteSlug: string;
   siteName: string;
+  /** Cloud account that published or linked this site, so signing into another account explains the mismatch. */
+  accountEmail?: string;
+  accountUserId?: string;
   liveUrl?: string;
   deliveryUrl?: string;
   linkedAt: string;
@@ -574,7 +577,14 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
     opts.onProgress?.({ step: "code", done, total, label: "Bringing Cloud's changes here" });
   }
 
-  const saved: CloudLinkRecord = { ...link, base: nextBase(link.base, check.here, check.cloud, result.pushed, result.pulled), lastSyncAt: new Date().toISOString() };
+  const me = cloudLinkUser();
+  const saved: CloudLinkRecord = {
+    ...link,
+    ...(me && !link.accountEmail ? { accountEmail: me.email } : {}),
+    ...(me && !link.accountUserId ? { accountUserId: me.id } : {}),
+    base: nextBase(link.base, check.here, check.cloud, result.pushed, result.pulled),
+    lastSyncAt: new Date().toISOString(),
+  };
   if (address.deliveryUrl) saved.deliveryUrl = address.deliveryUrl;
   if (Object.keys(entryIds).length) saved.entryIds = entryIds;
 
@@ -1050,11 +1060,43 @@ export function notReadyToPublish(r: SyncResult): string | undefined {
   return undefined;
 }
 
+/** True when the saved link belongs to a different Cloud account than the one currently signed in. */
+export function isAccountMismatch(
+  link: Pick<CloudLinkRecord, "accountUserId" | "accountEmail"> | null | undefined,
+  user: Pick<CloudUser, "id" | "email"> | null | undefined,
+): boolean {
+  if (!link || !user) return false;
+  if (link.accountUserId && user.id && link.accountUserId !== user.id) return true;
+  if (link.accountEmail && user.email && link.accountEmail.trim().toLowerCase() !== user.email.trim().toLowerCase()) return true;
+  return false;
+}
+
+/** True when Cloud rejected access because the signed-in account does not belong to the linked project's organization. */
+export function isAccessDeniedError(err: unknown): boolean {
+  return err instanceof CloudApiError && err.status === 403 && err.code === "not_org_member";
+}
+
+/** Plain explanation shown when a local site is linked to another Cloud account. */
+export function accountMismatchText(link: Pick<CloudLinkRecord, "siteName" | "accountEmail">, currentEmail?: string): string {
+  const site = link.siteName || "This site";
+  if (link.accountEmail) {
+    return `${site} is published under ${link.accountEmail}.${currentEmail ? ` You are signed in as ${currentEmail}.` : ""} You can keep editing locally, or switch accounts to publish and manage domains.`;
+  }
+  return `${currentEmail ? `${currentEmail} does` : "This account does"} not have access to ${site} on OvertCMS Cloud. You can keep editing locally, or switch to the account that owns it.`;
+}
+
+/** Signs out of the current Cloud account and opens the sign-in modal to switch accounts. */
+export async function switchCloudAccount(): Promise<void> {
+  await cloudLink.logout().catch(() => undefined);
+  void refreshSyncStatus();
+  store.setUi({ signInOpen: true });
+}
+
 // The status the shell shows -------------------------------------------------------------------------
 
 export interface SyncStatus {
   /** "unavailable": not a site on this computer. */
-  phase: "unavailable" | "loading" | "unlinked" | "signed-out" | "checking" | "ready" | "offline" | "error";
+  phase: "unavailable" | "loading" | "unlinked" | "signed-out" | "wrong-account" | "checking" | "ready" | "offline" | "error";
   siteKey: string;
   link: CloudLinkRecord | null;
   /** The sites on this computer that are online, whichever is open. */
@@ -1202,12 +1244,23 @@ export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void
         return setState({ siteKey, phase: "unlinked", link: null, summary: null, error: null });
       }
       if (!opts.silent) setState({ siteKey, link, phase: "checking" });
-      if (!(await cloudLink.session())) {
-        if (epoch === syncCheckEpoch) setState({ siteKey, link, phase: "signed-out", summary: null, error: null });
+      const me = await cloudLink.session();
+      if (epoch !== syncCheckEpoch) return;
+      if (!me) {
+        setState({ siteKey, link, phase: "signed-out", summary: null, error: null });
+        return;
+      }
+      if (isAccountMismatch(link, me)) {
+        setState({ siteKey, link, phase: "wrong-account", summary: null, error: null });
         return;
       }
       const check = await checkSync(link);
       if (epoch !== syncCheckEpoch) return;
+      let effectiveLink = link;
+      if (!link.accountEmail || !link.accountUserId) {
+        effectiveLink = { ...link, accountEmail: link.accountEmail ?? me.email, accountUserId: link.accountUserId ?? me.id };
+        void linkStore.save(effectiveLink, siteKey).catch(() => undefined);
+      }
       const codeSum = summarize(check.plan);
       const contentSum = summarizeContent(check.contentPlan);
       const pushContentKeys = new Set(check.contentPlan.push.map((i) => i.key));
@@ -1216,16 +1269,17 @@ export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void
       const deletions = check.contentPlan.deletedHere.filter(canDeleteLive).length;
       let envChanges = 0;
       if (check.caps.siteEnvVars) {
-        envChanges = await getLocalSyncEnvVars().then((v) => envDiff(v, link).changed, () => 0);
+        envChanges = await getLocalSyncEnvVars().then((v) => envDiff(v, effectiveLink).changed, () => 0);
       }
       const toCloud = codeSum.toCloud + contentSum.toCloud + unpublishedDrafts + deletions + envChanges + (check.mediaLost?.length ?? 0);
       const toHere = codeSum.toHere + contentSum.toHere + (check.mediaMissing?.length ?? 0);
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
-      setState({ siteKey, link, phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
+      setState({ siteKey, link: effectiveLink, phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
     } catch (err) {
       if (epoch !== syncCheckEpoch) return;
       if (isOfflineError(err)) setState({ siteKey, phase: "offline", error: null });
+      else if (isAccessDeniedError(err)) setState({ siteKey, phase: "wrong-account", summary: null, error: null });
       else setState({ siteKey, phase: "error", error: reason(err) });
     } finally {
       if (checkingByKey.get(siteKey)?.promise === run) checkingByKey.delete(siteKey);
@@ -1236,8 +1290,19 @@ export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void
 }
 
 /** Links this folder to a Cloud site. The base starts empty; `origin` says who wins at the first sync. */
-export async function linkSite(site: string, input: { origin: "new" | "existing"; orgId?: string; projectId: string; projectName: string; siteSlug: string; siteName: string; liveUrl?: string; deliveryUrl?: string }): Promise<CloudLinkRecord> {
-  const link: CloudLinkRecord = { version: 1, ...input, linkedAt: new Date().toISOString(), base: {} };
+export async function linkSite(
+  site: string,
+  input: { origin: "new" | "existing"; orgId?: string; projectId: string; projectName: string; siteSlug: string; siteName: string; accountEmail?: string; accountUserId?: string; liveUrl?: string; deliveryUrl?: string },
+): Promise<CloudLinkRecord> {
+  const me = cloudLinkUser();
+  const link: CloudLinkRecord = {
+    version: 1,
+    ...input,
+    accountEmail: input.accountEmail ?? me?.email,
+    accountUserId: input.accountUserId ?? me?.id,
+    linkedAt: new Date().toISOString(),
+    base: {},
+  };
   const saved = await linkStore.save(link, site);
   setState({ link: saved, phase: "ready", summary: null });
   return saved;
@@ -1299,6 +1364,7 @@ async function importInner(from: CloudStudioSite, dir: string, onStatus?: (label
     const here = hereFor(slug);
     const [files, theirs, text] = await Promise.all([here.manifest(), here.remote(zip).then((r) => toManifest(r.files)), api.portable.export().then((r) => r.blob.text())]);
     const now = new Date().toISOString();
+    const me = cloudLinkUser();
     await linkStore.save(
       {
         version: 1,
@@ -1306,6 +1372,8 @@ async function importInner(from: CloudStudioSite, dir: string, onStatus?: (label
         projectName: from.projectName,
         siteSlug: from.siteSlug,
         siteName: from.name,
+        accountEmail: me?.email,
+        accountUserId: me?.id,
         liveUrl: from.liveSiteUrl,
         deliveryUrl: from.deliveryUrl,
         origin: "cloud",

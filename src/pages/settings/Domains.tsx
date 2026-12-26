@@ -16,7 +16,7 @@ import { isLocalCore } from "../../desktop/desktop";
 import { isCloudMode, useCloud, type CloudCustomDomain, type CloudProjectClientSummary } from "../../lib/cloud";
 import { store } from "../../lib/store";
 import { cloudLink, cloudLinkAppUrl, cloudLinkAvailable, useCloudLinkUser } from "../../lib/sync/cloudLink";
-import { useSyncStatus } from "../../lib/sync/engine";
+import { accountMismatchText, isAccountMismatch, switchCloudAccount, unlinkSite, useSyncStatus } from "../../lib/sync/engine";
 import { follow } from "../../router";
 import { Badge, Button, Empty, ExternalLink, FieldShell, Modal } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -478,7 +478,23 @@ export function AddDomainDialog({ clients, hasPublishedSite, role, onAdd, onClos
 }
 
 /** One project's domains: the controller, its dialogs, and the view. */
-function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }: { projectId: string; orgId?: string; appUrl: string; siteSlug?: string; siteBaseUrl?: string; api?: DomainsApi }) {
+function ProjectDomains({
+  projectId,
+  orgId,
+  appUrl,
+  siteSlug,
+  siteBaseUrl,
+  api,
+  onAccountMismatch,
+}: {
+  projectId: string;
+  orgId?: string;
+  appUrl: string;
+  siteSlug?: string;
+  siteBaseUrl?: string;
+  api?: DomainsApi;
+  onAccountMismatch?: () => void;
+}) {
   const c = useMemo(() => new DomainsController(projectId, siteSlug, api, orgId), [projectId, siteSlug, api, orgId]);
   const state = useSyncExternalStore(c.subscribe, () => c.state);
   const [adding, setAdding] = useState(false);
@@ -487,6 +503,9 @@ function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }
     void c.load();
     void c.loadRole();
   }, [c]);
+  useEffect(() => {
+    if (state.accountMismatch) onAccountMismatch?.();
+  }, [state.accountMismatch, onAccountMismatch]);
   const actions: DomainsActions = {
     setPrimaryRoute: (target, clientId) => {
       void c.setPrimaryRoute(target, clientId).then((ok) => ok && store.toast("Address updated.", "success"));
@@ -720,10 +739,16 @@ function LocalSiteDomains() {
   const sync = useSyncStatus();
   const linkedUser = useCloudLinkUser();
   const [checked, setChecked] = useState(false);
+  const [mismatchFromApi, setMismatchFromApi] = useState(false);
+  const [unlinking, setUnlinking] = useState(false);
   const activeSite = useSyncExternalStore(
     (fn) => store.subscribe(fn),
     () => store.site,
   );
+
+  useEffect(() => {
+    setMismatchFromApi(false);
+  }, [linkedUser?.id, sync.link?.projectId, sync.link?.siteSlug]);
 
   useEffect(() => {
     let live = true;
@@ -767,15 +792,55 @@ function LocalSiteDomains() {
     );
   }
 
+  const wrongAccount = mismatchFromApi || sync.phase === "wrong-account" || isAccountMismatch(sync.link, linkedUser);
+  if (wrongAccount) {
+    const link = sync.link;
+    return (
+      <section className="set-section" data-set-section="domains-wrong-account">
+        <Empty
+          icon="user"
+          title="Published under another account"
+          action={
+            <div className="row-actions">
+              <Button kind="primary" onClick={() => void switchCloudAccount()} data-domains-switch-account="">
+                Switch account
+              </Button>
+              <Button kind="outline" onClick={() => setUnlinking(true)} data-domains-unlink="">
+                Unlink from Cloud
+              </Button>
+            </div>
+          }
+        >
+          {accountMismatchText(link, linkedUser.email)}
+        </Empty>
+        {unlinking && (
+          <Confirm
+            title={`Unlink ${link.siteName} from Cloud?`}
+            action="Unlink"
+            onClose={() => setUnlinking(false)}
+            onConfirm={async () => {
+              await unlinkSite();
+              setUnlinking(false);
+              store.toast("This site is no longer linked to Cloud. Nothing on Cloud was changed.", "success");
+            }}
+          >
+            Your local site stays untouched, and the live site on Cloud is not deleted.
+          </Confirm>
+        )}
+      </section>
+    );
+  }
+
   return (
     <ProjectDomains
-      key={`${sync.link.projectId}:${sync.link.siteSlug}`}
+      key={`${sync.link.projectId}:${sync.link.siteSlug}:${linkedUser.id}`}
       projectId={sync.link.projectId}
       orgId={sync.link.orgId}
       appUrl={cloudLinkAppUrl()}
       siteSlug={sync.link.siteSlug}
       siteBaseUrl={activeSite?.baseUrl || sync.link.liveUrl}
       api={cloudLink}
+      onAccountMismatch={() => setMismatchFromApi(true)}
     />
   );
 }

@@ -14,7 +14,26 @@ import { currentSite } from "../lib/api";
 import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../lib/cloud";
 import { cloudLink, cloudLinkAppUrl, isOfflineError } from "../lib/sync/cloudLink";
 import { canDeleteLive, draftEntries, isTakenDown, resolveContent } from "../lib/sync/contentPlan";
-import { checkSync, ensureCloudProject, ensureStoreFlushedForSync, envDiff, isSyncRunning, linkSite, linkStore, markSyncOffline, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
+import {
+  accountMismatchText,
+  checkSync,
+  ensureCloudProject,
+  ensureStoreFlushedForSync,
+  envDiff,
+  isAccessDeniedError,
+  isAccountMismatch,
+  isSyncRunning,
+  linkSite,
+  linkStore,
+  markSyncOffline,
+  refreshSyncStatus,
+  runSync,
+  unlinkSite,
+  type CloudLinkRecord,
+  type SyncCheck,
+  type SyncProgress,
+  type SyncResult,
+} from "../lib/sync/engine";
 import { resolve, type Side } from "../lib/sync/plan";
 import { getLocalSyncEnvVars } from "../lib/siteEnv";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
@@ -23,7 +42,7 @@ import { Button, ExternalLink, FieldShell, MenuButton, Modal, Segmented, Skeleto
 import { Icon } from "../ui/Icon";
 import { Select } from "../ui/Select";
 
-type Step = "loading" | "account" | "where" | "review" | "running" | "done";
+type Step = "loading" | "account" | "wrong-account" | "where" | "review" | "running" | "done";
 
 const message = (err: unknown, fallback: string) => (err instanceof Error && err.message ? err.message : fallback);
 const slugify = (s: string) =>
@@ -56,6 +75,7 @@ export function AccountSignInDialog() {
       onClose={close}
       onSignedIn={() => {
         close();
+        void refreshSyncStatus();
         s.toast("Signed in.", "success");
       }}
     />
@@ -113,6 +133,9 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
       if (isOfflineError(err)) {
         markSyncOffline();
         setError("You're offline. Check your connection and try again.");
+      } else if (isAccessDeniedError(err)) {
+        setStep("wrong-account");
+        return;
       } else {
         setError(
           err instanceof CloudApiError && err.status === 404
@@ -138,6 +161,7 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
       setUser(me);
       if (!me) return setStep("account");
       if (!saved) return setStep("where");
+      if (isAccountMismatch(saved, me)) return setStep("wrong-account");
       await compare(saved);
     } catch (err) {
       if (isOfflineError(err)) {
@@ -197,6 +221,50 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
     );
 
   if (step === "account") return <AccountStep onClose={onClose} onSignedIn={() => void start()} />;
+
+  if (step === "wrong-account" && link)
+    return (
+      <Modal
+        title="Published under another account"
+        onClose={onClose}
+        width={520}
+        footer={
+          <>
+            <Button kind="ghost" onClick={() => setUnlinking(true)} data-cloud-unlink="">
+              Unlink from Cloud
+            </Button>
+            <Button
+              kind="primary"
+              onClick={async () => {
+                await cloudLink.logout().catch(() => undefined);
+                setUser(null);
+                setStep("account");
+              }}
+              data-cloud-switch-account=""
+            >
+              Switch account
+            </Button>
+          </>
+        }
+      >
+        <p className="muted" data-cloud-sync="wrong-account">
+          {accountMismatchText(link, user?.email)}
+        </p>
+        {unlinking && (
+          <UnlinkConfirm
+            link={link}
+            onClose={() => setUnlinking(false)}
+            onUnlink={async () => {
+              await unlinkSite();
+              setUnlinking(false);
+              setLink(null);
+              setError(null);
+              setStep("where");
+            }}
+          />
+        )}
+      </Modal>
+    );
 
   if (step === "where")
     return (

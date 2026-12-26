@@ -75,6 +75,11 @@ export function CloudPill() {
       count = localChanges > 0 ? localChanges : null;
       tip = "Sign in to publish updates";
       tone = "warn";
+    } else if (st.phase === "wrong-account") {
+      label = "Publish";
+      count = localChanges > 0 ? localChanges : null;
+      tip = st.link.accountEmail ? `Linked to ${st.link.accountEmail} — switch account to publish` : "Linked to another account — switch account to publish";
+      tone = "warn";
     } else if (st.phase === "error") {
       label = "Publish";
       count = localChanges > 0 ? localChanges : null;

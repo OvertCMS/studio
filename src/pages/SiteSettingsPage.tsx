@@ -14,7 +14,7 @@ import type { Redirect, SiteInfo } from "../lib/types";
 import { rebaseDraft, useUnsaved } from "../lib/unsaved";
 import { isWorkspaceAvailable, markCloudRebuildNeeded, refreshPreview, workspaceApi } from "../lib/workspace";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
-import { useSyncStatus } from "../lib/sync/engine";
+import { switchCloudAccount, useSyncStatus } from "../lib/sync/engine";
 import { isLocalCore } from "../desktop/desktop";
 import { Button, Empty, ExternalLink, FieldShell, Modal, NoMatch, TextInput } from "../ui/controls";
 import { TimeZoneSelect } from "../ui/TimeZoneSelect";
@@ -268,15 +268,18 @@ function CloudLink() {
   const st = useSyncStatus();
   if (!cloudLinkAvailable() || st.phase === "unavailable") return null;
   const link = st.link;
+  const wrongAccount = Boolean(link && st.phase === "wrong-account");
   const when = link?.lastPublishAt ? new Date(link.lastPublishAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : null;
   return (
     <Section
       title="Publishing"
       id="cloud"
       desc={
-        link
-          ? `Linked to ${link.siteName} on OvertCMS Cloud. ${when ? `Last published ${when}.` : "Nothing published from this computer yet."}`
-          : "This site is only on this computer until you publish it."
+        wrongAccount && link
+          ? `Published under ${link.accountEmail ?? "another account"}. You can keep editing locally, or switch accounts to publish updates.`
+          : link
+            ? `Linked to ${link.siteName} on OvertCMS Cloud${link.accountEmail ? ` (${link.accountEmail})` : ""}. ${when ? `Last published ${when}.` : "Nothing published from this computer yet."}`
+            : "This site is only on this computer until you publish it."
       }
       actions={
         <>
@@ -285,9 +288,15 @@ function CloudLink() {
               Open live site
             </ExternalLink>
           )}
-          <Button kind="outline" icon="upload" onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
-            {link ? "Publish updates…" : "Publish…"}
-          </Button>
+          {wrongAccount ? (
+            <Button kind="outline" onClick={() => void switchCloudAccount()} data-cloud-settings-switch="">
+              Switch account
+            </Button>
+          ) : (
+            <Button kind="outline" icon="upload" onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
+              {link ? "Publish updates…" : "Publish…"}
+            </Button>
+          )}
         </>
       }
     />

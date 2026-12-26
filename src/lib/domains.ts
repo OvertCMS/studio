@@ -223,6 +223,7 @@ export function domainError(err: unknown): string {
   if (code === "domain_already_registered" || /already attached/i.test(raw)) return "That domain is already attached to a site.";
   if (/TXT verification record not found|verification pending/i.test(raw)) return "The TXT record is not there yet. DNS can take a few minutes to an hour; try again shortly.";
   if (code === "admin_origin_shared") return "Only an organization owner or admin can change where Admin is served. Choose Site only for a new domain.";
+  if (code === "not_org_member") return "This account does not have access to this site's domains. Switch to the account that owns it.";
   if (code === "studio_private_preview") return "OvertCMS Studio is currently in private preview for this account.";
   if (code === "csrf_origin_mismatch" || code === "origin_not_allowed") return "OvertCMS Cloud rejected this request. Update Studio and try again.";
   if (err instanceof CloudApiError && err.status === 403) return "Your role in this organization cannot change its domains.";
@@ -247,6 +248,8 @@ export interface RowState {
 export interface DomainsState {
   overview: CloudProjectDomainsOverview | null;
   error: string | null;
+  /** True when the signed-in Cloud account does not belong to the linked project's organization. */
+  accountMismatch?: boolean;
   primary: { busy: boolean; error: string | null };
   rows: Record<string, RowState>;
   /** Domains whose DNS setup is open, in the order they were opened. */
@@ -325,9 +328,10 @@ export class DomainsController {
   async load(): Promise<void> {
     try {
       const overview = await this.api.loadProjectDomains(this.projectId, this.siteSlug);
-      this.set({ overview: { ...overview, clients: overview.clients ?? [], domains: overview.domains ?? [] }, error: null });
+      this.set({ overview: { ...overview, clients: overview.clients ?? [], domains: overview.domains ?? [] }, error: null, accountMismatch: false });
     } catch (err) {
-      if (!this.state.overview) this.set({ error: domainError(err) });
+      const accountMismatch = err instanceof CloudApiError && err.status === 403 && err.code === "not_org_member";
+      if (!this.state.overview) this.set({ error: domainError(err), accountMismatch });
     }
   }
 
