@@ -87,14 +87,13 @@ describe("in the chat", () => {
 });
 
 describe("permission mode copy", () => {
-  it("accurately describes Ask vs Full access runtime gating", () => {
+  it("concisely and accurately describes Ask vs Full access runtime gating", () => {
     const pillHtml = renderToStaticMarkup(createElement(PermissionPill));
-    expect(pillHtml).toContain("Asks before running commands, changing setup files, opening folders outside the site, or changing anything live.");
-    expect(pillHtml).toContain("still runs on this Mac with your access");
+    expect(pillHtml).toContain("Asks before commands or live changes.");
 
     const optionsHtml = renderToStaticMarkup(createElement(PermissionOptions, { mode: "ask", onPick: () => {} }));
-    expect(optionsHtml).toContain("Edits the site freely. Asks before running commands, changing setup files, opening folders outside the site, or changing anything live.");
-    expect(optionsHtml).toContain("Still asks before publishing, deleting live content, or using signed-in browser and admin pages.");
+    expect(optionsHtml).toContain("Asks before commands or live changes.");
+    expect(optionsHtml).toContain("Runs locally without asking. Still asks to publish.");
     expect(optionsHtml).not.toContain("runs without approval prompts");
     expect(optionsHtml).not.toContain("Auto-approve actions");
   });

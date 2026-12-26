@@ -416,11 +416,11 @@ function ThinkingLevels({ cfg, option, choices, idle, row, onPicked }: { cfg: Pr
 export const PERMISSION_MODE_COPY: Record<PermissionMode, { label: string; summary: string }> = {
   ask: {
     label: "Ask",
-    summary: "Edits the site freely. Asks before running commands, changing setup files, opening folders outside the site, or changing anything live. Site code the AI writes still runs on this Mac with your access.",
+    summary: "Asks before commands or live changes.",
   },
   full: {
     label: "Full access",
-    summary: "Works on this computer without asking. Still asks before publishing, deleting live content, or using signed-in browser and admin pages.",
+    summary: "Runs locally without asking. Still asks to publish.",
   },
 };
 
@@ -482,7 +482,7 @@ export function PermissionPill() {
         </span>
       </button>
       {at && (
-        <Popover anchor={at} onClose={() => setAt(null)} within={btnRef} className="menu" placement="top-end" width={scaled(320)} label="Permissions">
+        <Popover anchor={at} onClose={() => setAt(null)} within={btnRef} className="menu" placement="top-end" width={scaled(256)} label="Permissions">
           <PermissionOptions mode={mode} onPick={pick} />
         </Popover>
       )}
