@@ -18,7 +18,7 @@ jobs:
     name: Verify Version, Web, Blank Starter & Rust Tests
     # Started by hand from a branch there is no version to release: choose the tag under "Use workflow from".
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
       templates_sha: ${{ steps.templates.outputs.sha }}
