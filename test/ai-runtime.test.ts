@@ -37,6 +37,7 @@ function setup(script: Script, store = new Store()) {
     beginGroup: (label, id) => store.beginGroup(label, id),
     endGroup: () => store.endGroup(),
     hasStep: (id) => store.hasStep(id),
+    canUndoStep: (id) => store.canUndoStep(id),
     undoStep: (id) => store.undoStep(id),
     save: (t) => saved.push(structuredClone(t)),
   };
@@ -109,6 +110,57 @@ describe("one undo step per AI turn", () => {
     const { rt } = setup(() => done("Hi."), store);
     await rt.send("Hello");
     expect(rt.canUndo).toBe(false);
+  });
+
+  it("checks canUndoStep before compensations, runs compensations before undoStep, and preserves stepId on 409 Conflict", async () => {
+    const store = new Store();
+    store.entries.set("a", entry("a", "A"));
+    const def = toolNamed("update_entry_draft")!;
+    const order: string[] = [];
+    let failRevert = true;
+    vi.spyOn(def, "run").mockImplementation(async (env, i) => {
+      env.store.update("a", (d) => ({ ...d, ...(i.data as object) }), "Edit a");
+      env.compensate("Revert site code edits", async () => {
+        order.push("compensate");
+        if (failRevert) throw Object.assign(new Error("409 Conflict: modified outside chat"), { code: "revert_conflict" });
+      });
+      return { output: { id: "a" }, summary: "Updated a" };
+    });
+    const { rt } = setup((_r, n) => (n === 0 ? toolTurn(call("1", "update_entry_draft", { id: "a", data: { title: "A1" } })) : done()), store);
+    const origUndoStep = store.undoStep.bind(store);
+    const undoStepSpy = vi.spyOn(store, "undoStep").mockImplementation((id) => {
+      order.push("undoStep");
+      return origUndoStep(id);
+    });
+
+    await rt.send("Update a and files");
+    expect(store.get("a")!.data.title).toBe("A1");
+
+    // 1. Compensation throws 409 Conflict -> CMS step is NOT undone and stepId is preserved.
+    await rt.undoLastTurn();
+    expect(order).toEqual(["compensate"]);
+    expect(undoStepSpy).not.toHaveBeenCalled();
+    expect(store.get("a")!.data.title).toBe("A1");
+    expect(rt.canUndo).toBe(true);
+    expect(rt.thread.items.at(-1)).toMatchObject({ kind: "notice", tone: "error", text: expect.stringContaining("Could not undo the last AI turn") });
+
+    // 2. Retry succeeds: compensation runs before undoStep, and both revert cleanly.
+    order.length = 0;
+    failRevert = false;
+    await rt.undoLastTurn();
+    expect(order).toEqual(["compensate", "undoStep"]);
+    expect(store.get("a")!.data.title).toBe("A");
+    expect(rt.canUndo).toBe(false);
+    expect(rt.thread.items.at(-1)).toMatchObject({ kind: "notice", tone: "info", text: "Undid the last AI turn." });
+
+    // 3. If CMS entry was edited again since, canUndoStep blocks BEFORE running compensations.
+    failRevert = false;
+    order.length = 0;
+    await rt.send("Update a again");
+    store.update("a", () => ({ title: "Manual edit" }), "Manual edit");
+    await rt.undoLastTurn();
+    expect(order).toEqual([]);
+    expect(store.get("a")!.data.title).toBe("Manual edit");
   });
 });
 

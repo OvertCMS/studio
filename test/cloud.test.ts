@@ -2,7 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KEYS_KEY, configuredProviders, getKey, hasKey, hydrateCloudProviders, keyHintOf, removeKey, resetCloudProviders, saveKey, wipeKeys } from "../src/ai/keys";
 import { listThreads, loadThread, newThread, notifyThreadsChanged, saveThread } from "../src/ai/threads";
 import { ApiError, configureApiTransport, content, mediaSrc, sites } from "../src/lib/api";
-import { configureCloud, isCloudMode, setActiveCloudProject } from "../src/lib/cloud";
+import {
+  cloudAccessToken,
+  cloudRequest,
+  cloudState,
+  configureCloud,
+  isCloudMode,
+  loginCloud,
+  logoutCloud,
+  onCloudSignedOut,
+  refreshCloudSession,
+  setActiveCloudProject,
+} from "../src/lib/cloud";
 import { store } from "../src/lib/store";
 
 class MemoryStorage implements Storage {
@@ -133,5 +144,102 @@ describe("OvertCMS Cloud mode", () => {
 
     await expect(sites.list()).rejects.toBeInstanceOf(ApiError);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("Cloud session refresh resilience", () => {
+    const signIn = async () => {
+      configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(JSON.stringify({ accessToken: "tok_initial", user: { id: "u1", email: "a@example.com", name: "Ada" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await loginCloud("a@example.com", "secret");
+      expect(cloudAccessToken()).toBe("tok_initial");
+      expect(cloudState().user?.id).toBe("u1");
+    };
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+      await logoutCloud();
+    });
+
+    it.each([502, 503, 504])("preserves accessToken and user and skips signedOutListeners on transient %i", async (status) => {
+      await signIn();
+      const signedOut = vi.fn();
+      const off = onCloudSignedOut(signedOut);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/v1/auth/refresh")) {
+          return new Response("upstream unavailable", { status });
+        }
+        return new Response("unauthorized", { status: 401 });
+      });
+
+      const res = await cloudRequest("/v1/studio/projects");
+      expect(res.status).toBe(401);
+      expect(cloudAccessToken()).toBe("tok_initial");
+      expect(cloudState().user?.id).toBe("u1");
+      expect(signedOut).not.toHaveBeenCalled();
+      off();
+    });
+
+    it("preserves session and skips signedOutListeners on timeout/abort and network failures, including cold boot", async () => {
+      vi.useFakeTimers();
+      configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
+      expect(cloudAccessToken()).toBeNull();
+      const signedOut = vi.fn();
+      const off = onCloudSignedOut(signedOut);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        if (String(url).endsWith("/v1/auth/refresh")) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")));
+          });
+        }
+        return new Response("unauthorized", { status: 401 });
+      });
+
+      const pending = cloudRequest("/v1/studio/projects");
+      await vi.advanceTimersByTimeAsync(10_000);
+      const res = await pending;
+      expect(res.status).toBe(401);
+      expect(signedOut).not.toHaveBeenCalled();
+
+      // Network failure also leaves existing session intact.
+      vi.useRealTimers();
+      await signIn();
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/v1/auth/refresh")) throw new TypeError("Failed to fetch");
+        return new Response("unauthorized", { status: 401 });
+      });
+      expect(await refreshCloudSession()).toBe(false);
+      expect(cloudAccessToken()).toBe("tok_initial");
+      expect(cloudState().user?.id).toBe("u1");
+      await cloudRequest("/v1/studio/projects");
+      expect(signedOut).not.toHaveBeenCalled();
+      off();
+    });
+
+    it.each([401, 403])("clears session and notifies signedOutListeners on genuine %i refresh rejection", async (status) => {
+      await signIn();
+      const signedOut = vi.fn();
+      const off = onCloudSignedOut(signedOut);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/v1/auth/refresh")) {
+          return new Response(JSON.stringify({ error: { code: "unauthorized", message: "expired" } }), { status });
+        }
+        return new Response("unauthorized", { status: 401 });
+      });
+
+      await cloudRequest("/v1/studio/projects");
+      expect(cloudAccessToken()).toBeNull();
+      expect(cloudState().user).toBeNull();
+      expect(signedOut).toHaveBeenCalledTimes(1);
+      off();
+    });
   });
 });

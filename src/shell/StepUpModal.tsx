@@ -8,7 +8,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, auth, onStepUp } from "../lib/api";
 import { signChallenge, webauthnSupported } from "../lib/webauthn";
-import { Button, FieldShell, Modal, cx } from "../ui/controls";
+import { Button, FieldShell, MenuButton, Modal, cx, type MenuItem } from "../ui/controls";
 
 let waiting: { promise: Promise<boolean>; resolve: (ok: boolean) => void } | null = null;
 let setShown: ((shown: boolean) => void) | null = null;
@@ -47,6 +47,18 @@ export function StepUpModal() {
 }
 
 type Method = "totp" | "recovery_code";
+
+/** The other ways to pass a second step: a button for one, a menu for more. */
+export function OtherWays({ ways, disabled }: { ways: MenuItem[]; disabled?: boolean }) {
+  const only = ways.length === 1 ? ways[0]! : null;
+  if (only)
+    return (
+      <Button kind="ghost" onClick={only.onSelect} disabled={disabled} {...only.data}>
+        {only.label}
+      </Button>
+    );
+  return ways.length ? <MenuButton items={ways} title="Other ways to confirm" label="Try another way" icon="chevron-down" kind="ghost" size="md" placement="bottom-start" /> : null;
+}
 
 function StepUpForm({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
   const [method, setMethod] = useState<Method>("totp");
@@ -118,23 +130,21 @@ function StepUpForm({ onDone, onCancel }: { onDone: () => void; onCancel: () => 
             autoFocus
           />
         </FieldShell>
-        <div className="row-links">
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => {
-              setMethod(method === "totp" ? "recovery_code" : "totp");
-              setCode("");
-              setError(null);
-            }}
-          >
-            {method === "totp" ? "Use a recovery code" : "Use an authenticator code"}
-          </button>
-          {hasKeys && (
-            <button type="button" className="link-btn" onClick={() => void withKey()} disabled={busy} data-step-up-key>
-              Use a security key
-            </button>
-          )}
+        <div className="other-ways">
+          <OtherWays
+            disabled={busy}
+            ways={[
+              {
+                label: method === "totp" ? "Use a recovery code" : "Use an authenticator code",
+                onSelect: () => {
+                  setMethod(method === "totp" ? "recovery_code" : "totp");
+                  setCode("");
+                  setError(null);
+                },
+              },
+              ...(hasKeys ? [{ label: "Use a security key", onSelect: () => void withKey(), data: { "data-step-up-key": "" } }] : []),
+            ]}
+          />
         </div>
         <div className="form-actions">
           <Button kind="ghost" onClick={onCancel}>

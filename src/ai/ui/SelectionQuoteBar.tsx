@@ -20,6 +20,15 @@ export function SelectionQuoteBar({
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const commentFormRef = useRef<HTMLFormElement>(null);
+
+  const closeAll = () => {
+    window.getSelection()?.removeAllRanges();
+    setCommenting(false);
+    setComment("");
+    setPos(null);
+  };
 
   useEffect(() => {
     const update = () => {
@@ -54,16 +63,41 @@ export function SelectionQuoteBar({
       });
     };
 
-    const clear = () => {
-      if (!commenting) setPos(null);
-    };
     document.addEventListener("selectionchange", update);
-    window.addEventListener("scroll", clear, true);
     return () => {
       document.removeEventListener("selectionchange", update);
-      window.removeEventListener("scroll", clear, true);
     };
   }, [containerRef, commenting]);
+
+  useEffect(() => {
+    if (!pos && !commenting) return;
+    const onScroll = (e: Event) => {
+      if (commentFormRef.current && e.target instanceof Node && commentFormRef.current.contains(e.target)) return;
+      if (commenting) closeAll();
+      else setPos(null);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target instanceof Node) {
+        if (commentFormRef.current?.contains(e.target) || popoverRef.current?.contains(e.target)) return;
+      }
+      if (commenting) closeAll();
+      else setPos(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeAll();
+    };
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [pos, commenting]);
 
   useEffect(() => {
     if (commenting) inputRef.current?.focus();
@@ -82,16 +116,10 @@ export function SelectionQuoteBar({
   /** A press on a button would end the selection it acts on. */
   const keepSelection = (e: React.MouseEvent) => e.preventDefault();
 
-  const closeAll = () => {
-    window.getSelection()?.removeAllRanges();
-    setCommenting(false);
-    setComment("");
-    setPos(null);
-  };
-
   if (commenting) {
     return createPortal(
       <form
+        ref={commentFormRef}
         className="quote-comment-pop"
         style={{ left: `${Math.max(150, Math.min(window.innerWidth - 160, pos.x))}px`, top: `${pos.y}px` }}
         onSubmit={(e) => {
@@ -106,7 +134,7 @@ export function SelectionQuoteBar({
           ref={inputRef}
           type="text"
           className="quote-comment-input"
-          placeholder="Comment… (↵ insert · ⌘↵ send)"
+          placeholder="Add a comment…"
           value={comment}
           onChange={(e) => setComment(e.target.value)}
           onKeyDown={(e) => {
@@ -121,19 +149,32 @@ export function SelectionQuoteBar({
             }
           }}
         />
-        <button type="submit" className="quote-comment-btn" data-tip="Insert into composer" aria-label="Insert into composer">
+        <button type="submit" className="quote-comment-btn" data-tip="Add to your message" data-tip-kbd="↵" aria-label="Add to your message">
           <Icon name="check" size={12} />
         </button>
-        <button type="button" className="quote-comment-btn" onClick={closeAll} aria-label="Cancel">
-          <Icon name="x" size={12} />
-        </button>
+        {onSendComment && (
+          <button
+            type="button"
+            className="quote-comment-btn"
+            onClick={() => {
+              const out = formatQuote(pos.text, comment);
+              closeAll();
+              onSendComment(out);
+            }}
+            data-tip="Send now"
+            data-tip-kbd="⌘↵"
+            aria-label="Send now"
+          >
+            <Icon name="arrow-up" size={12} />
+          </button>
+        )}
       </form>,
       document.body,
     );
   }
 
   return createPortal(
-    <div className="quote-popover" style={{ left: `${pos.x}px`, top: `${pos.y}px` }} role="toolbar" aria-label="Selection actions">
+    <div ref={popoverRef} className="quote-popover" style={{ left: `${pos.x}px`, top: `${pos.y}px` }} role="toolbar" aria-label="Selection actions">
       <button
         type="button"
         className="quote-pop-btn"

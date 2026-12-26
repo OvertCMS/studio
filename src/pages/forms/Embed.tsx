@@ -33,7 +33,7 @@ export function EmbedDialog({ form, onClose }: { form: Form; onClose: () => void
         {isLoopback(address) && (
           <p className="fm-callout">
             <Icon name="help" size={14} />
-            <span>This address works on this computer only. The published site posts to its own.</span>
+            <span>This address works on this computer only. The live site uses its own.</span>
           </p>
         )}
         {form.settings?.requireApiKey && (
@@ -54,7 +54,7 @@ export function EmbedDialog({ form, onClose }: { form: Form; onClose: () => void
               onChange={setKind}
               options={[
                 { value: "html", label: "HTML" },
-                { value: "fetch", label: "With fetch" },
+                { value: "fetch", label: "JavaScript" },
               ]}
             />
           }

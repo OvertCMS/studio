@@ -41,6 +41,9 @@
   min-height: 0;
   overflow: auto;
 }
+.fm-scroll > .skel {
+  padding: 4px 16px;
+}
 .fm-empty {
   display: flex;
   align-items: center;
@@ -351,6 +354,9 @@
   gap: 14px;
   min-height: 420px;
   align-content: start;
+}
+.fm-editor > .notice {
+  margin: 0;
 }
 .fm-editor > .segmented {
   justify-self: start;

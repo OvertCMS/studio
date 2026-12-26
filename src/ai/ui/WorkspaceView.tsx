@@ -13,7 +13,7 @@ import { useStore } from "../../lib/store";
 import { navigate } from "../../router";
 import { openPublish } from "../../shell/openPublish";
 import { Icon } from "../../ui/Icon";
-import { clearDraft, loadDraft, saveDraft } from "../drafts";
+import { clearDraft, createDraftSaver, loadDraft, type DraftSaver } from "../drafts";
 import { activeConfig } from "../keys";
 import { setPending, takeAttachments } from "../pending";
 import { newThread, saveThread } from "../threads";
@@ -50,26 +50,31 @@ function NewChat() {
   });
   const [keyModal, setKeyModal] = useState<null | { run: boolean }>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
-  const shownSite = useRef(site);
+  const [loadedSite, setLoadedSite] = useState(site);
+  const saver = useRef<DraftSaver | null>(null);
+  if (!saver.current) saver.current = createDraftSaver();
+  const switchingSite = loadedSite !== site;
+  // Flush any pending debounced draft synchronously on site switch or unmount.
+  useEffect(() => () => saver.current?.flush(), [site]);
   // A switch of site loads that site's draft or starts fresh.
   useEffect(() => {
-    if (shownSite.current === site) return;
-    shownSite.current = site;
+    if (!switchingSite) return;
+    setLoadedSite(site);
     const saved = site ? loadDraft(site, "new") : { text: "", attachments: [] };
     setText(saved.text);
     const picked = takeAttachments(site);
     setAttachments(picked.length ? picked : saved.attachments);
-  }, [site]);
+  }, [site, switchingSite]);
   useEffect(() => {
-    if (!site) return;
-    const timer = setTimeout(() => saveDraft(site, "new", text, attachments), 200);
-    return () => clearTimeout(timer);
-  }, [site, text, attachments]);
+    if (!site || switchingSite) return;
+    saver.current!.schedule(site, "new", text, attachments);
+  }, [site, text, attachments, switchingSite]);
 
   const send = () => {
     if (!text.trim() || !site) return;
     if (!activeConfig()) setKeyModal({ run: true });
     else {
+      saver.current?.cancel();
       clearDraft(site, "new");
       startChat(site, text, attachments);
     }
@@ -107,6 +112,7 @@ function NewChat() {
             onClose={() => setKeyModal(null)}
             onSaved={() => {
               if (keyModal.run && site) {
+                saver.current?.cancel();
                 clearDraft(site, "new");
                 startChat(site, text, attachments);
               }

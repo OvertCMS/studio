@@ -14,18 +14,18 @@ import { desktop, isLocalCore } from "../desktop/desktop";
 import { createCloudProject, createCloudSite, isCloudMode, loadStudioTemplates, useCloud, type CloudStudioTemplate } from "../lib/cloud";
 import { store } from "../lib/store";
 import { navigate } from "../router";
-import { Button, FieldShell, Modal, cx } from "../ui/controls";
+import { Button, Empty, ExternalLink, FieldShell, Modal, Segmented, Skeleton, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
-import { Select, type SelectOption } from "../ui/Select";
+import { Select } from "../ui/Select";
 import { switchCloudProject } from "./cloudSession";
 import { switchSite } from "./site";
 
 type StartMode = "blank" | "template";
 type Step = "details" | "template";
 
-const START_MODE_OPTIONS: SelectOption<StartMode>[] = [
+const START_MODE_OPTIONS: { value: StartMode; label: string }[] = [
   { value: "blank", label: "Blank" },
-  { value: "template", label: "Start from template" },
+  { value: "template", label: "Template" },
 ];
 
 const NEW_PROJECT_TARGET = "__new_project__";
@@ -106,7 +106,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
 
   const projectOptions = [
     ...runningProjects.map((p) => ({ value: p.id, label: `${p.name} (${p.primaryDomain})` })),
-    { value: NEW_PROJECT_TARGET, label: "New project (separate Core)" },
+    { value: NEW_PROJECT_TARGET, label: "New project" },
   ];
 
   const createNow = async (starterBlueprint: string | undefined) => {
@@ -114,7 +114,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     setError(null);
     try {
       if (localMode) {
-        if (isSyncRunning()) throw new Error("Wait for Cloud sync to finish before creating a site.");
+        if (isSyncRunning()) throw new Error("Wait for publishing to finish before creating a site.");
         const res = await desktop.createLocalSite({
           name: name.trim(),
           slug: slug || undefined,
@@ -197,9 +197,11 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
       >
         <form id="new-site-template" className="fields new-site" onSubmit={(e) => void handleTemplateSubmit(e)} noValidate>
           {loadingTemplates ? (
-            <p className="template-empty">Loading templates…</p>
+            <Skeleton cards className="template-grid" />
           ) : templates.length === 0 ? (
-            <p className="template-empty">No templates could be loaded right now. Go back to start from a blank site.</p>
+            <Empty icon="layers" title="Templates could not load">
+              Go back to start from a blank site.
+            </Empty>
           ) : (
             <div className="template-grid" role="radiogroup" aria-label="Templates">
               {templates.map((tpl) => {
@@ -232,16 +234,16 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
                     <p className="template-card-summary">{tpl.summary}</p>
                     <div className="template-card-foot">
                       <span className="template-card-by">By {tpl.authorName || "OvertCMS"}</span>
-                      <span className="template-card-links">
+                      <span className="template-card-links" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                         {credit && (
-                          <a className="template-card-link" href={credit.url} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
-                            Inspired by {credit.name} ↗
-                          </a>
+                          <ExternalLink href={credit.url}>
+                            Inspired by {credit.name}
+                          </ExternalLink>
                         )}
                         {showDemo && tpl.demoUrl && (
-                          <a className="template-card-link" href={tpl.demoUrl} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
-                            Live demo ↗
-                          </a>
+                          <ExternalLink href={tpl.demoUrl}>
+                            Live demo
+                          </ExternalLink>
                         )}
                       </span>
                     </div>
@@ -278,14 +280,14 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
     >
       <form id="new-site" className="fields new-site" onSubmit={(e) => void handleDetailsSubmit(e)} noValidate>
         {!localMode && runningProjects.length > 1 && (
-          <FieldShell label="Project" htmlFor="new-site-project" help="Choose which CMS engine hosts this site, or start a separate one.">
+          <FieldShell label="Project" htmlFor="new-site-project" help="The Cloud project this site goes in.">
             <Select id="new-site-project" value={targetProjectId} options={projectOptions} onChange={setTargetProjectId} data-new-site-project="" />
           </FieldShell>
         )}
         <FieldShell label="Name" htmlFor="new-site-name">
           <input id="new-site-name" className="input" value={name} maxLength={120} autoFocus autoComplete="off" onChange={(e) => setName(e.target.value)} data-new-site-name="" />
         </FieldShell>
-        <FieldShell label={creatingNewProject ? "Address" : "Slug"} htmlFor="new-site-slug" aside="Optional" error={slugError}>
+        <FieldShell label={creatingNewProject ? "Address" : "Short name"} htmlFor="new-site-slug" aside="Optional" error={slugError}>
           <div className="input-group">
             <input
               id="new-site-slug"
@@ -302,7 +304,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
           </div>
         </FieldShell>
         <FieldShell label="Start from" htmlFor="new-site-starter">
-          <Select id="new-site-starter" value={startMode} options={START_MODE_OPTIONS} onChange={setStartMode} data-new-site-starter="" />
+          <Segmented id="new-site-starter" label="Start from" value={startMode} options={START_MODE_OPTIONS} onChange={setStartMode} />
         </FieldShell>
         {error && (
           <p className="field-error" role="alert">

@@ -2,10 +2,11 @@
  * Connecting an AI provider: pick it, paste the key (masked; a saved key shows its last four
  * characters only), test the connection (which also loads the provider's models), choose a model
  * and save. Used by the key modal (from Home and the chat) and by Settings → AI & models, which
- * adds "Session only", the Schema tier and "Wipe all keys".
+ * opens the same form in a dialog and adds "Session only", what the assistant may do, and deleting
+ * every key.
  */
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
-import { Button, FieldShell, HelpTip, Modal, Segmented, Switch, cx } from "../../ui/controls";
+import { useId, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { Badge, Button, ExternalLink, FieldShell, HelpTip, MenuButton, Modal, Segmented, Switch, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Combobox } from "../../ui/Select";
 import { isDesktop } from "../../desktop/desktop";
@@ -15,6 +16,7 @@ import { useUnsaved } from "../../lib/unsaved";
 import { configuredProviders, listedProviders, getKey, hasKey, keyHintOf, keysVersion, providerInfo, readSettings, removeKey, saveKey, setProviderSettings, setSessionOnly, startDemo, stopDemo, subscribeKeys, wipeKeys, writeSettings } from "../keys";
 import { testConnection } from "../providers";
 import { agentsAvailable } from "../agents";
+import { Confirm, Row, Section } from "../../pages/settings/kit";
 import { AgentList } from "./Agents";
 import type { ProviderConfig, ProviderId } from "../types";
 import "../../styles/chat.css";
@@ -25,12 +27,12 @@ export function useAiSettings() {
   return readSettings();
 }
 
-const sessionOnlyHelp = () => isDesktop() ? "Keeps keys until Studio closes, instead of in this computer's keychain." : "Keeps keys until this tab closes, instead of in this browser.";
+const sessionOnlyHelp = () => `Forget keys when ${isDesktop() ? "Studio" : "this tab"} closes.`;
 
 type Test = { state: "idle" } | { state: "testing" } | { state: "ok"; models: number } | { state: "error"; message: string };
 
 /** One provider's key, address, model, Test connection and Save. */
-export function ProviderForm({ provider, onSaved, compact = false }: { provider: ProviderId; onSaved?: (cfg: ProviderConfig) => void; compact?: boolean }) {
+export function ProviderForm({ provider, onSaved }: { provider: ProviderId; onSaved?: (cfg: ProviderConfig) => void }) {
   const settings = useAiSettings();
   const info = providerInfo(provider);
   const saved = settings.providers[provider] ?? {};
@@ -45,7 +47,8 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
   const [models, setModels] = useState<string[]>(saved.models ?? []);
   const [test, setTest] = useState<Test>({ state: "idle" });
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
+  // Before paint, so another provider never shows the last one's values.
+  useLayoutEffect(() => {
     setKey("");
     setBaseUrl(saved.baseUrl ?? (provider === "custom" ? "http://localhost:11434/v1" : ""));
     setModel(saved.model ?? info.defaultModel);
@@ -101,9 +104,9 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
   const options = [...new Set([...info.suggestions, ...models])];
   const canTest = provider === "custom" ? /^https?:\/\//i.test(baseUrl.trim()) : Boolean(key.trim() || hasSavedKey);
   return (
-    <div className={cx("ai-form", compact && "compact")} data-provider-form={provider}>
+    <div className="ai-form" data-provider-form={provider}>
       {provider === "custom" && (
-        <FieldShell label="Base URL" htmlFor={`${id}-base`} help={cloud ? "Public OpenAI-compatible address ending in /v1. Requests are proxied securely from OvertCMS Cloud." : "The server's OpenAI-compatible address, ending in /v1. It must allow requests from this page (CORS)."}>
+        <FieldShell label="Server address" htmlFor={`${id}-base`} help={`An OpenAI-compatible address ending in /v1${cloud ? ". It must be public" : ""}.`}>
           <input
             id={`${id}-base`}
             className="input mono"
@@ -122,12 +125,12 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
       <FieldShell
         label="API key"
         htmlFor={`${id}-key`}
-        help={cloud ? "Encrypted at rest in your OvertCMS Cloud account and used only to proxy your model requests." : `${info.keyRequired ? "" : "Optional. "}Stored in ${keptIn} only${info.keyRequired ? " and sent only to the provider" : ""}.`}
+        help={cloud ? "Stored encrypted in your OvertCMS Cloud account." : `${info.keyRequired ? "" : "Optional. "}Stored only in ${keptIn}.`}
         aside={
           info.keyUrl ? (
-            <a className="link-btn" href={info.keyUrl} target="_blank" rel="noopener noreferrer" data-ai-key-link={provider}>
+            <ExternalLink href={info.keyUrl} data-ai-key-link={provider}>
               Get a key
-            </a>
+            </ExternalLink>
           ) : undefined
         }
       >
@@ -146,7 +149,7 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
           data-ai-key=""
         />
       </FieldShell>
-      <FieldShell label="Model" htmlFor={`${id}-model`} help={info.listsModels ? "Test the connection to load this provider's models, or type any model id." : "Pick a suggested model or type any model id."}>
+      <FieldShell label="Model" htmlFor={`${id}-model`} help={info.listsModels ? "Test the connection to list every model, or type a model’s name." : "Pick a model or type its name."}>
         <Combobox id={`${id}-model`} className="mono" value={model} onChange={setModel} suggestions={options} placeholder={info.listsModels ? "Test to load models" : info.defaultModel} data-ai-model="" />
       </FieldShell>
       <div className="ai-form-foot">
@@ -156,7 +159,7 @@ export function ProviderForm({ provider, onSaved, compact = false }: { provider:
             <>
               <Icon name="check" size={14} />
               <span>
-                Connected · <span className="num">{test.models}</span> {test.models === 1 ? "model" : "models"}
+                Connected, <span className="num">{test.models}</span> {test.models === 1 ? "model" : "models"}
               </span>
             </>
           )}
@@ -186,10 +189,7 @@ function DemoForm({ onSaved }: { onSaved?: () => void }) {
   return (
     <div className="ai-form ai-demo" data-provider-form="demo">
       <p className="ai-demo-note">
-        Scripted replies, no key needed.
-        <HelpTip label="About the demo">
-          Try the chat, its tabs and approval cards before connecting a provider. The demo answers a few requests (rewrite the Home hero, add a block, draft a post, show a model, audit llms.txt, publish) by running Studio's real tools, so its changes are real drafts you can undo.
-        </HelpTip>
+        Try the chat with scripted replies. Its changes are real drafts you can undo.
       </p>
       <div className="ai-form-foot">
         <span className="ai-test" />
@@ -232,7 +232,7 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
           <>
             <section className="ai-accounts" data-ai-accounts="">
               <div className="ai-accounts-head">Use an account you already have</div>
-              <p className="muted small">Claude, ChatGPT, Gemini and others, signed in on this computer. Your plan pays; no key needed.</p>
+              <p className="muted small">AI apps signed in on this computer use your own plan. No key needed.</p>
               <AgentList
                 compact
                 onUsed={() => {
@@ -246,12 +246,11 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
             </div>
           </>
         )}
-        <div className="ai-modal-intro">
-          <p>{cloud ? "Encrypted in your OvertCMS Cloud vault." : agentsAvailable() ? "Your key stays on this computer." : "Your key stays in this browser."}</p>
-          {demo && (
+        {demo && (
+          <div className="ai-modal-intro">
+            <p>No key yet?</p>
             <Button
-              kind="quiet"
-              size="sm"
+              kind="outline"
               icon="sparkle"
               onClick={() => {
                 startDemo();
@@ -260,10 +259,10 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
               }}
               data-ai-try-demo=""
             >
-              No key? Try the demo
+              Try the demo
             </Button>
-          )}
-        </div>
+          </div>
+        )}
         <FieldShell label="Provider" htmlFor="ai-provider">
           <Segmented<ProviderId> id="ai-provider" value={provider} onChange={setProvider} options={providers.map((p) => ({ value: p.id, label: p.label }))} label="Provider" />
         </FieldShell>
@@ -289,49 +288,34 @@ export function KeySetupModal({ onClose, onSaved, initial }: { onClose: () => vo
 /** Settings → AI & models. */
 export function AiSettings() {
   const settings = useAiSettings();
-  const [open, setOpen] = useState<ProviderId | null>(null);
-  const [wiped, setWiped] = useState(false);
+  const [editing, setEditing] = useState<ProviderId | null>(null);
+  const [removing, setRemoving] = useState<ProviderId | "all" | null>(null);
   const ready = configuredProviders();
   const cloud = isCloudMode() && !agentsAvailable();
   const providers = listedProviders(Boolean(store.config.demo));
   const savedKeyCount = providers.filter((p) => p.id !== "demo" && hasKey(p.id)).length;
+  const nameOf = (id: ProviderId) => providers.find((p) => p.id === id)?.label ?? id;
+  const remove = async () => {
+    const why = removing === "all" ? await wipeKeys() : removing ? await removeKey(removing) : null;
+    if (why) store.toast(removing === "all" ? `Your keys were not deleted. ${why}` : `The key was not removed. ${why}`, "error");
+    setRemoving(null);
+  };
   return (
     <div className="ai-settings" data-ai-settings="">
       {agentsAvailable() && (
-        <section className="set-section" data-set-section="ai-accounts">
-          <header className="set-head with-desc">
-            <div className="set-head-text">
-              <div className="set-head-title">
-                <h3>Your AI accounts</h3>
-              </div>
-              <p className="set-head-desc">The coding agents signed in on this computer. Studio uses your own plan through them: no key, nothing to pay twice.</p>
-            </div>
-          </header>
+        <Section id="ai-accounts" title="Your AI accounts" desc="AI apps signed in on this computer. They use your own plan, so no key is needed.">
           <AgentList />
-        </section>
+        </Section>
       )}
-      <section className="set-section" data-set-section="providers">
-        <header className={cx("set-head", agentsAvailable() && "with-desc")}>
-          {agentsAvailable() ? (
-            <div className="set-head-text">
-              <div className="set-head-title">
-                <h3>API keys</h3>
-              </div>
-              <p className="set-head-desc">Or connect a provider with a key.</p>
-            </div>
-          ) : (
-            <h3>Providers</h3>
-          )}
-        </header>
+      <Section id="providers" title="Providers" desc="Connect an AI provider with your own key.">
         <ul className="ai-providers">
           {providers.map((p) => {
             const hasSaved = p.id !== "demo" && hasKey(p.id);
             const hint = keyHintOf(p.id);
             const on = ready.includes(p.id);
             const s = settings.providers[p.id];
-            const expanded = open === p.id;
             return (
-              <li key={p.id} className={cx("ai-provider", expanded && "open")} data-provider={p.id}>
+              <li key={p.id} className="ai-provider" data-provider={p.id}>
                 <div className="ai-provider-row">
                   <span className={cx("ai-dot", on && "on")} aria-hidden="true" />
                   <strong>{p.label}</strong>
@@ -339,84 +323,62 @@ export function AiSettings() {
                   <span className="mono muted ai-provider-model" data-tip={on ? s?.model : undefined} data-tip-overflow="">
                     {on ? s?.model : ""}
                   </span>
-                  <span className="ai-provider-status">{on && settings.active === p.id && <span className="badge badge-live">In use</span>}</span>
+                  <span className="ai-provider-status">{on && settings.active === p.id && <Badge tone="live">In use</Badge>}</span>
                   <span className="ai-provider-actions">
                     {on && settings.active !== p.id && (
-                      <Button size="sm" kind="ghost" onClick={() => writeSettings({ active: p.id })} data-use-provider={p.id}>
+                      <Button kind="outline" onClick={() => writeSettings({ active: p.id })} data-use-provider={p.id}>
                         Use
                       </Button>
                     )}
-                    {hasSaved && <Button size="sm" kind="quiet" icon="trash" title={`Remove the ${p.label} key`} onClick={() => void removeKey(p.id).then((why) => why && store.toast(`The key was not removed. ${why}`, "error"))} data-remove-key={p.id} />}
-                    <Button size="sm" kind="outline" onClick={() => setOpen(expanded ? null : p.id)} data-edit-provider={p.id}>
-                      {expanded ? "Close" : on ? "Edit" : "Connect"}
+                    <Button kind="outline" onClick={() => setEditing(p.id)} aria-haspopup="dialog" data-edit-provider={p.id}>
+                      {on ? "Edit" : "Connect"}
                     </Button>
+                    {hasSaved && <MenuButton size="md" title={`More for ${p.label}`} items={[{ label: "Remove key", icon: "trash", danger: true, onSelect: () => setRemoving(p.id), data: { "data-remove-key": p.id } }]} />}
                   </span>
                 </div>
-                {expanded && <ProviderForm provider={p.id} compact onSaved={() => setOpen(null)} />}
               </li>
             );
           })}
         </ul>
-      </section>
-      <section className="set-section" data-set-section="ai-keys">
-        <header className="set-head">
-          <h3>Keys</h3>
-        </header>
+      </Section>
+      <Section id="ai-keys" title="Keys" desc={cloud ? "Stored encrypted in your OvertCMS Cloud account." : `Stored only ${isDesktop() ? "on this computer" : "in this browser"}.`}>
         {!cloud && (
-          <div className="ai-setting-row">
-            <span className="ai-setting-label">
-              Session only
-              <HelpTip label="About Session only">{sessionOnlyHelp()} Turning it on or off moves the saved keys.</HelpTip>
-            </span>
+          <Row label="Session only" desc={sessionOnlyHelp()}>
             <Switch checked={settings.session} onChange={setSessionOnly} label="Session only" />
-          </div>
+          </Row>
         )}
-        <div className="ai-setting-row">
-          <span className="ai-setting-label">
-            Saved keys <span className="muted num">{savedKeyCount}</span>
-            <HelpTip label="About wiping keys">{cloud ? "Wiping deletes every encrypted API key stored in your OvertCMS Cloud account. Models and addresses stay." : `Wiping removes every saved key from this ${isDesktop() ? "computer" : "browser"}. Models and addresses stay.`}</HelpTip>
-          </span>
-          <Button
-            kind="danger"
-            size="md"
-            disabled={savedKeyCount === 0}
-            onClick={() => {
-              setWiped(true);
-              void wipeKeys().then((why) => why && store.toast(`The keys were not wiped from OvertCMS Cloud. ${why}`, "error"));
-            }}
-            data-wipe-keys=""
-          >
-            {wiped && savedKeyCount === 0 ? "Wiped" : "Wipe all keys"}
+        <Row label="Delete all keys" desc={savedKeyCount === 0 ? "No keys saved." : savedKeyCount === 1 ? "1 key saved." : `${savedKeyCount} keys saved.`}>
+          <Button kind="danger" disabled={savedKeyCount === 0} onClick={() => setRemoving("all")} data-wipe-keys="">
+            Delete all keys
           </Button>
-        </div>
-      </section>
-      <section className="set-section" data-set-section="ai-tools">
-        <header className="set-head">
-          <h3>Tools</h3>
-        </header>
-        <div className="ai-setting-row">
-          <span className="ai-setting-label">
-            Web search
-            <HelpTip label="About web search">Allows providers with native web search (Anthropic, OpenRouter) to search the web while building. All providers can also use web_fetch on public URLs.</HelpTip>
-          </span>
+        </Row>
+      </Section>
+      <Section id="ai-tools" title="Tools" desc="What the assistant may do while it works.">
+        <Row label="Web search" desc="Search the web with Anthropic and OpenRouter models.">
           <Switch checked={settings.webSearch} onChange={(v) => writeSettings({ webSearch: v })} label="Web search" />
-        </div>
-        <div className="ai-setting-row">
-          <span className="ai-setting-label">
-            Schema changes
-            <HelpTip label="About schema changes">New or changed models and components. Publishing, unpublishing, permanent deletes, batches, site imports and the agent switch still ask first.</HelpTip>
-          </span>
+        </Row>
+        <Row label="Content structure" desc="Adding or changing content types and components. Publishing and deleting always ask first.">
           <Segmented<"confirm" | "auto">
             value={settings.schemaTier}
             onChange={(v) => writeSettings({ schemaTier: v })}
-            label="Schema changes"
+            label="Content structure"
             options={[
               { value: "confirm", label: "Ask first" },
-              { value: "auto", label: "Run at once" },
+              { value: "auto", label: "Allow" },
             ]}
           />
-        </div>
-      </section>
+        </Row>
+      </Section>
+      {editing && (
+        <Modal title={ready.includes(editing) ? nameOf(editing) : `Connect ${nameOf(editing)}`} onClose={() => setEditing(null)} width={480}>
+          <ProviderForm provider={editing} onSaved={() => setEditing(null)} />
+        </Modal>
+      )}
+      {removing && (
+        <Confirm title={removing === "all" ? "Delete all saved keys?" : `Remove the ${nameOf(removing)} key?`} action={removing === "all" ? "Delete all keys" : "Remove key"} onClose={() => setRemoving(null)} onConfirm={remove}>
+          {removing === "all" ? "The assistant stops working with every provider here until you add a key again." : `The assistant cannot use ${nameOf(removing)} until you add a key again.`}
+        </Confirm>
+      )}
     </div>
   );
 }

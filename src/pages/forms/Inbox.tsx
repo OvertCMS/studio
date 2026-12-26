@@ -11,7 +11,7 @@ import { store, useStore } from "../../lib/store";
 import { allows } from "../../lib/permissions";
 import type { Form, FormCounts, FormSubmission, SubmissionBulkAction, SubmissionExportFormat, SubmissionQuery, SubmissionStatus } from "../../lib/types";
 import { follow, navigate } from "../../router";
-import { Badge, Button, Empty, MenuButton, Popover, SearchBox, cx } from "../../ui/controls";
+import { Badge, Button, Empty, MenuButton, NoMatch, Popover, SearchBox, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Confirm, Loading, Time, cancelled, errorText } from "../settings/kit";
 import { EmbedDialog } from "./Embed";
@@ -172,7 +172,18 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
         </div>
       </>
     );
-  if (!data) return <Loading />;
+  if (!data)
+    return (
+      <>
+        <header className="page-bar fm-bar" data-tauri-drag-region="deep">
+          {back}
+          <h1>Forms</h1>
+        </header>
+        <div className="fm-scroll">
+          <Loading rows={6} />
+        </div>
+      </>
+    );
 
   const { form, counts } = data;
   const all = rows.length > 0 && rows.every((r) => ticked.has(r.id));
@@ -183,6 +194,14 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
     setTicked(next);
   };
   const ids = [...ticked];
+  const clear = () => {
+    setStatus(null);
+    setStarred(false);
+    setTyped("");
+    setQ("");
+  };
+  /** Nothing was ever sent: there is nothing to search or filter. */
+  const none = !filtered && rows.length === 0 && counts.total === 0 && !SUBMISSION_STATUSES.some((x) => counts[x.value] > 0);
   const filters: { value: SubmissionStatus | null; label: string; n: number }[] = [{ value: null, label: "All", n: counts.total }, ...SUBMISSION_STATUSES.map((x) => ({ value: x.value, label: x.label, n: counts[x.value] }))];
 
   return (
@@ -194,7 +213,6 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
         </h1>
         {form.status !== "active" && <StatusMark status={form.status} />}
         <span className="page-bar-fill" />
-        <Button kind="quiet" icon="refresh" title="Refresh" disabled={busy} onClick={() => void load()} data-form-refresh="" />
         <Button kind="outline" icon="code" onClick={() => setDialog("embed")} data-form-code="">
           Use on the site
         </Button>
@@ -205,41 +223,39 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
           title={filtered ? "Export what the filters show" : "Export every submission"}
           label="Export"
           items={[
-            { label: "CSV", hint: "Spreadsheets", onSelect: () => void exportAs("csv") },
+            { label: "CSV, for spreadsheets", onSelect: () => void exportAs("csv") },
             { label: "JSON", onSelect: () => void exportAs("json") },
-            { label: "NDJSON", hint: "One a line", onSelect: () => void exportAs("ndjson") },
+            { label: "JSON, one submission per line", onSelect: () => void exportAs("ndjson") },
           ]}
         />
-        {canManage && (
-          <MenuButton
-            size="md"
-            title="More"
-            items={[
-              { label: "Edit form", icon: "settings", onSelect: () => setDialog("edit") },
-              "-",
-              { label: "Delete form", icon: "trash", danger: true, onSelect: () => setDialog("delete") },
-            ]}
-          />
-        )}
+        <MenuButton
+          size="md"
+          title="More"
+          items={[
+            { label: "Refresh", icon: "refresh", disabled: busy, onSelect: () => void load(), data: { "data-form-refresh": "" } },
+            ...(canManage
+              ? ([{ label: "Edit form", icon: "settings", onSelect: () => setDialog("edit") }, "-", { label: "Delete form", icon: "trash", danger: true, onSelect: () => setDialog("delete") }] as const)
+              : []),
+          ]}
+        />
       </header>
       <div className={cx("fm-split", current && "open")}>
         <section className="fm-list" aria-label="Submissions">
           {ids.length > 0 ? (
             <div className="fm-tools" data-bulk={ids.length}>
               <span className="fm-ticked num">{ids.length} selected</span>
-              <Button size="sm" kind="outline" disabled={busy} onClick={() => void bulk("mark_read", ids)} data-bulk-read="">
+              <Button kind="outline" disabled={busy} onClick={() => void bulk("mark_read", ids)} data-bulk-read="">
                 Mark read
               </Button>
-              <Button size="sm" kind="outline" disabled={busy} onClick={() => void bulk("archive", ids)} data-bulk-archive="">
+              <Button kind="outline" disabled={busy} onClick={() => void bulk("archive", ids)} data-bulk-archive="">
                 Archive
-              </Button>
-              <Button size="sm" kind="outline" disabled={busy} onClick={() => void bulk("mark_spam", ids)} data-bulk-spam="">
-                Spam
               </Button>
               <MenuButton
                 title="More actions"
+                size="md"
                 items={[
                   { label: "Mark new", icon: "mail", onSelect: () => void bulk("mark_new", ids) },
+                  { label: "Mark as spam", icon: "warning", disabled: busy, onSelect: () => void bulk("mark_spam", ids), data: { "data-bulk-spam": "" } },
                   { label: "Star", icon: "star-fill", onSelect: () => void bulk("star", ids) },
                   { label: "Unstar", icon: "star", onSelect: () => void bulk("unstar", ids) },
                   "-",
@@ -247,54 +263,49 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
                 ]}
               />
               <span className="modal-foot-fill" />
-              <Button size="sm" kind="quiet" icon="x" title="Clear selection" onClick={() => setTicked(new Set())} />
+              <Button kind="quiet" icon="x" title="Clear selection" onClick={() => setTicked(new Set())} />
             </div>
-          ) : (
+          ) : none ? null : (
             <div className="fm-tools">
               <div className="fm-filters" role="radiogroup" aria-label="Status">
                 {filters.map((f) => (
                   <button key={f.label} type="button" role="radio" aria-checked={status === f.value} className={cx("fm-filter", status === f.value && "on")} onClick={() => setStatus(f.value)} data-status-filter={f.value ?? "all"}>
                     {f.label}
-                    <span className="num">{f.n.toLocaleString()}</span>
+                    {f.n > 0 && <span className="num">{f.n.toLocaleString()}</span>}
                   </button>
                 ))}
                 <button type="button" className={cx("fm-filter", starred && "on")} aria-pressed={starred} aria-label={`Starred, ${counts.starred}`} data-tip="Starred only" onClick={() => setStarred(!starred)} data-starred-filter="">
                   <Icon name={starred ? "star-fill" : "star"} size={14} />
-                  <span className="num">{counts.starred.toLocaleString()}</span>
+                  {counts.starred > 0 && <span className="num">{counts.starred.toLocaleString()}</span>}
                 </button>
               </div>
+              {filtered && rows.length > 0 && (
+                <Button kind="outline" onClick={clear} data-clear-filters="">
+                  Clear filters
+                </Button>
+              )}
               <div className="fm-search">
                 <SearchBox value={typed} onChange={setTyped} placeholder="Search submissions" />
-                {columns.length > 1 && <Button size="md" kind="quiet" icon="table" title="Columns" aria-haspopup="dialog" aria-expanded={Boolean(columnsAt)} onClick={(e) => setColumnsAt(e.currentTarget.getBoundingClientRect())} data-form-columns="" />}
+                {columns.length > 1 && <Button kind="quiet" icon="table" title="Columns" aria-haspopup="dialog" aria-expanded={Boolean(columnsAt)} onClick={(e) => setColumnsAt(e.currentTarget.getBoundingClientRect())} data-form-columns="" />}
               </div>
             </div>
           )}
           <div className="fm-scroll">
             {rows.length === 0 ? (
               <div className="fm-empty">
-                <Empty
-                  icon="forms"
-                  title={filtered ? "Nothing matches" : "No submissions yet"}
-                  action={
-                    filtered ? (
-                      <Button
-                        kind="outline"
-                        onClick={() => {
-                          setStatus(null);
-                          setStarred(false);
-                          setTyped("");
-                          setQ("");
-                        }}
-                      >
-                        Show all
-                      </Button>
-                    ) : (
-                      <Button kind="outline" icon="code" onClick={() => setDialog("embed")}>
+                {filtered ? (
+                  <NoMatch title="No submissions match" onClear={clear} />
+                ) : (
+                  <Empty
+                    icon="forms"
+                    title="No submissions yet"
+                    action={
+                      <Button kind="primary" icon="code" onClick={() => setDialog("embed")}>
                         Use on the site
                       </Button>
-                    )
-                  }
-                />
+                    }
+                  />
+                )}
               </div>
             ) : (
               <>
@@ -372,7 +383,7 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
                 </table>
                 {data.cursor && (
                   <div className="fm-more">
-                    <Button kind="outline" size="sm" disabled={busy} onClick={() => void load(data.cursor)} data-submissions-more="">
+                    <Button kind="outline" disabled={busy} onClick={() => void load(data.cursor)} data-submissions-more="">
                       {busy ? "Loading…" : "Load more"}
                     </Button>
                   </div>
@@ -427,7 +438,7 @@ export function Inbox({ slug, onUnsupported }: { slug: string; onUnsupported: (e
           }} />}
       {removing && (
         <Confirm title={removing.length === 1 ? "Delete this submission?" : `Delete ${NOUN(removing.length)}?`} action="Delete for good" onConfirm={() => bulk("delete", removing)} onClose={() => setRemoving(null)}>
-          It cannot be undone.
+          {removing.length === 1 ? "Its answers and notes are" : "Their answers and notes are"} lost. This cannot be undone.
         </Confirm>
       )}
     </>
@@ -452,7 +463,7 @@ export function DeleteForm({ form, onClose, onDeleted }: { form: Form; onClose: 
         }
       }}
     >
-      {n ? `Its ${NOUN(n)} ${n === 1 ? "goes" : "go"} too. ` : ""}The site’s form stops working. It cannot be undone.
+      {n ? `Its ${NOUN(n)} ${n === 1 ? "is" : "are"} deleted too, and the` : "The"} form on your site stops working. This cannot be undone.
     </Confirm>
   );
 }

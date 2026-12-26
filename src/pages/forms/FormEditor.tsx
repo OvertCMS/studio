@@ -38,7 +38,7 @@ function FieldsPart({ fields, issues, onChange }: { fields: FormField[]; issues:
   };
   return (
     <>
-      <p className="fm-note">Optional. They name the submissions’ columns, and required ones must be filled in. Steps and conditions stay in the site’s own form.</p>
+      <p className="fm-note">Optional. Each field becomes a column in the submissions.</p>
       <ul className="fm-fields" data-form-fields={fields.length}>
         {fields.map((f, i) => {
           const type = f.type ?? "text";
@@ -71,7 +71,7 @@ function FieldsPart({ fields, issues, onChange }: { fields: FormField[]; issues:
         })}
       </ul>
       {issues.fields && <p className="field-error">{issues.fields}</p>}
-      <Button kind="outline" size="sm" icon="plus" disabled={fields.length >= MAX_FIELDS} onClick={() => onChange([...fields, { key: "", type: "text" }])} data-form-field-add="">
+      <Button kind="outline" icon="plus" disabled={fields.length >= MAX_FIELDS} onClick={() => onChange([...fields, { key: "", type: "text" }])} data-form-field-add="">
         Add field
       </Button>
     </>
@@ -157,18 +157,9 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
       width={580}
       footer={
         <>
-          {(conflict || issues.form) && (
+          {issues.form && (
             <p className="fm-foot-error" role="alert">
-              {conflict ? (
-                <>
-                  Someone else changed this form.{" "}
-                  <button type="button" className="link-btn" onClick={() => void latest()} data-form-latest="">
-                    Load their version
-                  </button>
-                </>
-              ) : (
-                issues.form
-              )}
+              {issues.form}
             </p>
           )}
           <span className="modal-foot-fill" />
@@ -176,7 +167,7 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
             Cancel
           </Button>
           <Button kind="primary" type="submit" form="form-editor" disabled={busy || !d.name.trim() || (Boolean(base) && !patch)} data-form-save="">
-            {busy ? "Saving…" : base ? "Save" : "Create"}
+            {busy ? "Saving…" : base ? "Save" : "Create form"}
           </Button>
         </>
       }
@@ -191,6 +182,14 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
         }}
         data-form-editor={base ? "edit" : "create"}
       >
+        {conflict && (
+          <div className="notice" role="alert">
+            <span>Someone else changed this form. Loading their version replaces your edits.</span>
+            <Button kind="outline" disabled={busy} onClick={() => void latest()} data-form-latest="">
+              Load their version
+            </Button>
+          </div>
+        )}
         <Segmented<Part>
           label="Part"
           value={part}
@@ -231,7 +230,7 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
             <FieldShell label="Then go to" htmlFor="form-redirect" error={issues.redirectUrl} help="A page to open after sending. Empty: stay on the page.">
               <TextInput id="form-redirect" value={d.redirectUrl} placeholder="/thanks" onChange={(v) => set({ redirectUrl: v ?? "" })} />
             </FieldShell>
-            <FieldShell label="Email new submissions to" error={issues.notifyEmails} help="Needs email sending set up on this Core.">
+            <FieldShell label="Email new submissions to" error={issues.notifyEmails} help="Email sending must be set up on your server first.">
               <TagInput value={d.notifyEmails} max={MAX_NOTIFY} label="Add an email address" onChange={(notifyEmails) => set({ notifyEmails })} />
             </FieldShell>
           </div>
@@ -242,7 +241,7 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
             <FieldShell label="Spam trap field" htmlFor="form-honeypot" error={issues.honeypotField} className="w-half" help="An input people never see. A submission that fills it in goes to Spam.">
               <TextInput id="form-honeypot" className="mono" value={d.honeypotField} maxLength={64} placeholder="_gotcha" onChange={(v) => set({ honeypotField: v ?? "" })} />
             </FieldShell>
-            <FieldShell label="Least time to fill in" htmlFor="form-min" error={issues.minSubmitSeconds} aside="seconds" className="w-half" help="Sent faster than this goes to Spam. The site’s form must send the token Core gives it when the page loads.">
+            <FieldShell label="Least time to fill in" htmlFor="form-min" error={issues.minSubmitSeconds} aside="seconds" className="w-half" help="Anything sent faster goes to Spam. Copy the form’s code again after you change this.">
               <TextInput id="form-min" value={d.minSubmitSeconds} placeholder="0" onChange={(v) => set({ minSubmitSeconds: v ?? "" })} />
             </FieldShell>
             <FieldShell label="From one visitor" htmlFor="form-rate" error={issues.rateLimitPerMinute} aside="a minute" className="w-half">
@@ -272,7 +271,7 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
                 <FieldShell label="Site key" htmlFor="form-site-key" error={issues.captchaSiteKey} className="w-half">
                   <TextInput id="form-site-key" className="mono" value={d.captchaSiteKey} maxLength={256} onChange={(v) => set({ captchaSiteKey: v ?? "" })} />
                 </FieldShell>
-                <FieldShell label="Secret key" htmlFor="form-secret" error={issues.captchaSecret} className="w-half" help="Kept encrypted, and never shown again.">
+                <FieldShell label="Secret key" htmlFor="form-secret" error={issues.captchaSecret} className="w-half" help="Stored encrypted and never shown again.">
                   <input id="form-secret" className="input mono" type="password" autoComplete="off" value={d.captchaSecret} placeholder={base?.hasCaptchaSecret ? "Saved. Type to replace" : ""} onChange={(e) => set({ captchaSecret: e.target.value })} />
                 </FieldShell>
               </>
@@ -280,7 +279,7 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
             <div className="fm-switches">
               <SwitchField id="form-strict" label="Only the listed fields" help="Refuse a submission with any other field." checked={d.strictFields} onChange={(strictFields) => set({ strictFields })} />
               <SwitchField id="form-key" label="Need an API key" help="For a server that posts for the site. A browser cannot send one safely." checked={d.requireApiKey} onChange={(requireApiKey) => set({ requireApiKey })} />
-              <SwitchField id="form-ip" label="Keep IP addresses" help="Off: only a fingerprint that cannot be read back." checked={d.storeRawIp} onChange={(storeRawIp) => set({ storeRawIp })} />
+              <SwitchField id="form-ip" label="Keep IP addresses" help="When off, repeat visitors are still recognised without the address." checked={d.storeRawIp} onChange={(storeRawIp) => set({ storeRawIp })} />
             </div>
           </div>
         )}
@@ -289,7 +288,7 @@ export function FormEditor({ form, onClose, onSaved }: { form: Form | null; onCl
   );
 }
 
-/** The form's status, as a dot and a word. */
+/** The form's status, as an icon and a word. */
 export function StatusMark({ status }: { status: FormStatus }) {
   return (
     <span className={`fm-status fm-status-${status}`} data-form-status={status}>

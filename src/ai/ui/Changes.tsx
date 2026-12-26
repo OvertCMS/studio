@@ -1,17 +1,19 @@
 /**
  * The browser's Changes tab, in the grammar of the chat's Edited card: every unpublished change as
  * one quiet row (its icon, its name, its address muted, the words it adds and removes in green and
- * red), opening to a unified diff of its fields: a − line for what is live, a + line for the
- * draft, the words that changed marked inside them. History, Scheduled and Trash are quiet
- * sub-tabs over the same rows (Lifecycle.tsx).
+ * red). A row opens its own view, in place of the list: a unified diff of its fields, a − line for
+ * what is live, a + line for the draft, the words that changed marked inside them. History,
+ * Scheduled and Trash are quiet sub-tabs over the same rows (Lifecycle.tsx).
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { entryDiff } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
 import { store, useStore, type Entry, type PublishItem, type View } from "../../lib/store";
-import { isWorkspaceAvailable, useWorkspacePreview, refreshPreview } from "../../lib/workspace";
+import { isWorkspaceAvailable, isWorkspaceForSite, useWorkspacePreview, refreshPreview } from "../../lib/workspace";
 import type { Data } from "../../lib/types";
 import { openPublish } from "../../shell/openPublish";
+import { viewOf } from "../../shell/site";
+import { Confirm } from "../../pages/settings/kit";
 import { Button, Empty, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { LocaleTag } from "../../shell/LocaleTag";
@@ -146,19 +148,17 @@ export function UnifiedDiff({
 // One row ---------------------------------------------------------------------------------------------
 
 /**
- * A row: a button that opens it (its icon, its name, its address and its counts, a chevron at the
- * end), with its quiet actions beside it, shown on hover and on focus. Open, its body follows.
+ * A row: a button that opens its view (its icon, its name, its address and its counts, a chevron at
+ * the end), with its quiet actions beside it, shown on hover and on focus.
  */
 export function ChangeRow({
   icon,
   title,
   meta,
   aside,
-  open,
-  onToggle,
-  toggleData,
+  onOpen,
+  openData,
   actions,
-  children,
   className,
   ...data
 }: {
@@ -166,12 +166,10 @@ export function ChangeRow({
   title: ReactNode;
   meta?: ReactNode;
   aside?: ReactNode;
-  open?: boolean;
-  onToggle?: () => void;
+  onOpen?: () => void;
   /** data-* attributes for the button that opens the row. */
-  toggleData?: Record<`data-${string}`, string | number | undefined>;
+  openData?: Record<`data-${string}`, string | number | undefined>;
   actions?: ReactNode;
-  children?: ReactNode;
   className?: string;
 } & Record<`data-${string}`, string | number | undefined>) {
   const inner = (
@@ -184,15 +182,15 @@ export function ChangeRow({
     </>
   );
   return (
-    <li className={cx("chg", open && "open", className)} {...data}>
+    <li className={cx("chg", className)} {...data}>
       <div className="chg-row">
-        {onToggle ? (
-          <button type="button" className="chg-toggle" aria-expanded={Boolean(open)} onClick={onToggle} data-change-toggle="" {...toggleData}>
+        {onOpen ? (
+          <button type="button" className="chg-open" onClick={onOpen} data-change-toggle="" {...openData}>
             {inner}
             <Icon name="chevron-right" size={14} className="chg-chev" />
           </button>
         ) : (
-          <div className="chg-toggle">
+          <div className="chg-open">
             {inner}
             <span className="chg-chev" aria-hidden="true" />
           </div>
@@ -200,8 +198,42 @@ export function ChangeRow({
         {/* Always there, so every row's counts and chevron line up whether it has actions or not. */}
         <span className="chg-actions">{actions}</span>
       </div>
-      {open && children && <div className="chg-body">{children}</div>}
     </li>
+  );
+}
+
+/** What a row opened, in place of the list: its name and actions, then what changed. */
+export function ChangeDetail({
+  title,
+  meta,
+  aside,
+  actions,
+  children,
+  ...data
+}: { title: ReactNode; meta?: ReactNode; aside?: ReactNode; actions?: ReactNode; children: ReactNode } & Record<`data-${string}`, string | number | undefined>) {
+  return (
+    <section className="chg-detail" {...data}>
+      <div className="chg-detail-head">
+        <h3>{title}</h3>
+        {meta && <span className="chg-meta">{meta}</span>}
+        <span className="chg-fill" />
+        {aside}
+        {actions && <span className="chg-detail-actions">{actions}</span>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** Back from what a row opened to the list. It takes the focus the row had. */
+export function BackToList({ label, onBack }: { label: string; onBack: () => void }) {
+  return (
+    <div>
+      <button type="button" className="btn btn-ghost btn-md chg-back" onClick={onBack} autoFocus data-change-back="">
+        <Icon name="chevron-left" size={16} />
+        {label}
+      </button>
+    </div>
   );
 }
 
@@ -269,59 +301,82 @@ function linesOf(e: Entry, kind: PublishItem["kind"]): FieldLine[] {
   });
 }
 
-function DraftRow({ item, open, onToggle, onShow }: { item: PublishItem; open: boolean; onToggle: () => void; onShow: (v: View) => void }) {
+const canvasView = (e: Entry): View | null => (store.pathOf(e) ? viewOf(store, e) : null);
+const KIND: Record<"new" | "deleted", string> = { new: "New", deleted: "Deleted" };
+
+/** A draft's address and how it stands: the same on its row and at the head of its view. */
+function draftParts({ entry: e, kind, takenDown }: PublishItem) {
+  const path = store.pathOf(e);
+  return {
+    title: (
+      <>
+        {store.label(e)}
+        <LocaleTag entry={e} />
+      </>
+    ),
+    meta: path ? <span className="mono">{path}</span> : store.postType(e.postType)?.singularName,
+    status: kind === "changed" ? null : <span className="chg-status">{takenDown ? "Taken down" : KIND[kind]}</span>,
+  };
+}
+
+function DraftActions({ item: { entry: e, kind }, onShow, onRevert }: { item: PublishItem; onShow: (v: View) => void; onRevert: () => void }) {
   const s = useStore();
-  const { entry: e, kind } = item;
-  const path = s.pathOf(e);
-  const pages = s.model.pages;
-  const page = Boolean(pages && e.postType === pages.postType);
-  const view: View | null = path ? (page ? { kind: "page", id: e.id } : { kind: "entry", postType: e.postType, id: e.id }) : null;
-  const words = useMemo(
-    () => entryWords(kind === "new" ? null : { data: e.published ?? {} }, kind === "deleted" ? null : { data: e.data }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [e.data, e.published, kind],
-  );
-  const lines = open && kind !== "deleted" ? linesOf(e, kind) : [];
   const name = s.label(e);
+  const view = canvasView(e);
+  return (
+    <>
+      {view && <RowAction icon="eye" label={`Show ${name} on the canvas`} onClick={() => onShow(view)} data-change-show={e.id} />}
+      {s.canEdit(e) && <RowAction icon="undo" label={kind === "deleted" ? `Restore ${name}` : kind === "new" ? `Discard ${name}` : `Revert ${name} to what is live`} onClick={onRevert} data-revert={e.id} />}
+    </>
+  );
+}
+
+const wordsOf = ({ entry: e, kind }: PublishItem) => entryWords(kind === "new" ? null : { data: e.published ?? {} }, kind === "deleted" ? null : { data: e.data });
+
+function DraftRow({ item, onOpen, ...rest }: { item: PublishItem; onOpen: () => void; onShow: (v: View) => void; onRevert: () => void }) {
+  const { entry: e, kind } = item;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const words = useMemo(() => wordsOf(item), [e.data, e.published, kind]);
+  const { title, meta, status } = draftParts(item);
+  const page = e.postType === store.model.pages?.postType;
   return (
     <ChangeRow
       icon={<Icon name={kind === "deleted" ? "trash" : page ? "pages" : "file"} size={14} />}
-      title={<>{name}<LocaleTag entry={e} /></>}
-      meta={
+      title={title}
+      meta={meta}
+      aside={
         <>
-          {path ? <span className="mono">{path}</span> : s.postType(e.postType)?.singularName}
-          {kind !== "changed" && <span className="chg-kind"> · {item.takenDown ? "Taken down" : kind === "new" ? "New" : "Deleted"}</span>}
+          {status}
+          <Counts words={words} />
         </>
       }
-      aside={<Counts words={words} />}
-      open={open}
-      onToggle={onToggle}
-      actions={
-        <>
-          {view && <RowAction icon="eye" label={`Show ${name} on the canvas`} onClick={() => onShow(view)} data-change-show={e.id} />}
-          {s.canEdit(e) && (
-            <RowAction
-              icon="undo"
-              label={kind === "deleted" ? `Restore ${name}` : kind === "new" ? `Discard ${name}` : `Revert ${name} to what is live`}
-              onClick={() => revert(e, kind)}
-              data-revert={e.id}
-            />
-          )}
-        </>
-      }
+      onOpen={onOpen}
+      actions={<DraftActions item={item} {...rest} />}
       data-diff-entry={e.id}
       data-change-kind={kind}
-    >
+    />
+  );
+}
+
+function DraftDetail({ item, ...rest }: { item: PublishItem; onShow: (v: View) => void; onRevert: () => void }) {
+  const { entry: e, kind } = item;
+  const { title, meta, status } = draftParts(item);
+  const lines = kind === "deleted" ? [] : linesOf(e, kind);
+  return (
+    <ChangeDetail title={title} meta={meta} aside={status} actions={<DraftActions item={item} {...rest} />} data-diff-entry={e.id} data-change-kind={kind}>
       {kind === "deleted" ? (
         <p className="chg-note change-note">Comes off the site when published.</p>
       ) : lines.length === 0 ? (
         <p className="chg-note change-note">Only its order or hidden details changed.</p>
       ) : (
-        <UnifiedDiff lines={lines} label={`Changes to ${name}`} />
+        <UnifiedDiff lines={lines} label={`Changes to ${store.label(e)}`} />
       )}
-    </ChangeRow>
+    </ChangeDetail>
   );
 }
+
+/** The row of the site's own code, which has no entry. */
+const SITE_CODE = "site-code";
 
 type ChangesList = "drafts" | "history" | "scheduled" | "trash";
 
@@ -339,21 +394,19 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
   const s = useStore();
   const wsPreview = useWorkspacePreview();
   const items = s.pending;
-  const hasCodeChanges = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const matchesSite = isWorkspaceForSite(wsPreview, s.slug);
+  const hasCodeChanges = isWorkspaceAvailable() && matchesSite && wsPreview.hasUnpublishedCode;
   const totalDraftCount = items.length + (hasCodeChanges ? 1 : 0);
-  const [codeOpen, setCodeOpen] = useState(true);
   const [list, setList] = useState<ChangesList>("drafts");
-  // Open: what View changes pointed at, or the only change there is.
-  const [open, setOpen] = useState<Set<string>>(() => {
-    const ids = focusedIds(rt);
-    return new Set(ids.length ? ids : items.length === 1 ? [items[0]!.entry.id] : []);
-  });
+  // Opened in place of the list: a row, or every entry View changes pointed at.
+  const [viewing, setViewing] = useState<string[]>(() => focusedIds(rt));
+  const [reverting, setReverting] = useState<PublishItem | null>(null);
   const seq = rt?.focus?.seq ?? 0;
   useEffect(() => {
     const ids = focusedIds(rt);
     if (ids.length) {
       setList("drafts");
-      setOpen(new Set(ids));
+      setViewing(ids);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seq]);
@@ -362,7 +415,7 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
     () =>
       items.reduce<Words>(
         (n, i) => {
-          const w = entryWords(i.kind === "new" ? null : { data: i.entry.published ?? {} }, i.kind === "deleted" ? null : { data: i.entry.data });
+          const w = wordsOf(i);
           return { added: n.added + w.added, removed: n.removed + w.removed };
         },
         { added: 0, removed: 0 },
@@ -375,20 +428,33 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
     { id: "scheduled", label: "Scheduled" },
     { id: "trash", label: "Trash" },
   ];
-  const toggle = (id: string) =>
-    setOpen((o) => {
-      const next = new Set(o);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const shown = items.filter((i) => viewing.includes(i.entry.id));
+  const codeShown = hasCodeChanges && viewing.includes(SITE_CODE);
+  const back = () => {
+    const from = viewing[0];
+    setViewing([]);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-changes] [data-diff-entry="${CSS.escape(from ?? "")}"] [data-change-toggle]`)?.focus());
+  };
+  // Restoring what was deleted loses nothing; the others drop work, so they ask.
+  const askRevert = (i: PublishItem) => (i.kind === "deleted" ? revert(i.entry, i.kind) : setReverting(i));
+  const codeActions = (
+    <>
+      <RowAction icon="eye" label="Show the site on the canvas" onClick={() => onShow({ kind: "route", path: "/" })} data-change-show={SITE_CODE} />
+      {s.allows("entries.publish") && <RowAction icon="upload" label="Review and publish" onClick={openPublish} data-change-publish={SITE_CODE} />}
+    </>
+  );
+  const files = wsPreview.changedFiles;
+  const fileCount = files.length ? `${files.length} ${files.length === 1 ? "file" : "files"}` : undefined;
   return (
     <div className="browser-scroll" data-changes="" data-changes-list={list}>
       <div className="changes">
         <div className="changes-bar">
           <div className="changes-tabs" role="tablist" aria-label="Changes">
             {lists.map((l) => (
-              <button key={l.id} type="button" role="tab" aria-selected={list === l.id} className={cx(list === l.id && "on")} onClick={() => setList(l.id)} data-changes-tab={l.id}>
+              <button key={l.id} type="button" role="tab" aria-selected={list === l.id} className={cx(list === l.id && "on")} onClick={() => {
+                  setList(l.id);
+                  setViewing([]);
+                }} data-changes-tab={l.id}>
                 {l.label}
                 {l.n !== undefined && <span className="changes-tab-n num">{l.n}</span>}
               </button>
@@ -396,7 +462,7 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
           </div>
           <span className="fill" />
           {rt && list === "drafts" && (
-            <Button size="sm" kind="quiet" icon="undo" disabled={!rt.canUndo} onClick={() => void rt.undoLastTurn()} data-tip="Undo every change of the last AI turn" data-changes-undo="">
+            <Button kind="outline" icon="undo" disabled={!rt.canUndo} onClick={() => void rt.undoLastTurn()} data-tip="Undo every change of the last AI turn" data-changes-undo="">
               Undo changes
             </Button>
           )}
@@ -404,6 +470,28 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
         {list === "drafts" &&
           (totalDraftCount === 0 ? (
             <Empty icon="check" title="Everything is live" />
+          ) : shown.length > 0 || codeShown ? (
+            <>
+              <BackToList label="All changes" onBack={back} />
+              {codeShown && (
+                <ChangeDetail title="Site design" meta={fileCount} actions={codeActions} data-diff-entry={SITE_CODE} data-change-kind="changed">
+                  {files.length > 0 ? (
+                    <ul className="chg-files">
+                      {files.map((path) => (
+                        <li key={path} className="mono">
+                          {path}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="chg-note change-note">The design changed since the site was last published.</p>
+                  )}
+                </ChangeDetail>
+              )}
+              {shown.map((i) => (
+                <DraftDetail key={i.entry.id} item={i} onShow={onShow} onRevert={() => askRevert(i)} />
+              ))}
+            </>
           ) : (
             <section className="chg-section" aria-labelledby="chg-drafts-head">
               <h3 className="chg-head" id="chg-drafts-head">
@@ -412,32 +500,10 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
               </h3>
               <ul className="chg-list">
                 {hasCodeChanges && (
-                  <ChangeRow
-                    icon={<Icon name="layers" size={14} />}
-                    title="Site design & layout updates"
-                    meta={wsPreview.changedFiles.length > 0 ? `${wsPreview.changedFiles.length} ${wsPreview.changedFiles.length === 1 ? "file" : "files"} updated` : "Ready to publish live"}
-                    open={codeOpen}
-                    onToggle={() => setCodeOpen((v) => !v)}
-                    actions={
-                      <>
-                        <RowAction icon="eye" label="Show preview on canvas" onClick={() => onShow({ kind: "route", path: "/" })} data-change-show="site-code" />
-                        {s.allows("entries.publish") && (
-                          <RowAction icon="upload" label="Review and publish" onClick={openPublish} data-change-publish="site-code" />
-                        )}
-                      </>
-                    }
-                    data-diff-entry="site-code"
-                    data-change-kind="changed"
-                  >
-                    <p className="chg-note change-note">
-                      {wsPreview.changedFiles.length > 0
-                        ? `Updated in draft preview: ${wsPreview.changedFiles.join(", ")}. Live site updates when you click Publish.`
-                        : "Reviewed in Canvas preview. Live site updates when you click Publish."}
-                    </p>
-                  </ChangeRow>
+                  <ChangeRow icon={<Icon name="layers" size={14} />} title="Site design" meta={fileCount} onOpen={() => setViewing([SITE_CODE])} actions={codeActions} data-diff-entry={SITE_CODE} data-change-kind="changed" />
                 )}
                 {items.map((i) => (
-                  <DraftRow key={i.entry.id} item={i} open={open.has(i.entry.id)} onToggle={() => toggle(i.entry.id)} onShow={onShow} />
+                  <DraftRow key={i.entry.id} item={i} onOpen={() => setViewing([i.entry.id])} onShow={onShow} onRevert={() => askRevert(i)} />
                 ))}
               </ul>
             </section>
@@ -446,6 +512,19 @@ export function ChangesView({ rt, onShow, entryId }: { rt: ChatRuntime | null; o
         {list === "scheduled" && <ScheduledList />}
         {list === "trash" && <TrashList />}
       </div>
+      {reverting && (
+        <Confirm
+          title={reverting.kind === "new" ? `Discard ${s.label(reverting.entry)}?` : `Revert ${s.label(reverting.entry)}?`}
+          action={reverting.kind === "new" ? "Discard draft" : "Revert to live"}
+          onClose={() => setReverting(null)}
+          onConfirm={() => {
+            revert(reverting.entry, reverting.kind);
+            setReverting(null);
+          }}
+        >
+          {reverting.kind === "new" ? "It was never published, so the whole draft is removed." : "Your unpublished changes to it are removed. What is live stays."}
+        </Confirm>
+      )}
     </div>
   );
 }

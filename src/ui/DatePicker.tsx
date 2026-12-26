@@ -233,7 +233,7 @@ export function DatePicker(props: DatePickerProps) {
             {clearable && value && (
               <div className="cal-foot">
                 <Button
-                  kind="quiet"
+                  kind="outline"
                   size="sm"
                   onClick={() => {
                     onChange("");

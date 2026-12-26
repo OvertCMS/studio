@@ -67,8 +67,8 @@ function rowsFor<T extends string>(options: readonly SelectItem<T>[], query: str
   return kept;
 }
 
-/** The list's rows: options under their group headers, and separators. */
-function Rows<T extends string>({ items, active, chosen, base, onHover, onChoose }: { items: readonly SelectItem<T>[]; active: number; chosen: string | undefined; base: string; onHover: (i: number) => void; onChoose: (o: SelectOption<T>) => void }) {
+/** The list's rows: options under their group headers, and separators. `checks` keeps the check column, for a list with a chosen option. */
+function Rows<T extends string>({ items, active, chosen, checks, base, onHover, onChoose }: { items: readonly SelectItem<T>[]; active: number; chosen: string | undefined; checks: boolean; base: string; onHover: (i: number) => void; onChoose: (o: SelectOption<T>) => void }) {
   let n = 0;
   const row = (o: SelectOption<T>) => {
     const i = n++;
@@ -90,7 +90,7 @@ function Rows<T extends string>({ items, active, chosen, base, onHover, onChoose
         {o.icon && <Icon name={o.icon} size={16} />}
         <span>{o.label}</span>
         {o.meta && <span className="menu-meta">{o.meta}</span>}
-        <span className="menu-check">{o.value === chosen && <Icon name="check" size={14} />}</span>
+        {checks && <span className="menu-check">{o.value === chosen && <Icon name="check" size={14} />}</span>}
       </div>
     );
   };
@@ -337,7 +337,7 @@ export function Select<T extends string>(props: SelectProps<T>) {
             </div>
           )}
           <div ref={list} id={listId} role="listbox" aria-label={name} className="select-list" style={height ? { height } : undefined} onMouseDown={(e) => e.preventDefault()}>
-            <Rows items={items} active={active} chosen={value || undefined} base={base} onHover={setActive} onChoose={choose} />
+            <Rows items={items} active={active} chosen={value || undefined} checks={!!value && all.some((o) => o.value === value)} base={base} onHover={setActive} onChoose={choose} />
             {!shown.length && <div className="select-empty">{empty}</div>}
           </div>
         </Popover>
@@ -453,7 +453,7 @@ export function Combobox(props: ComboboxProps) {
       {anchor && (
         <Popover anchor={{ x: anchor.left, y: anchor.top, w: anchor.width, h: anchor.height }} onClose={close} className="menu picker select-menu" placement="bottom-start" minWidth={anchor.width} role="presentation" within={wrap}>
           <div ref={list} id={listId} role="listbox" aria-label={label ?? input.current?.labels?.[0]?.textContent?.trim() ?? "Suggestions"} className="select-list" onMouseDown={(e) => e.preventDefault()}>
-            <Rows items={shown} active={active} chosen={value} base={base} onHover={setActive} onChoose={choose} />
+            <Rows items={shown} active={active} chosen={value} checks={options.some((o) => o.value === value)} base={base} onHover={setActive} onChoose={choose} />
           </div>
         </Popover>
       )}

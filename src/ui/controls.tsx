@@ -30,7 +30,7 @@ export function Button({
   children?: ReactNode;
   onClick?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   kind?: "primary" | "ghost" | "outline" | "danger" | "quiet";
-  /** 28, 32 or 36 pixels tall. */
+  /** "md" matches inputs, filters and segmented controls; "sm" is for quiet actions inside a row. */
   size?: "sm" | "md";
   icon?: string;
   title?: string;
@@ -57,6 +57,36 @@ export function Button({
       {icon && <Icon name={icon} size={size === "sm" ? 14 : 16} />}
       {children}
     </button>
+  );
+}
+
+/** Copies text, and says so for a moment. */
+export function useCopied(): [copied: boolean, copy: (text: string) => void] {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = (text: string) =>
+    void navigator.clipboard?.writeText(text).then(
+      () => {
+        setCopied(true);
+        clearTimeout(timer.current);
+        timer.current = setTimeout(() => setCopied(false), 1400);
+      },
+      () => undefined,
+    );
+  return [copied, copy];
+}
+
+/**
+ * A link that opens outside Studio, always with the outside arrow: inside a sentence or a row as
+ * text, or as a button (`kind`). The desktop app hands it to the system browser.
+ */
+export function ExternalLink({ href, children, kind, className, label, ...data }: { href: string; children: ReactNode; kind?: "primary" | "outline" | "ghost"; className?: string; label?: string } & { [key: `data-${string}`]: string | undefined }) {
+  return (
+    <a className={cx(kind ? `btn btn-${kind} btn-md` : "ext-link", className)} href={href} target="_blank" rel="noopener noreferrer" aria-label={label} {...data}>
+      {kind ? children : <span className="ext-link-text">{children}</span>}
+      <Icon name="external" size={kind ? 14 : 12} />
+    </a>
   );
 }
 
@@ -450,10 +480,14 @@ export function menuKeys(e: React.KeyboardEvent<HTMLElement>) {
 export interface MenuItem {
   label: string;
   icon?: string;
-  onSelect: () => void;
+  onSelect?: () => void;
+  /** An address outside Studio: the row is a real link, with the outside arrow. */
+  href?: string;
   danger?: boolean;
   disabled?: boolean;
   hint?: string;
+  /** data-* attributes for the row. */
+  data?: Record<`data-${string}`, string | undefined>;
 }
 
 /** A button that opens a small menu. */
@@ -482,6 +516,24 @@ export function MenuButton({ items, title, icon = "more", label, kind = "ghost",
           {items.map((item, i) =>
             item === "-" ? (
               <div key={i} className="menu-sep" />
+            ) : item.href ? (
+              <a
+                key={i}
+                className="menu-item"
+                href={item.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAnchor(null);
+                  item.onSelect?.();
+                }}
+                {...item.data}
+              >
+                {item.icon && <Icon name={item.icon} size={14} />}
+                <span>{item.label}</span>
+                <Icon name="external" size={14} className="menu-chevron" />
+              </a>
             ) : (
               <button
                 key={i}
@@ -491,8 +543,9 @@ export function MenuButton({ items, title, icon = "more", label, kind = "ghost",
                 onClick={(e) => {
                   e.stopPropagation();
                   setAnchor(null);
-                  item.onSelect();
+                  item.onSelect?.();
                 }}
+                {...item.data}
               >
                 {item.icon && <Icon name={item.icon} size={14} />}
                 <span>{item.label}</span>
@@ -587,6 +640,35 @@ export function Empty({ icon, title, children, action }: { icon: string; title: 
       <p className="empty-title">{title}</p>
       {children && <p className="empty-text">{children}</p>}
       {action}
+    </div>
+  );
+}
+
+/** A search or a filter that keeps nothing: say so, and offer the way back. */
+export function NoMatch({ title = "Nothing matches", onClear }: { title?: string; onClear: () => void }) {
+  return (
+    <Empty
+      icon="search"
+      title={title}
+      action={
+        <Button kind="outline" onClick={onClear} data-clear-filters="">
+          Clear filters
+        </Button>
+      }
+    />
+  );
+}
+
+/** A placeholder in the shape of what is loading: list rows, or cards in the grid `className` lays out. */
+export function Skeleton({ rows = 4, cards = false, className }: { rows?: number; cards?: boolean; className?: string }) {
+  return (
+    <div className={cx("skel", cards ? "skel-cards" : "skel-rows", className)} role="status" aria-label="Loading">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="skel-item" aria-hidden="true">
+          <span className="skel-bar" />
+          <span className="skel-bar short" />
+        </div>
+      ))}
     </div>
   );
 }

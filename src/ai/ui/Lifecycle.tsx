@@ -11,9 +11,10 @@ import { humanize } from "../../lib/diff";
 import { isObject } from "../../lib/patch";
 import type { AdminEntry, EntryVersion, FieldDiff } from "../../lib/types";
 import { Avatar } from "../../ui/Avatar";
-import { Button, Empty, Modal } from "../../ui/controls";
+import { Confirm } from "../../pages/settings/kit";
+import { Button, Empty, Skeleton } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
-import { ChangeRow, RowAction, UnifiedDiff, type FieldLine } from "./Changes";
+import { BackToList, ChangeDetail, ChangeRow, RowAction, UnifiedDiff, type FieldLine } from "./Changes";
 
 const when = (iso: string | undefined) => {
   if (!iso) return "";
@@ -81,8 +82,8 @@ function VersionDiff({ postType, id, from, to }: { postType: string; id: string;
     );
   }, [postType, id, from, to]);
   if (error) return <p className="field-error">{error}</p>;
-  if (!fields) return <p className="chg-note">Comparing…</p>;
-  if (!fields.length) return <p className="chg-note change-note">No field changed (its status or address did).</p>;
+  if (!fields) return <Skeleton rows={3} />;
+  if (!fields.length) return <p className="chg-note change-note">Only its status or address changed.</p>;
   const lines = fields.flatMap((f, i): FieldLine[] => {
     const a = f.before ?? f.from;
     const b = f.after ?? f.to;
@@ -101,7 +102,8 @@ export function HistoryList({ entryId }: { entryId: string | null }) {
   const e = entryId ? s.get(entryId) : undefined;
   const [list, setList] = useState<EntryVersion[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<number | null>(null);
+  const [viewing, setViewing] = useState<number | null>(null);
+  const [tries, setTries] = useState(0);
   const [busy, setBusy] = useState<number | null>(null);
   const key = e ? `${e.postType}:${e.id}:${e.version}` : "";
   useEffect(() => {
@@ -125,10 +127,11 @@ export function HistoryList({ entryId }: { entryId: string | null }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [key, tries]);
+  useEffect(() => setViewing(null), [entryId]);
   if (!e) return <Empty icon="history" title="Open a page to see its history" />;
-  if (error) return <p className="field-error">{error}</p>;
-  if (!list) return <p className="chg-note">Loading…</p>;
+  if (error) return <NotLoaded why={error} onRetry={() => setTries((n) => n + 1)} />;
+  if (!list) return <Skeleton />;
   if (!list.length) return <Empty icon="history" title="No saved versions yet" />;
   const can = s.canEdit(e);
   const restore = async (v: EntryVersion) => {
@@ -142,6 +145,33 @@ export function HistoryList({ entryId }: { entryId: string | null }) {
       setBusy(null);
     }
   };
+  const partsOf = (v: EntryVersion) => {
+    const who = v.actor?.displayName || v.actor?.name || v.actor?.email || (v.actor?.type === "api_key" ? "An API key" : v.actor?.type === "agent" ? "An agent" : "Someone");
+    return {
+      who,
+      title: <span className="num">Version {v.version}</span>,
+      meta: [who, when(v.createdAt)].filter(Boolean).join(", "),
+      aside: <span className="chg-status">{STATUS[v.status] ?? v.status}</span>,
+      restore:
+        can && v !== list[0] ? <RowAction icon="undo" label={busy === v.version ? "Restoring…" : `Restore version ${v.version}`} disabled={busy !== null} onClick={() => void restore(v)} data-version-restore={v.version} /> : undefined,
+    };
+  };
+  const at = list.findIndex((v) => v.version === viewing);
+  const shown = list[at];
+  const prev = list[at + 1];
+  if (shown && prev) {
+    const { title, meta, aside, restore: action } = partsOf(shown);
+    const note = shown.commitMessage || shown.diffSummary;
+    return (
+      <>
+        <BackToList label="All versions" onBack={() => setViewing(null)} />
+        <ChangeDetail title={title} meta={meta} aside={aside} actions={action} data-version={shown.version}>
+          {note && <p className="chg-note">{note}</p>}
+          <VersionDiff postType={e.postType} id={e.id} from={prev.version} to={shown.version} />
+        </ChangeDetail>
+      </>
+    );
+  }
   return (
     <section className="chg-section" aria-labelledby="chg-history-head">
       <h3 className="chg-head" id="chg-history-head">
@@ -149,33 +179,20 @@ export function HistoryList({ entryId }: { entryId: string | null }) {
       </h3>
       <ul className="chg-list version-list" data-history={e.id}>
         {list.map((v, i) => {
-          const prev = list[i + 1];
-          const who = v.actor?.displayName || v.actor?.name || v.actor?.email || (v.actor?.type === "api_key" ? "An API key" : v.actor?.type === "agent" ? "An agent" : "Someone");
-          const note = v.commitMessage || v.diffSummary;
+          const { who, title, meta, aside, restore: action } = partsOf(v);
           return (
             <ChangeRow
               key={v.id || v.version}
               className="version"
               icon={<Avatar name={who} size={18} />}
-              title={<span className="num">Version {v.version}</span>}
-              meta={
-                <>
-                  {who} · {when(v.createdAt)}
-                  {note ? ` · ${note}` : ""}
-                </>
-              }
-              aside={<span className="chg-status">{STATUS[v.status] ?? v.status}</span>}
-              open={open === v.version}
-              onToggle={prev ? () => setOpen(open === v.version ? null : v.version) : undefined}
-              toggleData={{ "data-version-diff-toggle": v.version }}
-              actions={
-                can &&
-                i > 0 && <RowAction icon="undo" label={busy === v.version ? "Restoring…" : `Restore version ${v.version}`} disabled={busy !== null} onClick={() => void restore(v)} data-version-restore={v.version} />
-              }
+              title={title}
+              meta={meta}
+              aside={aside}
+              onOpen={list[i + 1] ? () => setViewing(v.version) : undefined}
+              openData={{ "data-version-diff-toggle": v.version }}
+              actions={action}
               data-version={v.version}
-            >
-              {prev && <VersionDiff postType={e.postType} id={e.id} from={prev.version} to={v.version} />}
-            </ChangeRow>
+            />
           );
         })}
       </ul>
@@ -198,9 +215,19 @@ export const statuses = (s: Pick<typeof store, "entries">) => [...s.entries.valu
 
 function NotLoaded({ why, onRetry }: { why: string; onRetry: () => void }) {
   return (
-    <Empty icon="warning" title="This list could not load" action={<Button size="sm" kind="outline" icon="refresh" onClick={onRetry}>Try again</Button>}>
-      {why}
-    </Empty>
+    <div data-list-error="">
+      <Empty
+        icon="warning"
+        title="This list could not load"
+        action={
+          <Button kind="outline" icon="refresh" onClick={onRetry}>
+            Try again
+          </Button>
+        }
+      >
+        {why}
+      </Empty>
+    </div>
   );
 }
 
@@ -230,7 +257,7 @@ export function ScheduledList() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.slug, s.schema, statuses(s)]);
   if (error) return <NotLoaded why={error} onRetry={() => void load()} />;
-  if (!rows) return <p className="chg-note">Loading…</p>;
+  if (!rows) return <Skeleton />;
   if (!rows.length) return <Empty icon="calendar" title="Nothing scheduled" />;
   const cancel = async (r: Row) => {
     setBusy(r.a.id);
@@ -260,12 +287,12 @@ export function ScheduledList() {
             aside={
               <span className="chg-status num">
                 {when(r.a.scheduledAt)}
-                {r.a.unpublishAt ? ` → ${when(r.a.unpublishAt)}` : ""}
+                {r.a.unpublishAt ? ` until ${when(r.a.unpublishAt)}` : ""}
               </span>
             }
             actions={
               s.allows("entries.publish", r.a.postTypeSlug) && (
-                <RowAction icon="x" label={busy === r.a.id ? "Cancelling…" : `Cancel: ${r.label} stays a draft`} disabled={busy !== null} onClick={() => void cancel(r)} data-schedule-cancel={r.a.id} />
+                <RowAction icon="x" label={busy === r.a.id ? "Cancelling…" : `Cancel the schedule of ${r.label}`} disabled={busy !== null} onClick={() => void cancel(r)} data-schedule-cancel={r.a.id} />
               )
             }
             data-scheduled-entry={r.a.id}
@@ -306,7 +333,7 @@ export function TrashList() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [s.slug, s.schema, statuses(s)]);
   if (error) return <NotLoaded why={error} onRetry={() => void load()} />;
-  if (!rows) return <p className="chg-note">Loading…</p>;
+  if (!rows) return <Skeleton />;
   if (!rows.length) return <Empty icon="trash" title="Trash is empty" />;
   const restore = async (r: Row) => {
     setBusy(r.a.id);
@@ -324,7 +351,7 @@ export function TrashList() {
     <>
       <section className="chg-section" aria-labelledby="chg-trash-head">
         <h3 className="chg-head" id="chg-trash-head">
-          <span>{`${rows.length} in the trash or taken down`}</span>
+          <span>{`${rows.length} in Trash or taken down`}</span>
         </h3>
         <ul className="chg-list" data-trash={rows.length}>
           {rows.map((r) => {
@@ -334,8 +361,8 @@ export function TrashList() {
                 key={r.a.id}
                 icon={<Icon name={r.state === "trashed" ? "trash" : "eye-off"} size={14} />}
                 title={r.label}
-                meta={`${r.type}${r.at ? ` · ${when(r.at)}` : ""}`}
-                aside={<span className="chg-status">{r.state === "trashed" ? "Trashed" : "Taken down"}</span>}
+                meta={r.type}
+                aside={<span className="chg-status">{`${r.state === "trashed" ? "Trashed" : "Taken down"} ${when(r.at)}`.trim()}</span>}
                 actions={
                   <>
                     {s.allows("entries.create", r.a.postTypeSlug) && <RowAction icon="undo" label={`Restore ${r.label}`} disabled={busy !== null} onClick={() => void restore(r)} data-trash-restore={r.a.id} />}
@@ -349,40 +376,26 @@ export function TrashList() {
         </ul>
       </section>
       {doomed && (
-        <Modal
+        <Confirm
           title={`Delete ${doomed.label} forever?`}
+          action="Delete forever"
           onClose={() => setDoomed(null)}
-          width={420}
-          footer={
-            <>
-              <Button kind="ghost" onClick={() => setDoomed(null)}>
-                Cancel
-              </Button>
-              <Button
-                kind="danger"
-                disabled={busy !== null}
-                onClick={async () => {
-                  setBusy(doomed.a.id);
-                  try {
-                    await s.purge(doomed.a);
-                    s.toast(`${doomed.label} is deleted.`, "success");
-                    setDoomed(null);
-                    await load();
-                  } catch (err) {
-                    if (!quiet(err)) s.toast(errorText(err), "error");
-                  } finally {
-                    setBusy(null);
-                  }
-                }}
-                data-trash-purge-confirm=""
-              >
-                Delete forever
-              </Button>
-            </>
-          }
+          onConfirm={async () => {
+            setBusy(doomed.a.id);
+            try {
+              await s.purge(doomed.a);
+              s.toast(`${doomed.label} is deleted.`, "success");
+              setDoomed(null);
+              await load();
+            } catch (err) {
+              if (!quiet(err)) s.toast(errorText(err), "error");
+            } finally {
+              setBusy(null);
+            }
+          }}
         >
-          <p>Its versions go too. This cannot be undone.</p>
-        </Modal>
+          Its versions go too. This cannot be undone.
+        </Confirm>
       )}
     </>
   );

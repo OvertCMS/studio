@@ -53,6 +53,8 @@ struct View {
     bounds: Bounds,
     /// "dark" or "light", applied again on every page it loads.
     theme: Option<String>,
+    /// True only while Studio's Point-to-Ask mode is active for this view.
+    picking: bool,
     last: ViewState,
     zoom: f64,
     /// Shown as a phone.
@@ -62,6 +64,8 @@ struct View {
 pub struct Canvas {
     /// Posted with each message from a page, so only the Canvas's own pages can post.
     pub key: String,
+    /// Per-launch capability token authorizing privileged `window.__overtCanvas` bridge calls.
+    cap: String,
     views: Mutex<HashMap<String, View>>,
     events: broadcast::Sender<Value>,
     seen: Mutex<VecDeque<String>>,
@@ -122,15 +126,48 @@ fn page_event(m: &Value, here: &str) -> Option<Value> {
     }
 }
 
+fn accept_page_event(m: &Value, here: &str, picking: bool) -> Option<Value> {
+    let out = page_event(m, here)?;
+    if out.get("type").and_then(Value::as_str) == Some("page-point") && !picking {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_drained_messages(v: Value) -> Vec<Value> {
+    match v {
+        Value::String(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Array(msgs)) => msgs,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn method_call_script(cap: &str, method: &str, arg: &Value) -> String {
+    format!(
+        "(function(){{var c=window.__overtCanvas;if(c&&typeof c.__eval==='function')c.__eval({},function(){{return c.{}({});}});}})()",
+        json!(cap),
+        method,
+        arg
+    )
+}
+
+fn call_canvas_method(wv: &Webview, cap: &str, method: &str, arg: &Value) -> std::result::Result<(), tauri::Error> {
+    wv.eval(method_call_script(cap, method, arg))
+}
+
 impl Canvas {
     pub fn new(events: broadcast::Sender<Value>) -> Self {
-        let key = {
+        let random_hex = || {
             use rand::RngCore;
             let mut b = [0u8; 18];
             rand::thread_rng().fill_bytes(&mut b);
             hex::encode(b)
         };
-        Self { key, views: Mutex::new(HashMap::new()), events, seen: Mutex::new(VecDeque::new()) }
+        let key = random_hex();
+        let cap = random_hex();
+        Self { key, cap, views: Mutex::new(HashMap::new()), events, seen: Mutex::new(VecDeque::new()) }
     }
 
     fn emit(&self, v: Value) {
@@ -179,7 +216,7 @@ impl Canvas {
         let window = st.app.get_window("main").ok_or("Studio's window is not open.")?;
         let script = SCRIPT.replace(
             "__OVERT_CANVAS__",
-            &json!({ "id": id, "key": self.key, "post": format!("{}/__canvas/msg", st.origin()), "root": st.active().and_then(|c| c.active_workspace_dir()).map(|d| format!("{}/", d.trim_end_matches('/'))) }).to_string(),
+            &json!({ "id": id, "key": self.key, "cap": self.cap, "post": format!("{}/__canvas/msg", st.origin()), "root": st.active().and_then(|c| c.active_workspace_dir()).map(|d| format!("{}/", d.trim_end_matches('/'))) }).to_string(),
         );
         let canvas_id = id.to_string();
         let (st_nav, st_new, st_load, st_title) = (st.clone(), st.clone(), st.clone(), st.clone());
@@ -215,9 +252,18 @@ impl Canvas {
                 let finished = matches!(payload.event(), PageLoadEvent::Finished);
                 st_load.canvas.emit(json!({ "type": "load", "canvas": id_load, "url": payload.url().as_str(), "finished": finished }));
                 if finished {
-                    let theme = st_load.canvas.views.lock().ok().and_then(|v| v.get(&id_load).and_then(|x| x.theme.clone()));
+                    let (theme, picking) = st_load
+                        .canvas
+                        .views
+                        .lock()
+                        .ok()
+                        .and_then(|v| v.get(&id_load).map(|x| (x.theme.clone(), x.picking)))
+                        .unwrap_or((None, false));
                     if let Some(t) = theme {
-                        let _ = wv.eval(format!("window.__overtCanvas && window.__overtCanvas.theme({})", json!(t)));
+                        let _ = call_canvas_method(&wv, &st_load.canvas.cap, "theme", &json!(t));
+                    }
+                    if picking {
+                        let _ = call_canvas_method(&wv, &st_load.canvas.cap, "pick", &json!(true));
                     }
                 }
                 let st = st_load.clone();
@@ -248,7 +294,7 @@ impl Canvas {
             });
         }
         if let Ok(mut v) = self.views.lock() {
-            v.insert(canvas_id, View { webview, visible, bounds, theme: None, last: ViewState::default(), zoom: 1.0, mobile: false });
+            v.insert(canvas_id, View { webview, visible, bounds, theme: None, picking: false, last: ViewState::default(), zoom: 1.0, mobile: false });
         }
         Ok(false)
     }
@@ -400,9 +446,20 @@ impl Canvas {
             let _ = wv.with_webview(move |pw| unsafe { crate::webkit::set_dark(pw.inner(), dark) });
         }
         if let Some(t) = theme {
-            let _ = wv.eval(format!("window.__overtCanvas && window.__overtCanvas.theme({})", json!(t)));
+            let _ = call_canvas_method(&wv, &self.cap, "theme", &json!(t));
         }
         Ok(())
+    }
+
+    /// Enables or disables Studio's Point-to-Ask mode for a view.
+    pub fn set_picking(&self, id: &str, picking: bool) -> Result<()> {
+        let wv = self.webview(id)?;
+        if let Ok(mut v) = self.views.lock() {
+            if let Some(x) = v.get_mut(id) {
+                x.picking = picking;
+            }
+        }
+        call_canvas_method(&wv, &self.cap, "pick", &json!(picking)).map_err(|e| e.to_string())
     }
 
     pub fn devtools(&self, id: &str) -> Result<()> {
@@ -489,8 +546,8 @@ impl Canvas {
                 }
                 let should_drain = visible && ((any_loading && tick % 8 == 0) || (!any_loading && tick % 3 == 0));
                 if should_drain {
-                    if let Ok(Value::Array(msgs)) = st.canvas.eval(&id, "window.__overtCanvas ? window.__overtCanvas.drain() : []", Duration::from_millis(800)).await {
-                        for m in msgs {
+                    if let Ok(val) = st.canvas.eval(&id, "window.__overtCanvas ? window.__overtCanvas.drain() : null", Duration::from_millis(800)).await {
+                        for m in parse_drained_messages(val) {
                             st.canvas.message(m);
                         }
                     }
@@ -503,7 +560,7 @@ impl Canvas {
     /// in (`/__canvas/msg` and `drain`) end here, and a hostile page can forge either.
     pub fn message(&self, m: Value) {
         let Some(canvas) = m.get("canvas").and_then(Value::as_str).map(str::to_string) else { return };
-        let Some(here) = self.views.lock().ok().and_then(|v| v.get(&canvas).map(|x| x.last.url.clone())) else { return };
+        let Some((here, picking)) = self.views.lock().ok().and_then(|v| v.get(&canvas).map(|x| (x.last.url.clone(), x.picking))) else { return };
         let id = format!("{}:{}:{}", canvas, m.get("page").and_then(Value::as_str).unwrap_or(""), m.get("seq").and_then(Value::as_u64).unwrap_or(0));
         if let Ok(mut seen) = self.seen.lock() {
             if seen.contains(&id) {
@@ -514,7 +571,14 @@ impl Canvas {
                 seen.pop_front();
             }
         }
-        if let Some(mut out) = page_event(&m, &here) {
+        if let Some(mut out) = accept_page_event(&m, &here, picking) {
+            if matches!(out.get("type").and_then(Value::as_str), Some("page-point" | "page-point-cancel")) {
+                if let Ok(mut v) = self.views.lock() {
+                    if let Some(view) = v.get_mut(&canvas) {
+                        view.picking = false;
+                    }
+                }
+            }
             out["canvas"] = json!(canvas);
             self.emit(out);
         }
@@ -523,7 +587,7 @@ impl Canvas {
     /// Runs a script in the page and gives its value (JSON). Exceptions come back as errors.
     pub async fn eval(&self, id: &str, expr: &str, timeout: Duration) -> Result<Value> {
         let wv = self.webview(id)?;
-        eval_in(&wv, expr, timeout).await
+        eval_in_with_cap(&wv, expr, timeout, Some(&self.cap)).await
     }
 
     /// As `eval`, only while the page is on `origin`: a page that moved is neither read nor touched.
@@ -638,9 +702,24 @@ fn only_on(origin: &str, expr: &str) -> String {
     format!("(function(){{if(window.location.origin!=={})throw new Error({});return ({expr});}})()", json!(origin), json!(MOVED))
 }
 
+fn eval_wrapper(expr: &str, cap: Option<&str>) -> String {
+    if let Some(cap) = cap {
+        format!(
+            "(function(){{var c=window.__overtCanvas;if(c&&typeof c.__eval==='function')return c.__eval({},function(){{return ({expr});}});try{{var __v=({expr});return JSON.stringify({{__proto__:null,ok:true,value:__v===undefined?null:__v}});}}catch(e){{return JSON.stringify({{__proto__:null,ok:false,error:String(e&&e.message||e)}});}}}})()",
+            json!(cap)
+        )
+    } else {
+        format!("(function(){{try{{var __v=({expr});return JSON.stringify({{ok:true,value:__v===undefined?null:__v}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message||e)}});}}}})()")
+    }
+}
+
 /// An expression's value in a page (JSON), or the error it threw.
 pub async fn eval_in(wv: &Webview, expr: &str, timeout: Duration) -> Result<Value> {
-    let js = format!("(function(){{try{{var __v=({expr});return JSON.stringify({{ok:true,value:__v===undefined?null:__v}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message||e)}});}}}})()");
+    eval_in_with_cap(wv, expr, timeout, None).await
+}
+
+async fn eval_in_with_cap(wv: &Webview, expr: &str, timeout: Duration, cap: Option<&str>) -> Result<Value> {
+    let js = eval_wrapper(expr, cap);
     let (tx, rx) = oneshot::channel::<String>();
     let tx = Mutex::new(Some(tx));
     wv.eval_with_callback(js, move |out| {
@@ -742,5 +821,44 @@ mod tests {
         for k in [PermissionKind::Camera, PermissionKind::Microphone, PermissionKind::DisplayCapture] {
             assert!(matches!(page_permission(k), PermissionResponse::Deny));
         }
+    }
+
+    #[test]
+    fn cap_token_gates_eval_wrapper_and_internal_method_calls() {
+        let (tx, _rx) = broadcast::channel(8);
+        let c = Canvas::new(tx);
+        assert!(!c.cap.is_empty());
+        assert_ne!(c.cap, c.key);
+
+        let wrapped = eval_wrapper("window.__overtCanvas.drain()", Some(&c.cap));
+        assert!(wrapped.contains("c.__eval("));
+        assert!(wrapped.contains(&c.cap));
+
+        let plain = eval_wrapper("1+1", None);
+        assert!(!plain.contains("__eval"));
+
+        let pick_js = method_call_script(&c.cap, "pick", &json!(true));
+        assert!(pick_js.contains("c.__eval("));
+        assert!(pick_js.contains("c.pick(true)"));
+
+        let theme_js = method_call_script(&c.cap, "theme", &json!("dark"));
+        assert!(theme_js.contains("c.theme(\"dark\")"));
+
+        assert!(c.set_picking("missing", true).is_err());
+    }
+
+    #[test]
+    fn point_events_require_active_picking_and_drained_json_strings_are_parsed() {
+        let point = json!({ "type": "point", "info": { "selector": "h1", "note": "change this" } });
+        assert!(accept_page_event(&point, "http://127.0.0.1:4321/", false).is_none());
+        let accepted = accept_page_event(&point, "http://127.0.0.1:4321/", true).unwrap();
+        assert_eq!(accepted["type"], "page-point");
+        assert_eq!(accepted["info"]["note"], "change this");
+
+        let parsed = parse_drained_messages(json!(r#"[{"type":"point","info":{"note":"a"}},{"type":"key","key":"k","meta":true}]"#));
+        assert_eq!(parsed.len(), 2);
+        assert!(parse_drained_messages(Value::Null).is_empty());
+        // Raw arrays (as a tampered JSON.stringify might try to pass) are ignored by parse_drained_messages.
+        assert!(parse_drained_messages(json!([{ "type": "point" }])).is_empty());
     }
 }

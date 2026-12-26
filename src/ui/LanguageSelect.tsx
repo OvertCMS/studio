@@ -84,7 +84,7 @@ export function LanguagesField({ defaultLocale, locales, onChange, disabled, max
                 <Badge>Default</Badge>
               ) : (
                 <>
-                  <Button kind="quiet" size="sm" disabled={disabled} onClick={() => onChange({ defaultLocale: tag, locales: [tag, ...all.filter((x) => x !== tag)] })} data-language-default={tag}>
+                  <Button kind="outline" disabled={disabled} onClick={() => onChange({ defaultLocale: tag, locales: [tag, ...all.filter((x) => x !== tag)] })} data-language-default={tag}>
                     Make default
                   </Button>
                   <button type="button" className="lang-remove" aria-label={`Remove ${o.label}`} data-tip="Remove" disabled={disabled} onClick={() => onChange({ defaultLocale, locales: all.filter((x) => x !== tag) })} data-language-remove={tag}>

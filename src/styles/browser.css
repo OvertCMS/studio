@@ -149,7 +149,7 @@
   opacity: 0.35;
 }
 
-/* The address: an input as a browser's, the whole width (#222, radius 8, 26px): the page's path
+/* The address: an input as a browser's, the whole width (radius 8, 26px): the page's path
    (or another site's address) centred; to the left as it is typed. Open live ↗ sits inside it at
    the right end. */
 .address-field {
@@ -412,7 +412,7 @@
   opacity: 0.35;
 }
 
-/* Publish · N on the site's accent, or a quiet Live with a green dot. */
+/* Publish and its count on the site's accent, or a quiet Live with a green dot. */
 .publish-pill {
   display: inline-flex;
   flex-shrink: 0;
@@ -475,9 +475,13 @@
 .cloud-pill svg {
   color: var(--ink-secondary);
 }
-.cloud-pill .num {
-  color: var(--ink-secondary);
+/* How many changes wait, after "Publish". */
+.publish-pill .pill-count,
+.cloud-pill .pill-count {
   font-weight: 400;
+}
+.cloud-pill .pill-count {
+  color: var(--ink-secondary);
 }
 .cloud-pill .spinner {
   width: 12px;
@@ -991,7 +995,7 @@ h1.sp-heading {
 .chg-row:focus-within {
   background: var(--bg-hover);
 }
-.chg-toggle {
+.chg-open {
   display: flex;
   flex: 1;
   align-items: center;
@@ -1030,7 +1034,7 @@ h1.sp-heading {
 .chg-fill {
   flex: 1;
 }
-.chg-toggle .diff-counts {
+.chg-open .diff-counts {
   flex-shrink: 0;
   margin-left: 0;
   font-size: var(--fs-secondary);
@@ -1045,10 +1049,6 @@ h1.sp-heading {
   flex-shrink: 0;
   width: 14px;
   color: var(--ink-secondary);
-  transition: transform var(--dur) var(--ease);
-}
-.chg.open .chg-chev {
-  transform: rotate(90deg);
 }
 /* A row's actions (Show, Revert…) come in on hover and on focus, over the end of the row. */
 .chg-actions {
@@ -1070,24 +1070,60 @@ h1.sp-heading {
     opacity: 1;
   }
 }
-.chg-body {
-  padding: 2px 0 12px 34px;
-}
 .chg-note {
   margin: 0;
-  padding: 4px 10px 8px 34px;
   color: var(--ink-secondary);
   font-size: var(--fs-secondary);
 }
-.chg-body .chg-note {
-  padding: 4px 0;
+/* What a row opened, in place of the list. */
+.chg-back {
+  margin-left: -8px;
+}
+.chg-detail {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.chg-detail + .chg-detail {
+  margin-top: 16px;
+}
+.chg-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 32px;
+}
+.chg-detail-head h3 {
+  flex-shrink: 0;
+  max-width: 60%;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chg-detail-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+}
+.chg-files {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
 }
 /* The unified diff: mono, a − / + gutter, faint red and green lines, the changed words marked inside. */
 .udiff {
   display: grid;
   gap: 10px;
   min-width: 0;
-  padding-right: 10px;
 }
 .udiff-hunk {
   display: grid;
@@ -1208,9 +1244,6 @@ h1.sp-heading {
   }
   .chg-meta {
     display: none;
-  }
-  .chg-body {
-    padding-left: 10px;
   }
 }
 @container (max-width: 440px) {
@@ -1341,31 +1374,6 @@ h1.sp-heading {
   flex-shrink: 0;
   align-items: center;
   gap: 6px;
-}
-.md-doc-seg {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--md-border);
-  border-radius: var(--r-field);
-  background: var(--md-surface);
-}
-.md-doc-seg-btn {
-  padding: 3px 9px;
-  border-radius: calc(var(--r-field) - 2px);
-  color: var(--md-muted);
-  font-size: var(--fs-small);
-  font-weight: 500;
-  transition:
-    background var(--dur) var(--ease),
-    color var(--dur) var(--ease);
-}
-.md-doc-seg-btn:hover {
-  color: var(--md-ink);
-}
-.md-doc-seg-btn.on {
-  background: var(--md-bg);
-  color: var(--md-ink);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
 }
 .md-doc-scroll {
   flex: 1;

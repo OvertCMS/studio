@@ -286,6 +286,7 @@ export class Store {
   private again = new Set<string>();
   private retryCount = new Map<string, number>();
   private listeners = new Set<() => void>();
+  private siteChangeListeners = new Set<(slug: string | null) => void>();
   private tick = 0;
   private toastId = 0;
 
@@ -295,6 +296,15 @@ export class Store {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+  onSiteChange = (listener: (slug: string | null) => void) => {
+    this.siteChangeListeners.add(listener);
+    return () => {
+      this.siteChangeListeners.delete(listener);
+    };
+  };
+  private notifySiteChange() {
+    for (const listener of this.siteChangeListeners) listener(this.slug);
+  }
   getTick = () => this.tick;
   emit() {
     this.tick++;
@@ -336,6 +346,7 @@ export class Store {
     this.slug = slug;
     setSite(slug);
     this.api = siteApi(slug);
+    this.notifySiteChange();
     await this.load();
     return true;
   }
@@ -360,6 +371,7 @@ export class Store {
     this.sites = [];
     this.sitesLoaded = false;
     this.defaultSite = null;
+    this.notifySiteChange();
     this.emit();
   }
 
@@ -979,21 +991,32 @@ export class Store {
     });
   }
 
+  private stepToUndo(id: string): { index: number; step: Step; back: [string, Snap][] } | null {
+    const index = this.undoStack.findIndex((st) => st.id === id);
+    if (index < 0) return null;
+    const step = this.undoStack[index]!;
+    const ids = new Set(step.changes.map((c) => c.id));
+    if (this.undoStack.slice(index + 1).some((later) => later.changes.some((c) => ids.has(c.id)))) return null;
+    const back = this.moved(step, "after", "before");
+    if (back.every(([entry, to]) => sameSnap(snap(this.entries.get(entry)!), to))) return null;
+    return { index, step, back };
+  }
+
+  /** Whether `undoStep(id)` can currently take back the step named `id`. */
+  canUndoStep(id: string): boolean {
+    return this.stepToUndo(id) !== null;
+  }
+
   /**
    * Undoes the step named `id`, wherever it is in the history. Refused (false) when a later step
    * changed one of the same entries, or when nothing the step did is left to take back.
    */
   undoStep(id: string): boolean {
-    const i = this.undoStack.findIndex((st) => st.id === id);
-    if (i < 0) return false;
-    const step = this.undoStack[i]!;
-    const ids = new Set(step.changes.map((c) => c.id));
-    if (this.undoStack.slice(i + 1).some((later) => later.changes.some((c) => ids.has(c.id)))) return false;
-    const back = this.moved(step, "after", "before");
-    if (back.every(([entry, to]) => sameSnap(snap(this.entries.get(entry)!), to))) return false;
-    this.undoStack.splice(i, 1);
-    this.apply(back);
-    this.redoStack.push({ ...step, key: undefined });
+    const target = this.stepToUndo(id);
+    if (!target) return false;
+    this.undoStack.splice(target.index, 1);
+    this.apply(target.back);
+    this.redoStack.push({ ...target.step, key: undefined });
     this.emit();
     return true;
   }

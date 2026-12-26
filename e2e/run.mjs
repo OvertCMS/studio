@@ -700,7 +700,7 @@ async function shellSuite(browser) {
       const homeRow = `[data-changes] [data-diff-entry="${HOME_ID}"]`;
       await page.waitForSelector(`${homeRow} [data-change-toggle]`, { timeout: 10000 });
       expect(/^\+\d+/.test((await page.getAttribute(`${homeRow} [data-word-counts]`, "data-word-counts")) ?? ""), "the Home row does not count its words");
-      if ((await page.getAttribute(`${homeRow} [data-change-toggle]`, "aria-expanded")) !== "true") await page.click(`${homeRow} [data-change-toggle]`);
+      await page.click(`${homeRow} [data-change-toggle]`);
       await page.waitForSelector(`${homeRow} .udiff-line.add ins`, { timeout: 10000 });
       // Each change is named in the site's words ("Hero · Heading"), never by the field's storage.
       const fields = await page.locator(`[data-diff-entry="${HOME_ID}"] .diff-field`).allInnerTexts();
@@ -735,7 +735,7 @@ async function shellSuite(browser) {
       // The Publish dialog: what changed, one action; closed without publishing.
       await page.click('[data-publish-pill="drafts"]');
       await page.waitForSelector(".modal [data-confirm-publish]");
-      expect((await page.locator(".modal [data-confirm-publish]").innerText()).includes("Publish live"), "the dialog's action is not Publish live");
+      expect((await page.locator(".modal [data-confirm-publish]").innerText()).trim() === "Publish 1 change live", "the dialog's action does not say what it publishes");
       expect((await page.locator(".modal [data-publish-list] li, .modal .publish-row").count()) >= 1, "the dialog lists nothing");
       await page.keyboard.press("Escape");
       await page.waitForSelector(".modal", { state: "detached" });
@@ -851,7 +851,7 @@ async function shellSuite(browser) {
       await page.waitForSelector('[data-changes-list="scheduled"] [data-scheduled], [data-changes-list="scheduled"] .center-empty, [data-changes-list="scheduled"] .empty', { timeout: 10000 });
       await page.click('[data-changes-tab="trash"]');
       await page.waitForSelector('[data-changes-list="trash"] [data-trash], [data-changes-list="trash"] .center-empty, [data-changes-list="trash"] .empty', { timeout: 10000 });
-      expect((await page.locator('[data-changes] .field-error').count()) === 0, "a list failed to load");
+      expect((await page.locator('[data-changes] .field-error, [data-changes] [data-list-error]').count()) === 0, "a list failed to load");
       await page.click('[data-changes-tab="drafts"]');
       await page.click('[data-browser-view="browser"]');
       return `${versions.length} versions of Home; Scheduled and Trash load`;
@@ -1074,7 +1074,7 @@ async function shellSuite(browser) {
               await p.click('[data-browser-view="changes"]');
               const row = `[data-changes] [data-diff-entry="${HOME_ID}"]`;
               await p.waitForSelector(`${row} [data-change-toggle]`, { timeout: 10000 });
-              if ((await p.getAttribute(`${row} [data-change-toggle]`, "aria-expanded")) !== "true") await p.click(`${row} [data-change-toggle]`);
+              await p.click(`${row} [data-change-toggle]`);
               await p.waitForSelector(`${row} ins`, { timeout: 10000 });
               await away();
             });
@@ -1147,7 +1147,7 @@ async function shellSuite(browser) {
             await screen("settings", async () => {
               await p.goto(`${APP}/settings/visibility`);
               await p.waitForSelector('[data-site-settings="visibility"]');
-              await p.waitForFunction(() => !document.querySelector(".set-loading .spinner"), null, { timeout: 10000 }).catch(() => undefined);
+              await p.waitForFunction(() => !document.querySelector('.skel[role="status"]'), null, { timeout: 10000 }).catch(() => undefined);
             });
             if (!narrow)
               await screen("account-menu", async () => {
@@ -1416,7 +1416,8 @@ async function authChecks(core) {
     await page.click("[data-sign-out]");
     await signIn(creds);
     await page.waitForSelector("[data-mfa]");
-    await page.locator("[data-mfa] .link-btn", { hasText: "Use a security key" }).click();
+    await page.locator("[data-mfa] button", { hasText: "Try another way" }).click();
+    await page.locator(".menu .menu-item", { hasText: "Use a security key" }).click();
     await page.locator("[data-mfa] button[type=submit]").click();
     await page.waitForSelector('[data-page="home"]', { timeout: 20000 });
     await cdp.detach().catch(() => undefined);
@@ -1584,6 +1585,7 @@ async function settingsSuite(browser) {
       expect((site.site ?? site).name === "Dock studio", `Core has the name ${(site.site ?? site).name}`);
       await page.click('[data-settings-tab="redirects"]');
       await page.waitForSelector('[data-site-settings="redirects"]');
+      await page.click("[data-redirect-new]");
       await page.fill("[data-redirect-from]", "/old-about");
       await page.fill("[data-redirect-to]", "/about");
       await page.click("[data-redirect-add]");
@@ -1604,6 +1606,8 @@ async function settingsSuite(browser) {
       if (await page.$("[data-rss-description]")) await page.fill("[data-rss-description]", "Notes from the harbour");
       await page.locator("[data-model-more]").first().click();
       await page.waitForSelector("[data-model-detail]");
+      await page.click("[data-model-done]");
+      await page.waitForSelector("[data-model-detail]", { state: "detached" });
       await page.locator("[data-visibility-save] button", { hasText: "Save" }).click();
       await page.waitForSelector("[data-visibility-save]", { state: "detached", timeout: 10000 });
       const v = (await admin(`${SITE_API}/visibility`)).visibility;
@@ -1640,7 +1644,6 @@ async function settingsSuite(browser) {
       await page.click("[data-secret-done]");
       // A new webhook opens by itself.
       await page.waitForSelector('[data-webhook-open="Site build"]');
-      if ((await page.getAttribute('[data-webhook-open="Site build"]', "aria-expanded")) !== "true") await page.click('[data-webhook-open="Site build"]');
       await page.waitForSelector('[data-webhook-detail="Site build"]');
       await page.click("[data-webhook-test]");
       await page.waitForSelector('[data-webhook-test-result="failed"]', { timeout: 20000 });
@@ -1654,6 +1657,10 @@ async function settingsSuite(browser) {
       const sent = receiver.got.filter((g) => g.event === "webhook.test");
       expect(sent.length === 2 && sent[0].status === 500 && sent[1].status === 200 && sent[1].id === sent[0].id, `the receiver saw ${JSON.stringify(sent)}`);
       expect(sent.every((g) => g.signed), "a delivery came without a signature");
+      // Esc closes the webhook's dialog, and leaves Settings open.
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-webhook-detail="Site build"]', { state: "detached" });
+      expect(await page.isVisible('[data-page="settings"]'), "Esc on the webhook closed Settings too");
       return "test failed (500), replayed, delivered (200), signed";
     });
 
@@ -1773,7 +1780,7 @@ async function settingsSuite(browser) {
       const card = page.locator('[data-asset="harbour-dusk.webp"]');
       await card.waitFor({ timeout: 30000 });
       const facts = await card.locator(".media-facts").innerText();
-      expect(/^\d+×\d+ · \d+ KB$/.test(facts), `the card reads ${facts}`);
+      expect(/^\d+×\d+, \d+ KB$/.test(facts), `the card reads ${facts}`);
       // Hover shows the card's actions; Inspect opens the file up close.
       await card.hover();
       await card.locator("[data-asset-inspect]").click();
@@ -1835,6 +1842,7 @@ async function settingsSuite(browser) {
       const card = page.locator('[data-asset="harbour-dusk.webp"]');
       await card.hover();
       await card.locator("[data-asset-inspect]").click();
+      await page.click('.modal-foot [aria-label="More actions"]');
       await page.click("[data-asset-delete]");
       await page.waitForSelector("[data-asset-delete-confirm]");
       const text = await page.locator(".modal-body").last().innerText();
@@ -2041,7 +2049,7 @@ async function settingsSuite(browser) {
             for (const t of ["ai", "team", "audit", "account"]) {
               await screen(`global-${t}`, async () => {
                 await open(`/settings/${t}`, `[data-workspace-settings="${t}"]`);
-                await p.waitForFunction(() => !document.querySelector(".set-loading .spinner"), null, { timeout: 10000 }).catch(() => undefined);
+                await p.waitForFunction(() => !document.querySelector('.skel[role="status"]'), null, { timeout: 10000 }).catch(() => undefined);
               });
             }
           } finally {
@@ -2240,7 +2248,7 @@ async function aiSuite(browser) {
       await page.waitForSelector('[data-browser="changes"]');
       await page.waitForSelector('[data-browser-view="changes"][aria-pressed="true"]');
       // …with the entries the turn changed opened to their diff.
-      await page.waitForSelector("[data-changes] .chg.open[data-diff-entry] .udiff", { timeout: 5000 });
+      await page.waitForSelector("[data-changes] .chg-detail[data-diff-entry] .udiff", { timeout: 5000 });
       await page.click('[data-browser-view="browser"]');
       return `“${label}” ${words}, closed → 3 rows → Read Home: Input/Output + “${named}” → the browser on / · Edited 1 page → View changes → Changes`;
     });
@@ -2547,6 +2555,8 @@ async function aiSuite(browser) {
       await page.goto(`${APP}/settings/ai`);
       await page.waitForSelector("[data-wipe-keys]");
       await page.click("[data-wipe-keys]");
+      await page.click("[data-confirm]");
+      await page.waitForSelector("[data-confirm]", { state: "detached" });
       const left = await page.evaluate(() => [localStorage.getItem("overtcms.studio.ai.keys"), sessionStorage.getItem("overtcms.studio.ai.keys")]);
       const empty = left.every((v) => v === null || v === "{}" || v === "");
       expect(empty, "a key is still stored");
@@ -3094,6 +3104,12 @@ async function screensSuite(browser) {
         await p.waitForSelector("[data-asset-inspector]");
         expect(await focused(p, "[data-asset-alt]"), "Inspect did not focus the alt text");
         await trapped(p, ".modal");
+        // On a "?" its help text is open: the first Esc hides that (WCAG 1.4.13), the next closes the dialog.
+        if (await p.evaluate(() => Boolean(document.activeElement?.matches(".helptip.on")))) {
+          await p.keyboard.press("Escape");
+          await p.waitForSelector(".helptip.on", { state: "detached" });
+          expect(await p.isVisible("[data-asset-inspector]"), "Esc on a help text closed the dialog too");
+        }
         await p.keyboard.press("Escape");
         await p.waitForSelector("[data-asset-inspector]", { state: "detached" });
         expect(await focused(p, '[data-asset="harbour-dusk.webp"] [data-asset-inspect]'), "focus did not return to Inspect");

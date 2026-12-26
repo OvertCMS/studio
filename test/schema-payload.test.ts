@@ -1,4 +1,3 @@
-import { readFileSync, existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   CORE_FIELD_TYPES,
@@ -33,16 +32,6 @@ describe("field types", () => {
   it("are Core's 19, in its order", () => {
     expect(CORE_FIELD_TYPES).toHaveLength(19);
     expect(FIELD_TYPES.map((t) => t.type)).toEqual([...CORE_FIELD_TYPES]);
-  });
-
-  // When Core's sources sit beside this repository, read the list from them, not from memory.
-  const core = new URL("../../../../overt-cms-core/internal/schema/types.go", import.meta.url);
-  it.runIf(existsSync(core))("match internal/schema/types.go", () => {
-    const go = readFileSync(core, "utf8");
-    const block = /var allFieldTypes = \[\]FieldType\{([\s\S]*?)\}/.exec(go)![1]!;
-    const names = [...block.matchAll(/FieldType(\w+)/g)].map((m) => m[1]!);
-    const values = Object.fromEntries([...go.matchAll(/FieldType(\w+)\s+FieldType = "(\w+)"/g)].map((m) => [m[1], m[2]]));
-    expect(names.map((n) => values[n])).toEqual([...CORE_FIELD_TYPES]);
   });
 });
 

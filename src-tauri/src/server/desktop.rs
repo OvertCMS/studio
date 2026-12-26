@@ -815,6 +815,12 @@ pub fn import_finished(slug: &str) {
     }
 }
 
+fn cleanup_import_files(config_dir: &Path, dest: &Path, dest_existed: bool) {
+    let folder = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let _ = super::snapshots::forget(config_dir, &folder);
+    clear_import_folder(dest, dest_existed);
+}
+
 /// Takes back an import that did not finish. Only those are known here, so no other site can be
 /// removed this way.
 async fn discard_clone(st: &Shared, slug: &str) -> Response {
@@ -839,7 +845,7 @@ async fn discard_clone(st: &Shared, slug: &str) -> Response {
     if let Some(c) = builtin {
         let _ = super::sync::forget_site_link(&st.config_dir, &c.id, slug);
     }
-    clear_import_folder(&import.dest, import.dest_existed);
+    cleanup_import_files(&st.config_dir, &import.dest, import.dest_existed);
     json_response(StatusCode::OK, json!({ "ok": true }))
 }
 
@@ -1675,6 +1681,25 @@ mod tests {
         let mut single = b;
         single.workspace_dir = Some(shop.to_string_lossy().into_owned());
         assert!(in_use(&[single.clone()], &shop) && !in_use(&[single], &root.join("gone")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_import_files_forgets_snapshots_before_clearing_folder() {
+        let root = std::env::temp_dir().join(format!("studio-discard-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config_dir = root.join("config");
+        let dest = root.join("sites/shop");
+        std::fs::create_dir_all(dest.join("src")).unwrap();
+        std::fs::write(dest.join("src/index.astro"), "hi").unwrap();
+        let canon = std::fs::canonicalize(&dest).unwrap();
+        let repo = super::super::snapshots::Snapshots::at(&config_dir, &canon, super::super::turns::Turns::default());
+        repo.ensure();
+        assert!(!repo.head().is_empty());
+
+        cleanup_import_files(&config_dir, &dest, false);
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read_dir(config_dir.join("snapshots")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

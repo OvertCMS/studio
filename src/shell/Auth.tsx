@@ -12,7 +12,8 @@ import { cloudAuth, isDesktop } from "../desktop/desktop";
 import { SwitchConnectionLink } from "../desktop/Connect";
 import { signChallenge } from "../lib/webauthn";
 import type { User } from "../lib/types";
-import { Button, FieldShell, cx, useDismiss } from "../ui/controls";
+import { Button, ExternalLink, FieldShell, Skeleton, cx, useCopied, useDismiss } from "../ui/controls";
+import { OtherWays } from "./StepUpModal";
 import { Icon } from "../ui/Icon";
 import { QrCode } from "../ui/QrCode";
 
@@ -111,14 +112,14 @@ export function SignIn({ siteName, status, onDone, onForgot, onSwitch }: { siteN
         )}
         <div className="auth-links">
           {status?.passwordResetEnabled !== false && (
-            <button type="button" className="link-btn" onClick={onForgot}>
+            <Button kind="ghost" onClick={onForgot}>
               Forgot your password?
-            </button>
+            </Button>
           )}
           {status?.managed?.dashboardUrl && /^https:\/\//.test(status.managed.dashboardUrl) && !isDesktop() && (
-            <a className="link-btn" href={status.managed.dashboardUrl}>
+            <ExternalLink kind="ghost" href={status.managed.dashboardUrl}>
               Open from your dashboard
-            </a>
+            </ExternalLink>
           )}
           {onSwitch && <SwitchConnectionLink onSwitch={onSwitch} />}
         </div>
@@ -167,24 +168,17 @@ function SecondStep({ siteName, challenge, onDone, onBack }: { siteName: string;
           {busy ? "Checking…" : method === "webauthn" ? "Use security key" : "Continue"}
         </Button>
         <div className="auth-links">
-          {methods.includes("totp") && method !== "totp" && (
-            <button type="button" className="link-btn" onClick={() => setMethod("totp")}>
-              Use an authenticator code
-            </button>
-          )}
-          {methods.includes("webauthn") && method !== "webauthn" && (
-            <button type="button" className="link-btn" onClick={() => setMethod("webauthn")}>
-              Use a security key
-            </button>
-          )}
-          {method !== "recovery_code" && (
-            <button type="button" className="link-btn" onClick={() => setMethod("recovery_code")}>
-              Use a recovery code
-            </button>
-          )}
-          <button type="button" className="link-btn" onClick={onBack}>
+          <OtherWays
+            disabled={busy}
+            ways={[
+              ...(methods.includes("totp") && method !== "totp" ? [{ label: "Use an authenticator code", onSelect: () => setMethod("totp") }] : []),
+              ...(methods.includes("webauthn") && method !== "webauthn" ? [{ label: "Use a security key", onSelect: () => setMethod("webauthn") }] : []),
+              ...(method !== "recovery_code" ? [{ label: "Use a recovery code", onSelect: () => setMethod("recovery_code") }] : []),
+            ]}
+          />
+          <Button kind="ghost" onClick={onBack}>
             Back
-          </button>
+          </Button>
         </div>
       </form>
     </Frame>
@@ -209,7 +203,7 @@ export function EnrollTotp({ siteName, onDone, onCancel, onHold }: { siteName: s
   const [codes, setCodes] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   useEffect(() => {
     auth.totpEnroll().then(setSecret, (err: unknown) => setError(message(err, "Could not start.")));
   }, []);
@@ -260,15 +254,7 @@ export function EnrollTotp({ siteName, onDone, onCancel, onHold }: { siteName: s
                   className="copy-btn"
                   aria-label={copied ? "Copied" : "Copy the setup key"}
                   data-tip={copied ? "Copied" : "Copy"}
-                  onClick={() =>
-                    void navigator.clipboard?.writeText(secret.secret).then(
-                      () => {
-                        setCopied(true);
-                        setTimeout(() => setCopied(false), 1400);
-                      },
-                      () => undefined,
-                    )
-                  }
+                  onClick={() => copy(secret.secret)}
                   data-copy-totp=""
                 >
                   <Icon name={copied ? "check" : "copy"} size={14} />
@@ -280,7 +266,7 @@ export function EnrollTotp({ siteName, onDone, onCancel, onHold }: { siteName: s
             </div>
           </div>
         ) : (
-          !error && <p className="muted totp-wait">Preparing…</p>
+          !error && <Skeleton rows={2} />
         )}
         <FieldShell label="Code" htmlFor="totp-code">
           <input id="totp-code" className="input mono" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} required maxLength={8} />
@@ -291,9 +277,9 @@ export function EnrollTotp({ siteName, onDone, onCancel, onHold }: { siteName: s
         </Button>
         {onCancel && (
           <div className="auth-links">
-            <button type="button" className="link-btn" disabled={busy} onClick={onCancel}>
+            <Button kind="ghost" disabled={busy} onClick={onCancel}>
               Not now
-            </button>
+            </Button>
           </div>
         )}
       </form>
@@ -384,9 +370,9 @@ export function ForgotPassword({ siteName, onBack }: { siteName: string; onBack:
         </form>
       )}
       <div className="auth-links">
-        <button type="button" className="link-btn" onClick={onBack}>
+        <Button kind="ghost" onClick={onBack}>
           Back to sign in
-        </button>
+        </Button>
       </div>
     </Frame>
   );
@@ -478,8 +464,8 @@ export function Unreachable({ message: text, local = false, onRetry, onSwitch }:
       title="can't reach OvertCMS"
       lead={
         local
-          ? "The site engine on this computer is not running. Your sites are safe on disk. Try again to restart it."
-          : "Studio got no answer from OvertCMS. Check that it is running and that Studio points at it, then try again."
+          ? "OvertCMS on this computer is not running. Your sites are safe. Try again to restart it."
+          : "Studio got no answer. Check that OvertCMS is running, then try again."
       }
     >
       {!plain && <ErrorLine error={text} />}
@@ -679,9 +665,9 @@ export function CloudSignIn({ onDone, onSwitch }: { onDone: () => void; onSwitch
           {oauth.pending && (
             <p className="auth-pending" role="status" data-cloud-oauth-pending="">
               Finish signing in in your browser, then come back here.{" "}
-              <button type="button" className="link-btn" onClick={oauth.cancel}>
+              <Button kind="ghost" onClick={oauth.cancel}>
                 Cancel
-              </button>
+              </Button>
             </p>
           )}
           <div className="auth-divider" aria-hidden="true">
@@ -701,12 +687,12 @@ export function CloudSignIn({ onDone, onSwitch }: { onDone: () => void; onSwitch
           {busy ? "Signing in…" : "Sign in"}
         </Button>
         <div className="auth-links">
-          <a className="link-btn" href={`${appUrl}/signup`}>
+          <ExternalLink kind="ghost" href={`${appUrl}/signup`}>
             Create account
-          </a>
-          <a className="link-btn" href={`${appUrl}/forgot-password`}>
+          </ExternalLink>
+          <ExternalLink kind="ghost" href={`${appUrl}/forgot-password`}>
             Forgot password?
-          </a>
+          </ExternalLink>
           {onSwitch && <SwitchConnectionLink onSwitch={onSwitch} />}
         </div>
       </form>
@@ -718,19 +704,18 @@ export function CloudPrivatePreview({ onSignedOut }: { onSignedOut: () => void }
   const appUrl = cloudState().appUrl;
   return (
     <CloudFrame title="private preview" lead="OvertCMS Studio is currently in private preview and is not enabled for this account yet.">
-      <a className="btn btn-primary btn-md auth-submit" href={appUrl}>
+      <ExternalLink kind="primary" href={appUrl} className="auth-submit">
         Open OvertCMS Cloud
-      </a>
+      </ExternalLink>
       <div className="auth-links">
-        <button
-          type="button"
-          className="link-btn"
+        <Button
+          kind="ghost"
           onClick={() => {
             void logoutCloud().then(onSignedOut);
           }}
         >
           Sign out
-        </button>
+        </Button>
       </div>
     </CloudFrame>
   );
@@ -740,22 +725,21 @@ export function CloudNoProjects({ onRetry, onSignedOut }: { onRetry: () => void;
   const appUrl = cloudState().appUrl;
   return (
     <CloudFrame title="no running project yet" lead="Create or start a project in OvertCMS Cloud, then open it here in Studio.">
-      <a className="btn btn-primary btn-md auth-submit" href={appUrl}>
+      <ExternalLink kind="primary" href={appUrl} className="auth-submit">
         Open OvertCMS Cloud
-      </a>
+      </ExternalLink>
       <Button kind="outline" onClick={onRetry} className="auth-submit">
         Refresh projects
       </Button>
       <div className="auth-links">
-        <button
-          type="button"
-          className="link-btn"
+        <Button
+          kind="ghost"
           onClick={() => {
             void logoutCloud().then(onSignedOut);
           }}
         >
           Sign out
-        </button>
+        </Button>
       </div>
     </CloudFrame>
   );

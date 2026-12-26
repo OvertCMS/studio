@@ -3,29 +3,19 @@
  * scrollable, with line numbers and one Copy button. Used by Search & AI's previews, webhook
  * deliveries and, later, the chat's artifact tabs.
  */
-import { useState, type ReactNode } from "react";
-import { Button, cx } from "./controls";
+import type { ReactNode } from "react";
+import { Button, cx, useCopied } from "./controls";
 import "../styles/pages.css";
 
 export function CodeViewer({ text, label, empty = "Empty", maxHeight = 360, wrap = false, toolbar, className }: { text: string | null; label: string; empty?: string; maxHeight?: number; wrap?: boolean; toolbar?: ReactNode; className?: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   const lines = text === null ? [] : text.replace(/\n$/, "").split("\n");
-  const copy = () => {
-    if (text === null) return;
-    void navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1400);
-      },
-      () => undefined,
-    );
-  };
   return (
     <figure className={cx("code-view", className)} aria-label={label} data-code-view>
       <figcaption className="code-bar">
         <span className={cx("code-label mono", Boolean(toolbar) && "sr-only")}>{label}</span>
         {toolbar}
-        <Button size="sm" kind="quiet" icon={copied ? "check" : "copy"} onClick={copy} disabled={text === null || text === ""} data-code-copy="">
+        <Button size="sm" kind="quiet" icon={copied ? "check" : "copy"} onClick={() => copy(text ?? "")} disabled={text === null || text === ""} data-code-copy="">
           {copied ? "Copied" : "Copy"}
         </Button>
       </figcaption>

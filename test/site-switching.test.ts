@@ -21,6 +21,7 @@ vi.mock("../src/ai/runtime", () => ({ stopRuntimesElsewhere: (site: string | nul
 vi.mock("../src/lib/sync/engine", () => ({ isSyncRunning: () => server.syncing, refreshSyncStatus: async () => undefined, getSyncStatus: () => ({ published: {} }) }));
 
 import { store } from "../src/lib/store";
+import { setWorkspacePreviewStatus, workspacePreviewState } from "../src/lib/workspace";
 import { switchSite, trashOpenSite } from "../src/shell/site";
 
 /** The app's server and its Core: which sites there are, and the one its Canvas and agents work on. */
@@ -130,5 +131,24 @@ describe("opening a site", () => {
     expect(await switchSite("third")).toBe(false);
     expect(await switchSite("second")).toBe(true);
     expect(store.slug).toBe("second");
+  });
+
+  it("resets workspace preview state and fires onSiteChange on every openSite / switchSite transition", async () => {
+    const events: (string | null)[] = [];
+    const off = store.onSiteChange((slug) => events.push(slug));
+    setWorkspacePreviewStatus("local:second", { previewUrl: "http://127.0.0.1:4321", liveUrl: "https://second.example", published: true, hasUnpublishedCode: true });
+    expect(workspacePreviewState().siteKey).toBe("local:second");
+
+    expect(await switchSite("third")).toBe(true);
+    expect(workspacePreviewState().siteKey).toBeNull();
+    expect(workspacePreviewState().previewUrl).toBeNull();
+    expect(workspacePreviewState().hasUnpublishedCode).toBe(false);
+
+    setWorkspacePreviewStatus("local:third", { previewUrl: "http://127.0.0.1:4322", published: false, hasUnpublishedCode: true });
+    expect(await store.openSite("default")).toBe(true);
+    expect(workspacePreviewState().siteKey).toBeNull();
+    expect(workspacePreviewState().hasUnpublishedCode).toBe(false);
+    expect(events).toEqual(["third", "default"]);
+    off();
   });
 });

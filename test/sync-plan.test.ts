@@ -111,3 +111,83 @@ describe("resolve and nextBase", () => {
     expect(base).toEqual({ "src/a.astro": "new", "src/b.astro": "cloud", "src/fail.astro": "1", "src/same.astro": "s" });
   });
 });
+
+describe("case-colliding paths", () => {
+  it("flags intra-side case collisions in blocked and warnings without syncing them", () => {
+    const cloud = m(f("src/Header.astro", "1"), f("src/header.astro", "2"));
+    const plan = planSync(m(f("src/Header.astro", "1")), cloud, { "src/Header.astro": "1" });
+    expect(plan.push).toEqual([]);
+    expect(plan.pull).toEqual([]);
+    expect(plan.conflicts).toEqual([]);
+    expect(plan.blocked.map((b) => b.path).sort()).toEqual(["src/Header.astro", "src/header.astro"]);
+    expect(plan.warnings.some((w) => /letter case/i.test(w))).toBe(true);
+
+    const hereDup = planSync(m(f("src/A.astro", "1"), f("src/a.astro", "2")), m(), null);
+    expect(hereDup.push).toEqual([]);
+    expect(hereDup.blocked.map((b) => b.path).sort()).toEqual(["src/A.astro", "src/a.astro"]);
+  });
+
+  it("plans single-side case renames as delete+create pairs", () => {
+    const cloudRenamed = planSync(
+      m(f("src/Header.astro", "1")),
+      m(f("src/header.astro", "2")),
+      { "src/Header.astro": "1" },
+    );
+    expect(cloudRenamed.conflicts).toEqual([]);
+    expect(cloudRenamed.pull.map((i) => [i.path, i.change])).toEqual([
+      ["src/header.astro", "added"],
+      ["src/Header.astro", "removed"],
+    ]);
+
+    const localRenamed = planSync(
+      m(f("src/Header.astro", "2")),
+      m(f("src/header.astro", "1")),
+      { "src/header.astro": "1" },
+    );
+    expect(localRenamed.conflicts).toEqual([]);
+    expect(localRenamed.push.map((i) => [i.path, i.change])).toEqual([
+      ["src/Header.astro", "added"],
+      ["src/header.astro", "removed"],
+    ]);
+  });
+
+  it("pairs opposite-casing conflicts in resolve() for pull respell and local push, rejecting contradictory choices", () => {
+    const here = m(f("src/Header.astro", "h"));
+    const cloud = m(f("src/header.astro", "c"));
+    const plan = planSync(here, cloud, { "src/Header.astro": "0" });
+    expect(plan.conflicts).toEqual([
+      { path: "src/Header.astro", here: "changed", cloud: "removed" },
+      { path: "src/header.astro", here: "removed", cloud: "added" },
+    ]);
+
+    const pulled = resolve(plan, { "src/Header.astro": "cloud", "src/header.astro": "cloud" }, here, cloud);
+    expect(pulled.conflicts).toEqual([]);
+    expect(pulled.pull.map((i) => [i.path, i.change])).toEqual([
+      ["src/header.astro", "added"],
+      ["src/Header.astro", "removed"],
+    ]);
+
+    const pushed = resolve(plan, { "src/Header.astro": "here" }, here, cloud);
+    expect(pushed.conflicts).toEqual([]);
+    expect(pushed.push.map((i) => [i.path, i.change])).toEqual([
+      ["src/Header.astro", "changed"],
+      ["src/header.astro", "removed"],
+    ]);
+
+    const contradictory = resolve(plan, { "src/Header.astro": "here", "src/header.astro": "cloud" }, here, cloud);
+    expect(contradictory.conflicts).toHaveLength(2);
+    expect(contradictory.push).toEqual([]);
+    expect(contradictory.pull).toEqual([]);
+  });
+
+  it("normalizes stale opposite-casing keys out of nextBase", () => {
+    const base = nextBase(
+      { "src/Header.astro": "old", "src/header.astro": "stale" },
+      m(f("src/Header.astro", "old")),
+      m(f("src/header.astro", "new")),
+      [],
+      ["src/header.astro", "src/Header.astro"],
+    );
+    expect(base).toEqual({ "src/header.astro": "new" });
+  });
+});

@@ -4,16 +4,16 @@
  * entry.published), and exported as CSV, JSON or NDJSON with the same filters; and what a write
  * with a given idempotency key did (for checking a retried request).
  */
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { actionLabel, AUDIT_ACTIONS, RECORD_TYPES, recordLabel } from "../../lib/actions";
 import { audit, people, saveFile, siteApi } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import type { AuditLog, AuditQuery, Operation, User } from "../../lib/types";
 import { CodeViewer } from "../../ui/CodeViewer";
 import { auditFile, type AuditFormat } from "../../lib/auditExport";
-import { Button, MenuButton, TextInput } from "../../ui/controls";
+import { Button, MenuButton, Modal, NoMatch, TextInput } from "../../ui/controls";
 import { Select } from "../../ui/Select";
-import { Facts, Loading, Section, Time, cancelled, errorText } from "./kit";
+import { CopyValue, Facts, Loading, Section, Time, cancelled, errorText } from "./kit";
 
 const PAGE = 50;
 
@@ -26,7 +26,7 @@ function AuditLogSection() {
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<AuditLog | null>(null);
   const clean = (q: AuditQuery): AuditQuery => Object.fromEntries(Object.entries(q).filter(([, v]) => typeof v === "string" && v.trim() !== "").map(([k, v]) => [k, String(v).trim()]));
   /** Only the newest request may answer: filters change faster than Core replies. */
   const turn = useRef(0);
@@ -68,39 +68,58 @@ function AuditLogSection() {
     }
   };
   const set = (k: keyof AuditQuery, v: string | undefined) => setFilters((d) => ({ ...d, [k]: v ?? "" }));
+  const siteName = (id: string | undefined) => sites.find((x) => x.id === id)?.name;
+  const who = team.find((u) => u.id === filters.actorId);
+  const filtered = Object.keys(clean(filters)).length > 0;
+  // Nothing logged at all: nothing to filter or export either.
+  const bare = logs?.length === 0 && !filtered;
   return (
     <Section
       title="Audit log"
       id="audit"
       actions={
-        <MenuButton
-          kind="outline"
-          icon="download"
-          label="Export"
-          title="Export the audit log (with these filters)"
-          items={[
-            { label: "CSV", onSelect: () => void exportLog("csv") },
-            { label: "JSON", onSelect: () => void exportLog("json") },
-            { label: "NDJSON", onSelect: () => void exportLog("ndjson") },
-          ]}
-        />
+        !bare && (
+          <MenuButton
+            kind="outline"
+            size="md"
+            icon="download"
+            label="Export"
+            title={filtered ? "Export what the filters show" : "Export the audit log"}
+            items={[
+              { label: "CSV", onSelect: () => void exportLog("csv") },
+              { label: "JSON", onSelect: () => void exportLog("json") },
+              { label: "NDJSON", onSelect: () => void exportLog("ndjson") },
+            ]}
+          />
+        )
       }
     >
-      <div className="filter-bar audit-filters" data-audit-filters>
-        {sites.length > 1 && (
-          <Select<string> size="sm" label="Site" value={filters.siteId ?? ""} options={[{ value: "", label: "Every site" }, "-", ...sites.map((x) => ({ value: x.id ?? "", label: x.name }))]} onChange={(v) => set("siteId", v)} data-audit-site="" />
-        )}
-        <Select<string> size="sm" label="Kind of record" value={filters.resourceType ?? ""} options={[{ value: "", label: "Every kind of record" }, "-", ...RECORD_TYPES.map((t) => ({ value: t, label: recordLabel(t) }))]} search={false} onChange={(v) => set("resourceType", v)} data-audit-type="" />
-        <Select<string> size="sm" label="Action" value={filters.action ?? ""} options={[{ value: "", label: "Every action" }, "-", ...AUDIT_ACTIONS.map((a) => ({ value: a, label: actionLabel(a) }))]} search searchPlaceholder="Find an action" onChange={(v) => set("action", v)} data-audit-action="" />
-        {team.length > 0 && (
-          <Select<string> size="sm" label="Who" value={filters.actorId ?? ""} options={[{ value: "", label: "Everyone" }, "-", ...team.map((u) => ({ value: u.id, label: u.displayName || u.email }))]} search={team.length > 8} onChange={(v) => set("actorId", v)} data-audit-actor="" />
-        )}
-      </div>
+      {!bare && (
+        <div className="filter-bar audit-filters" data-audit-filters>
+          {sites.length > 1 && (
+            <Select<string> label="Site" display={filters.siteId ? `Site: ${siteName(filters.siteId) ?? "Unknown"}` : undefined} value={filters.siteId ?? ""} options={[{ value: "", label: "Every site" }, "-", ...sites.map((x) => ({ value: x.id ?? "", label: x.name }))]} onChange={(v) => set("siteId", v)} data-audit-site="" />
+          )}
+          <Select<string> label="Kind of record" display={filters.resourceType ? `Record: ${recordLabel(filters.resourceType)}` : undefined} value={filters.resourceType ?? ""} options={[{ value: "", label: "Every kind of record" }, "-", ...RECORD_TYPES.map((t) => ({ value: t, label: recordLabel(t) }))]} search={false} onChange={(v) => set("resourceType", v)} data-audit-type="" />
+          <Select<string> label="Action" display={filters.action ? `Action: ${actionLabel(filters.action)}` : undefined} value={filters.action ?? ""} options={[{ value: "", label: "Every action" }, "-", ...AUDIT_ACTIONS.map((a) => ({ value: a, label: actionLabel(a) }))]} search searchPlaceholder="Find an action" onChange={(v) => set("action", v)} data-audit-action="" />
+          {team.length > 0 && (
+            <Select<string> label="Who" display={who ? `Who: ${who.displayName || who.email}` : undefined} value={filters.actorId ?? ""} options={[{ value: "", label: "Everyone" }, "-", ...team.map((u) => ({ value: u.id, label: u.displayName || u.email }))]} search={team.length > 8} onChange={(v) => set("actorId", v)} data-audit-actor="" />
+          )}
+          {filtered && Boolean(logs?.length) && (
+            <Button kind="outline" onClick={() => setFilters({})} data-clear-filters="">
+              Clear filters
+            </Button>
+          )}
+        </div>
+      )}
       {error && <p className="field-error">{error}</p>}
       {logs === null ? (
-        <Loading />
+        !error && <Loading />
       ) : logs.length === 0 ? (
-        <p className="muted set-empty">Nothing logged</p>
+        filtered ? (
+          <NoMatch title="Nothing logged matches" onClear={() => setFilters({})} />
+        ) : (
+          <p className="muted set-empty">Nothing logged yet</p>
+        )
       ) : (
         <>
           <table className="htable audit-table" data-audit-log>
@@ -120,42 +139,47 @@ function AuditLogSection() {
             </thead>
             <tbody>
               {logs.map((l) => (
-                <Fragment key={l.id}>
-                  <tr className="clickable" onClick={() => setOpen(open === l.id ? null : l.id)} aria-expanded={open === l.id} data-audit-row={l.action}>
-                    <td className="nowrap audit-time">
-                      <Time iso={l.createdAt} />
-                    </td>
-                    <td className="audit-action">{actionLabel(l.action)}</td>
-                    <td className="hide-narrow audit-record">
-                      <span>{recordLabel(l.resourceType)}</span>
-                      {l.resourceId && (
-                        <span className="mono muted" data-tip={l.resourceId}>
-                          {l.resourceId.slice(0, 8)}
-                        </span>
-                      )}
-                    </td>
-                    <td className="ellipsis audit-who">{l.actorName || recordLabel(l.actorKind)}</td>
-                  </tr>
-                  {open === l.id && (
-                    <tr className="detail-row">
-                      <td colSpan={4}>
-                        <CodeViewer label="Details" text={JSON.stringify({ action: l.action, resourceType: l.resourceType, resourceId: l.resourceId, siteId: l.siteId, actorId: l.actorId, ipAddress: l.ipAddress, idempotencyKey: l.idempotencyKey, diff: l.diffSummary }, null, 2)} maxHeight={220} />
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
+                <tr key={l.id} className="clickable" onClick={() => setOpen(l)} data-audit-row={l.action}>
+                  <td className="nowrap audit-time">
+                    <Time iso={l.createdAt} />
+                  </td>
+                  <td>
+                    <button type="button" className="row-open" aria-haspopup="dialog">
+                      {actionLabel(l.action)}
+                    </button>
+                  </td>
+                  <td className="hide-narrow nowrap">{recordLabel(l.resourceType)}</td>
+                  <td className="ellipsis audit-who">{l.actorName || recordLabel(l.actorKind)}</td>
+                </tr>
               ))}
             </tbody>
           </table>
-          <div className="set-buttons start">
-            <span className="muted num">{logs.length} shown</span>
-            {more && (
-              <Button size="sm" kind="outline" disabled={busy} onClick={() => void load(filters, cursor)} data-audit-more="">
+          {more && (
+            <div className="set-buttons start">
+              <Button kind="outline" disabled={busy} onClick={() => void load(filters, cursor)} data-audit-more="">
                 {busy ? "Loading…" : "Load more"}
               </Button>
-            )}
-          </div>
+            </div>
+          )}
         </>
+      )}
+      {open && (
+        <Modal title={actionLabel(open.action)} onClose={() => setOpen(null)} width={560}>
+          <div className="set-detail" data-audit-detail={open.id}>
+            <Facts
+              rows={[
+                ["Time", <Time iso={open.createdAt} />],
+                ["Who", open.actorName || recordLabel(open.actorKind)],
+                ...(siteName(open.siteId) ? ([["Site", siteName(open.siteId)]] as [string, string | undefined][]) : []),
+                ["Record", recordLabel(open.resourceType)],
+                ...(open.resourceId ? ([["Record ID", <CopyValue value={open.resourceId} label="Record ID" />]] as [string, ReactNode][]) : []),
+                ...(open.ipAddress ? ([["IP address", <span className="num">{open.ipAddress}</span>]] as [string, ReactNode][]) : []),
+                ...(open.idempotencyKey ? ([["Idempotency key", <CopyValue value={open.idempotencyKey} label="Idempotency key" />]] as [string, ReactNode][]) : []),
+              ]}
+            />
+            {open.diffSummary != null && <CodeViewer label="What changed" text={JSON.stringify(open.diffSummary, null, 2)} maxHeight={260} />}
+          </div>
+        </Modal>
       )}
     </Section>
   );
@@ -181,7 +205,7 @@ function OperationSection() {
     }
   };
   return (
-    <Section title="Operation" id="operation">
+    <Section title="Check a request" id="operation">
       <form
         className="filter-bar"
         onSubmit={(e) => {
@@ -193,7 +217,7 @@ function OperationSection() {
         {s.sites.length > 1 && (
           <Select<string> label="Site" value={site} options={s.sites.map((x) => ({ value: x.slug, label: x.name }))} onChange={setSite} data-operation-site="" />
         )}
-        <TextInput value={key} onChange={(v) => setKey(v ?? "")} placeholder="Idempotency key" className="mono" />
+        <TextInput value={key} onChange={(v) => setKey(v ?? "")} placeholder="Its idempotency key" className="mono" />
         <Button type="submit" size="md" kind="outline" disabled={busy || !key.trim()}>
           Look up
         </Button>

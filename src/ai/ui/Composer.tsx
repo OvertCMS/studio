@@ -12,7 +12,7 @@ import { mediaSrc } from "../../lib/api";
 import { setSiteEnvVar } from "../../lib/siteEnv";
 import { isCommandMod } from "../../lib/shortcuts";
 import { store, useStore } from "../../lib/store";
-import { Button, Popover, SearchBox, cx } from "../../ui/controls";
+import { Button, Popover, SearchBox, Skeleton, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { activeConfig, agentLabel, canTurnThinkingOff, claudeCaps, configuredProviders, isAgentId, keysVersion, levelToSend, modelLabel, providerConfig, providerInfo, readSettings, retireDemo, setActiveModel, setThinkingLevel, subscribeKeys, thinkingLevelLabel, thinkingLevelsForModel, writeSettings } from "../keys";
 import type { Attachment, ContextUsage, ModelOption, PermissionMode, ProviderConfig, ProviderId, ThinkingLevel } from "../types";
@@ -37,12 +37,6 @@ function anchorOf(el: HTMLElement): Anchor {
   const r = el.getBoundingClientRect();
   return { x: r.left, y: r.top, w: r.width, h: r.height };
 }
-
-const Loading = () => (
-  <div className="loading" role="status" aria-label="Loading">
-    <span className="spinner" />
-  </div>
-);
 
 // The model ------------------------------------------------------------------------------------------
 
@@ -115,7 +109,7 @@ function useSources(cfg: ProviderConfig): Source[] {
 
 /**
  * The model in use, as one quiet pill under the composer: the model's own name, then its thinking
- * level when it has levels and thinking is on ("Claude Sonnet 5.5 · High"). It opens the model
+ * level when it has levels and thinking is on ("Claude Sonnet 5.5 High", the level muted). It opens the model
  * picker; "Connect AI" when no AI is connected.
  */
 export function ModelSelect({ onConnect }: { onConnect: () => void }) {
@@ -159,7 +153,7 @@ export function ModelSelect({ onConnect }: { onConnect: () => void }) {
   const level = choices.length ? levelInEffect(cfg, option) : undefined;
   // Off (or no level chosen where the provider has its own default) leaves the name alone.
   const shown = level && level !== "off" ? thinkingLevelLabel(level) : "";
-  const tip = [from, name === from ? "" : cfg.model, choices.length ? `Thinking: ${thinkingLevelLabel(level)}` : ""].filter(Boolean).join(" · ");
+  const tip = [from, name === from ? "" : cfg.model, choices.length ? `Thinking: ${thinkingLevelLabel(level)}` : ""].filter(Boolean).join(", ");
   return (
     <>
       <button
@@ -175,7 +169,7 @@ export function ModelSelect({ onConnect }: { onConnect: () => void }) {
         data-tip={tip}
       >
         <span className="model-pill-name">{name}</span>
-        {shown && <span className="model-pill-level">· {shown}</span>}
+        {shown && <span className="model-pill-level">{shown}</span>}
         <Icon name="chevron-down" size={12} />
       </button>
       {at && <ModelPicker cfg={cfg} option={option} anchor={at} within={pill} onClose={() => setAt(null)} />}
@@ -419,8 +413,46 @@ function ThinkingLevels({ cfg, option, choices, idle, row, onPicked }: { cfg: Pr
 
 // Permission mode ------------------------------------------------------------------------------------
 
-function PermissionPill() {
-  useSyncExternalStore(subscribeKeys, keysVersion);
+export const PERMISSION_MODE_COPY: Record<PermissionMode, { label: string; summary: string }> = {
+  ask: {
+    label: "Ask",
+    summary: "Edits the site freely. Asks before running commands, changing setup files, opening folders outside the site, or changing anything live. Site code the AI writes still runs on this Mac with your access.",
+  },
+  full: {
+    label: "Full access",
+    summary: "Works on this computer without asking. Still asks before publishing, deleting live content, or using signed-in browser and admin pages.",
+  },
+};
+
+export function PermissionOptions({ mode, onPick }: { mode: PermissionMode; onPick: (next: PermissionMode) => void }) {
+  return (
+    <>
+      <button type="button" role="menuitemradio" aria-checked={mode === "ask"} className="menu-item" onClick={() => onPick("ask")} data-permission-option="ask">
+        <Icon name="shield" size={14} />
+        <span className="perm-opt-text">
+          <strong>{PERMISSION_MODE_COPY.ask.label}</strong>
+          <span className="muted small">{PERMISSION_MODE_COPY.ask.summary}</span>
+        </span>
+        <span className="menu-check" aria-hidden="true">
+          {mode === "ask" && <Icon name="check" size={14} />}
+        </span>
+      </button>
+      <button type="button" role="menuitemradio" aria-checked={mode === "full"} className="menu-item" onClick={() => onPick("full")} data-permission-option="full">
+        <Icon name="bolt" size={14} />
+        <span className="perm-opt-text">
+          <strong>{PERMISSION_MODE_COPY.full.label}</strong>
+          <span className="muted small">{PERMISSION_MODE_COPY.full.summary}</span>
+        </span>
+        <span className="menu-check" aria-hidden="true">
+          {mode === "full" && <Icon name="check" size={14} />}
+        </span>
+      </button>
+    </>
+  );
+}
+
+export function PermissionPill() {
+  useSyncExternalStore(subscribeKeys, keysVersion, keysVersion);
   const mode: PermissionMode = readSettings().permissionMode ?? "ask";
   const [at, setAt] = useState<Anchor | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -439,36 +471,17 @@ function PermissionPill() {
         onClick={(e) => setAt(at ? null : anchorOf(e.currentTarget))}
         aria-haspopup="menu"
         aria-expanded={Boolean(at)}
-        aria-label={`Permissions: ${mode === "full" ? "Full access" : "Ask"}`}
+        aria-label={`Permissions: ${PERMISSION_MODE_COPY[mode].label}`}
         data-permission-pill={mode}
-        data-tip={mode === "full" ? "Full access: runs without approval prompts; connected CLIs also bypass their permission checks" : "Ask: prompts before sensitive actions or outside folders. Site code the AI writes still runs on this Mac, with your access, when Studio shows or builds the site"}
+        data-tip={PERMISSION_MODE_COPY[mode].summary}
       >
         <Icon name={mode === "full" ? "bolt" : "shield"} size={12} />
-        <span>{mode === "full" ? "Full access" : "Ask"}</span>
+        <span>{PERMISSION_MODE_COPY[mode].label}</span>
         <Icon name="chevron-down" size={11} />
       </button>
       {at && (
-        <Popover anchor={at} onClose={() => setAt(null)} within={btnRef} className="menu" placement="top-end" width={250} label="Permissions">
-          <button type="button" role="menuitemradio" aria-checked={mode === "ask"} className="menu-item" onClick={() => pick("ask")} data-permission-option="ask">
-            <Icon name="shield" size={14} />
-            <span className="perm-opt-text">
-              <strong>Ask</strong>
-              <span className="muted small">Prompt before sensitive actions or outside folders. Site code the AI writes still runs on this Mac with your access.</span>
-            </span>
-            <span className="menu-check" aria-hidden="true">
-              {mode === "ask" && <Icon name="check" size={14} />}
-            </span>
-          </button>
-          <button type="button" role="menuitemradio" aria-checked={mode === "full"} className="menu-item" onClick={() => pick("full")} data-permission-option="full">
-            <Icon name="bolt" size={14} />
-            <span className="perm-opt-text">
-              <strong>Full access</strong>
-              <span className="muted small">Auto-approve actions and bypass CLI permission checks</span>
-            </span>
-            <span className="menu-check" aria-hidden="true">
-              {mode === "full" && <Icon name="check" size={14} />}
-            </span>
-          </button>
+        <Popover anchor={at} onClose={() => setAt(null)} within={btnRef} className="menu" placement="top-end" width={scaled(320)} label="Permissions">
+          <PermissionOptions mode={mode} onPick={pick} />
         </Popover>
       )}
     </>
@@ -659,7 +672,7 @@ function AttachButton({
             <SearchBox value={q} onChange={setQ} placeholder="Find a page, entry or file" autoFocus />
           </div>
           {!ready ? (
-            <Loading />
+            <Skeleton rows={3} />
           ) : (
             <div className="attach-list">
               {groups.map((g) => (
@@ -686,7 +699,7 @@ function AttachButton({
               ))}
               {hiddenCount > 0 && (
                 <p className="menu-label muted">
-                  {hiddenCount} more — type above to search
+                  {hiddenCount} more. Type above to find them.
                 </p>
               )}
               {!shown.length && <p className="menu-label">Nothing found</p>}
@@ -742,11 +755,11 @@ function SecretChip({
     setSaving(true);
     try {
       await setSiteEnvVar(key, secret.raw, site);
-      s.toast(`Saved ${key} to encrypted Site Env Vars.`, "info");
+      s.toast(`${key} is saved encrypted with the site's environment variables.`, "info");
       setAt(null);
       onSaved(key);
     } catch (err) {
-      s.toast(err instanceof Error ? err.message : "Could not save environment variable.", "error");
+      s.toast(err instanceof Error ? err.message : "Could not save the key.", "error");
     } finally {
       setSaving(false);
     }
@@ -760,7 +773,7 @@ function SecretChip({
         type="button"
         className="secret-chip-trigger"
         onClick={(e) => setAt(at ? null : anchorOf(e.currentTarget))}
-        data-tip={`Detected ${secret.provider} key (${secret.masked}) — click to save encrypted`}
+        data-tip={`Detected ${secret.provider} key (${secret.masked}). Click to save it encrypted.`}
       >
         <span>{secret.suggestedKey}</span>
         <span className="muted mono">{secret.masked}</span>
@@ -781,18 +794,17 @@ function SecretChip({
             />
           </div>
           <div className="secret-pop-actions">
-            <Button size="sm" kind="primary" disabled={!site || !envKey.trim() || saving} onClick={() => void save()}>
-              {saving ? "Saving…" : "Save to Site Env"}
+            <Button kind="primary" disabled={!site || !envKey.trim() || saving} onClick={() => void save()}>
+              {saving ? "Saving…" : "Save encrypted"}
             </Button>
             <Button
-              size="sm"
               kind="ghost"
               onClick={() => {
                 setAt(null);
                 onPasteRaw();
               }}
             >
-              Paste as-is
+              Keep in message
             </Button>
           </div>
         </Popover>
@@ -809,11 +821,11 @@ interface SlashCommand {
 }
 
 const SLASH_COMMANDS: SlashCommand[] = [
-  { id: "clear", label: "/clear", hint: "Start fresh AI context in this chat", icon: "refresh" },
+  { id: "clear", label: "/clear", hint: "Start fresh: the AI forgets this chat so far", icon: "refresh" },
   { id: "review", label: "/review", hint: "Review the active page on desktop and mobile", icon: "eye" },
-  { id: "seo", label: "/seo", hint: "Check titles, meta tags, headings, and schema", icon: "search" },
+  { id: "seo", label: "/seo", hint: "Check titles, descriptions and headings", icon: "search" },
   { id: "accessibility", label: "/accessibility", hint: "Check contrast, alt text, and labels", icon: "check" },
-  { id: "publish", label: "/publish", hint: "Open Publish for pending changes", icon: "upload" },
+  { id: "publish", label: "/publish", hint: "Review and publish changes", icon: "upload" },
 ];
 
 export function Composer({
@@ -1257,7 +1269,7 @@ export function Composer({
     for (const f of docs) {
       if (TEXT_FILE_RE.test(f.name) || f.type.startsWith("text/") || f.type === "application/json") {
         if (f.size > 1024 * 1024) {
-          s.toast(`${f.name}: file exceeds 1 MB inline limit.`, "info");
+          s.toast(`${f.name}: file is over 1 MB, too large to attach.`, "info");
           continue;
         }
         const textContent = await f.text().catch(() => null);
@@ -1468,7 +1480,7 @@ export function Composer({
           className="composer-input"
           rows={1}
           value={value}
-          placeholder={running ? "Type a follow-up (↵ queues · ⌘↵ steers now)…" : placeholder}
+          placeholder={running ? "Type a follow-up…" : placeholder}
           aria-label="Message"
           autoFocus={autoFocus}
           onFocus={onIntent}
@@ -1526,7 +1538,7 @@ export function Composer({
                   pastedText: true,
                 }),
               );
-              s.toast(`Folded long paste into ${label}. Use ⇧⌘V to paste inline.`, "info");
+              s.toast(`Long text attached as ${label}. Use ⇧⌘V to paste it into the message.`, "info");
             }
           }}
           onKeyDown={(e) => {
@@ -1702,7 +1714,7 @@ export function Composer({
                     className="send-btn queue-btn"
                     onClick={onQueue}
                     disabled={uploading.length > 0}
-                    data-tip="Queue follow-up (⌘↵ to steer now)"
+                    data-tip="Send after this reply (⌘↵ sends now)"
                     aria-label="Queue follow-up"
                     data-queue=""
                   >

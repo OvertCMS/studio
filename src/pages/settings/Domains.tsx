@@ -3,7 +3,7 @@
  * *.overtcms.app address, with the live site, Admin and the Delivery API beside it (each copyable)
  * and what that address serves: the site with Admin at /admin, the site alone, or Admin alone.
  * Then the custom domains: each with its status, what it serves, Verify DNS and Remove, and a DNS
- * setup that opens under it (the provider Cloud detected, a one-click setup link when the provider
+ * setup in its own dialog (the provider Cloud detected, a one-click setup link when the provider
  * offers one, the records to copy). Adding one opens its DNS setup at once. When the plan has no
  * room for another, a quiet note links to billing in OvertCMS Cloud instead of a button. Outside
  * Cloud (a local Core) the tab says where the site's address is set instead.
@@ -18,7 +18,7 @@ import { store } from "../../lib/store";
 import { cloudLink, cloudLinkAppUrl, cloudLinkAvailable, useCloudLinkUser } from "../../lib/sync/cloudLink";
 import { useSyncStatus } from "../../lib/sync/engine";
 import { follow } from "../../router";
-import { Badge, Button, Empty, FieldShell, Modal, cx } from "../../ui/controls";
+import { Badge, Button, Empty, ExternalLink, FieldShell, Modal } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Select, type SelectOption } from "../../ui/Select";
 import {
@@ -45,7 +45,7 @@ import {
   type RouteTarget,
   type RowState,
 } from "../../lib/domains";
-import { Confirm, CopyValue, Loading, Row, Section } from "./kit";
+import { Confirm, CopyButton, CopyValue, Loading, Row, Section } from "./kit";
 
 export interface DomainsActions {
   setPrimaryRoute: (target: RouteTarget, clientId?: string) => void;
@@ -74,38 +74,13 @@ function withSiteParam(rawUrl: string, siteSlug: string | undefined): string {
 
 const isHttp = (url: string | undefined): url is string => Boolean(url && /^https?:\/\//i.test(url));
 
-/** Copy, as an icon, with "Copied" said (and shown) for a moment. */
-function CopyButton({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      type="button"
-      className="copy-btn"
-      aria-label={copied ? "Copied" : `Copy ${label}`}
-      data-tip={copied ? "Copied" : "Copy"}
-      onClick={() =>
-        void navigator.clipboard?.writeText(value).then(
-          () => {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1400);
-          },
-          () => undefined,
-        )
-      }
-      data-copy={label}
-    >
-      <Icon name={copied ? "check" : "copy"} size={14} />
-    </button>
-  );
-}
-
 /** A link to an address, and Copy beside it. */
 function AddressLink({ href, label }: { href: string; label: string }) {
   return (
     <span className="copy-value">
-      <a className="copy-text domain-link" href={href} target="_blank" rel="noreferrer" data-tip={href} data-tip-overflow="" data-address={label}>
+      <ExternalLink href={href} data-address={label}>
         {displayUrl(href)}
-      </a>
+      </ExternalLink>
       <CopyButton value={href} label={label} />
     </span>
   );
@@ -114,7 +89,7 @@ function AddressLink({ href, label }: { href: string; label: string }) {
 const clientOptions = (clients: readonly CloudProjectClientSummary[]): SelectOption<string>[] =>
   clients.map((c) => ({ value: c.id, label: c.name || c.id, meta: c.status === "running" ? undefined : c.status.replace(/_/g, " ") }));
 
-/** The client an address serves when it names none: Cloud's choice, a running one. */
+/** The deployed site an address serves when it names none: Cloud's choice, a running one. */
 const defaultClientId = (clients: readonly CloudProjectClientSummary[]) => (clients.find((c) => c.status === "running") ?? clients[0])?.id ?? "";
 
 /** Outside OvertCMS Cloud: where the site's address is set instead. */
@@ -123,16 +98,16 @@ export function DomainsLocalNote() {
     <section className="set-section" data-set-section="domains-local">
       <p className="notice" data-domains-local="">
         <Icon name="link" size={14} />
-        <span>Domains are managed in OvertCMS Cloud. This Studio works with a local Core, so the site's address is set in General.</span>
-        <a className="btn btn-ghost btn-sm" href="/settings/site" onClick={follow} data-domains-general="">
-          General
+        <span>Domains are managed in OvertCMS Cloud. Set this site's address in General.</span>
+        <a className="btn btn-outline btn-md" href="/settings/site" onClick={follow} data-domains-general="">
+          Open General
         </a>
       </p>
     </section>
   );
 }
 
-function DnsSetup({ d, dns, id }: { d: CloudCustomDomain; dns: DnsState | undefined; id: string }) {
+function DnsSetup({ d, dns, row }: { d: CloudCustomDomain; dns: DnsState | undefined; row: RowState | undefined }) {
   const setup = dns?.setup ?? null;
   const provider = providerName(setup);
   const link = oneClickUrl(setup);
@@ -140,7 +115,7 @@ function DnsSetup({ d, dns, id }: { d: CloudCustomDomain; dns: DnsState | undefi
   const steps = dnsSteps(d, setup);
   const live = !needsDns(d);
   return (
-    <div className="dns-setup" id={id} data-dns-setup={d.hostname}>
+    <div className="dns-setup" data-dns-setup={d.hostname}>
       <div className="dns-head">
         <span>
           {dns?.loading && !setup ? (
@@ -154,19 +129,18 @@ function DnsSetup({ d, dns, id }: { d: CloudCustomDomain; dns: DnsState | undefi
           )}
         </span>
         {live ? (
-          <a className="btn btn-ghost btn-sm" href={`https://${d.hostname}`} target="_blank" rel="noreferrer" data-domain-visit="">
+          <ExternalLink kind="outline" href={`https://${d.hostname}`} data-domain-visit="">
             Visit
-            <Icon name="external" size={14} />
-          </a>
+          </ExternalLink>
         ) : (
           link && (
-            <a className="btn btn-primary btn-sm" href={link} target="_blank" rel="noreferrer" data-dns-autoconfig="">
+            <ExternalLink kind="primary" href={link} data-dns-autoconfig="">
               {provider ? `Set up in ${provider}` : "Set up in one click"}
-              <Icon name="external" size={14} />
-            </a>
+            </ExternalLink>
           )
         )}
       </div>
+      <DomainMessage row={row} />
       {d.status === "failed" && d.lastError && (
         <p className="check-result bad inline" data-domain-last-error="">
           <Icon name="warning" size={14} />
@@ -216,51 +190,54 @@ function DnsSetup({ d, dns, id }: { d: CloudCustomDomain; dns: DnsState | undefi
   );
 }
 
-function DomainItem({ d, clients, hasPublishedSite, role, row, dns, open, actions }: { d: CloudCustomDomain; clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; role?: string; row: RowState | undefined; dns: DnsState | undefined; open: boolean; actions: DomainsActions }) {
+/** What the last check or change of a domain came to. */
+function DomainMessage({ row }: { row: RowState | undefined }) {
+  return (
+    <div className="domain-msg" role="status" aria-live="polite">
+      {row?.error ? (
+        <p className="check-result bad inline" data-domain-error="">
+          <Icon name="warning" size={14} />
+          {row.error}
+        </p>
+      ) : row?.ok ? (
+        <p className="check-result ok inline" data-domain-ok="">
+          <Icon name="check" size={14} />
+          {row.ok}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function DomainItem({ d, clients, hasPublishedSite, role, row, actions }: { d: CloudCustomDomain; clients: CloudProjectClientSummary[]; hasPublishedSite: boolean; role?: string; row: RowState | undefined; actions: DomainsActions }) {
   const st = domainStatus(d);
   const route = routeOf(d.target);
   const busy = Boolean(row?.busy);
-  const drawer = `dns-${d.id}`;
   return (
-    <li className={cx("domain", open && "open")} data-domain={d.hostname} data-domain-status={d.status}>
+    <li className="domain" data-domain={d.hostname} data-domain-status={d.status}>
       <div className="domain-row">
-        <button type="button" className="domain-main" aria-expanded={open} aria-controls={drawer} onClick={() => actions.toggleDns(d.id)} data-domain-open={d.hostname}>
-          <Icon name="chevron" size={12} className="domain-chevron" />
-          <span className="domain-host ellipsis">{d.hostname}</span>
-          <span className="sr-only">DNS setup</span>
+        <button type="button" className="domain-main cell-2" aria-haspopup="dialog" onClick={() => actions.toggleDns(d.id)} data-domain-open={d.hostname}>
+          <strong className="ellipsis">{d.hostname}</strong>
+          <small className="muted">DNS setup</small>
         </button>
         <span data-domain-pill={st.label}>
           <Badge tone={st.tone}>{st.label}</Badge>
         </span>
         <Select<RouteTarget>
           look="inline"
-          size="sm"
           label={`What ${d.hostname} serves`}
           value={route}
-          options={routeOptions(clients, route, hasPublishedSite)}
+          options={routeOptions(clients, route, hasPublishedSite, role)}
           onChange={(v) => v !== route && actions.setDomainRoute(d.id, v, d.targetClientId)}
           disabled={busy || !canRouteAdmin(role)}
           data-domain-route={d.hostname}
         />
-        <Button size="sm" kind="outline" icon="refresh" disabled={busy} onClick={() => actions.verify(d.id)} data-domain-verify={d.hostname}>
+        <Button kind="outline" icon="refresh" disabled={busy} onClick={() => actions.verify(d.id)} data-domain-verify={d.hostname}>
           {row?.busy === "verify" ? "Checking…" : "Verify DNS"}
         </Button>
         <Button size="sm" kind="quiet" icon="trash" title={`Remove ${d.hostname}`} disabled={busy || !canChangeAddress(role, d.target)} onClick={() => actions.askRemove(d)} data-domain-remove={d.hostname} />
       </div>
-      <div className="domain-msg" role="status" aria-live="polite">
-        {row?.error ? (
-          <p className="check-result bad inline" data-domain-error="">
-            <Icon name="warning" size={14} />
-            {row.error}
-          </p>
-        ) : row?.ok ? (
-          <p className="check-result ok inline" data-domain-ok="">
-            <Icon name="check" size={14} />
-            {row.ok}
-          </p>
-        ) : null}
-      </div>
-      {open && <DnsSetup d={d} dns={dns} id={drawer} />}
+      <DomainMessage row={row} />
     </li>
   );
 }
@@ -284,7 +261,7 @@ export function DomainsView({
   const o = state.overview;
   if (!o)
     return state.error ? (
-      <Empty icon="warning" title="Domains could not load" action={<Button size="sm" kind="outline" icon="refresh" onClick={actions.reload} data-domains-retry="">Try again</Button>}>
+      <Empty icon="warning" title="Domains could not load" action={<Button kind="outline" icon="refresh" onClick={actions.reload} data-domains-retry="">Try again</Button>}>
         {state.error}
       </Empty>
     ) : (
@@ -294,6 +271,7 @@ export function DomainsView({
   const locked = !canRouteAdmin(state.role);
   const primaryRoute = routeOf(o.primaryDomainTarget);
   const limit = planLimit(o);
+  const setup = o.domains.find((d) => d.id === state.open.at(-1));
   const billing = billingUrl(appUrl, orgId);
   const cloudUrl = cloudDashboardUrl(appUrl, orgId, o.projectId);
   const isSecondarySite = Boolean(siteSlug && siteSlug !== "default");
@@ -307,7 +285,7 @@ export function DomainsView({
       : "Not deployed yet. Publish this site or connect a custom domain below.";
   const adminDesc = adminHref
     ? isSecondarySite
-      ? `${displayUrl(adminHref)} · opens ${siteSlug}`
+      ? `${displayUrl(adminHref)}, opens ${siteSlug}`
       : displayUrl(adminHref)
     : "Not reachable yet";
   return (
@@ -320,30 +298,28 @@ export function DomainsView({
           <Row label="Admin" desc={adminDesc}>
             {adminHref && (
               <>
-                <a className="btn btn-outline btn-sm" href={adminHref} target="_blank" rel="noreferrer" data-open-admin="">
+                <ExternalLink kind="outline" href={adminHref} data-open-admin="">
                   Open Admin
-                  <Icon name="external" size={14} />
-                </a>
+                </ExternalLink>
                 <CopyButton value={adminHref} label="Admin address" />
               </>
             )}
           </Row>
-          <Row label="Cloud dashboard" desc="Manage billing, backups, and project settings in OvertCMS Cloud.">
-            <a className="btn btn-outline btn-sm" href={cloudUrl} target="_blank" rel="noreferrer" data-open-cloud="">
+          <Row label="Cloud dashboard" desc="Billing, backups and project settings.">
+            <ExternalLink kind="outline" href={cloudUrl} data-open-cloud="">
               Open Cloud
-              <Icon name="external" size={14} />
-            </a>
+            </ExternalLink>
           </Row>
           <Row label="Delivery API" desc="Published content, as this site's code reads it.">
             <CopyValue value={o.deliveryUrl} label="Delivery API address" />
           </Row>
           {!isSecondarySite && (
-            <Row label="Routing" desc={`${routeSummary(primaryRoute, clients, liveDeployed)}${locked ? " Only an organization owner or admin can change this." : ""}`} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
+            <Row label="This address serves" desc={`${routeSummary(primaryRoute, clients, liveDeployed)}${locked && !o.domains.length ? " Only an organization owner or admin can change this." : ""}`} htmlFor="domain-primary-route" error={state.primary.error ?? undefined} id="primary-route">
               <Select<RouteTarget>
                 id="domain-primary-route"
                 look="inline"
                 value={primaryRoute}
-                options={routeOptions(clients, primaryRoute, liveDeployed)}
+                options={routeOptions(clients, primaryRoute, liveDeployed, state.role)}
                 onChange={(v) => v !== primaryRoute && actions.setPrimaryRoute(v, o.primaryDomainTargetClientId)}
                 disabled={state.primary.busy || locked}
                 data-primary-route=""
@@ -371,8 +347,8 @@ export function DomainsView({
         meta={o.customDomainsAllowed && o.maxCustomDomains > 0 ? <span className="num" data-domains-count="">{`${o.domains.length} of ${o.maxCustomDomains}`}</span> : undefined}
         actions={
           !limit && (
-            <Button size="sm" kind="outline" icon="plus" onClick={actions.askAdd} data-domain-add="">
-              Domain
+            <Button kind="outline" icon="plus" onClick={actions.askAdd} data-domain-add="">
+              Add domain
             </Button>
           )
         }
@@ -381,15 +357,14 @@ export function DomainsView({
           <p className="notice domain-plan" data-domain-plan={limit.kind}>
             <Icon name="lock" size={14} />
             <span>{limit.text}</span>
-            <a className="btn btn-ghost btn-sm" href={billing} target="_blank" rel="noreferrer" data-domain-billing="">
+            <ExternalLink kind="outline" href={billing} data-domain-billing="">
               {limit.action}
-              <Icon name="external" size={14} />
-            </a>
+            </ExternalLink>
           </p>
         )}
         {locked && o.domains.length > 0 && (
           <p className="muted set-empty" data-domains-locked="">
-            Only an organization owner or admin can change what a domain serves, or remove one that serves Admin.
+            Only an organization owner or admin can change what an address serves, or remove one that serves Admin.
           </p>
         )}
         {o.domains.length === 0 ? (
@@ -401,11 +376,32 @@ export function DomainsView({
         ) : (
           <ul className="domain-list" data-domains={o.domains.length}>
             {o.domains.map((d) => (
-              <DomainItem key={d.id} d={d} clients={clients} hasPublishedSite={liveDeployed} role={state.role} row={state.rows[d.id]} dns={state.dns[d.id]} open={state.open.includes(d.id)} actions={actions} />
+              <DomainItem key={d.id} d={d} clients={clients} hasPublishedSite={liveDeployed} role={state.role} row={state.rows[d.id]} actions={actions} />
             ))}
           </ul>
         )}
       </Section>
+      {setup && (
+        <Modal
+          title={`DNS setup for ${setup.hostname}`}
+          onClose={() => actions.toggleDns(setup.id)}
+          width={640}
+          footer={
+            <>
+              <Button kind="ghost" onClick={() => actions.toggleDns(setup.id)}>
+                Close
+              </Button>
+              {needsDns(setup) && (
+                <Button kind="outline" icon="refresh" disabled={Boolean(state.rows[setup.id]?.busy)} onClick={() => actions.verify(setup.id)} data-dns-verify="">
+                  {state.rows[setup.id]?.busy === "verify" ? "Checking…" : "Verify DNS"}
+                </Button>
+              )}
+            </>
+          }
+        >
+          <DnsSetup d={setup} dns={state.dns[setup.id]} row={state.rows[setup.id]} />
+        </Modal>
+      )}
     </>
   );
 }
@@ -469,7 +465,7 @@ export function AddDomainDialog({ clients, hasPublishedSite, role, onAdd, onClos
         </FieldShell>
         <FieldShell label="Serves" htmlFor="domain-route">
           <Select<RouteTarget> id="domain-route" value={route} options={routeOptions(clients, route, hasPublishedSite, role)} onChange={setRoute} data-domain-add-route="" />
-          <p className="domain-hint">{routeSummary(route, clients, hasPublishedSite)}</p>
+          <p className="set-hint">{routeSummary(route, clients, hasPublishedSite)}</p>
         </FieldShell>
         {clients.length > 1 && route !== "admin" && (
           <FieldShell label="Site" htmlFor="domain-client">
@@ -493,10 +489,10 @@ function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }
   }, [c]);
   const actions: DomainsActions = {
     setPrimaryRoute: (target, clientId) => {
-      void c.setPrimaryRoute(target, clientId).then((ok) => ok && store.toast("Routing saved.", "success"));
+      void c.setPrimaryRoute(target, clientId).then((ok) => ok && store.toast("Address updated.", "success"));
     },
     setDomainRoute: (id, target, clientId) => {
-      void c.setDomainRoute(id, target, clientId).then((ok) => ok && store.toast("Routing saved.", "success"));
+      void c.setDomainRoute(id, target, clientId).then((ok) => ok && store.toast("Address updated.", "success"));
     },
     toggleDns: (id) => c.toggleDns(id),
     verify: (id) => void c.verify(id),
@@ -524,7 +520,7 @@ function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }
       {removing && (
         <Confirm
           title={`Remove ${removing.hostname}?`}
-          action="Remove"
+          action="Remove domain"
           onClose={() => setRemoving(null)}
           onConfirm={async () => {
             const d = removing;
@@ -541,11 +537,12 @@ function ProjectDomains({ projectId, orgId, appUrl, siteSlug, siteBaseUrl, api }
 }
 
 /** Interactive local UI preview of Cloud Domains when running with `STUDIO_DEMO=on`. */
-function DemoProjectDomains() {
+export function DemoProjectDomains() {
   const siteName = store.site?.name || "My Site";
   const slug = (store.site?.slug && store.site.slug !== "default" ? store.site.slug : siteName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")) || "ledger";
   const now = new Date().toISOString();
   const [state, setState] = useState<DomainsState>(() => ({
+    role: "owner",
     error: null,
     overview: {
       projectId: "local-preview",
@@ -595,7 +592,7 @@ function DemoProjectDomains() {
           overview: { ...prev.overview, primaryDomainTarget: target, primaryDomainTargetClientId: clientId, adminUrl },
         };
       });
-      store.toast("Routing saved (local preview).", "success");
+      store.toast("Address updated (local preview).", "success");
     },
     setDomainRoute: (id, target, clientId) => {
       setState((prev) => {
@@ -608,7 +605,7 @@ function DemoProjectDomains() {
           },
         };
       });
-      store.toast("Routing saved (local preview).", "success");
+      store.toast("Address updated (local preview).", "success");
     },
     toggleDns: (id) => {
       setState((prev) => {
@@ -640,6 +637,7 @@ function DemoProjectDomains() {
         const active = nextDomains.find((d) => d.id === id);
         return {
           ...prev,
+          open: prev.open.filter((x) => x !== id),
           rows: { ...prev.rows, [id]: { ok: "Verified" } },
           overview: {
             ...prev.overview,
@@ -657,15 +655,16 @@ function DemoProjectDomains() {
 
   return (
     <div className="domains" data-domains-page="local-preview">
-      <p className="notice" style={{ marginBottom: 16 }}>
+      <p className="notice">
         <Icon name="globe" size={14} />
-        <span>Local preview of Cloud Domains — changes stay in this browser until deployed on OvertCMS Cloud.</span>
+        <span>Local preview of Cloud Domains. Changes stay in this browser.</span>
       </p>
       <DomainsView state={state} appUrl="https://app.overtcms.com" orgId="local-org" actions={actions} />
       {adding && (
         <AddDomainDialog
           clients={state.overview?.clients ?? []}
           hasPublishedSite={Boolean(state.overview && hasLiveSiteDeployment(state.overview))}
+          role={state.role}
           onClose={() => setAdding(false)}
           onAdd={async (hostname, route, clientId) => {
             const clean = hostname.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
@@ -698,7 +697,7 @@ function DemoProjectDomains() {
       {removing && (
         <Confirm
           title={`Remove ${removing.hostname}?`}
-          action="Remove"
+          action="Remove domain"
           onClose={() => setRemoving(null)}
           onConfirm={() => {
             const id = removing.id;
@@ -745,7 +744,7 @@ function LocalSiteDomains() {
         <div className="notice" data-domains-unpublished="">
           <Icon name="link" size={14} />
           <span>Publish this site first to get a live address and connect a custom domain.</span>
-          <Button size="sm" kind="primary" icon="upload" onClick={() => store.setUi({ cloudSyncOpen: true })} data-domains-publish="">
+          <Button kind="primary" icon="upload" onClick={() => store.setUi({ cloudSyncOpen: true })} data-domains-publish="">
             Publish
           </Button>
         </div>
@@ -760,7 +759,7 @@ function LocalSiteDomains() {
         <div className="notice" data-domains-signin="">
           <Icon name="user" size={14} />
           <span>Sign in to manage domains and DNS for {sync.link.siteName}.</span>
-          <Button size="sm" kind="primary" onClick={() => store.setUi({ signInOpen: true })}>
+          <Button kind="primary" onClick={() => store.setUi({ signInOpen: true })}>
             Sign in
           </Button>
         </div>
@@ -784,16 +783,16 @@ function LocalSiteDomains() {
 /** Site settings → Domains. */
 export function DomainsSettings() {
   const cloud = useCloud();
+  const activeSite = useSyncExternalStore(
+    (fn) => store.subscribe(fn),
+    () => store.site,
+  );
   if (!isCloudMode()) {
     if (isLocalCore() || cloudLinkAvailable()) return <LocalSiteDomains />;
     if (store.config.demo) return <DemoProjectDomains />;
     return <DomainsLocalNote />;
   }
   const project = cloud.activeProject;
-  const activeSite = useSyncExternalStore(
-    (fn) => store.subscribe(fn),
-    () => store.site,
-  );
   if (!project)
     return (
       <section className="set-section">

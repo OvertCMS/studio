@@ -25,9 +25,9 @@ import { openPublish } from "../../shell/openPublish";
 import { setSplitOpen } from "../../shell/split";
 import { switchSite } from "../../shell/site";
 import { CodeViewer } from "../../ui/CodeViewer";
-import { Empty, Popover, Segmented, cx } from "../../ui/controls";
+import { Button, Empty, Popover, Segmented, cx, useCopied } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
-import { clearDraft, loadDraft, saveDraft } from "../drafts";
+import { clearDraft, createDraftSaver, loadDraft, type DraftSaver } from "../drafts";
 import { activeConfig } from "../keys";
 import { fetchMediaAsToolImage } from "../providers/images";
 import { rememberChat, takeAttachments, takePending } from "../pending";
@@ -95,9 +95,9 @@ function StepDetail({ item, rt, onPill }: { item: ToolItem; rt: ChatRuntime; onP
       <CodeViewer label="Input" text={JSON.stringify(item.input, null, 2)} maxHeight={200} wrap />
       {item.output !== undefined && <CodeViewer label={item.status === "done" ? "Output" : "Error"} text={item.output} maxHeight={240} wrap />}
       {show && tab && (
-        <button type="button" className="step-show" onClick={() => onPill(tab.id)} data-tip={show.title} data-tool-pill={tab.id} data-pill-path={show.page ? routePath(s, tab) : undefined}>
+        <Button size="sm" kind="outline" className="step-show" onClick={() => onPill(tab.id)} title={show.title} data-tool-pill={tab.id} data-pill-path={show.page ? routePath(s, tab) : undefined}>
           {show.text}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -187,7 +187,7 @@ function Steps({ items, rt, onPill, working = false, forceOpen = false, activeMa
   const one = items.length === 1 ? items[0]! : null;
   const elapsed = busy && runStart !== null ? formatWorkedDuration(Math.max(1000, now - runStart)) : null;
   const activeText = (running && activeLabel(items)) || "Working…";
-  const label = busy ? (elapsed ? `${activeText} · ${elapsed}` : activeText) : workedLabel(items);
+  const label = busy ? activeText : workedLabel(items);
   const words = wordsOf(items.filter((i) => i.status === "done"));
   const receipts = !busy ? items.filter((i) => i.status === "done" && RECEIPT_TOOLS.has(i.name)) : [];
   const secrets = items.flatMap((i) => {
@@ -199,6 +199,7 @@ function Steps({ items, rt, onPill, working = false, forceOpen = false, activeMa
     <div className={cx("steps", open && "open", busy && "running", one && "one", one?.status === "error" && "error", one && one.id === activeMatchId && "find-hit-active")} data-find-item={one?.id} data-tool-group={items.length} data-tool-group-state={running ? "running" : working ? "working" : "done"} {...oneAttrs}>
       <button type="button" className="steps-line" aria-expanded={open} onClick={() => setManual(!open)} data-tool-group-toggle="" {...(one ? { "data-tool-toggle": "" } : {})}>
         <span className={cx("steps-text", busy && "shimmer")}>{label}</span>
+        {elapsed && <span className="steps-time num">{elapsed}</span>}
         {!busy && <Counts words={words} />}
         <Icon name={open ? "chevron-down" : "chevron-right"} size={14} className="steps-chev" />
       </button>
@@ -244,10 +245,12 @@ function EditedCard({ item, onChanges }: { item: Extract<TranscriptItem, { kind:
           </li>
         ))}
       </ul>
-      <button type="button" className="edited-foot" onClick={() => onChanges(item.entries.map((e) => e.id))} data-view-changes="">
-        <span className="edited-view">View changes</span>
-        <Counts words={wordsOf(item.entries.map((e) => ({ words: e })))} />
-      </button>
+      <div className="edited-foot">
+        {item.entries.length > 1 && <Counts words={wordsOf(item.entries.map((e) => ({ words: e })))} />}
+        <Button kind="outline" onClick={() => onChanges(item.entries.map((e) => e.id))} data-view-changes="">
+          View changes
+        </Button>
+      </div>
     </section>
   );
 }
@@ -294,20 +297,11 @@ function ReplyActions({
   onUndo?: () => void;
   onBranch?: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    void navigator.clipboard?.writeText(text ?? "").then(
-      () => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1400);
-      },
-      () => undefined,
-    );
-  };
+  const [copied, copy] = useCopied();
   return (
     <div className={cx("msg-actions", at !== undefined && "latest")} data-reply-actions="">
       {text !== undefined && (
-        <button type="button" className="msg-action" onClick={copy} aria-label={copied ? "Copied" : "Copy reply"} data-tip={copied ? "Copied" : "Copy"} data-copy-reply="">
+        <button type="button" className="msg-action" onClick={() => copy(text)} aria-label={copied ? "Copied" : "Copy reply"} data-tip={copied ? "Copied" : "Copy"} data-copy-reply="">
           <Icon name={copied ? "check" : "copy"} size={14} />
         </button>
       )}
@@ -686,7 +680,7 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
               data-chat-fresh=""
             >
               <Icon name="refresh" size={16} />
-              <span>Fresh context</span>
+              <span>Start fresh context</span>
             </button>
             <div className="menu-sep" role="separator" />
             <button
@@ -708,7 +702,7 @@ function ChatTitle({ rt, site }: { rt: ChatRuntime | null; site: string }) {
       {doomed && rt && (
         <Confirm
           title={`Delete “${title}”?`}
-          action="Delete"
+          action="Delete chat"
           onClose={() => setDoomed(false)}
           onConfirm={() => {
             deleteThread(rt.thread.id);
@@ -749,20 +743,24 @@ function ChatPane({
   useStore(); // drawn again when the store changes
   const threadKey = rt?.thread.id ?? "new";
   const [text, setText] = useState(() => loadDraft(site, threadKey).text);
-  const loadedDraftKey = useRef(`${site}:${threadKey}`);
+  const nextDraftKey = `${site}:${threadKey}`;
+  const [loadedDraftKey, setLoadedDraftKey] = useState(nextDraftKey);
+  const saver = useRef<DraftSaver | null>(null);
+  if (!saver.current) saver.current = createDraftSaver();
+  const switchingDraftKey = loadedDraftKey !== nextDraftKey;
+  useEffect(() => () => saver.current?.flush(), [site, threadKey]);
   useEffect(() => {
-    const nextKey = `${site}:${threadKey}`;
-    if (loadedDraftKey.current === nextKey) return;
-    loadedDraftKey.current = nextKey;
+    if (!switchingDraftKey) return;
+    setLoadedDraftKey(nextDraftKey);
     const saved = loadDraft(site, threadKey);
     setText(saved.text);
     onAttachments(() => saved.attachments);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [site, threadKey]);
+  }, [site, threadKey, switchingDraftKey]);
   useEffect(() => {
-    const timer = setTimeout(() => saveDraft(site, threadKey, text, attachments), 200);
-    return () => clearTimeout(timer);
-  }, [site, threadKey, text, attachments]);
+    if (switchingDraftKey) return;
+    saver.current!.schedule(site, threadKey, text, attachments);
+  }, [site, threadKey, text, attachments, switchingDraftKey]);
   useEffect(() => {
     if (!ask) return;
     setText((draft) => joinDraft(draft, ask.text));
@@ -890,6 +888,7 @@ function ChatPane({
   }, [version, threadKey, syncScrollPill]);
   const consumeComposer = (prompt = text) => {
     setText("");
+    saver.current?.cancel();
     clearDraft(site, threadKey);
     const a = attachments;
     onAttachments(() => []);
@@ -1083,7 +1082,7 @@ function ChatPane({
         {showScrollEnd && (
           <button type="button" className="scroll-end-pill" onClick={scrollToEnd} data-scroll-end="">
             <Icon name="arrow-down" size={13} />
-            <span>{running ? "Scroll to end · Working" : "Scroll to end"}</span>
+            <span>Scroll to end</span>
           </button>
         )}
       </div>
@@ -1126,7 +1125,7 @@ function ChatPane({
           promptHistory={promptHistory}
           usage={rt?.thread.usage}
           onInspectImage={(url, label) => setLightbox({ images: [{ url, label }], index: 0 })}
-          placeholder={rt?.thread.items.length ? "Reply… (@ to mention · / for actions)" : undefined}
+          placeholder={rt?.thread.items.length ? "Reply (@ for pages, / for actions)" : undefined}
         />
       </div>
       {lightbox && (
@@ -1166,7 +1165,7 @@ function ChatPane({
       {rewindAsk && rt && (
         <Confirm
           title="Edit from this message?"
-          action="Rewind chat & files"
+          action="Rewind chat and files"
           onClose={() => setRewindAsk(null)}
           onConfirm={() => {
             const target = rewindAsk;
@@ -1174,7 +1173,7 @@ function ChatPane({
             rewind(target, true);
           }}
         >
-          This takes the chat back to this message and puts your site files back to how they were before it. If you or another chat changed files since then, nothing is changed and the chat says which files. Drafts and other CMS content stay as they are now.
+          This takes the chat back to this message and puts your site files back to how they were before it. If you or another chat changed files since then, nothing is changed and the chat says which files. Drafts and other content stay as they are now.
         </Confirm>
       )}
       {keyModal !== null && (
@@ -1266,6 +1265,24 @@ export function ChatSplit({ threadId }: { threadId: string | null }) {
   return <SplitView rt={rt} site={site} />;
 }
 
+export function syncSplitSite(
+  s: Pick<Store, "sitesLoaded" | "sites" | "slug" | "ready" | "loadError" | "toast">,
+  site: string,
+  actions: { navigate: typeof navigate; switchSite: typeof switchSite } = { navigate, switchSite },
+): "trashed" | "switch" | "ok" {
+  // Back to a chat whose site was trashed meanwhile: there is no site to open for it.
+  if (s.sitesLoaded && !s.sites.some((x) => x.slug === site)) {
+    s.toast("This chat’s site is not here any more. If it is in Trash, restore it to open the chat.", "info");
+    actions.navigate("/", { replace: true });
+    return "trashed";
+  }
+  if (s.slug !== site || (!s.ready && !s.loadError)) {
+    void actions.switchSite(site, { keepRoute: true });
+    return "switch";
+  }
+  return "ok";
+}
+
 function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const s = useStore();
   const [ratio, setRatio] = useState(readSplit);
@@ -1326,15 +1343,9 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
   const box = useRef<HTMLDivElement>(null);
   // The thread's site is the active one, in the window and in the app's server.
   useEffect(() => {
-    // Back to a chat whose site was trashed meanwhile: there is no site to open for it.
-    if (s.sitesLoaded && !s.sites.some((x) => x.slug === site)) {
-      s.toast("This chat’s site is not here any more. If it is in Trash, restore it to open the chat.", "info");
-      navigate("/", { replace: true });
-      return;
-    }
-    if (s.slug !== site || (!s.ready && !s.loadError)) void switchSite(site, { keepRoute: true });
+    syncSplitSite(s, site);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [site]);
+  }, [site, s.sitesLoaded]);
   // A chat that last looked at a page opens on it.
   useEffect(() => {
     const tab = rt?.thread.tabs.find((t) => t.id === rt.thread.activeTab);
@@ -1429,7 +1440,7 @@ function SplitView({ rt, site }: { rt: ChatRuntime | null; site: string }) {
             label="Show"
             options={[
               { value: "chat", label: "Chat" },
-              { value: "browser", label: drafts ? `Canvas · ${drafts}` : "Canvas" },
+              { value: "browser", label: drafts ? `Canvas (${drafts})` : "Canvas" },
             ]}
           />
         </div>

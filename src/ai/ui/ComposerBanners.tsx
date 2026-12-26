@@ -6,12 +6,12 @@
  *    collapsible header, focus-aware 1–9 / ⌥1–9 shortcuts)
  * 4. Held-send notice while attached images finish uploading
  * 5. Rate-limit recovery notice when approaching or hitting a provider quota window
- * 6. Queued follow-up prompts tray (Steer now / Edit / Remove)
+ * 6. Queued follow-up prompts tray (Send now / Edit / Remove)
  */
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isCommandMod } from "../../lib/shortcuts";
-import { Badge, Button, cx } from "../../ui/controls";
+import { Badge, Button, ExternalLink, MenuButton, Modal, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import type { ChatRuntime } from "../runtime";
 import type { Approval, ApprovalScope, ArtifactTab, EnvRequest, QueuedPrompt, RateLimitInfo, UserQuestionAnswers, UserQuestionRequest } from "../types";
@@ -28,7 +28,7 @@ function compactChanges(changes: NonNullable<Approval["rows"][number]["changes"]
   }
   const names = changes.slice(0, 3).map((c) => c.label);
   const extra = changes.length - names.length;
-  return `Updated ${names.join(", ")}${extra > 0 ? ` +${extra}` : ""}`;
+  return `Updated ${names.join(", ")}${extra > 0 ? ` and ${extra} more` : ""}`;
 }
 
 /** Whether a key pressed now may answer this banner: it is on screen, nothing lies over it, and nothing else took the key. */
@@ -37,6 +37,31 @@ export function keysReach(e: Pick<KeyboardEvent, "isTrusted" | "defaultPrevented
   if (!e.isTrusted || e.defaultPrevented || !banner) return false;
   if (typeof banner.checkVisibility === "function" && !banner.checkVisibility()) return false;
   return !doc.querySelector(".modal-backdrop, .popover, .lightbox-backdrop, .auth-overlay");
+}
+
+/** What the action touches, a row each. */
+function ApprovalRows({ rows }: { rows: Approval["rows"] }) {
+  return (
+    <ul className="approval-rows">
+      {rows.map((r, i) => (
+        <li key={i} data-approval-row={r.mono ?? r.label}>
+          <div className="approval-row-head">
+            <div className="approval-row-main">
+              <strong>{r.label}</strong>
+              {r.detail && <span className="approval-row-detail">{r.detail}</span>}
+            </div>
+            {r.tone && r.tone !== "danger" && (
+              <Badge tone={r.tone === "new" ? "draft" : r.tone === "deleted" ? "danger" : "changed"}>
+                {r.tone === "new" ? "New" : r.tone === "deleted" ? "Deleted" : "Changed"}
+              </Badge>
+            )}
+          </div>
+          {r.mono && <p className="approval-row-mono mono">{r.mono}</p>}
+          {r.changes && r.changes.length > 0 && <p className="approval-diff-summary">{compactChanges(r.changes)}</p>}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function DockedApprovalBanner({
@@ -52,12 +77,11 @@ function DockedApprovalBanner({
   onApprove: (scope: ApprovalScope) => void;
   onDecline: () => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [showAll, setShowAll] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const isImport = tab?.kind === "import";
   const rows = isImport ? [] : approval.rows;
-  const shownRows = expanded ? rows : rows.slice(0, MAX_ROWS);
-  const hiddenCount = rows.length - shownRows.length;
+  const shownRows = rows.slice(0, MAX_ROWS);
   const facts = (approval.facts ?? []).filter(([, v]) => Boolean(v && v.trim()));
 
   useEffect(() => {
@@ -86,67 +110,48 @@ function DockedApprovalBanner({
         </p>
         {queueCount > 1 && <span className="banner-badge num">1 of {queueCount}</span>}
       </div>
-      {shownRows.length > 0 && (
-        <ul className="approval-rows">
-          {shownRows.map((r, i) => (
-            <li key={i} data-approval-row={r.mono ?? r.label}>
-              <div className="approval-row-head">
-                <div className="approval-row-main">
-                  <strong>{r.label}</strong>
-                  {r.detail && <span className="approval-row-detail">{r.detail}</span>}
-                </div>
-                {r.tone && r.tone !== "danger" && (
-                  <Badge tone={r.tone === "new" ? "draft" : r.tone === "deleted" ? "danger" : "changed"}>
-                    {r.tone === "new" ? "New" : r.tone === "deleted" ? "Deleted" : "Changed"}
-                  </Badge>
-                )}
-              </div>
-              {r.mono && <p className="approval-row-mono mono">{r.mono}</p>}
-              {r.changes && r.changes.length > 0 && <p className="approval-diff-summary">{compactChanges(r.changes)}</p>}
-            </li>
-          ))}
-        </ul>
+      {shownRows.length > 0 && <ApprovalRows rows={shownRows} />}
+      {rows.length > MAX_ROWS && (
+        <Button kind="ghost" className="approval-more" onClick={() => setShowAll(true)} aria-haspopup="dialog">
+          View all {rows.length}
+        </Button>
       )}
-      {hiddenCount > 0 && (
-        <button type="button" className="approval-more" onClick={() => setExpanded(true)}>
-          Show {hiddenCount} more
-        </button>
-      )}
-      {expanded && rows.length > MAX_ROWS && (
-        <button type="button" className="approval-more" onClick={() => setExpanded(false)}>
-          Show fewer
-        </button>
+      {showAll && (
+        <Modal title={approval.title} onClose={() => setShowAll(false)}>
+          <ApprovalRows rows={rows} />
+        </Modal>
       )}
       {isImport && (
         <div className="approval-import" data-approval-import="">
           <div className="approval-import-head">
-            <span className="approval-import-status">
+            <span className={cx("approval-import-status", !tab.valid && "bad")}>
               <Icon name={tab.valid ? "check" : "warning"} size={13} />
               {tab.valid ? "Ready to import" : "Cannot import"}
-            </span>
-            <span className="mono muted">
-              {tab.lines} {tab.lines === 1 ? "line" : "lines"}
             </span>
           </div>
           <div className="approval-import-grid">
             {(
               [
-                ["Models", tab.summary.postTypes],
+                ["Content types", tab.summary.postTypes],
                 ["Components", tab.summary.components],
                 ["Entries", tab.summary.entries],
                 ["Media", tab.summary.media],
                 ["Redirects", tab.summary.redirects],
               ] as const
-            ).map(([label, n]) => (
-              <div key={label} className={cx("approval-import-stat", n === 0 && "zero")}>
-                <span>{label}</span>
-                <strong className="num">{n}</strong>
+            )
+              .filter(([, n]) => n > 0)
+              .map(([label, n]) => (
+                <div key={label} className="approval-import-stat">
+                  <span>{label}</span>
+                  <strong className="num">{n}</strong>
+                </div>
+              ))}
+            {tab.summary.siteUpdated && (
+              <div className="approval-import-stat">
+                <span>Site settings</span>
+                <strong>Updated</strong>
               </div>
-            ))}
-            <div className={cx("approval-import-stat", !tab.summary.siteUpdated && "zero")}>
-              <span>Site</span>
-              <strong>{tab.summary.siteUpdated ? "Updated" : "Same"}</strong>
-            </div>
+            )}
           </div>
           {(tab.summary.warnings?.length ?? 0) > 0 && (
             <p className="approval-import-warn">
@@ -166,14 +171,17 @@ function DockedApprovalBanner({
         </dl>
       )}
       <div className="approval-actions">
+        {approval.allowSession && (
+          <MenuButton
+            title="More ways to approve"
+            kind="quiet"
+            size="md"
+            items={[{ label: approval.sessionLabel ?? "Allow for this chat", icon: "check", onSelect: () => onApprove("session"), data: { "data-approve-session": "" } }]}
+          />
+        )}
         <Button kind="ghost" onClick={onDecline} data-decline="">
           Cancel
         </Button>
-        {approval.allowSession && (
-          <Button kind="outline" onClick={() => onApprove("session")} data-approve-session="">
-            {approval.sessionLabel ?? "Allow for this chat"}
-          </Button>
-        )}
         <Button kind={approval.danger ? "danger" : "primary"} onClick={() => onApprove("once")} data-approve="">
           {approval.action}
         </Button>
@@ -204,7 +212,7 @@ function DockedEnvBanner({
     try {
       await onSubmit(value.trim());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save environment variable.");
+      setError(err instanceof Error ? err.message : "Could not save the value.");
       setBusy(false);
     }
   };
@@ -221,14 +229,12 @@ function DockedEnvBanner({
       <p className="env-req-reason small muted">
         {req.reason}{" "}
         {req.docsUrl && (
-          <a href={req.docsUrl} target="_blank" rel="noreferrer" className="link-btn">
-            Where to find this
-          </a>
+          <ExternalLink href={req.docsUrl}>Where to find this</ExternalLink>
         )}
       </p>
       <div className="env-req-keyline">
         <code className="mono small">{req.key}</code>
-        <span className="small muted">Saved encrypted · not sent in chat</span>
+        <span className="small muted">Saved encrypted, never sent in the chat</span>
       </div>
       <div className="env-req-field">
         <input
@@ -244,7 +250,7 @@ function DockedEnvBanner({
           spellCheck={false}
           data-env-request-input={req.key}
         />
-        <Button type="button" size="sm" kind="ghost" onClick={() => setShow((v) => !v)} disabled={busy}>
+        <Button type="button" kind="outline" onClick={() => setShow((v) => !v)} disabled={busy}>
           {show ? "Hide" : "Show"}
         </Button>
       </div>
@@ -258,7 +264,7 @@ function DockedEnvBanner({
           Skip
         </Button>
         <Button type="submit" kind="primary" disabled={busy || !value.trim()} data-env-request-save={req.key}>
-          {busy ? "Saving…" : "Save & continue"}
+          {busy ? "Saving…" : "Save and continue"}
         </Button>
       </div>
     </form>
@@ -386,8 +392,7 @@ function DockedQuestionBanner({
         >
           <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={13} />
           <Icon name="help" size={14} />
-          <span>{req.title || "Quick question"}</span>
-          {collapsed && <span className="muted small"> · {currentQ.question}</span>}
+          <span>{collapsed ? currentQ.question : req.title || "Quick question"}</span>
         </button>
         {total > 1 && (
           <div className="ask-user-pager">
@@ -395,7 +400,7 @@ function DockedQuestionBanner({
               <Icon name="chevron-left" size={12} />
             </button>
             <span className="banner-badge num">
-              {step + 1}/{total}
+              {step + 1} of {total}
             </span>
             <button type="button" className="queued-icon-btn" disabled={step >= total - 1} onClick={() => go(step + 1)} aria-label="Next question">
               <Icon name="chevron-right" size={12} />
@@ -475,7 +480,7 @@ function RateLimitBanner({ limit, onDismiss }: { limit: RateLimitInfo; onDismiss
     <div className="held-send-banner composer-banner" role="status" data-rate-limit-banner="">
       <Icon name="clock" size={14} />
       <span>
-        {limit.windowLabel} at {Math.round(limit.usedPercent)}%{resetText ? ` · ${resetText}` : ""}
+        {limit.windowLabel} at {Math.round(limit.usedPercent)}% of its limit.{resetText ? ` ${resetText}.` : ""}
       </span>
       <button type="button" className="queued-icon-btn" onClick={onDismiss} aria-label="Dismiss usage notice">
         <Icon name="x" size={12} />
@@ -499,16 +504,16 @@ function QueuedPromptsTray({
   return (
     <div className="queued-tray composer-banner" role="region" aria-label="Queued follow-ups" data-queue-tray="">
       <div className="queued-tray-head">
-        <span className="small muted">Queued next ({items.length})</span>
+        <span className="small muted">{items.length === 1 ? "1 message waiting" : `${items.length} messages waiting`}</span>
       </div>
       <ul className="queued-tray-list">
         {items.map((q) => (
           <li key={q.id} className="queued-row" data-queued-prompt={q.id}>
             <span className="queued-row-text">{q.text}</span>
             <div className="queued-row-actions">
-              <button type="button" className="queued-btn" onClick={() => onSteer(q)} data-tip="Interrupt and run now" data-queue-steer={q.id}>
-                Steer now
-              </button>
+              <Button size="sm" kind="outline" onClick={() => onSteer(q)} title="Stops the current reply and sends this" data-queue-steer={q.id}>
+                Send now
+              </Button>
               <button type="button" className="queued-icon-btn" onClick={() => onEdit(q)} aria-label="Edit queued message" data-tip="Edit">
                 <Icon name="pen" size={12} />
               </button>
@@ -611,11 +616,11 @@ export function ComposerBanners({
         <div className="held-send-banner composer-banner" role="status" data-held-send="">
           <span className="spinner" />
           <span>
-            Sending once {heldSendCount === 1 ? "1 image is" : `${heldSendCount} images are`} ready · Esc to cancel
+            Sending once {heldSendCount === 1 ? "1 image is" : `${heldSendCount} images are`} ready
           </span>
-          <button type="button" className="queued-btn" onClick={onCancelHeldSend}>
+          <Button size="sm" kind="outline" onClick={onCancelHeldSend}>
             Cancel
-          </button>
+          </Button>
         </div>
       )}
       {showLimit && limit && <RateLimitBanner limit={limit} onDismiss={() => setDismissedLimit(limitKey)} />}

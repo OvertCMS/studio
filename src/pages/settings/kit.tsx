@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError } from "../../lib/api";
-import { Button, Modal, cx } from "../../ui/controls";
+import { Button, Modal, Skeleton, cx, useCopied } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 
 export const errorText = (err: unknown) => (err instanceof ApiError ? (err.issues?.[0]?.message ?? err.message) : err instanceof Error ? err.message : String(err));
@@ -62,13 +62,8 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []): { valu
   return { value, error, reload, set: setValue };
 }
 
-export function Loading() {
-  return (
-    <div className="set-loading" role="status" aria-label="Loading">
-      <span className="spinner" />
-    </div>
-  );
-}
+/** A page or a section on its way: rows in the shape of the list that follows. */
+export const Loading = ({ rows = 4 }: { rows?: number }) => <Skeleton rows={rows} />;
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -93,7 +88,7 @@ export const duration = (ms: number | undefined) => (ms === undefined ? "—" : 
 
 /** A secret Core shows once: monospaced, selectable, with Copy. */
 export function OneTimeSecret({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   return (
     <div className="secret" data-secret>
       <p className="secret-note">
@@ -102,21 +97,7 @@ export function OneTimeSecret({ value, label }: { value: string; label: string }
       </p>
       <div className="secret-row">
         <input className="input mono" readOnly value={value} aria-label={label} onFocus={(e) => e.currentTarget.select()} data-secret-value />
-        <Button
-          size="md"
-          kind="outline"
-          icon={copied ? "check" : "copy"}
-          onClick={() =>
-            void navigator.clipboard?.writeText(value).then(
-              () => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1400);
-              },
-              () => undefined,
-            )
-          }
-          data-secret-copy=""
-        >
+        <Button kind="outline" icon={copied ? "check" : "copy"} onClick={() => copy(value)} data-secret-copy="">
           {copied ? "Copied" : "Copy"}
         </Button>
       </div>
@@ -124,8 +105,8 @@ export function OneTimeSecret({ value, label }: { value: string; label: string }
   );
 }
 
-/** Are you sure? One sentence at most, then the action. */
-export function Confirm({ title, children, action, danger = true, onConfirm, onClose }: { title: string; children?: ReactNode; action: string; danger?: boolean; onConfirm: () => void | Promise<void>; onClose: () => void }) {
+/** Are you sure? The title names the target, one sentence says what is lost, then the action. */
+export function Confirm({ title, children, action, danger = true, onConfirm, onClose }: { title: string; children: ReactNode; action: string; danger?: boolean; onConfirm: () => void | Promise<void>; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   return (
     <Modal
@@ -155,7 +136,7 @@ export function Confirm({ title, children, action, danger = true, onConfirm, onC
         </>
       }
     >
-      {children ? <p>{children}</p> : null}
+      <p>{children}</p>
     </Modal>
   );
 }
@@ -180,32 +161,24 @@ export function Row({ label, desc, htmlFor, error, wide = false, children, id }:
   );
 }
 
+/** The quiet copy icon beside a value. */
+export function CopyButton({ value, label }: { value: string; label: string }) {
+  const [copied, copy] = useCopied();
+  return (
+    <button type="button" className="copy-btn" aria-label={copied ? "Copied" : `Copy ${label}`} data-tip={copied ? "Copied" : "Copy"} onClick={() => copy(value)} data-copy={label}>
+      <Icon name={copied ? "check" : "copy"} size={14} />
+    </button>
+  );
+}
+
 /** An ID or a key, in tabular figures, with a copy icon beside it. */
 export function CopyValue({ value, label, mono = true }: { value: string; label: string; mono?: boolean }) {
-  const [copied, setCopied] = useState(false);
   return (
     <span className="copy-value">
       <span className={cx("copy-text", mono && "mono")} data-tip={value} data-tip-overflow="">
         {value}
       </span>
-      <button
-        type="button"
-        className="copy-btn"
-        aria-label={copied ? "Copied" : `Copy ${label}`}
-        data-tip={copied ? "Copied" : "Copy"}
-        onClick={() =>
-          void navigator.clipboard?.writeText(value).then(
-            () => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1400);
-            },
-            () => undefined,
-          )
-        }
-        data-copy={label}
-      >
-        <Icon name={copied ? "check" : "copy"} size={14} />
-      </button>
+      <CopyButton value={value} label={label} />
     </span>
   );
 }

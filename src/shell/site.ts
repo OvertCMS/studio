@@ -8,7 +8,7 @@ import { stopRuntimesElsewhere } from "../ai/runtime";
 import { desktop, desktopInfo, isDesktop, isLocalCore } from "../desktop/desktop";
 import { loadConfig } from "../lib/api";
 import { activeCloudProject, cloudState, isCloudMode, setActiveCloudProject, trashCloudSite, useCloud } from "../lib/cloud";
-import { store, useStore } from "../lib/store";
+import { store, useStore, type Entry, type View } from "../lib/store";
 import { getSyncStatus, isSyncRunning, refreshPublishedSites, refreshSyncStatus, useSyncStatus } from "../lib/sync/engine";
 import type { SiteInfo } from "../lib/types";
 import { dropUnsaved } from "../lib/unsaved";
@@ -121,7 +121,7 @@ export const siteAddress = (site: SiteInfo) => liveAt(site.slug) || site.baseUrl
 export function siteState(site: SiteInfo, s: Pick<typeof store, "slug" | "ready" | "changes">): { tone: "live" | "draft" | "none"; text: string } {
   const drafts = s.slug === site.slug && s.ready ? s.changes.length : 0;
   const waiting = drafts ? `${drafts} ${drafts === 1 ? "draft" : "drafts"}` : "";
-  if (liveAt(site.slug) !== undefined) return { tone: "live", text: waiting ? `Live · ${waiting}` : "Live" };
+  if (liveAt(site.slug) !== undefined) return { tone: "live", text: waiting ? `Live, ${waiting}` : "Live" };
   if (waiting) return { tone: "draft", text: waiting };
   // Studio cannot tell for a site someone hosts themselves: it says only where it belongs.
   if (site.baseUrl && !isLocalCore() && !isCloudMode()) return { tone: "none", text: site.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, "") };
@@ -137,7 +137,7 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean; 
   const prevSlug = store.slug;
   const switchingAway = Boolean(prevSlug && prevSlug !== slug);
   if (switchingAway && isSyncRunning()) {
-    store.toast("Wait for Cloud sync to finish before switching sites.", "info");
+    store.toast("Wait for publishing to finish before switching sites.", "info");
     return false;
   }
   // Drafts are saved before the app's server moves to the other site.
@@ -168,11 +168,8 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean; 
     // An open chat or form belongs to the site left: a follow-up in it must not edit this one.
     const to = switchingAway && !options?.keepRoute && typeof location !== "undefined" ? leavesWithSite(location.pathname) : null;
     if (to) navigate(to);
-    if (isCloudMode() && activeCloudProject()?.status === "running") {
-      resetWorkspacePreview();
-    } else if (isDesktop()) {
-      void refreshSyncStatus();
-    }
+    if (switchingAway) resetWorkspacePreview();
+    if (isDesktop() && !isCloudMode()) void refreshSyncStatus();
   }
   return ok;
 }
@@ -183,7 +180,7 @@ export async function switchSite(slug: string, options?: { keepRoute?: boolean; 
  * was the last). Rejects with the reason when the site was not moved.
  */
 export async function trashOpenSite(slug: string): Promise<void> {
-  if (isSyncRunning()) throw new Error("Wait for Cloud sync to finish before moving a site to Trash.");
+  if (isSyncRunning()) throw new Error("Wait for publishing to finish before moving a site to Trash.");
   // What is typed but not sent goes to Trash with the site, for Restore.
   if (!(await store.flush().catch(() => false))) throw new Error(store.unsavedReason);
   const project = isCloudMode() ? activeCloudProject() : null;
@@ -210,4 +207,16 @@ export async function trashOpenSite(slug: string): Promise<void> {
     if (next) await switchSite(next, { gone: true });
   }
   navigate("/sites");
+}
+
+/** The view of an entry on the canvas. */
+export function viewOf(s: typeof store, e: Entry): View {
+  return e.postType === s.model.pages?.postType ? { kind: "page", id: e.id } : { kind: "entry", postType: e.postType, id: e.id };
+}
+
+/** Shows a view on the canvas: beside the open chat, else beside a new one. */
+export function showOnCanvas(view: View): void {
+  const inChat = /^\/chat\/[^/]+$/.test(location.pathname);
+  store.setUi(inChat ? { view } : { view, preview: true });
+  if (!/^\/(chat\/[^/]+)?$/.test(location.pathname)) navigate("/");
 }

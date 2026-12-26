@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct AgentMcpSession {
     pub workspace_root: Option<PathBuf>,
+    pub conn_id: String,
     pub site_slug: String,
     pub created_at: Instant,
     /// Core's MCP endpoint, for a local Core and an agent Studio connects to it.
@@ -130,6 +131,7 @@ impl AgentMcp {
     pub fn register(
         st: &Shared,
         workspace_root: Option<PathBuf>,
+        conn_id: String,
         site_slug: String,
         core_mcp_url: Option<String>,
         ask_schema: bool,
@@ -150,6 +152,7 @@ impl AgentMcp {
                 token.clone(),
                 AgentMcpSession {
                     workspace_root,
+                    conn_id,
                     site_slug,
                     created_at: Instant::now(),
                     core_mcp_url,
@@ -621,11 +624,21 @@ async fn forward_core(
     Err("OvertCMS Core refused Studio's key.".into())
 }
 
-/// A turn works on the site it started on: switching sites mid-run never moves it to another.
-fn same_site(st: &Shared, session: &AgentMcpSession, name: &str) -> Result<crate::settings::Connection, Value> {
-    let Some(conn) = st.active() else {
+/// A turn works on the connection and site it started on: switching either mid-run never moves it to another.
+fn same_site_conn(
+    conn: Option<crate::settings::Connection>,
+    session: &AgentMcpSession,
+    name: &str,
+) -> Result<crate::settings::Connection, Value> {
+    let Some(conn) = conn else {
         return Err(tool_text("No active Studio connection.".into(), true));
     };
+    if conn.id != session.conn_id {
+        return Err(tool_text(
+            format!("Active connection changed; start a new turn before calling {name}."),
+            true,
+        ));
+    }
     if conn.active_site_slug() != session.site_slug {
         return Err(tool_text(
             format!("Active site changed from \"{}\" to \"{}\"; start a new turn before calling {name}.", session.site_slug, conn.active_site_slug()),
@@ -633,6 +646,10 @@ fn same_site(st: &Shared, session: &AgentMcpSession, name: &str) -> Result<crate
         ));
     }
     Ok(conn)
+}
+
+fn same_site(st: &Shared, session: &AgentMcpSession, name: &str) -> Result<crate::settings::Connection, Value> {
+    same_site_conn(st.active(), session, name)
 }
 
 pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
@@ -1423,5 +1440,35 @@ mod tests {
         assert!(!is_allowed_review_target("https://evil.example/phish", &allowed));
         assert!(!is_allowed_review_target("http://127.0.0.1:47820/admin", &allowed));
         assert!(!is_allowed_review_target("file:///etc/passwd", &allowed));
+    }
+
+    #[test]
+    fn same_site_binds_both_conn_id_and_site_slug() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let session = AgentMcpSession {
+            workspace_root: None,
+            conn_id: "conn-a".into(),
+            site_slug: "blog".into(),
+            created_at: Instant::now(),
+            core_mcp_url: None,
+            ask_schema: true,
+            full_access: false,
+            approved_folders: Arc::new(Mutex::new(vec![])),
+            approved_tools: Arc::new(Mutex::new(HashSet::new())),
+            chat: tx,
+        };
+        let conn = |id: &str, slug: &str| {
+            let mut c = crate::settings::Connection::local("http://127.0.0.1:47825".into());
+            c.id = id.into();
+            c.active_site = Some(slug.into());
+            c
+        };
+
+        assert!(same_site_conn(None, &session, "studio_build_preview").is_err());
+        assert!(same_site_conn(Some(conn("conn-b", "blog")), &session, "studio_build_preview").is_err());
+        assert!(same_site_conn(Some(conn("conn-a", "shop")), &session, "studio_build_preview").is_err());
+        let ok = same_site_conn(Some(conn("conn-a", "blog")), &session, "studio_build_preview").expect("matching conn and slug");
+        assert_eq!(ok.id, "conn-a");
+        assert_eq!(ok.active_site_slug(), "blog");
     }
 }

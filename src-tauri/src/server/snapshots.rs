@@ -700,9 +700,17 @@ impl Snapshots {
         // Whatever is there now can be gone back to.
         self.sweep(&mut mem, Owner::User, "studio: before undo").map_err(not_saved)?;
         let now = self.scan(&mut mem).map_err(not_saved)?;
+        let keep_set: HashSet<String> = keep
+            .iter()
+            .flat_map(|k| std::iter::once(k.clone()).chain(spelled(&self.root, k)))
+            .collect();
+        let is_kept = |p: &String| {
+            keep_set.contains(p)
+                || (before.get(p).is_none() && spelled(&self.root, p).is_some_and(|s| keep_set.contains(&s)))
+        };
         let mut targets: Vec<String> = changed_paths(&before, after.as_ref().unwrap_or(&now))
             .into_iter()
-            .filter(|p| !keep.contains(p) && before.get(p) != now.get(p))
+            .filter(|p| !is_kept(p) && before.get(p) != now.get(p))
             .collect();
         if targets.is_empty() {
             return Ok(());
@@ -775,7 +783,21 @@ impl Snapshots {
                 }));
             }
         }
-        let done = as_named(&self.scan(&mut mem).map_err(broken)?, targets);
+        let scanned = self.scan(&mut mem).map_err(broken)?;
+        let mut done = as_named(&scanned, targets);
+        let head_files = self.head_files().map_err(broken)?;
+        for (k, old_entry) in &head_files {
+            if !done.contains_key(k) && !scanned.contains_key(k) {
+                if let Some(real) = spelled(&self.root, k) {
+                    if let Some(new_entry) = scanned.get(&real) {
+                        if new_entry == old_entry {
+                            done.insert(k.clone(), None);
+                            done.entry(real).or_insert_with(|| Some(new_entry.clone()));
+                        }
+                    }
+                }
+            }
+        }
         self.turns.changed_outside(&self.root, &done);
         self.record(&mut mem, done, Owner::Studio, &format!("studio: revert to {}", &before_id[..7])).map_err(broken)?;
         Ok(())
@@ -1565,6 +1587,34 @@ pub(super) mod tests {
         repo.revert_turn(&id, Some(&after), false, &[]).unwrap();
         repo.revert_turn(&id, None, false, &[]).unwrap();
         assert!(keys.iter().all(|f| read(&root, f) == "secret"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revert_turn_matches_keep_by_disk_spelling_and_updates_respell_siblings() {
+        let (base, root, repo) = site("respell-siblings");
+        fs::create_dir_all(root.join("src/Parts")).unwrap();
+        fs::write(root.join("src/Parts/a.astro"), "a\n").unwrap();
+        fs::write(root.join("src/Parts/sibling.astro"), "sib\n").unwrap();
+        if root.join("src/parts/a.astro").exists() {
+            let (_, before) = repo.commit("before").unwrap();
+            // Turn renames directory to lowercase by rewriting a.astro under lowercase parent, while sibling stays untouched.
+            fs::rename(root.join("src/Parts"), root.join("src/parts")).unwrap();
+            fs::write(root.join("src/parts/a.astro"), "a2\n").unwrap();
+            let (_, after) = repo.commit("turn").unwrap();
+            // `sibling.astro` is in HEAD under `src/parts/sibling.astro`; reverting `a.astro` respells `src/parts` -> `src/Parts`.
+            repo.revert_turn(&before, Some(&after), false, &[]).unwrap();
+            assert!(on_disk(&root).contains(&"src/Parts/sibling.astro".to_string()));
+            let head_keys: Vec<String> = repo.head_files().unwrap().into_keys().collect();
+            assert!(head_keys.contains(&"src/Parts/sibling.astro".to_string()), "{head_keys:?}");
+            assert!(!head_keys.contains(&"src/parts/sibling.astro".to_string()), "{head_keys:?}");
+
+            // `keep` spelled in a different case still protects the file on disk.
+            fs::write(root.join("src/Parts/a.astro"), "a3\n").unwrap();
+            let (_, after2) = repo.commit("turn2").unwrap();
+            repo.revert_turn(&before, Some(&after2), false, &["src/parts/a.astro".to_string()]).unwrap();
+            assert_eq!(read(&root, "src/Parts/a.astro"), "a3\n");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

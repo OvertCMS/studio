@@ -6,6 +6,7 @@
 
 const ACTIONS: Record<string, string> = {
   "*": "Every event",
+  "org.updated": "Organization updated",
   // Signing in and security
   "auth.setup_owner": "Owner account set up",
   "auth.login.success": "Signed in",

@@ -71,6 +71,7 @@ export interface LoopDeps {
   beginGroup: (label: string, id: string, env: ToolEnv) => void;
   endGroup: (env: ToolEnv) => string | undefined;
   hasStep: (id: string) => boolean;
+  canUndoStep?: (id: string) => boolean;
   undoStep: (id: string) => boolean;
   save: (t: Thread) => void;
   /** Waits before a request that failed for a passing reason (busy, rate limit, dropped connection) goes again. */
@@ -610,7 +611,7 @@ export class ChatRuntime {
   async undoLastTurn() {
     const t = this.lastTurn;
     if (!t || this.status !== "idle") return;
-    if (t.stepId && !this.deps.undoStep(t.stepId)) {
+    if (t.stepId && !(this.deps.canUndoStep ? this.deps.canUndoStep(t.stepId) : this.deps.hasStep(t.stepId))) {
       this.notice("Some of those entries were edited again since, so the AI turn was not undone. Changes lists each one, to revert on its own.", "error");
       return;
     }
@@ -625,34 +626,44 @@ export class ChatRuntime {
         remaining.unshift(c);
       }
     }
-    // Keep remaining failed compensations available for retry instead of silently dropping Undo.
+    // Keep remaining failed compensations and CMS stepId intact for retry if workspace revert failed (e.g. 409 Conflict).
+    let stepFailed = false;
     if (remaining.length) {
-      this.lastTurn = { ...t, stepId: undefined, compensations: remaining };
+      this.lastTurn = { ...t, stepId: t.stepId, compensations: remaining };
+    } else if (t.stepId && !this.deps.undoStep(t.stepId)) {
+      stepFailed = true;
+      this.lastTurn = null;
+      if (t.diffItem) this.patch(t.diffItem, (i) => ({ ...i, undone: true }) as TranscriptItem);
     } else {
       this.lastTurn = null;
       if (t.edits) this.patch(t.edits, (i) => ({ ...i, undone: true }) as TranscriptItem);
       if (t.diffItem) this.patch(t.diffItem, (i) => ({ ...i, undone: true }) as TranscriptItem);
     }
-    // Clear native CLI resume state after an undo so the agent never assumes reverted edits still exist.
-    if (this.thread.providerSessions) {
+    // Clear native CLI resume state after any undo took effect so the agent never assumes reverted edits still exist.
+    const anyUndone = remaining.length < t.compensations.length || (!remaining.length && !stepFailed);
+    if (anyUndone && this.thread.providerSessions) {
       this.thread = { ...this.thread, providerSessions: {} };
     }
     const keptCmsDrafts = Boolean(!t.stepId && t.contentChanged);
-    this.note = failed.length
-      ? `The person tried to undo your previous turn, but these changes were kept: ${failed.join(", ")}.`
-      : keptCmsDrafts
-        ? "The person undid the site code edits of your previous turn (CMS content drafts were kept)."
-        : "The person undid every change of your previous turn; they are no longer there.";
-    const doneMsg = failed.length
-      ? remaining.length === t.compensations.length && !t.stepId
-        ? `Could not undo the last AI turn: ${failed.join(", ")}.`
-        : `Undid the last AI turn, except: ${failed.join(", ")}.`
-      : keptCmsDrafts
-        ? "Reverted site code edits from the last AI turn. CMS drafts made by the CLI were kept."
-        : "Undid the last AI turn.";
-    this.notice(doneMsg, failed.length ? "error" : "info");
+    this.note = stepFailed
+      ? "The person tried to undo your previous turn, but CMS entries were edited again since and were kept."
+      : failed.length
+        ? `The person tried to undo your previous turn, but these changes were kept: ${failed.join(", ")}.`
+        : keptCmsDrafts
+          ? "The person undid the site code edits of your previous turn (CMS content drafts were kept)."
+          : "The person undid every change of your previous turn; they are no longer there.";
+    const doneMsg = stepFailed
+      ? "Some of those entries were edited again since, so CMS edits were kept. Changes lists each one, to revert on its own."
+      : failed.length
+        ? remaining.length === t.compensations.length
+          ? `Could not undo the last AI turn: ${failed.join(", ")}.`
+          : `Undid the last AI turn, except: ${failed.join(", ")}.`
+        : keptCmsDrafts
+          ? "Reverted site code edits from the last AI turn. CMS drafts made by the CLI were kept."
+          : "Undid the last AI turn.";
+    this.notice(doneMsg, failed.length || stepFailed ? "error" : "info");
     this.touch();
-    if (isWorkspaceAvailable()) {
+    if (anyUndone && isWorkspaceAvailable()) {
       void store
         .flush()
         .catch(() => false)
@@ -1717,6 +1728,7 @@ export function appDeps(scope = activeScopeId()): LoopDeps {
     beginGroup: (label, id, env) => env.store.beginGroup(label, id),
     endGroup: (env) => env.store.endGroup(),
     hasStep: (id) => store.hasStep(id),
+    canUndoStep: (id) => store.canUndoStep(id),
     undoStep: (id) => store.undoStep(id),
     save: (t) => saveThread(t, scope),
     retryDelays: [2000, 6000, 15_000],

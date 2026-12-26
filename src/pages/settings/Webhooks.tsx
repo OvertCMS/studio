@@ -11,10 +11,10 @@ import { ApiError, webhooks as api } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import { WEBHOOK_EVENTS, type Webhook, type WebhookDelivery } from "../../lib/types";
 import { CodeViewer } from "../../ui/CodeViewer";
-import { Badge, Button, FieldShell, HelpTip, Modal, Switch, TextInput, cx } from "../../ui/controls";
+import { Badge, Button, FieldShell, HelpTip, MenuButton, Modal, Switch, TextInput, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Select } from "../../ui/Select";
-import { Confirm, Loading, OneTimeSecret, Section, Time, cancelled, duration, errorText, useLoad } from "./kit";
+import { Confirm, Facts, Loading, OneTimeSecret, Section, Time, cancelled, duration, errorText, useLoad } from "./kit";
 
 /** Events a rebuild of a static site cares about. */
 const BUILD_EVENTS = ["entry.published", "entry.unpublished", "entry.archived", "entry.trashed", "site.updated", "site.visibility.updated", "redirect.updated", "redirect.deleted"];
@@ -118,7 +118,7 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
   const valid = name.trim() && /^https?:\/\/\S+$/i.test(url.trim()) && events.length > 0;
   return (
     <Modal
-      title={hook ? "Edit webhook" : "New webhook"}
+      title={hook ? "Edit webhook" : "Add a webhook"}
       onClose={onClose}
       width={560}
       footer={
@@ -127,7 +127,7 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
             Cancel
           </Button>
           <Button kind="primary" disabled={busy || !valid} onClick={() => void save()} data-webhook-save="">
-            {busy ? "Saving…" : hook ? "Save" : "Create"}
+            {busy ? "Saving…" : hook ? "Save" : "Add webhook"}
           </Button>
         </>
       }
@@ -179,12 +179,12 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
             <div className="field">
               <div className="field-head">
                 <span className="field-label">Headers</span>
-                <HelpTip label="About headers">Sent with every delivery. Core never shows their values again.</HelpTip>
+                <HelpTip label="About headers">Sent with every delivery. Their values are never shown again.</HelpTip>
               </div>
               {hook && !replaceHeaders ? (
                 <div className="inline-row">
                   <span className="mono muted small">{hook.headerKeys?.length ? hook.headerKeys.join(", ") : "None"}</span>
-                  <Button size="sm" kind="ghost" onClick={() => setReplaceHeaders(true)}>
+                  <Button kind="outline" onClick={() => setReplaceHeaders(true)}>
                     Replace
                   </Button>
                 </div>
@@ -197,14 +197,14 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
                       <Button size="sm" kind="quiet" icon="x" title="Remove header" onClick={() => setHeaders(headers.filter((_, j) => j !== i))} />
                     </div>
                   ))}
-                  <Button size="sm" kind="ghost" icon="plus" onClick={() => setHeaders([...headers, ["", ""]])}>
-                    Header
+                  <Button kind="outline" icon="plus" onClick={() => setHeaders([...headers, ["", ""]])}>
+                    Add header
                   </Button>
                 </div>
               )}
               {issues.headers && <p className="field-error">{issues.headers}</p>}
             </div>
-            <FieldShell label="Body" htmlFor="wh-body" help="Empty sends Core's standard message. {{data}} is the event's data, {{event}} its name." error={issues.payloadTemplate}>
+            <FieldShell label="Body" htmlFor="wh-body" help="Leave empty for the standard message. {{data}} is the event's data, {{event}} its name." error={issues.payloadTemplate}>
               <textarea id="wh-body" className="input textarea mono" rows={3} value={template} onChange={(e) => setTemplate(e.target.value)} placeholder='{"event": "{{event}}"}' spellCheck={false} />
             </FieldShell>
           </>
@@ -262,30 +262,31 @@ function Deliveries({ hook, version, onReplayed, onLoaded }: { hook: Webhook; ve
     }
   };
   const took = (d: WebhookDelivery) => (d.deliveredAt ? new Date(d.deliveredAt).getTime() - new Date(d.updatedAt && !d.deliveredAt ? d.updatedAt : d.createdAt).getTime() : undefined);
+  const shown = value.items.find((d) => d.id === open);
   return (
-    <table className="htable deliveries" data-deliveries>
-      <thead>
-        <tr>
-          <th scope="col">Status</th>
-          <th scope="col">Event</th>
-          <th scope="col" className="num-col">
-            Answer
-          </th>
-          <th scope="col" className="num-col hide-narrow">
-            Took
-          </th>
-          <th scope="col">Sent</th>
-          <th scope="col">
-            <span className="sr-only">Actions</span>
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        {value.items.map((d) => (
-          <DeliveryRow key={d.id} d={d} open={open === d.id} onToggle={() => setOpen(open === d.id ? null : d.id)} took={took(d)} busy={busy === d.id} onReplay={() => void replay(d)} />
-        ))}
-      </tbody>
-    </table>
+    <>
+      <table className="htable deliveries" data-deliveries>
+        <thead>
+          <tr>
+            <th scope="col">Status</th>
+            <th scope="col">Event</th>
+            <th scope="col" className="num-col">
+              Response
+            </th>
+            <th scope="col">Sent</th>
+            <th scope="col">
+              <span className="sr-only">Actions</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {value.items.map((d) => (
+            <DeliveryRow key={d.id} d={d} onOpen={() => setOpen(d.id)} busy={busy === d.id} onReplay={() => void replay(d)} />
+          ))}
+        </tbody>
+      </table>
+      {shown && <DeliveryDialog d={shown} took={took(shown)} onClose={() => setOpen(null)} />}
+    </>
   );
 }
 
@@ -294,57 +295,70 @@ function retryDue(d: WebhookDelivery): boolean {
   return d.status === "failed" && d.attempts < d.maxAttempts && Date.parse(d.nextAttemptAt) - Date.now() < 60_000;
 }
 
-function DeliveryRow({ d, open, onToggle, took, busy, onReplay }: { d: WebhookDelivery; open: boolean; onToggle: () => void; took: number | undefined; busy: boolean; onReplay: () => void }) {
+function DeliveryRow({ d, onOpen, busy, onReplay }: { d: WebhookDelivery; onOpen: () => void; busy: boolean; onReplay: () => void }) {
   const canReplay = d.status === "failed" || d.status === "dead_letter";
   return (
-    <>
-      <tr className="clickable" onClick={onToggle} aria-expanded={open} data-delivery={d.status}>
-        <td>
-          <Badge tone={statusTone(d.status)}>{statusLabel(d.status)}</Badge>
-        </td>
-        <td className="ellipsis">{actionLabel(d.eventType)}</td>
-        <td className="num-col num">{d.httpStatus || "—"}</td>
-        <td className="num-col num hide-narrow">{duration(took)}</td>
-        <td className="nowrap">
-          <Time iso={d.createdAt} />
-        </td>
-        <td className="cell-end">
-          {canReplay && (
-            <Button
-              size="sm"
-              kind="outline"
-              icon="refresh"
-              disabled={busy}
-              onClick={(e) => {
-                e.stopPropagation();
-                onReplay();
-              }}
-              data-delivery-replay=""
-            >
-              Replay
-            </Button>
-          )}
-        </td>
-      </tr>
-      {open && (
-        <tr className="detail-row">
-          <td colSpan={6}>
-            {d.lastError && (
-              <p className="check-result bad">
-                <Icon name="warning" size={14} />
-                {d.lastError}
-              </p>
-            )}
-            <p className="muted small num">{`Attempt ${d.attempts} of ${d.maxAttempts}`}</p>
-            <CodeViewer label="Body sent" text={JSON.stringify(d.payload, null, 2)} maxHeight={220} />
-          </td>
-        </tr>
-      )}
-    </>
+    <tr className="clickable" onClick={onOpen} data-delivery={d.status}>
+      <td>
+        <Badge tone={statusTone(d.status)}>{statusLabel(d.status)}</Badge>
+      </td>
+      <td className="ellipsis">
+        <button type="button" className="row-open" aria-haspopup="dialog">
+          {actionLabel(d.eventType)}
+        </button>
+      </td>
+      <td className="num-col num">{d.httpStatus || "—"}</td>
+      <td className="nowrap">
+        <Time iso={d.createdAt} />
+      </td>
+      <td className="cell-end">
+        {canReplay && (
+          <Button
+            size="sm"
+            kind="quiet"
+            icon="refresh"
+            title="Send again"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onReplay();
+            }}
+            data-delivery-replay=""
+          />
+        )}
+      </td>
+    </tr>
   );
 }
 
-function WebhookDetail({ hook, onEdit, onDelete }: { hook: Webhook; onEdit: () => void; onDelete: () => void }) {
+/** One delivery: how it went, and what was sent. */
+function DeliveryDialog({ d, took, onClose }: { d: WebhookDelivery; took: number | undefined; onClose: () => void }) {
+  return (
+    <Modal title={actionLabel(d.eventType)} onClose={onClose} width={560}>
+      <div className="set-detail" data-delivery-detail={d.id}>
+        {d.lastError && (
+          <p className="check-result bad">
+            <Icon name="warning" size={14} />
+            {d.lastError}
+          </p>
+        )}
+        <Facts
+          rows={[
+            ["Status", statusLabel(d.status)],
+            ["Response", <span className="num">{d.httpStatus || "—"}</span>],
+            ["Sent", <Time iso={d.createdAt} />],
+            ["Took", <span className="num">{duration(took)}</span>],
+            ["Attempts", <span className="num">{`${d.attempts} of ${d.maxAttempts}`}</span>],
+          ]}
+        />
+        <CodeViewer label="Message sent" text={JSON.stringify(d.payload, null, 2)} maxHeight={260} />
+      </div>
+    </Modal>
+  );
+}
+
+/** One webhook: the events it sends on and its deliveries; Send test, and Edit and Delete in the menu. */
+function WebhookDetail({ hook, onEdit, onDelete, onClose }: { hook: Webhook; onEdit: () => void; onDelete: () => void; onClose: () => void }) {
   const s = useStore();
   const [version, setVersion] = useState(0);
   const [testing, setTesting] = useState(false);
@@ -366,48 +380,53 @@ function WebhookDetail({ hook, onEdit, onDelete }: { hook: Webhook; onEdit: () =
   };
   const events = hook.events.includes("*") ? ["*"] : hook.events;
   return (
-    <div className="webhook-detail" data-webhook-detail={hook.name}>
-      <div className="hook-events" data-webhook-events-list="">
-        <span className="hook-label">Sends on</span>
-        <span className="hook-chips">
-          {events.map((ev) => (
-            <span key={ev} className="hook-chip">
-              {actionLabel(ev)}
-            </span>
-          ))}
-        </span>
-      </div>
-      <div className="hook-bar">
-        <span className="hook-label">Deliveries</span>
-        {last && (
-          <span className={cx("check-result inline", last.status === "delivered" ? "ok" : "bad")} data-webhook-test-result={last.status}>
-            <Icon name={last.status === "delivered" ? "check" : "warning"} size={14} />
-            {last.status === "delivered" ? `Delivered · ${last.httpStatus}` : `Failed${last.httpStatus ? ` · ${last.httpStatus}` : ""}`}
-          </span>
-        )}
-        {can && (
-          <div className="hook-actions">
-            <Button size="sm" kind="ghost" icon="pen" onClick={onEdit} data-webhook-edit="">
-              Edit
-            </Button>
-            <Button size="sm" kind="ghost" icon="trash" onClick={onDelete} data-webhook-delete="">
-              Delete
-            </Button>
-            <Button size="sm" kind="outline" icon="bolt" disabled={testing || !hook.enabled} onClick={() => void test()} data-webhook-test="">
+    <Modal
+      title={hook.name}
+      onClose={onClose}
+      width={640}
+      footer={
+        can ? (
+          <>
+            <MenuButton
+              kind="outline"
+              size="md"
+              title={`More for ${hook.name}`}
+              items={[
+                { label: "Edit", icon: "pen", onSelect: onEdit, data: { "data-webhook-edit": "" } },
+                { label: "Delete", icon: "trash", danger: true, onSelect: onDelete, data: { "data-webhook-delete": "" } },
+              ]}
+            />
+            <Button kind="outline" icon="bolt" disabled={testing || !hook.enabled} onClick={() => void test()} data-webhook-test="">
               {testing ? "Sending…" : "Send test"}
             </Button>
-          </div>
+          </>
+        ) : undefined
+      }
+    >
+      <div className="set-detail" data-webhook-detail={hook.name}>
+        <div className="hook-events" data-webhook-events-list="">
+          <span className="hook-label">Sends on</span>
+          <span className="hook-chips">
+            {events.map((ev) => (
+              <span key={ev} className="hook-chip">
+                {actionLabel(ev)}
+              </span>
+            ))}
+          </span>
+        </div>
+        {last && (
+          <p className={cx("check-result inline", last.status === "delivered" ? "ok" : "bad")} role="status" data-webhook-test-result={last.status}>
+            <Icon name={last.status === "delivered" ? "check" : "warning"} size={14} />
+            {last.status === "delivered" ? "The test was delivered." : "The test was not delivered."}
+          </p>
         )}
+        <Deliveries hook={hook} version={version} onReplayed={() => setVersion((v) => v + 1)} onLoaded={follow} />
       </div>
-      <Deliveries
-        hook={hook}
-        version={version}
-        onReplayed={() => setVersion((v) => v + 1)}
-        onLoaded={follow}
-      />
-    </div>
+    </Modal>
   );
 }
+
+const WEBHOOKS_DESC = "Tell another service when content changes, for example to rebuild the site.";
 
 export function WebhookSettings() {
   const s = useStore();
@@ -415,14 +434,20 @@ export function WebhookSettings() {
   const [open, setOpen] = useState<string | null>(null);
   const [editing, setEditing] = useState<Webhook | "new" | null>(null);
   const [deleting, setDeleting] = useState<Webhook | null>(null);
-  const [secret, setSecret] = useState<{ name: string; value: string } | null>(null);
+  const [secret, setSecret] = useState<{ name: string; value: string; id?: string } | null>(null);
   const can = s.allows("webhooks.change");
   if (error || !hooks)
     return (
-      <Section title="Webhooks" id="webhooks">
+      <Section title="Webhooks" id="webhooks" desc={WEBHOOKS_DESC}>
         {error ? <p className="field-error">{error}</p> : <Loading />}
       </Section>
     );
+  const detail = hooks.find((h) => h.id === open);
+  // A new webhook opens by itself, once its secret is put away.
+  const closeSecret = () => {
+    if (secret?.id) setOpen(secret.id);
+    setSecret(null);
+  };
   const toggleEnabled = async (h: Webhook, on: boolean) => {
     try {
       await api.update(h.id, { enabled: on });
@@ -436,11 +461,12 @@ export function WebhookSettings() {
       <Section
         title="Webhooks"
         id="webhooks"
+        desc={WEBHOOKS_DESC}
         meta={hooks.length ? <span className="num">{hooks.length}</span> : undefined}
         actions={
           can && (
-            <Button size="sm" kind="outline" icon="plus" onClick={() => setEditing("new")} data-webhook-new="">
-              Webhook
+            <Button kind="outline" icon="plus" onClick={() => setEditing("new")} data-webhook-new="">
+              Add webhook
             </Button>
           )
         }
@@ -452,10 +478,9 @@ export function WebhookSettings() {
         ) : (
           <ul className="hook-list" data-webhooks>
             {hooks.map((h) => (
-              <li key={h.id} className={cx("hook", open === h.id && "open")} data-webhook={h.name}>
+              <li key={h.id} className="hook" data-webhook={h.name}>
                 <div className="hook-row">
-                  <button type="button" className="hook-main" aria-expanded={open === h.id} onClick={() => setOpen(open === h.id ? null : h.id)} data-webhook-open={h.name}>
-                    <Icon name="chevron" size={12} className="hook-chevron" />
+                  <button type="button" className="hook-main" aria-haspopup="dialog" onClick={() => setOpen(h.id)} data-webhook-open={h.name}>
                     <span className="cell-2">
                       <strong>{h.name}</strong>
                       <small className="mono ellipsis">{h.url}</small>
@@ -466,12 +491,12 @@ export function WebhookSettings() {
                   </span>
                   <Switch checked={h.enabled} onChange={(v) => void toggleEnabled(h, v)} label={`${h.name} on`} disabled={!can} />
                 </div>
-                {open === h.id && <WebhookDetail hook={h} onEdit={() => setEditing(h)} onDelete={() => setDeleting(h)} />}
               </li>
             ))}
           </ul>
         )}
       </Section>
+      {detail && <WebhookDetail key={detail.id} hook={detail} onEdit={() => setEditing(detail)} onDelete={() => setDeleting(detail)} onClose={() => setOpen(null)} />}
       {editing && (
         <WebhookDialog
           hook={editing === "new" ? null : editing}
@@ -479,9 +504,8 @@ export function WebhookSettings() {
           onSaved={(sec, hook) => {
             const name = editing === "new" ? (hook?.name ?? "") : editing.name;
             setEditing(null);
-            if (sec) setSecret({ name, value: sec });
+            if (sec) setSecret({ name, value: sec, id: hook?.id });
             else store.toast("Webhook saved.", "success");
-            if (hook) setOpen(hook.id);
             reload();
           }}
         />
@@ -489,17 +513,17 @@ export function WebhookSettings() {
       {secret && (
         <Modal
           title="Signing secret"
-          onClose={() => setSecret(null)}
+          onClose={closeSecret}
           keep
           width={480}
           footer={
-            <Button kind="primary" onClick={() => setSecret(null)} data-secret-done="">
+            <Button kind="primary" onClick={closeSecret} data-secret-done="">
               Done
             </Button>
           }
         >
           <div className="set-form" data-webhook-secret>
-            <p>Check the X-OvertCMS-Signature header of each delivery with it.</p>
+            <p>The receiving service uses it to check that a message came from this site, in the X-OvertCMS-Signature header.</p>
             <OneTimeSecret value={secret.value} label={`Signing secret for ${secret.name}`} />
           </div>
         </Modal>
@@ -507,7 +531,7 @@ export function WebhookSettings() {
       {deleting && (
         <Confirm
           title={`Delete ${deleting.name}?`}
-          action="Delete"
+          action="Delete webhook"
           onClose={() => setDeleting(null)}
           onConfirm={async () => {
             try {
@@ -522,7 +546,7 @@ export function WebhookSettings() {
             }
           }}
         >
-          Its delivery history goes with it.
+          Its address stops getting messages, and its delivery history is deleted.
         </Confirm>
       )}
     </>

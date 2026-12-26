@@ -20,7 +20,7 @@ import { configureApiTransport, content as contentApi, currentSite, media, media
 import { CloudApiError, type CloudProject, type CloudStudioSite } from "../cloud";
 import { DIRECT_UPLOAD_LIMIT, store } from "../store";
 import { getLocalSyncEnvVars, type SyncEnvVar } from "../siteEnv";
-import { markWorkspaceCodeDirty, refreshPreview, setWorkspacePreviewStatus } from "../workspace";
+import { markWorkspaceCodeDirty, onWorkspaceRevert, refreshPreview, setWorkspacePreviewStatus, workspacePreviewState } from "../workspace";
 import { call as desktopCall, desktop, DesktopError } from "../../desktop/desktop";
 import { cloudLink, cloudLinkAvailable, isOfflineError, type CloudCapabilities, type CloudMedia, type ContentImportResult } from "./cloudLink";
 import {
@@ -304,9 +304,27 @@ export const isSyncRunning = () => activeSyncs > 0;
 const ownIds = (link: CloudLinkRecord, site: string) =>
   link.origin ? { toCloud: link.contentSyncedAt ? undefined : `${link.projectId}/${link.siteSlug}`, toHere: `here/${site}` } : undefined;
 
+/** Ensures editor changes are flushed to Core and no unsaved errors or deferred deletions block sync. */
+export async function ensureStoreFlushedForSync(site = currentSite()): Promise<void> {
+  if (store.slug && store.slug !== site) return;
+  const flushed = await store.flush().catch(() => false);
+  if (!flushed || store.unsaved.length > 0) {
+    throw new DesktopError(store.unsavedReason);
+  }
+  const removed = [...store.entries.values()].filter((e) => e.removed);
+  if (removed.length > 0) {
+    const names = removed.slice(0, 3).map((e) => store.label(e)).join(", ");
+    const more = removed.length > 3 ? ` and ${removed.length - 3} more` : "";
+    throw new DesktopError(
+      `${names}${more} ${removed.length === 1 ? "was" : "were"} deleted in the editor and ${removed.length === 1 ? "is" : "are"} waiting to be trashed. Publish or restore ${removed.length === 1 ? "it" : "them"} in Changes before syncing with Cloud.`,
+    );
+  }
+}
+
 /** Compares this folder and local Core with the linked Cloud site (files + 3-way content). */
 export async function checkSync(link: CloudLinkRecord): Promise<SyncCheck> {
   const site = currentSite();
+  await ensureStoreFlushedForSync(site);
   const [{ mine, cloud, snapshot }, caps, localExportRes, cloudExportRes] = await Promise.all([
     readCode(link, site),
     cloudLink.capabilities(),
@@ -461,6 +479,7 @@ export async function runSync(check: SyncCheck, opts: SyncOptions): Promise<Sync
 }
 
 async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncResult> {
+  await ensureStoreFlushedForSync(check.site);
   const { link } = check;
   const { signal } = opts;
   const entryIds = check.entryIds ?? link.entryIds ?? {};
@@ -591,8 +610,8 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
         total: drafts.length,
         label: `Publishing ${drafts.length === 1 ? "1 draft entry" : `${drafts.length} draft entries`}…`,
       });
+      let publishedNow = 0;
       try {
-        let publishedNow = 0;
         for (const d of drafts) {
           if (opts.signal?.aborted) break;
           const id = idsHere[d.id] ?? d.id;
@@ -602,7 +621,6 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
             publishedNow++;
           }
         }
-        if (publishedNow > 0) result.draftsPublished = publishedNow;
         if (publishedNow > 0 && !opts.signal?.aborted) {
           localContent = parsePortableNDJSON(translateIds(await exportHere(), entryIds));
           contentPlan = resolveContent(
@@ -613,10 +631,14 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
           );
           // Something else was edited here since the comparison, and on the live site too.
           if (contentPlan.conflicts.length) result.conflicts = contentPlan.conflicts.map((c) => c.label);
-          if (store.slug === check.site) await store.refreshInPlace().catch(() => undefined);
         }
       } catch (err) {
         result.content = { dryRun: true, siteSlug: link.siteSlug, components: 0, postTypes: 0, media: 0, entries: 0, redirects: 0, forms: 0, errors: [`Could not publish local drafts: ${reason(err)}`] };
+      } finally {
+        if (publishedNow > 0) {
+          result.draftsPublished = publishedNow;
+          if (store.slug === check.site) await store.refreshInPlace().catch(() => undefined);
+        }
       }
     }
 
@@ -861,14 +883,23 @@ async function runSyncInner(check: SyncCheck, opts: SyncOptions): Promise<SyncRe
             result.liveUrl = res.liveUrl?.replace(/\/+$/, "") || link.liveUrl;
             saved.liveUrl = result.liveUrl;
             saved.lastPublishAt = new Date().toISOString();
-            setWorkspacePreviewStatus(check.site, { liveUrl: result.liveUrl, published: true, hasUnpublishedCode: false });
+            const siteKey = `local:${check.site}`;
+            const curWs = workspacePreviewState();
+            setWorkspacePreviewStatus(siteKey, {
+              previewUrl: curWs.siteKey === siteKey ? curWs.previewUrl : null,
+              liveUrl: result.liveUrl,
+              published: true,
+              hasUnpublishedCode: false,
+            });
             // Auto-populate local site's baseUrl on first publish so Search & AI (sitemap/robots/llms.txt)
             // immediately uses the real live address.
             if (result.liveUrl && currentSite() === check.site && store.site && !store.site.baseUrl) {
               void sitesApi
                 .update({ baseUrl: result.liveUrl, clearFields: [] })
                 .then((next) => {
+                  if (currentSite() !== check.site) return;
                   store.site = next;
+                  store.sites = store.sites.map((s) => (s.slug === next.slug ? { ...s, baseUrl: next.baseUrl } : s));
                   store.emit();
                 })
                 .catch(() => undefined);
@@ -1024,6 +1055,7 @@ export function notReadyToPublish(r: SyncResult): string | undefined {
 export interface SyncStatus {
   /** "unavailable": not a site on this computer. */
   phase: "unavailable" | "loading" | "unlinked" | "signed-out" | "checking" | "ready" | "offline" | "error";
+  siteKey: string;
   link: CloudLinkRecord | null;
   /** The sites on this computer that are online, whichever is open. */
   published: PublishedSites;
@@ -1033,8 +1065,9 @@ export interface SyncStatus {
 }
 
 const OFFLINE_POLL_MS = 10_000;
+const activeSyncSiteKey = () => store.slug || currentSite() || "default";
 
-let state: SyncStatus = { phase: "loading", link: null, published: {}, summary: null, error: null, checkedAt: null };
+let state: SyncStatus = { phase: "loading", siteKey: "", link: null, published: {}, summary: null, error: null, checkedAt: null };
 const listeners = new Set<() => void>();
 let offlinePollTimer: ReturnType<typeof setInterval> | null = null;
 let netListenersBound = false;
@@ -1098,11 +1131,14 @@ let linkRead = false;
 function readLinkOnce() {
   if (linkRead || !cloudLinkAvailable()) return;
   linkRead = true;
+  const startSlug = store.slug;
+  const startKey = activeSyncSiteKey();
   void linkStore
     .get()
     .then((link) => {
+      if (store.slug !== startSlug || activeSyncSiteKey() !== startKey) return;
       if (state.link || checkingByKey.size > 0) return;
-      setState(link ? { link } : { link: null, phase: "unlinked" });
+      setState(link ? { siteKey: startKey, link } : { siteKey: startKey, link: null, phase: "unlinked" });
     })
     .catch(() => undefined);
 }
@@ -1122,27 +1158,39 @@ export function useSyncStatus(): SyncStatus {
   return useSyncExternalStore(onSyncStatus, () => state);
 }
 
-const checkingByKey = new Map<string, Promise<void>>();
+const checkingByKey = new Map<string, { epoch: number; promise: Promise<void> }>();
 let syncCheckEpoch = 0;
 
 /** Looks again: the link, the Cloud session, and what would move. Keyed per site so switching sites drops stale checks. */
 export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void> {
+  const siteKey = activeSyncSiteKey();
   if (!cloudLinkAvailable()) {
-    setState({ phase: "unavailable" });
+    setState({ siteKey, phase: "unavailable" });
     return Promise.resolve();
   }
   ensureNetListeners();
-  const siteKey = store.slug || "default";
+  const switched = state.siteKey !== siteKey;
+  if (switched) {
+    syncCheckEpoch++;
+    setState({
+      siteKey,
+      phase: "loading",
+      link: null,
+      summary: null,
+      error: null,
+      checkedAt: null,
+    });
+  }
   const existing = checkingByKey.get(siteKey);
-  if (existing) return existing;
-  const epoch = ++syncCheckEpoch;
+  if (existing && existing.epoch === syncCheckEpoch) return existing.promise;
+  const epoch = switched ? syncCheckEpoch : ++syncCheckEpoch;
   let run!: Promise<void>;
   run = (async () => {
     try {
       const link = await linkStore.get();
       if (epoch !== syncCheckEpoch) return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        setState({ link, phase: "offline", error: null });
+        setState({ siteKey, link, phase: "offline", error: null });
         return;
       }
       if (!link) {
@@ -1151,11 +1199,11 @@ export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void
           await cloudLink.session();
           if (epoch !== syncCheckEpoch) return;
         }
-        return setState({ phase: "unlinked", link: null, summary: null, error: null });
+        return setState({ siteKey, phase: "unlinked", link: null, summary: null, error: null });
       }
-      if (!opts.silent) setState({ link, phase: "checking" });
+      if (!opts.silent) setState({ siteKey, link, phase: "checking" });
       if (!(await cloudLink.session())) {
-        if (epoch === syncCheckEpoch) setState({ link, phase: "signed-out", summary: null, error: null });
+        if (epoch === syncCheckEpoch) setState({ siteKey, link, phase: "signed-out", summary: null, error: null });
         return;
       }
       const check = await checkSync(link);
@@ -1174,16 +1222,16 @@ export function refreshSyncStatus(opts: { silent?: boolean } = {}): Promise<void
       const toHere = codeSum.toHere + contentSum.toHere + (check.mediaMissing?.length ?? 0);
       const conflicts = codeSum.conflicts + contentSum.conflicts;
       const combinedState = conflicts || (toCloud && toHere) ? "diverged" : toCloud ? "ahead" : toHere ? "behind" : "in-sync";
-      setState({ link, phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
+      setState({ siteKey, link, phase: "ready", summary: { toCloud, toHere, conflicts, state: combinedState }, error: check.contentExportError ?? null, checkedAt: Date.now() });
     } catch (err) {
       if (epoch !== syncCheckEpoch) return;
-      if (isOfflineError(err)) setState({ phase: "offline", error: null });
-      else setState({ phase: "error", error: reason(err) });
+      if (isOfflineError(err)) setState({ siteKey, phase: "offline", error: null });
+      else setState({ siteKey, phase: "error", error: reason(err) });
     } finally {
-      if (checkingByKey.get(siteKey) === run) checkingByKey.delete(siteKey);
+      if (checkingByKey.get(siteKey)?.promise === run) checkingByKey.delete(siteKey);
     }
   })();
-  checkingByKey.set(siteKey, run);
+  checkingByKey.set(siteKey, { epoch, promise: run });
   return run;
 }
 
@@ -1296,7 +1344,21 @@ onCoreMutation(() => {
   scheduleSyncRefresh();
 });
 
+store.onSiteChange((slug) => {
+  if (slug === null) {
+    syncCheckEpoch++;
+    setState({ siteKey: "", phase: cloudLinkAvailable() ? "loading" : "unavailable", link: null, summary: null, error: null, checkedAt: null });
+    return;
+  }
+  void refreshSyncStatus();
+});
+
+onWorkspaceRevert(() => {
+  scheduleSyncRefresh();
+});
+
 export async function unlinkSite() {
   await linkStore.remove(currentSite());
-  setState({ link: null, phase: "unlinked", summary: null, error: null });
+  setState({ siteKey: activeSyncSiteKey(), link: null, phase: "unlinked", summary: null, error: null });
+  await refreshSyncStatus();
 }

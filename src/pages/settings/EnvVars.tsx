@@ -19,10 +19,9 @@ import { isCloudMode } from "../../lib/cloud";
 import { useUnsaved } from "../../lib/unsaved";
 import { store, useStore } from "../../lib/store";
 import { scheduleSyncRefresh } from "../../lib/sync/engine";
-import { refreshPreview } from "../../lib/workspace";
-import { Button, Empty, FieldShell, cx } from "../../ui/controls";
-import { Icon } from "../../ui/Icon";
-import { Confirm, Loading, Section } from "./kit";
+import { markCloudRebuildNeeded, refreshPreview } from "../../lib/workspace";
+import { Badge, Button, Empty, FieldShell, MenuButton, Modal } from "../../ui/controls";
+import { Confirm, CopyValue, Loading, Section } from "./kit";
 
 export function EnvVarsSettings() {
   const s = useStore();
@@ -31,13 +30,15 @@ export function EnvVarsSettings() {
   const [loading, setLoading] = useState(available);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [mode, setMode] = useState<"single" | "bulk">("single");
+  const [mode, setMode] = useState<"single" | "bulk" | null>(null);
   const [keyInput, setKeyInput] = useState("");
   const [valInput, setValInput] = useState("");
   const [showInputVal, setShowInputVal] = useState(false);
   const [bulkText, setBulkText] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  /** The variable being edited; null while adding one. */
+  const [editing, setEditing] = useState<string | null>(null);
   useUnsaved(Boolean(keyInput || valInput || bulkText.trim()));
 
   const [revealed, setRevealed] = useState<Record<string, string>>({});
@@ -61,11 +62,21 @@ export function EnvVarsSettings() {
     void load();
   }, [load]);
 
+  const close = () => {
+    setMode(null);
+    setEditing(null);
+    setKeyInput("");
+    setValInput("");
+    setShowInputVal(false);
+    setBulkText("");
+    setFormError(null);
+  };
+
   if (!available) {
     return (
       <Section title="Environment variables" id="env">
         <Empty icon="key" title="Available in Studio Desktop and OvertCMS Cloud">
-          Connect a local site workspace or OvertCMS Cloud project to configure build-time variables.
+          Open this site in either one to add variables.
         </Empty>
       </Section>
     );
@@ -83,15 +94,14 @@ export function EnvVarsSettings() {
     try {
       const next = await setSiteEnvVar(check.key, valInput, s.slug ?? undefined);
       setVars(next);
-      setKeyInput("");
-      setValInput("");
-      setShowInputVal(false);
+      close();
       setRevealed((prev) => {
         const copy = { ...prev };
         delete copy[check.key];
         return copy;
       });
       scheduleSyncRefresh();
+      markCloudRebuildNeeded();
       void refreshPreview({ content: true });
       store.toast(`Saved ${check.key}`, "success");
     } catch (err) {
@@ -117,10 +127,10 @@ export function EnvVarsSettings() {
     try {
       const next = await setSiteEnvVars(pairs, s.slug ?? undefined);
       setVars(next);
-      setBulkText("");
-      setMode("single");
+      close();
       setRevealed({});
       scheduleSyncRefresh();
+      markCloudRebuildNeeded();
       void refreshPreview({ content: true });
       store.toast(`Saved ${pairs.length} ${pairs.length === 1 ? "variable" : "variables"}`, "success");
     } catch (err) {
@@ -155,6 +165,7 @@ export function EnvVarsSettings() {
     try {
       const val = key in revealed ? revealed[key]! : await revealSiteEnvVar(key, s.slug ?? undefined);
       setMode("single");
+      setEditing(key);
       setKeyInput(key);
       setValInput(val);
       setShowInputVal(false);
@@ -177,6 +188,7 @@ export function EnvVarsSettings() {
         return copy;
       });
       scheduleSyncRefresh();
+      markCloudRebuildNeeded();
       void refreshPreview({ content: true });
       store.toast(`Removed ${key}`, "success");
     } catch (err) {
@@ -188,110 +200,25 @@ export function EnvVarsSettings() {
 
   const [removing, setRemoving] = useState<string | null>(null);
   const normalizedKey = keyInput.trim().toUpperCase();
-  const isPublicPreview = normalizedKey.startsWith("PUBLIC_");
+  const isPublic = normalizedKey.startsWith("PUBLIC_");
+  const typed = Boolean(keyInput || valInput || bulkText.trim());
 
   return (
     <Section
       title="Environment variables"
       id="env"
-      desc="Build-time variables for this site (analytics keys, embeds, API tokens). Names starting with PUBLIC_ are included in browser code; all others are build-time only. OvertCMS platform variables are managed automatically."
-      meta={
-        <Button
-          size="sm"
-          kind="ghost"
-          onClick={() => {
-            setMode(mode === "single" ? "bulk" : "single");
-            setFormError(null);
-          }}
-          data-env-mode-toggle=""
-        >
-          {mode === "single" ? "Paste .env" : "Single variable"}
-        </Button>
+      desc="Values the site uses when it is built. Visitors can see the ones that start with PUBLIC_."
+      actions={
+        <>
+          <Button kind="outline" onClick={() => setMode("bulk")} data-env-mode-toggle="">
+            Paste .env
+          </Button>
+          <Button kind="outline" icon="plus" onClick={() => setMode("single")} data-env-add="">
+            Add variable
+          </Button>
+        </>
       }
     >
-      {mode === "single" ? (
-        <form className="env-form" onSubmit={(e) => void saveSingle(e)} data-env-form="">
-          <div className="env-form-grid">
-            <FieldShell label="Name" htmlFor="env-key-input">
-              <input
-                id="env-key-input"
-                type="text"
-                className="input mono"
-                placeholder="PUBLIC_POSTHOG_KEY"
-                value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ""))}
-                maxLength={64}
-                autoComplete="off"
-                spellCheck={false}
-                data-env-key=""
-              />
-            </FieldShell>
-            <FieldShell
-              label={normalizedKey ? (isPublicPreview ? "Value (Public)" : "Value (Build-only)") : "Value"}
-              htmlFor="env-val-input"
-            >
-              <div className="env-val-wrap">
-                <input
-                  id="env-val-input"
-                  type={showInputVal ? "text" : "password"}
-                  className="input mono"
-                  placeholder="Enter value…"
-                  value={valInput}
-                  onChange={(e) => setValInput(e.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                  data-env-value=""
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  kind="ghost"
-                  onClick={() => setShowInputVal((v) => !v)}
-                  aria-label={showInputVal ? "Hide value" : "Show value"}
-                >
-                  {showInputVal ? "Hide" : "Show"}
-                </Button>
-              </div>
-            </FieldShell>
-          </div>
-          {formError && (
-            <p className="field-error" role="alert">
-              {formError}
-            </p>
-          )}
-          <div className="env-form-actions">
-            <Button type="submit" kind="primary" size="sm" disabled={saving || !keyInput.trim()} data-env-save="">
-              {saving ? "Saving…" : vars.some((v) => v.key === normalizedKey) ? "Update variable" : "Add variable"}
-            </Button>
-          </div>
-        </form>
-      ) : (
-        <form className="env-form" onSubmit={(e) => void saveBulk(e)} data-env-bulk-form="">
-          <FieldShell label="Paste .env lines" htmlFor="env-bulk-input" help="One KEY=VALUE per line. Comments starting with # are ignored.">
-            <textarea
-              id="env-bulk-input"
-              className="input textarea mono"
-              rows={5}
-              placeholder={"PUBLIC_POSTHOG_KEY=phc_...\nGITHUB_TOKEN=ghp_..."}
-              value={bulkText}
-              onChange={(e) => setBulkText(e.target.value)}
-              spellCheck={false}
-              data-env-bulk=""
-            />
-          </FieldShell>
-          {formError && (
-            <p className="field-error" role="alert">
-              {formError}
-            </p>
-          )}
-          <div className="env-form-actions">
-            <Button type="submit" kind="primary" size="sm" disabled={saving || !bulkText.trim()} data-env-bulk-save="">
-              {saving ? "Importing…" : "Import variables"}
-            </Button>
-          </div>
-        </form>
-      )}
-
       {loading ? (
         <Loading />
       ) : loadError ? (
@@ -299,38 +226,151 @@ export function EnvVarsSettings() {
           {loadError}
         </p>
       ) : vars.length === 0 ? (
-        <p className="muted small env-empty" data-env-empty="">
-          No custom environment variables configured for this site yet.
+        <p className="muted set-empty" data-env-empty="">
+          No variables yet
         </p>
       ) : (
-        <ul className="env-list" data-env-list="">
-          {vars.map((v) => {
-            const shown = v.key in revealed;
-            const busy = busyKey === v.key;
-            return (
-              <li key={v.key} className="env-row" data-env-row={v.key}>
-                <div className="env-row-main">
-                  <div className="env-row-head">
-                    <span className="mono env-row-key">{v.key}</span>
-                    <span className={cx("env-scope", v.isPublic && "public")}>{v.isPublic ? "Public" : "Build-only"}</span>
-                  </div>
-                  <span className="mono small muted env-row-val">{shown ? revealed[v.key] : v.masked || "••••••••"}</span>
-                </div>
-                <div className="env-row-actions">
-                  <Button size="sm" kind="ghost" disabled={busy} onClick={() => void toggleReveal(v.key)} data-env-reveal={v.key}>
-                    {shown ? "Hide" : "Reveal"}
-                  </Button>
-                  <Button size="sm" kind="ghost" disabled={busy} onClick={() => void startEdit(v.key)} data-env-edit={v.key}>
-                    Edit
-                  </Button>
-                  <Button size="sm" kind="ghost" disabled={busy} onClick={() => setRemoving(v.key)} aria-label={`Remove ${v.key}`} data-env-delete={v.key}>
-                    <Icon name="trash" size={14} />
-                  </Button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+        <table className="htable" data-env-list="">
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Value</th>
+              <th scope="col" className="hide-narrow">
+                Seen by
+              </th>
+              <th scope="col">
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {vars.map((v) => {
+              const shown = v.key in revealed;
+              const busy = busyKey === v.key;
+              return (
+                <tr key={v.key} data-env-row={v.key}>
+                  <td className="mono env-key">{v.key}</td>
+                  <td className="mono muted ellipsis">{shown ? <CopyValue value={revealed[v.key]!} label={v.key} /> : v.masked || "••••••••"}</td>
+                  <td className="nowrap hide-narrow">
+                    <Badge>{v.isPublic ? "Visitors" : "Build only"}</Badge>
+                  </td>
+                  <td className="cell-end">
+                    <span className="row-actions">
+                      <Button size="sm" kind="quiet" icon={shown ? "eye-off" : "eye"} title={`${shown ? "Hide" : "Show"} ${v.key}`} disabled={busy} onClick={() => void toggleReveal(v.key)} data-env-reveal={v.key} />
+                      <MenuButton
+                        kind="quiet"
+                        title={`More for ${v.key}`}
+                        items={[
+                          { label: "Edit", icon: "pen", disabled: busy, onSelect: () => void startEdit(v.key), data: { "data-env-edit": v.key } },
+                          { label: "Remove", icon: "trash", danger: true, disabled: busy, onSelect: () => setRemoving(v.key), data: { "data-env-delete": v.key } },
+                        ]}
+                      />
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {mode === "single" && (
+        <Modal
+          title={editing ? `Edit ${editing}` : "Add a variable"}
+          onClose={close}
+          keep={typed || saving}
+          width={460}
+          footer={
+            <>
+              <Button kind="ghost" disabled={saving} onClick={close}>
+                Cancel
+              </Button>
+              <Button type="submit" form="env-form" kind="primary" disabled={saving || !keyInput.trim()} data-env-save="">
+                {saving ? "Saving…" : editing ? "Save" : vars.some((v) => v.key === normalizedKey) ? "Replace value" : "Add variable"}
+              </Button>
+            </>
+          }
+        >
+          <form id="env-form" className="set-form" onSubmit={(e) => void saveSingle(e)} data-env-form="">
+            {!editing && (
+              <FieldShell label="Name" htmlFor="env-key-input">
+                <input
+                  id="env-key-input"
+                  type="text"
+                  className="input mono"
+                  placeholder="PUBLIC_POSTHOG_KEY"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ""))}
+                  maxLength={64}
+                  autoComplete="off"
+                  spellCheck={false}
+                  autoFocus
+                  data-env-key=""
+                />
+              </FieldShell>
+            )}
+            <FieldShell label="Value" htmlFor="env-val-input">
+              <div className="inline-row">
+                <input
+                  id="env-val-input"
+                  type={showInputVal ? "text" : "password"}
+                  className="input mono"
+                  value={valInput}
+                  onChange={(e) => setValInput(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  autoFocus={Boolean(editing)}
+                  data-env-value=""
+                />
+                <Button kind="quiet" icon={showInputVal ? "eye-off" : "eye"} title={showInputVal ? "Hide value" : "Show value"} onClick={() => setShowInputVal((v) => !v)} />
+              </div>
+              {normalizedKey && <p className="set-hint">{isPublic ? "Visitors can see this value in the site's code." : "Used only while the site is built. Visitors cannot see it."}</p>}
+            </FieldShell>
+            {formError && (
+              <p className="field-error" role="alert">
+                {formError}
+              </p>
+            )}
+          </form>
+        </Modal>
+      )}
+      {mode === "bulk" && (
+        <Modal
+          title="Paste variables"
+          onClose={close}
+          keep={typed || saving}
+          width={520}
+          footer={
+            <>
+              <Button kind="ghost" disabled={saving} onClick={close}>
+                Cancel
+              </Button>
+              <Button type="submit" form="env-bulk-form" kind="primary" disabled={saving || !bulkText.trim()} data-env-bulk-save="">
+                {saving ? "Adding…" : "Add variables"}
+              </Button>
+            </>
+          }
+        >
+          <form id="env-bulk-form" className="set-form" onSubmit={(e) => void saveBulk(e)} data-env-bulk-form="">
+            <FieldShell label="Contents of a .env file" htmlFor="env-bulk-input" help="One NAME=value on each line. Lines starting with # are skipped, and a name already here gets the new value.">
+              <textarea
+                id="env-bulk-input"
+                className="input textarea mono"
+                rows={8}
+                placeholder={"PUBLIC_POSTHOG_KEY=phc_...\nGITHUB_TOKEN=ghp_..."}
+                value={bulkText}
+                onChange={(e) => setBulkText(e.target.value)}
+                spellCheck={false}
+                autoFocus
+                data-env-bulk=""
+              />
+            </FieldShell>
+            {formError && (
+              <p className="field-error" role="alert">
+                {formError}
+              </p>
+            )}
+          </form>
+        </Modal>
       )}
       {removing && (
         <Confirm

@@ -3,9 +3,9 @@
  * anywhere on the page, and a grid of thumbnails that keep their proportions, each with its name
  * and size. On hover or focus a file offers Use in chat (the last chat, or a new one, with the
  * file attached), Copy URL and Inspect: a larger preview (click it to set the focal point, what crops
- * keep in view), where it is used, alt text, caption, title and credit, Replace and Delete (Core
- * names the entries still using a file; Delete anyway removes it from them). Import from URL has
- * Core fetch a public file. Every action shows only to accounts that may take it.
+ * keep in view), where it is used, alt text, caption, title and credit; Replace and Delete are in
+ * its … menu (a file still in use says where; Delete anyway removes it from there). Import from URL
+ * has the server fetch a public file. Every action shows only to accounts that may take it.
  */
 import { useEffect, useRef, useState } from "react";
 import { lastChat, queueAttachment } from "../ai/pending";
@@ -15,15 +15,14 @@ import { store, useStore } from "../lib/store";
 import type { MediaAsset } from "../lib/types";
 import { ACCEPT, Thumb, Uploads, size, uploadAll, usedBy } from "../panels/MediaPanels";
 import { navigate } from "../router";
-import { Button, Empty, FieldShell, Modal, Popover, SearchBox, cx } from "../ui/controls";
+import { Button, Empty, FieldShell, MenuButton, Modal, NoMatch, SearchBox, cx, type MenuItem } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import "../styles/pages.css";
-import { scaled } from "../ui/scale";
 
-/** "1600×900 · 240 KB", "0:42 · 3.1 MB", "PDF · 88 KB". */
-export function assetFacts(a: MediaAsset): string {
+/** "1600×900, 240 KB", "0:42, 3.1 MB", "PDF, 88 KB". */
+function assetFacts(a: MediaAsset): string {
   const dims = a.width && a.height ? `${a.width}×${a.height}` : a.durationMs ? `${Math.floor(a.durationMs / 60000)}:${String(Math.round((a.durationMs % 60000) / 1000)).padStart(2, "0")}` : (a.mimeType.split("/")[1] ?? a.kind).toUpperCase();
-  return `${dims} · ${size(a.byteSize)}`;
+  return `${dims}, ${size(a.byteSize)}`;
 }
 
 /** Opens the site's last chat (or a new one) with the file attached to its composer. */
@@ -78,8 +77,8 @@ type Focal = { x: number; y: number } | null;
 const sameFocal = (a: Focal | undefined, b: Focal | undefined) => (a ?? null) === (b ?? null) || (!!a && !!b && Math.abs(a.x - b.x) < 0.001 && Math.abs(a.y - b.y) < 0.001);
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
-/** Core's answer when a file is still in use: which entries, in which fields. */
-type InUse = { entryId: string; field: string }[];
+/** What still uses a file, as the server lists it. */
+type InUse = { entryId: string }[];
 
 /**
  * A file up close: a large preview (a click on an image sets its focal point), where it is used,
@@ -164,30 +163,34 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
       >
         {where ? (
           <div data-asset-in-use={where.length}>
-            <p>Core keeps it while these use it. Delete anyway leaves them without it.</p>
+            <p>If you delete it, these show nothing in its place. This cannot be undone.</p>
             <ul className="used-in">
               {where.slice(0, 8).map((r) => {
                 const e = s.get(r.entryId);
                 return (
                   <li key={r.entryId}>
-                    {e ? s.label(e) : r.entryId} <small>{e ? s.postType(e.postType)?.singularName : ""}{r.field ? ` · ${r.field}` : ""}</small>
+                    {e ? s.label(e) : "Something you cannot open"} <small>{e ? s.postType(e.postType)?.singularName : ""}</small>
                   </li>
                 );
               })}
+              {where.length > 8 && <li className="muted">and {where.length - 8} more</li>}
             </ul>
           </div>
         ) : used.length > 0 ? (
           <p className="warn-text" data-asset-delete-warning="">
             <Icon name="warning" size={14} /> Used in {used.length} {used.length === 1 ? "place" : "places"}: {used.slice(0, 3).map((e) => s.label(e)).join(", ")}
-            {used.length > 3 ? "…" : ""}. Those places will show nothing.
+            {used.length > 3 ? ` and ${used.length - 3} more` : ""}. {used.length === 1 ? "It" : "They"} will show nothing in its place.
           </p>
         ) : (
           <p>It is not used anywhere.</p>
         )}
-        <p className="muted">This cannot be undone.</p>
+        {!where && <p className="muted">This cannot be undone.</p>}
       </Modal>
     );
   }
+  const more: MenuItem[] = [];
+  if (editable) more.push({ label: "Replace file", icon: "upload", onSelect: () => replaceRef.current?.click(), data: { "data-asset-replace": "" } });
+  if (s.can("media:delete")) more.push({ label: "Delete", icon: "trash", danger: true, onSelect: () => setConfirm(true), data: { "data-asset-delete": "" } });
   return (
     <Modal
       title={a.filename}
@@ -195,16 +198,7 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
       width={800}
       footer={
         <>
-          {editable && (
-            <Button kind="outline" icon="upload" onClick={() => replaceRef.current?.click()} data-asset-replace="">
-              Replace
-            </Button>
-          )}
-          {s.can("media:delete") && (
-            <Button kind="ghost" icon="trash" onClick={() => setConfirm(true)} data-asset-delete="">
-              Delete
-            </Button>
-          )}
+          {more.length > 0 && <MenuButton items={more} title="More actions" size="md" placement="bottom-start" />}
           <span className="modal-foot-fill" />
           <Button kind="ghost" onClick={() => openInChat(a)} icon="sparkle" data-asset-use-inspect="">
             Use in chat
@@ -238,20 +232,21 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
               <Icon name="focus-point" size={14} />
               <span>{focal ? `Focal point ${pct(focal.x)} across, ${pct(focal.y)} down` : editable ? "Click the image to choose what crops keep in view" : "No focal point"}</span>
               {focal && editable && (
-                <button type="button" className="link-btn" onClick={() => setFocal(null)} data-focal-clear="">
+                <Button kind="outline" onClick={() => setFocal(null)} data-focal-clear="">
                   Clear
-                </button>
+                </Button>
               )}
             </p>
           )}
         </div>
         <div className="inspect-side">
           <p className="inspect-facts num">
-            {assetFacts(a)} · <span data-asset-usage={used.length}>{used.length === 0 ? "Not used" : `Used in ${used.length} ${used.length === 1 ? "place" : "places"}`}</span>
+            <span>{assetFacts(a)}</span>
+            <span data-asset-usage={used.length}>{used.length === 0 ? "Not used" : `Used in ${used.length} ${used.length === 1 ? "place" : "places"}`}</span>
           </p>
           <fieldset className="fset fields" disabled={!editable}>
             {a.kind === "image" && (
-              <FieldShell label="Alt text" htmlFor="asset-alt" help="Describes the image for people who cannot see it. Used wherever the image has no alt text of its own.">
+              <FieldShell label="Alt text" htmlFor="asset-alt" help="Describes the image for people who cannot see it.">
                 <textarea id="asset-alt" className="input textarea" rows={3} value={alt} onChange={(e) => setAlt(e.target.value)} maxLength={300} data-asset-alt="" />
               </FieldShell>
             )}
@@ -261,7 +256,7 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
             <FieldShell label="Title" htmlFor="asset-title" className="w-half">
               <input id="asset-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} data-asset-title="" />
             </FieldShell>
-            <FieldShell label="Credit" htmlFor="asset-credit" className="w-half" help="Who made it, or where it came from: shown where the site credits images.">
+            <FieldShell label="Credit" htmlFor="asset-credit" className="w-half" help="Who made it. Shown where the site credits images.">
               <input id="asset-credit" className="input" value={credit} onChange={(e) => setCredit(e.target.value)} maxLength={200} placeholder="Photo: Ana Ruiz" data-asset-credit="" />
             </FieldShell>
           </fieldset>
@@ -272,6 +267,7 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
                   {s.label(e)} <small>{s.postType(e.postType)?.singularName}</small>
                 </li>
               ))}
+              {used.length > 6 && <li className="muted">and {used.length - 6} more</li>}
             </ul>
           )}
         </div>
@@ -298,21 +294,24 @@ function MediaInspect({ a, onClose }: { a: MediaAsset; onClose: () => void }) {
   );
 }
 
-/** Import from URL: Core fetches a public file into Media (it refuses private addresses). */
+/** Import from URL: the server fetches a public file into Media (it refuses private addresses). */
 function ImportFromUrl() {
   const s = useStore();
-  const [at, setAt] = useState<DOMRect | null>(null);
-  const btn = useRef<HTMLElement | null>(null);
+  const [open, setOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const close = () => {
+    setOpen(false);
+    setError(null);
+  };
   const valid = /^https?:\/\/\S+\.\S+/.test(url.trim());
   const submit = async () => {
     setBusy(true);
     setError(null);
     try {
       const asset = await s.importAsset(url.trim());
-      setAt(null);
+      setOpen(false);
       setUrl("");
       s.toast(`Imported ${asset.filename}.`, "success");
     } catch (err) {
@@ -323,32 +322,37 @@ function ImportFromUrl() {
   };
   return (
     <>
-      <Button kind="outline" icon="link" onClick={(e) => {
-          btn.current = e.currentTarget;
-          setAt(at ? null : e.currentTarget.getBoundingClientRect());
-        }} aria-haspopup="dialog" data-import-url="">
+      <Button kind="outline" icon="link" onClick={() => setOpen(true)} aria-haspopup="dialog" data-import-url="">
         Import from URL
       </Button>
-      {at && (
-        <Popover anchor={{ x: at.left, y: at.top, w: at.width, h: at.height }} onClose={() => setAt(null)} within={btn} placement="bottom-end" className="import-url" width={scaled(340)} label="Import from URL">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (valid) void submit();
-            }}
-          >
-            <label className="field-label" htmlFor="import-url">
-              A public address of an image, video, audio or PDF
-            </label>
-            <div className="inline-row">
-              <input id="import-url" className="input" type="url" value={url} autoFocus placeholder="https://example.com/photo.jpg" onChange={(e) => setUrl(e.target.value)} data-import-url-input="" />
-              <Button type="submit" kind="primary" disabled={busy || !valid} data-import-url-go="">
+      {open && (
+        <Modal
+          title="Import from URL"
+          onClose={close}
+          width={440}
+          footer={
+            <>
+              <Button kind="ghost" onClick={close}>
+                Cancel
+              </Button>
+              <Button type="submit" form="import-url-form" kind="primary" disabled={busy || !valid} data-import-url-go="">
                 {busy ? "Importing…" : "Import"}
               </Button>
-            </div>
-            {error && <p className="field-error">{error}</p>}
+            </>
+          }
+        >
+          <form
+            id="import-url-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (valid && !busy) void submit();
+            }}
+          >
+            <FieldShell label="Address of a public image, video, audio file or PDF" htmlFor="import-url" error={error ?? undefined}>
+              <input id="import-url" className="input" type="url" value={url} autoFocus placeholder="https://example.com/photo.jpg" onChange={(e) => setUrl(e.target.value)} data-import-url-input="" />
+            </FieldShell>
           </form>
-        </Popover>
+        </Modal>
       )}
     </>
   );
@@ -366,10 +370,23 @@ export default function MediaPage() {
   useEffect(() => () => store.setUi({ asset: null }), []);
   if (s.loadError && !s.ready)
     return (
-      <div className="page-center">
-        <Empty icon="warning" title="The site could not be opened">
-          {s.loadError}
-        </Empty>
+      <div className="media-page" data-page="media">
+        <header className="page-bar media-bar" data-tauri-drag-region="deep">
+          <h1>Media</h1>
+        </header>
+        <div className="page-center">
+          <Empty
+            icon="warning"
+            title="The site could not be opened"
+            action={
+              <Button kind="outline" onClick={() => void store.load()}>
+                Try again
+              </Button>
+            }
+          >
+            {s.loadError}
+          </Empty>
+        </div>
       </div>
     );
   const query = q.trim().toLowerCase();
@@ -404,14 +421,16 @@ export default function MediaPage() {
     >
       <header className="page-bar media-bar" data-tauri-drag-region="deep">
         <h1>Media</h1>
-        {s.ready && <span className="page-bar-meta num">{n === 1 ? "1 file" : `${n} files`}</span>}
+        {s.ready && n > 0 && <span className="page-bar-meta num">{n === 1 ? "1 file" : `${n} files`}</span>}
         <span className="page-bar-fill" />
         <Uploads />
-        <div className="media-search">
-          <SearchBox value={q} onChange={setQ} placeholder="Search media" />
-        </div>
+        {n > 0 && (
+          <div className="media-search">
+            <SearchBox value={q} onChange={setQ} placeholder="Search media" />
+          </div>
+        )}
         {canUpload && <ImportFromUrl />}
-        {canUpload && (
+        {canUpload && n > 0 && (
           <Button kind="primary" icon="upload" onClick={pick} data-upload="">
             Upload
           </Button>
@@ -442,19 +461,25 @@ export default function MediaPage() {
               </li>
             ))}
           </ul>
-        ) : list.length === 0 ? (
+        ) : n === 0 ? (
           <div className="media-empty">
             <Empty
               icon="media"
-              title={query ? "Nothing matches" : "No media yet"}
+              title="No media yet"
               action={
-                !query && canUpload ? (
-                  <Button kind="outline" icon="upload" onClick={pick}>
-                    Upload or drop files
+                canUpload ? (
+                  <Button kind="primary" icon="upload" onClick={pick} data-upload="">
+                    Upload files
                   </Button>
                 ) : undefined
               }
-            />
+            >
+              {canUpload ? "Images, video, audio and PDFs for your site. You can also drop them here." : undefined}
+            </Empty>
+          </div>
+        ) : list.length === 0 ? (
+          <div className="media-empty">
+            <NoMatch title="No media matches" onClear={() => setQ("")} />
           </div>
         ) : (
           <ul className="media-grid" aria-label="Media">

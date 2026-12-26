@@ -11,7 +11,8 @@ import { Facts, Loading, Section, Time, cancelled, errorText, useLoad } from "./
 
 const onOff = (v: boolean | undefined) => (v ? "On" : "Off");
 const bytes = (n: number | undefined) => (!n ? "—" : n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB` : `${Math.round(n / (1 << 20))} MB`);
-const secs = (n: number | undefined) => (!n ? "—" : n >= 86400 ? `${Math.round(n / 86400)} d` : n >= 3600 ? `${Math.round(n / 3600)} h` : n >= 60 ? `${Math.round(n / 60)} min` : `${n} s`);
+const unit = (n: number, one: string) => (Math.round(n) === 1 ? `1 ${one}` : `${Math.round(n)} ${one}s`);
+const secs = (n: number | undefined) => (!n ? "—" : n >= 86400 ? unit(n / 86400, "day") : n >= 3600 ? unit(n / 3600, "hour") : n >= 60 ? unit(n / 60, "minute") : unit(n, "second"));
 
 function SmtpSection({ runtime, onChecked }: { runtime: RuntimeStatus; onChecked: () => void }) {
   const [to, setTo] = useState("");
@@ -77,26 +78,25 @@ export function SystemSettings() {
       <Section title="Core" id="runtime" meta={<span className="num">{rt.version}</span>}>
         <Facts
           rows={[
-            ["Planes", rt.planes.join(", ") + (rt.splitMode ? " (split)" : "")],
             ["Database", rt.database.driver],
-            ["Media", `${rt.media.driver}${rt.media.s3Bucket ? ` · ${rt.media.s3Bucket}` : ""}`],
-            ["Uploads", <span className="num">{`${bytes(rt.media.maxDirectBytes)} direct · ${bytes(rt.media.maxPresignedBytes)} presigned`}</span>],
+            ["Media storage", `${rt.media.driver}${rt.media.s3Bucket ? ` (${rt.media.s3Bucket})` : ""}`],
+            ["Largest upload", <span className="num">{bytes(Math.max(rt.media.maxDirectBytes ?? 0, rt.media.maxPresignedBytes ?? 0))}</span>],
             ["Cache", rt.cache.redisEnabled ? "Redis" : "In memory"],
-            ["CDN purge", onOff(rt.cdnPurge.enabled)],
-            ["Background worker", rt.worker.enabled ? <span className="num">{`On · every ${rt.worker.pollIntervalSeconds} s`}</span> : "Off"],
-            ["Live co-editing", rt.collab.enabled ? `On · ${rt.collab.protocol}` : "Off"],
+            ["Clears the CDN on publish", onOff(rt.cdnPurge.enabled)],
+            ["Background tasks", rt.worker.enabled ? <span className="num">{`On, every ${secs(rt.worker.pollIntervalSeconds)}`}</span> : "Off"],
+            ["Live co-editing", onOff(rt.collab.enabled)],
           ]}
         />
       </Section>
       <Section title="Sign-in" id="auth">
         <Facts
           rows={[
-            ["Sessions", <span className="num">{`${secs(rt.auth.accessTokenTtlSeconds)} access · ${secs(rt.auth.refreshTokenTtlSeconds)} refresh`}</span>],
-            ["Second step lasts", <span className="num">{secs(rt.auth.stepUpMfaTtlSeconds)}</span>],
+            ["People stay signed in for", <span className="num">{secs(rt.auth.refreshTokenTtlSeconds)}</span>],
+            ["Two-step check lasts", <span className="num">{secs(rt.auth.stepUpMfaTtlSeconds)}</span>],
             ["Secure cookies", onOff(rt.auth.cookieSecure)],
             ["Single sign-on", rt.auth.oidcEnabled ? <span className="mono">{rt.auth.oidcIssuer ?? "On"}</span> : "Off"],
             ["Security keys", rt.auth.webauthnRpId ? <span className="mono">{rt.auth.webauthnRpId}</span> : "—"],
-            ["Delivery needs a key", onOff(rt.auth.deliveryRequireApiKey)],
+            ["Reading content needs a key", onOff(rt.auth.deliveryRequireApiKey)],
           ]}
         />
       </Section>

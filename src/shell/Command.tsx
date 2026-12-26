@@ -9,13 +9,13 @@ import { activeCloudProject, isCloudMode } from "../lib/cloud";
 import { allows } from "../lib/permissions";
 import { siteRoutes } from "../lib/routes";
 import { SHORTCUTS } from "../lib/shortcuts";
-import { store, useStore, type View } from "../lib/store";
+import { store, useStore } from "../lib/store";
 import { aiSettingsFor, globalSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import { navigate } from "../router";
 import { Modal, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { openPublish, publishesToCloud } from "./openPublish";
-import { switchSite } from "./site";
+import { showOnCanvas, switchSite } from "./site";
 import { setUiTheme } from "./uiTheme";
 
 interface Command {
@@ -44,16 +44,10 @@ export function commands(): Command[] {
     else if (s.ready && s.changes.length) out.push({ id: "publish", label: `Publish ${s.changes.length} ${s.changes.length === 1 ? "change" : "changes"}`, hint: "⌘P", icon: "upload", group: "Actions", run: go(openPublish) });
     if (s.slug)
       for (const t of listThreads(s.slug).slice(0, 30)) out.push({ id: `chat:${t.id}`, label: t.title, icon: "sparkle", group: "Chats", run: go(() => navigate(`/chat/${encodeURIComponent(t.id)}`)) });
-    // A page of the site, on the canvas: beside the open chat, else beside a new one.
     if (s.ready) {
-      const open = (view: View) => () => {
-        const inChat = /^\/chat\/[^/]+$/.test(location.pathname);
-        s.setUi(inChat ? { view } : { view, preview: true });
-        if (!/^\/(chat\/[^/]+)?$/.test(location.pathname)) navigate("/");
-      };
       siteRoutes(s)
         .slice(0, 60)
-        .forEach((r, i) => out.push({ id: `page:${r.key}`, label: r.label, hint: r.path, icon: r.group === "Pages" ? "pages" : "file", group: "Open on the canvas", run: go(open(r.view)), more: i >= 5 }));
+        .forEach((r, i) => out.push({ id: `page:${r.key}`, label: r.label, hint: r.path, icon: r.group === "Pages" ? "pages" : "file", group: "Open on the canvas", run: go(() => showOnCanvas(r.view)), more: i >= 5 }));
     }
     for (const site of s.sites) {
       if (site.slug === s.slug) continue;
@@ -153,7 +147,7 @@ export function CommandPalette() {
           }}
         />
         <ul className="command-list" id="command-list" role="listbox" aria-label="Results" ref={listRef}>
-          {shown.length === 0 && <li className="muted pad">Nothing matches.</li>}
+          {shown.length === 0 && <li className="muted pad">Nothing matches</li>}
           {shown.map((c, i) => {
             const head = c.group !== lastGroup ? c.group : null;
             lastGroup = c.group;

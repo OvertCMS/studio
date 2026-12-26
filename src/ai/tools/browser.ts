@@ -8,7 +8,7 @@
  * Every tool waits for the page to settle first: just after a code change the dev server reloads
  * the page, so a look right away would show the old one.
  */
-import { adminAddresses, canvasApproval, isAdminAddress, knownAdmins } from "../../canvas/admin";
+import { adminAddresses, canvasApproval, isAdminAddress } from "../../canvas/admin";
 import { canvasApi, canvasController, canvasStateOf, devServer, hasDevServer, hasNativeCanvas, isViewOpen, openCanvas, viewFailure, type DevLogLine } from "../../desktop/browser";
 import { store } from "../../lib/store";
 import type { Data } from "../../lib/types";
@@ -67,7 +67,27 @@ interface CanvasPage {
 }
 
 const MOVED = "The Canvas moved to another page, so nothing was done there. Look at the page again first.";
-const isAdmin = (url: string, admins: string[]) => isAdminAddress(url, admins, [devServer.current().url, workspacePreviewState().previewUrl]);
+const ownOrigins = () => [devServer.current().url, workspacePreviewState().previewUrl];
+const isOwnOrigin = (url: string): boolean => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  return ownOrigins().some((own) => {
+    if (!own) return false;
+    try {
+      const b = new URL(own);
+      return (b.protocol === "http:" || b.protocol === "https:") && b.origin === u.origin;
+    } catch {
+      return false;
+    }
+  });
+};
+const needsApproval = (url: string) => Boolean(url) && !/^about:/i.test(url) && !isOwnOrigin(url);
+const isAdmin = (url: string, admins: string[]) => isAdminAddress(url, admins, ownOrigins());
 const originOf = (url: string) => {
   try {
     return new URL(url).origin;
@@ -100,13 +120,14 @@ async function admins(): Promise<string[]> {
   }
 }
 
-/** On the signed-in Admin (`to`: where it is about to go, else the page in front) the person is asked first, in every mode. */
+/** Outside the site's own dev server or preview (`to`: where it is about to go, else the page in front) the person is asked first, in every mode. */
 async function allowed(env: ToolEnv, id: string, doing: Doing, to?: string): Promise<CanvasPage> {
   const page = to ?? (await addressOf(id));
   const on = { id, origin: originOf(page) };
-  if (!isAdmin(page, await admins())) return on;
-  const ok = await env.approveAction?.(canvasApproval({ page: page.replace(/[?#].*$/, ""), does: doing.does, detail: doing.detail, reads: doing.reads === true, admin: true }));
-  if (!ok) throw new ToolError("The person declined this in the Admin, so nothing was done. Do not retry unless they ask.");
+  if (!needsApproval(page)) return on;
+  const admin = isAdmin(page, await admins());
+  const ok = await env.approveAction?.(canvasApproval({ page: page.replace(/[?#].*$/, ""), does: doing.does, detail: doing.detail, reads: doing.reads === true, admin }));
+  if (!ok) throw new ToolError(admin ? "The person declined this in the Admin, so nothing was done. Do not retry unless they ask." : "The person declined this on another website, so nothing was done. Do not retry unless they ask.");
   if (!to && (await addressOf(id)) !== page) throw new ToolError(MOVED);
   return on;
 }
@@ -115,7 +136,7 @@ async function allowed(env: ToolEnv, id: string, doing: Doing, to?: string): Pro
 async function readable(id: string, was?: CanvasPage): Promise<CanvasPage | null> {
   const page = await addressOf(id);
   const origin = originOf(page);
-  return origin === was?.origin || !isAdmin(page, await admins()) ? { id, origin } : null;
+  return origin === was?.origin || isOwnOrigin(page) ? { id, origin } : null;
 }
 
 /** A picture of the page, only while the Canvas is on it: before and after. */
@@ -162,7 +183,7 @@ async function helper<T>(page: CanvasPage, name: string, arg?: unknown, timeoutM
 const where = (id: string) => {
   const st = canvasStateOf(id);
   if (!st) return {};
-  return isAdmin(st.url, knownAdmins()) ? { url: st.url.replace(/[?#].*$/, "") } : { url: st.url, title: st.title };
+  return needsApproval(st.url) ? { url: st.url.replace(/[?#].*$/, "") } : { url: st.url, title: st.title };
 };
 
 /** The element a tool acts on: a ref from browser_snapshot, a CSS selector or its visible text. */

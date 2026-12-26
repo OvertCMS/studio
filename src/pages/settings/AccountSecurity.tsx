@@ -6,7 +6,7 @@
  * sessions, so there is no table of them.
  */
 import { useEffect, useState } from "react";
-import { desktop, isLocalCore } from "../../desktop/desktop";
+import { isLocalCore } from "../../desktop/desktop";
 import { auth, people } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import { cloudLink, cloudLinkAppUrl, useCloudLinkUser } from "../../lib/sync/cloudLink";
@@ -15,7 +15,7 @@ import { useUnsaved } from "../../lib/unsaved";
 import { ChangePasswordForm, SecurityKeysBody, displayName, signOut, signOutEverywhere } from "../../shell/Account";
 import { EnrollTotpOverlay } from "../../shell/Auth";
 import { Avatar } from "../../ui/Avatar";
-import { Badge, Button, Modal, Popover } from "../../ui/controls";
+import { Badge, Button, ExternalLink, Modal, Popover } from "../../ui/controls";
 import { TimeZoneSelect } from "../../ui/TimeZoneSelect";
 import { Icon } from "../../ui/Icon";
 import { LanguageSelect } from "../../ui/LanguageSelect";
@@ -49,7 +49,7 @@ function Profile() {
   const changed = (Object.keys(d) as (keyof Draft)[]).filter((k) => d[k].trim() !== base[k].trim());
   useUnsaved(changed.length > 0);
   if (!user) return null;
-  const authors = s.schema.postTypes.filter((p) => p.kind === "collection" && PEOPLE.test(`${p.slug} ${p.pluralName}`)).flatMap((p) => s.list(p.slug).map((e) => ({ id: e.id, label: `${s.label(e)} · ${p.singularName}` })));
+  const authors = s.schema.postTypes.filter((p) => p.kind === "collection" && PEOPLE.test(`${p.slug} ${p.pluralName}`)).flatMap((p) => s.list(p.slug).map((e) => ({ id: e.id, label: `${s.label(e)} (${p.singularName})` })));
   const images = s.assets.filter((a) => a.kind === "image");
   const save = async () => {
     setBusy(true);
@@ -105,7 +105,7 @@ function Profile() {
             id="me-author"
             look="inline"
             value={d.linkedAuthorEntryId}
-            options={[{ value: "", label: "None" }, "-", ...(!authors.some((a) => a.id === d.linkedAuthorEntryId) && d.linkedAuthorEntryId ? [{ value: d.linkedAuthorEntryId, label: d.linkedAuthorEntryId }] : []), ...authors.map((a) => ({ value: a.id, label: a.label }))]}
+            options={[{ value: "", label: "None" }, "-", ...(!authors.some((a) => a.id === d.linkedAuthorEntryId) && d.linkedAuthorEntryId ? [{ value: d.linkedAuthorEntryId, label: "An entry that is no longer here" }] : []), ...authors.map((a) => ({ value: a.id, label: a.label }))]}
             onChange={(v) => set("linkedAuthorEntryId", v)}
             data-profile-author=""
           />
@@ -187,19 +187,19 @@ export function AccountSettings() {
           {linkedUser ? (
             <>
               <Row label="Signed in as" desc={linkedUser.email}>
-                <Button size="sm" kind="outline" onClick={() => void signOut()} data-sign-out="">
+                <Button kind="outline" onClick={() => void signOut()} data-sign-out="">
                   Sign out
                 </Button>
               </Row>
-              <Row label="Account & billing" desc="Manage password, two-step sign-in, and your publishing plan on overtcms.com.">
-                <Button size="sm" kind="outline" onClick={() => void desktop.openExternal(cloudLinkAppUrl())}>
+              <Row label="Account & billing" desc="Your password, two-step sign-in and plan.">
+                <ExternalLink kind="outline" href={cloudLinkAppUrl()}>
                   Open account
-                </Button>
+                </ExternalLink>
               </Row>
             </>
           ) : (
-            <Row label="Not signed in" desc="Local editing is unlimited on this computer. Sign in when you want to publish a site online.">
-              <Button size="sm" kind="primary" onClick={() => s.setUi({ signInOpen: true })} data-sign-in="">
+            <Row label="Not signed in" desc="You can edit on this computer without an account. Sign in to publish a site online.">
+              <Button kind="primary" onClick={() => s.setUi({ signInOpen: true })} data-sign-in="">
                 Sign in
               </Button>
             </Row>
@@ -233,21 +233,21 @@ export function AccountSettings() {
           <div className="notice" data-password-prompt>
             <Icon name="key" size={14} />
             <span>A new password is recommended.</span>
-            <Button size="sm" kind="ghost" onClick={() => void dismiss()} data-password-dismiss="">
+            <Button kind="outline" onClick={() => void dismiss()} data-password-dismiss="">
               Dismiss
             </Button>
           </div>
         )}
         <Row label="Password" desc="At least 12 characters. Other devices stay signed in.">
-          <Button size="sm" kind="outline" onClick={() => setPassword(true)} data-password-change="">
+          <Button kind="outline" onClick={() => setPassword(true)} data-password-change="">
             Change password
           </Button>
         </Row>
       </Section>
       <Section title="Two-step sign-in" id="totp">
-        <Row label="Authenticator app" desc={user?.mfaEnabled ? "On. A code from the app after your password." : "Off"}>
+        <Row label="Authenticator app" desc="Asks for a code from the app after your password.">
           {user?.mfaEnabled && <Badge tone="info">On</Badge>}
-          <Button size="sm" kind="outline" onClick={() => setEnrolling(true)} data-totp-setup="">
+          <Button kind="outline" onClick={() => setEnrolling(true)} data-totp-setup="">
             {user?.mfaEnabled ? "Set up again" : "Set up"}
           </Button>
         </Row>
@@ -256,9 +256,9 @@ export function AccountSettings() {
         <SecurityKeysBody />
       </Section>
       <Section title="Sessions" id="sessions">
-        <Row label="Sign out of all devices" desc="Ends every session of this account, this one too. Use it after signing in on a shared or lost device.">
-          <Button size="sm" kind="outline" onClick={() => setEverywhere(true)} data-logout-all="">
-            Sign out of all devices
+        <Row label="All devices" desc="Use it after signing in on a shared or lost device.">
+          <Button kind="outline" onClick={() => setEverywhere(true)} data-logout-all="">
+            Sign out everywhere
           </Button>
         </Row>
       </Section>
@@ -285,8 +285,8 @@ export function AccountSettings() {
         />
       )}
       {everywhere && (
-        <Confirm title="Sign out of all devices?" action="Sign out" onClose={() => setEverywhere(false)} onConfirm={() => signOutEverywhere()}>
-          Every device, this one too.
+        <Confirm title="Sign out of all devices?" action="Sign out everywhere" onClose={() => setEverywhere(false)} onConfirm={() => signOutEverywhere()}>
+          This includes the device you are on now. You will need to sign in again.
         </Confirm>
       )}
     </div>

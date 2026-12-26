@@ -7,18 +7,25 @@ const where = vi.hoisted(() => ({ cloud: null as object | null, localCore: false
 vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), desktopInfo: () => ({ cloud: where.cloud }), isLocalCore: () => where.localCore, isDesktop: () => where.localCore }));
 // Rendered to a string: every store as it is, without subscribing.
 vi.mock("react", async (orig) => ({ ...(await orig<object>()), useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get() }));
+vi.mock("react-dom", async (orig) => ({ ...(await orig<object>()), createPortal: (node: unknown) => node }));
 vi.mock("../src/lib/store", async (orig) => {
   const real = await orig<typeof import("../src/lib/store")>();
   return { ...real, useStore: () => real.store };
 });
 import { syncTitle } from "../src/desktop/CloudSync";
+import { CloudPill } from "../src/desktop/CloudPill";
+import { ChangesView } from "../src/ai/ui/Changes";
+import { PublishPill } from "../src/ai/ui/PreviewBrowser";
+import { configureCloud, cloudState, setActiveCloudProject, type CloudProject, type CloudStudioSite } from "../src/lib/cloud";
 import { onKeyDown } from "../src/lib/shortcuts";
 import { Store, store, type Entry, type PublishItem, type PublishResult } from "../src/lib/store";
-import { linkStore, onSyncStatus, refreshPublishedSites, type CloudLinkRecord } from "../src/lib/sync/engine";
+import { linkSite, linkStore, onSyncStatus, refreshPublishedSites, refreshSyncStatus, type CloudLinkRecord } from "../src/lib/sync/engine";
 import type { SiteInfo } from "../src/lib/types";
+import { isCloudRebuildNeeded, markCloudRebuildNeeded, onWorkspaceRevert, resetWorkspacePreview, setWorkspacePreviewStatus, workspaceApi, workspacePreviewState } from "../src/lib/workspace";
 import { offer, QueueResultView } from "../src/pages/PublishQueue";
 import { commands } from "../src/shell/Command";
 import { openPublish } from "../src/shell/openPublish";
+import { PublishDialog } from "../src/shell/Publish";
 import SitesPage from "../src/pages/SitesPage";
 import { Sidebar } from "../src/shell/Sidebar";
 import { siteState } from "../src/shell/site";
@@ -185,7 +192,7 @@ describe("what is said about being online", () => {
     it("stays Live while drafts wait to follow", async () => {
       await refreshPublishedSites();
       const s = (slug: string) => ({ slug, ready: true, changes: [{}, {}] }) as unknown as typeof store;
-      expect(siteState(store.sites[0]!, s("shop"))).toEqual({ tone: "live", text: "Live · 2 drafts" });
+      expect(siteState(store.sites[0]!, s("shop"))).toEqual({ tone: "live", text: "Live, 2 drafts" });
       expect(siteState(store.sites[2]!, s("open"))).toEqual({ tone: "draft", text: "2 drafts" });
     });
   });
@@ -212,6 +219,246 @@ describe("⌘K settings", () => {
 
 it("removing an environment variable asks first", () => {
   const src = readFileSync("src/pages/settings/EnvVars.tsx", "utf8");
-  expect(src).toMatch(/onClick=\{\(\) => setRemoving\(v\.key\)\}/);
-  expect(src).not.toMatch(/onClick=\{\(\) => void remove\(/);
+  expect(src).toMatch(/onSelect: \(\) => setRemoving\(v\.key\)/);
+  expect(src).not.toMatch(/(onClick=\{|onSelect: )\(\) => void remove\(/);
+});
+
+describe("wsPreview siteKey gating", () => {
+  afterEach(() => {
+    resetWorkspacePreview();
+    configureCloud("", "https://app.overtcms.com");
+    setActiveCloudProject(null);
+    store.slug = null;
+    store.ready = false;
+    store.user = null;
+    store.config = {};
+    store.entries.clear();
+  });
+
+  it("ignores stale wsPreview state from a different local site in CloudPill, ChangesView, PublishPill, and PublishDialog", async () => {
+    vi.stubGlobal("HTMLElement", class {});
+    Object.assign(where, { cloud, localCore: true });
+    store.slug = "alpha";
+    store.ready = true;
+    store.user = { id: "u1", email: "owner@example.com", role: "owner" };
+    store.config = { workspaceEnabled: true };
+    store.setUi({ publishOpen: true });
+
+    // Stale workspace preview belonging to beta (not alpha).
+    setWorkspacePreviewStatus("local:beta", { previewUrl: "http://127.0.0.1:4321", liveUrl: "https://beta.example", published: true, hasUnpublishedCode: true, changedFiles: ["src/pages/index.astro"] });
+
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ link: { projectId: "p1", siteSlug: "alpha", siteName: "Alpha", liveUrl: "https://alpha.example", lastPublishAt: "2026-01-01T00:00:00Z" }, published: {} }), { headers: { "Content-Type": "application/json" } }));
+    await linkSite("alpha", { origin: "new", projectId: "p1", projectName: "Proj", siteSlug: "alpha", siteName: "Alpha", liveUrl: "https://alpha.example" });
+    await refreshSyncStatus();
+
+    const pillHtml = renderToStaticMarkup(createElement(CloudPill));
+    expect(pillHtml).not.toContain("pill-count");
+
+    const changesHtml = renderToStaticMarkup(createElement(ChangesView, { rt: null, onShow: () => undefined, entryId: null }));
+    expect(changesHtml).toContain("Everything is live");
+    expect(changesHtml).not.toContain("Site design");
+
+    const pubPillHtml = renderToStaticMarkup(createElement(PublishPill));
+    expect(pubPillHtml).toContain('data-publish-pill="live"');
+
+    const dialogHtml = renderToStaticMarkup(createElement(PublishDialog));
+    expect(dialogHtml).toContain("Nothing is waiting to be published");
+    expect(dialogHtml).not.toContain("data-publish-code-list");
+
+    // Matching siteKey enables local code changes.
+    setWorkspacePreviewStatus("local:alpha", { previewUrl: "http://127.0.0.1:4322", liveUrl: "https://alpha.example", published: true, hasUnpublishedCode: true, changedFiles: ["src/pages/index.astro"] });
+    expect(renderToStaticMarkup(createElement(CloudPill))).toMatch(/pill-count num">1</);
+    expect(renderToStaticMarkup(createElement(ChangesView, { rt: null, onShow: () => undefined, entryId: null }))).toContain("Site design");
+    expect(renderToStaticMarkup(createElement(PublishPill))).toContain('data-publish-pill="drafts"');
+    expect(renderToStaticMarkup(createElement(PublishDialog))).toContain("Site design");
+  });
+});
+
+describe("Sidebar active Cloud row state", () => {
+  afterEach(() => {
+    configureCloud("", "https://app.overtcms.com");
+    setActiveCloudProject(null);
+    cloudState().projects = [];
+    cloudState().studioSites = [];
+    store.slug = null;
+    store.ready = false;
+    store.entries.clear();
+  });
+
+  it("uses siteState(cur, s) for the active Cloud switcher row so draft dots match", () => {
+    configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
+    cloudState().studioSites = [
+      {
+        key: "p1:default",
+        projectId: "p1",
+        projectName: "Alpha",
+        projectSlug: "alpha",
+        siteSlug: "default",
+        name: "Alpha",
+        status: "running",
+        primaryDomain: "alpha.overtcms.app",
+        adminUrl: "https://alpha.overtcms.app/admin",
+        deliveryUrl: "https://alpha.overtcms.app/delivery/v1",
+        retention: { planTier: "starter", retentionDays: 30, maxThreads: 50 },
+      } satisfies CloudStudioSite,
+    ];
+    setActiveCloudProject("p1");
+    store.slug = "default";
+    store.ready = true;
+    store.entries.set("e1", {
+      id: "e1",
+      postType: "pages",
+      singleton: false,
+      slug: "home",
+      status: "draft",
+      version: 1,
+      data: { title: "Home" },
+      synced: { title: "Home" },
+      syncedSlug: "home",
+      published: null,
+      createdAt: "",
+      updatedAt: "",
+      rev: 0,
+      removed: false,
+    });
+    const sites = [{ slug: "default", name: "Alpha" } as SiteInfo];
+    expect(siteState(sites[0]!, store)).toEqual({ tone: "draft", text: "1 draft" });
+    const html = renderToStaticMarkup(createElement(Sidebar, { route: { name: "sites" }, sites, open: true, onClose: () => undefined, onCollapse: () => undefined }));
+    expect(html).toContain('data-site-state="draft"');
+  });
+});
+
+describe("Cloud rebuild-needed tracking and workspace revert", () => {
+  afterEach(() => {
+    resetWorkspacePreview();
+    configureCloud("", "https://app.overtcms.com");
+    setActiveCloudProject(null);
+    cloudState().projects = [];
+    cloudState().studioSites = [];
+    store.slug = null;
+    store.ready = false;
+    store.user = null;
+    store.config = {};
+    store.setUi({ publishOpen: false });
+  });
+
+  it("tracks needsRebuild per ${projectId}:${siteSlug} before PreviewBrowser mounts, survives site switches without leaking, and clears on publish build", async () => {
+    vi.stubGlobal("HTMLElement", class {});
+    configureCloud("https://api.overtcms.com", "https://app.overtcms.com");
+    const proj: CloudProject = {
+      id: "p1",
+      orgId: "o1",
+      orgName: "Org",
+      planTier: "starter",
+      name: "Proj",
+      slug: "proj",
+      status: "running",
+      primaryDomain: "proj.overtcms.app",
+      adminUrl: "https://proj.overtcms.app/admin",
+      deliveryUrl: "https://proj.overtcms.app/delivery/v1",
+      liveSiteUrl: "https://proj.overtcms.app",
+      retention: { planTier: "starter", retentionDays: 30, maxThreads: 50 },
+    };
+    cloudState().projects = [proj];
+    cloudState().studioSites = [
+      {
+        key: "p1:default",
+        projectId: "p1",
+        projectName: "Proj",
+        projectSlug: "proj",
+        siteSlug: "default",
+        name: "Default",
+        status: "running",
+        primaryDomain: "proj.overtcms.app",
+        adminUrl: "https://proj.overtcms.app/admin",
+        deliveryUrl: "https://proj.overtcms.app/delivery/v1",
+        liveSiteUrl: "https://proj.overtcms.app",
+        retention: { planTier: "starter", retentionDays: 30, maxThreads: 50 },
+      },
+      {
+        key: "p1:blog",
+        projectId: "p1",
+        projectName: "Proj",
+        projectSlug: "proj",
+        siteSlug: "blog",
+        name: "Blog",
+        status: "running",
+        primaryDomain: "proj.overtcms.app",
+        adminUrl: "https://proj.overtcms.app/admin",
+        deliveryUrl: "https://proj.overtcms.app/delivery/v1",
+        retention: { planTier: "starter", retentionDays: 30, maxThreads: 50 },
+      },
+    ];
+    setActiveCloudProject("p1");
+    store.user = { id: "u1", email: "owner@example.com", role: "owner" };
+    store.ready = true;
+    store.slug = "default";
+
+    // Unpublished secondary site does NOT get flagged.
+    expect(markCloudRebuildNeeded("blog")).toBe(false);
+    expect(isCloudRebuildNeeded(workspacePreviewState(), "blog")).toBe(false);
+
+    // Published default site gets flagged even before PreviewBrowser mounts (siteKey === null).
+    expect(workspacePreviewState().siteKey).toBeNull();
+    expect(markCloudRebuildNeeded("default")).toBe(true);
+    expect(isCloudRebuildNeeded(workspacePreviewState(), "default")).toBe(true);
+
+    // Surfaced in PublishPill and PublishDialog.
+    expect(renderToStaticMarkup(createElement(PublishPill))).toContain('data-publish-pill="rebuild"');
+    store.setUi({ publishOpen: true });
+    const dlg = renderToStaticMarkup(createElement(PublishDialog));
+    expect(dlg).toContain("data-publish-rebuild-row");
+    expect(dlg).toContain("Publish 1 change live");
+
+    // Switching to another site resets preview without leaking or dropping default's flag.
+    store.slug = "blog";
+    resetWorkspacePreview();
+    expect(isCloudRebuildNeeded(workspacePreviewState(), "blog")).toBe(false);
+    expect(renderToStaticMarkup(createElement(PublishPill))).toContain('data-publish-pill="live"');
+
+    // Switching back restores visibility of default's flag.
+    store.slug = "default";
+    resetWorkspacePreview();
+    expect(isCloudRebuildNeeded(workspacePreviewState(), "default")).toBe(true);
+
+    // Preview build does NOT clear needsRebuild; publish build DOES clear it.
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as { mode?: string }) : {};
+      return new Response(JSON.stringify({ ok: true, mode: body.mode ?? "preview", durationMs: 120, liveUrl: "https://proj.overtcms.app" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    await workspaceApi.build("preview");
+    expect(isCloudRebuildNeeded(workspacePreviewState(), "default")).toBe(true);
+
+    await workspaceApi.build("publish", { forceRebuild: true });
+    expect(isCloudRebuildNeeded(workspacePreviewState(), "default")).toBe(false);
+    expect(workspacePreviewState().needsRebuild).toBe(false);
+  });
+
+  it("invokes markCloudRebuildNeeded from Cloud settings, env vars, visibility, and redirects", () => {
+    for (const file of ["src/pages/SiteSettingsPage.tsx", "src/pages/settings/EnvVars.tsx", "src/pages/settings/Visibility.tsx"]) {
+      expect(readFileSync(file, "utf8"), file).toContain("markCloudRebuildNeeded()");
+    }
+  });
+
+  it("workspaceApi.revert preserves hasUnpublishedCode when omitted and notifies onWorkspaceRevert", async () => {
+    store.slug = "default";
+    setWorkspacePreviewStatus("local:default", { previewUrl: "http://127.0.0.1:4321", published: true, hasUnpublishedCode: true });
+    const reverted = vi.fn();
+    const off = onWorkspaceRevert(reverted);
+
+    vi.stubGlobal("fetch", async () =>
+      new Response(JSON.stringify({ initialized: true, hasPreview: true, fileCount: 10 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await workspaceApi.revert("abc123");
+    expect(workspacePreviewState().hasUnpublishedCode).toBe(true);
+    expect(reverted).toHaveBeenCalledTimes(1);
+    off();
+  });
 });

@@ -191,5 +191,55 @@ describe("switching sites", () => {
       expect(s.slug).toBe("beta");
       expect(s.unsaved).toHaveLength(0);
     });
+
+    it("notifies onSiteChange listeners on site transitions and startOver", async () => {
+      vi.stubGlobal("fetch", fakeCore([]));
+      const s = new Store();
+      s.user = { id: "u1", email: "owner@example.com", role: "owner" };
+      const seen: (string | null)[] = [];
+      const off = s.onSiteChange((slug) => seen.push(slug));
+
+      await s.openSite("alpha");
+      await s.openSite("alpha");
+      await s.openSite("beta");
+      s.startOver();
+      off();
+      await s.openSite("gamma");
+
+      expect(seen).toEqual(["alpha", "beta", null]);
+    });
+  });
+});
+
+describe("canUndoStep", () => {
+  it("reports step undoability without mutating state", () => {
+    const s = storeWith(entry("a", "A"), entry("b", "B"));
+    s.beginGroup("Step 1", "turn-1");
+    s.update("a", (d) => ({ ...d, title: "A1" }), "Edit A");
+    expect(s.endGroup()).toBe("turn-1");
+
+    expect(s.canUndoStep("turn-1")).toBe(true);
+    expect(s.canUndoStep("missing")).toBe(false);
+    expect(title(s, "a")).toBe("A1");
+
+    // A later step touching a different entry leaves turn-1 undoable.
+    s.beginGroup("Step 2", "turn-2");
+    s.update("b", (d) => ({ ...d, title: "B1" }), "Edit B");
+    expect(s.endGroup()).toBe("turn-2");
+    expect(s.canUndoStep("turn-1")).toBe(true);
+
+    // A later step touching the same entry blocks undoing turn-1.
+    s.beginGroup("Step 3", "turn-3");
+    s.update("a", (d) => ({ ...d, title: "A2" }), "Edit A again");
+    expect(s.endGroup()).toBe("turn-3");
+    expect(s.canUndoStep("turn-1")).toBe(false);
+    expect(s.canUndoStep("turn-3")).toBe(true);
+
+    expect(s.undoStep("turn-3")).toBe(true);
+    expect(s.canUndoStep("turn-3")).toBe(false);
+    expect(s.canUndoStep("turn-1")).toBe(true);
+    expect(s.undoStep("turn-1")).toBe(true);
+    expect(title(s, "a")).toBe("A");
+    expect(s.canUndoStep("turn-1")).toBe(false);
   });
 });

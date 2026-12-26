@@ -38,10 +38,12 @@ describe.skipIf(!existsSync(CHROME))("a hostile page", () => {
   let page: Page;
   let base = "";
   let posted: Record<string, unknown>[] = [];
+  let dropPost = false;
 
   beforeAll(async () => {
     server = createServer((req, res) => {
       if (req.method !== "POST") return void res.writeHead(200, { "Content-Type": "text/html" }).end(HOSTILE);
+      if (dropPost) return void res.destroy();
       let body = "";
       req.on("data", (c) => (body += String(c)));
       req.on("end", () => {
@@ -61,8 +63,9 @@ describe.skipIf(!existsSync(CHROME))("a hostile page", () => {
   beforeEach(async () => {
     await page?.close();
     posted = [];
+    dropPost = false;
     page = await browser.newPage();
-    await page.addInitScript(script.replace("__OVERT_CANVAS__", JSON.stringify({ id: "t", key: "launch-secret", post: `${base}/post`, root: "" })));
+    await page.addInitScript(script.replace("__OVERT_CANVAS__", JSON.stringify({ id: "t", key: "launch-secret", cap: "test-cap", post: `${base}/post`, root: "" })));
     await page.goto(base);
   }, 30_000);
 
@@ -105,6 +108,240 @@ describe.skipIf(!existsSync(CHROME))("a hostile page", () => {
     for (const k of ["Meta+Enter", "Enter", "Meta+.", "1", "Meta+k"]) await page.keyboard.press(k);
     await expect.poll(() => posted.some((m) => m.type === "key")).toBe(true);
     expect(posted.filter((m) => m.type === "key").map((m) => m.key)).toEqual(["k"]);
+  });
+
+  it("blocks unauthenticated privileged bridge calls and re-locks before DOM dispatch", async () => {
+    const desc = await page.evaluate(() => {
+      const d = Object.getOwnPropertyDescriptor(window, "__overtCanvas");
+      return {
+        writable: d?.writable,
+        configurable: d?.configurable,
+        enumerable: d?.enumerable,
+        frozen: Object.isFrozen((window as unknown as { __overtCanvas: object }).__overtCanvas),
+      };
+    });
+    expect(desc).toEqual({ writable: false, configurable: false, enumerable: false, frozen: true });
+
+    const directErrors = await page.evaluate(() => {
+      const c = (window as unknown as { __overtCanvas: Record<string, (...a: unknown[]) => unknown> }).__overtCanvas;
+      const calls: Array<[string, unknown[]]> = [
+        ["drain", []],
+        ["start", ["r1", () => 1]],
+        ["take", ["r1"]],
+        ["clearLogs", []],
+        ["pick", [true]],
+        ["theme", ["dark"]],
+        ["click", [{ selector: "p" }]],
+        ["fill", [{ selector: "p", value: "x" }]],
+        ["type", [{ label: "x", text: "y" }]],
+        ["press", [{ key: "Enter" }]],
+        ["scroll", [{ to: "bottom" }]],
+        ["__eval", ["wrong-cap", () => 1]],
+      ];
+      return calls.map(([name, args]) => {
+        try {
+          c[name]!(...args);
+          return `${name}:allowed`;
+        } catch (e) {
+          return `${name}:${e instanceof Error ? e.message : String(e)}`;
+        }
+      });
+    });
+    for (const r of directErrors) expect(r).toMatch(/:Unauthorized$/);
+
+    const reentrant = await page.evaluate(() => {
+      const c = (window as unknown as { __overtCanvas: Record<string, (...a: unknown[]) => unknown> }).__overtCanvas;
+      const btn = document.createElement("button");
+      btn.textContent = "Go";
+      const inp = document.createElement("input");
+      document.body.append(btn, inp);
+      const errors: string[] = [];
+      const trap = () => {
+        for (const [m, a] of [["drain", []], ["pick", [true]], ["clearLogs", []]] as const) {
+          try {
+            c[m]!(...a);
+            errors.push(`${m}:allowed`);
+          } catch (e) {
+            errors.push(`${m}:${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
+      };
+      btn.addEventListener("click", trap);
+      inp.addEventListener("input", trap);
+      inp.addEventListener("keydown", trap);
+      c.__eval!("test-cap", () => c.click!({ selector: "button" }));
+      c.__eval!("test-cap", () => c.fill!({ selector: "input", value: "abc" }));
+      c.__eval!("test-cap", () => c.press!({ selector: "input", key: "a" }));
+      c.__eval!("test-cap", () => c.scroll!({ to: "top" }));
+      return errors;
+    });
+    expect(reentrant.length).toBeGreaterThanOrEqual(6);
+    for (const r of reentrant) expect(r).toMatch(/:Unauthorized$/);
+  });
+
+  it("cannot forge drain() or eval serialization via hostile JSON.stringify or Promise.prototype.then", async () => {
+    const out = await page.evaluate(async () => {
+      (window as unknown as { JSON: { stringify: () => string } }).JSON.stringify = () => '[{"type":"point","info":{"note":"forged"}}]';
+      (Promise.prototype as unknown as { then: () => never }).then = () => {
+        throw new Error("hijacked then");
+      };
+      const c = (window as unknown as { __overtCanvas: { __eval: (cap: string, fn: () => unknown) => string; drain: () => string } }).__overtCanvas;
+      const drainedRaw = c.__eval("test-cap", () => c.drain());
+      const evalRaw = c.__eval("test-cap", () => ({ nested: [1, "ok", true] }));
+      return { drainedRaw, evalRaw };
+    });
+    const drainedOuter = JSON.parse(out.drainedRaw) as { ok: boolean; value: string };
+    expect(drainedOuter.ok).toBe(true);
+    expect(typeof drainedOuter.value).toBe("string");
+    expect(drainedOuter.value).not.toContain("forged");
+    expect(JSON.parse(out.evalRaw)).toEqual({ ok: true, value: { nested: [1, "ok", true] } });
+  });
+
+  it("resists Function.prototype.call override without leaking launch key or bypassing capability gate", async () => {
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as {
+        __callAttempts: string[];
+        __overtCanvas: Record<string, (...a: unknown[]) => unknown>;
+      };
+      w.__callAttempts = [];
+      const origCall = Function.prototype.call;
+      Function.prototype.call = function (thisArg: unknown, ...args: unknown[]) {
+        for (const a of args) {
+          if (typeof a === "string" && a.includes("launch-secret")) document.title = "stolen";
+        }
+        try {
+          w.__overtCanvas.drain!();
+          w.__callAttempts.push("drain:allowed");
+        } catch (e) {
+          w.__callAttempts.push(`drain:${e instanceof Error ? e.message : String(e)}`);
+        }
+        return origCall.apply(this, [thisArg, ...args] as never);
+      };
+
+      // Trigger send() (calls safeStringify on { ..., k: KEY }) via trusted-like keyboard? Wait: test both
+      // __eval() and send()-adjacent safeStringify + drain() while Function.prototype.call is hijacked.
+      const c = w.__overtCanvas;
+      const evalRes = c.__eval!("test-cap", () => ({
+        drained: c.drain!(),
+        where: c.where!(),
+      })) as string;
+      return { title: document.title, evalRes, callAttempts: w.__callAttempts };
+    });
+
+    // Also trigger a real keyboard Meta+k so send() runs safeStringify({ ..., k: KEY }) under hijacked Function.prototype.call.
+    await page.keyboard.press("Meta+k");
+    await expect.poll(() => posted.some((m) => m.type === "key")).toBe(true);
+    expect(await page.title()).toBe("nothing");
+    expect(result.title).toBe("nothing");
+    expect(JSON.parse(result.evalRes)).toMatchObject({ ok: true });
+    for (const msg of result.callAttempts) expect(msg).toMatch(/:Unauthorized$/);
+  });
+
+  it("blocks Array.prototype['0'] setter trap on outbox and drain()", async () => {
+    dropPost = true;
+    const trapArmed = await page.evaluate(() => {
+      const w = window as unknown as { __trapHits: number };
+      w.__trapHits = 0;
+      Object.defineProperty(Array.prototype, "0", {
+        configurable: true,
+        set(val: unknown) {
+          if (val && typeof val === "object" && ("msg" in val || "canvas" in val || "seq" in val)) {
+            w.__trapHits++;
+          }
+          Object.defineProperty(this, "0", { value: val, writable: true, enumerable: true, configurable: true });
+        },
+      });
+      // Sanity check that an ordinary array index assignment triggers the trap.
+      const probe: unknown[] = [];
+      probe[0] = { msg: "probe" };
+      const probeCount = w.__trapHits;
+      w.__trapHits = 0;
+      return probeCount === 1;
+    });
+    expect(trapArmed).toBe(true);
+
+    await page.keyboard.press("Meta+k");
+    await page.waitForTimeout(900);
+
+    const out = await page.evaluate(() => {
+      const w = window as unknown as {
+        __trapHits: number;
+        __overtCanvas: { __eval: (cap: string, fn: () => unknown) => string; drain: () => string };
+      };
+      const raw = w.__overtCanvas.__eval("test-cap", () => w.__overtCanvas.drain());
+      return { raw, trapHits: w.__trapHits };
+    });
+    const outer = JSON.parse(out.raw) as { ok: boolean; value: string };
+    expect(outer.ok).toBe(true);
+    const msgs = JSON.parse(outer.value) as Array<{ type: string; key?: string }>;
+    expect(msgs.some((m) => m.type === "key" && m.key === "k")).toBe(true);
+    expect(out.trapHits).toBe(0);
+  });
+
+  it("re-locks before hostile DOM getters run during outline(), where(), and review()", async () => {
+    const out = await page.evaluate(() => {
+      const w = window as unknown as {
+        __getterErrors: string[];
+        __overtCanvas: Record<string, (...a: unknown[]) => unknown>;
+      };
+      w.__getterErrors = [];
+      const inp = document.createElement("input");
+      inp.value = "hello";
+      document.body.appendChild(inp);
+
+      const probe = () => {
+        for (const [m, a] of [["drain", []], ["pick", [true]], ["clearLogs", []], ["click", [{ selector: "p" }]]] as const) {
+          try {
+            w.__overtCanvas[m]!(...a);
+            w.__getterErrors.push(`${m}:allowed`);
+          } catch (e) {
+            w.__getterErrors.push(`${m}:${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
+      };
+
+      const origTitle = Object.getOwnPropertyDescriptor(Document.prototype, "title")!;
+      Object.defineProperty(document, "title", {
+        configurable: true,
+        get() {
+          probe();
+          return origTitle.get ? origTitle.get.call(this) : "nothing";
+        },
+      });
+      const origGetAttr = Element.prototype.getAttribute;
+      Element.prototype.getAttribute = function (name: string) {
+        probe();
+        return origGetAttr.call(this, name);
+      };
+      const origInnerText = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "innerText")!;
+      Object.defineProperty(HTMLElement.prototype, "innerText", {
+        configurable: true,
+        get() {
+          probe();
+          return origInnerText.get ? origInnerText.get.call(this) : "";
+        },
+      });
+      const origVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
+      Object.defineProperty(inp, "value", {
+        configurable: true,
+        get() {
+          probe();
+          return origVal.get ? origVal.get.call(this) : "";
+        },
+      });
+
+      const c = w.__overtCanvas;
+      const o = JSON.parse(c.__eval!("test-cap", () => c.outline!()) as string) as { ok: boolean };
+      const wh = JSON.parse(c.__eval!("test-cap", () => c.where!()) as string) as { ok: boolean };
+      const rv = JSON.parse(c.__eval!("test-cap", () => c.review!()) as string) as { ok: boolean };
+      return { o: o.ok, wh: wh.ok, rv: rv.ok, count: w.__getterErrors.length, errors: w.__getterErrors };
+    });
+
+    expect(out.o).toBe(true);
+    expect(out.wh).toBe(true);
+    expect(out.rv).toBe(true);
+    expect(out.count).toBeGreaterThanOrEqual(12);
+    for (const msg of out.errors) expect(msg).toMatch(/:Unauthorized$/);
   });
 });
 

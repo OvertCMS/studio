@@ -38,10 +38,9 @@ export const runningSite = (clients: readonly CloudProjectClientSummary[]) => cl
 
 /**
  * Whether someone may choose where Admin is served: Cloud lets the organization's owners and admins,
- * and other members only add addresses for the site alone. A role not known yet counts as yes: Cloud
- * has the last word.
+ * and other members only add addresses for the site alone. Fails closed while the role is unknown.
  */
-export const canRouteAdmin = (role: string | undefined) => !role || role === "owner" || role === "admin";
+export const canRouteAdmin = (role: string | undefined) => role === "owner" || role === "admin";
 
 /** Whether someone may change or remove an address that serves this: whoever may not route Admin has the ones for the site alone. */
 export const canChangeAddress = (role: string | undefined, target: string | undefined) => canRouteAdmin(role) || routeOf(target) === "client";
@@ -330,7 +329,7 @@ export class DomainsController {
     }
   }
 
-  /** Learns the person's role. Not known, everything is offered, and Cloud says no where it must. */
+  /** Learns the person's role. While unknown, Admin routing stays locked until confirmed. */
   async loadRole(): Promise<void> {
     const role = this.orgId ? await this.api.loadOrgRole(this.orgId).catch(() => undefined) : undefined;
     if (role) this.set({ role });

@@ -9,6 +9,7 @@
 //! - `POST /canvas/{id}/zoom`        {zoom}
 //! - `POST /canvas/{id}/device`      {mobile}
 //! - `POST /canvas/{id}/theme`       {theme: "dark" | "light" | null}
+//! - `POST /canvas/{id}/pick`        {picking: bool}
 //! - `POST /canvas/{id}/eval`        {expr} or {body, timeoutMs}: a script's value
 //! - `GET  /canvas/{id}/state`
 //! - `GET  /canvas/{id}/screenshot?maxWidth=&quality=&as=json`: a JPEG (or {mediaType, data} base64)
@@ -40,6 +41,7 @@ struct Body_ {
     zoom: Option<f64>,
     mobile: Option<bool>,
     theme: Option<String>,
+    picking: Option<bool>,
     expr: Option<String>,
     body: Option<String>,
     timeout_ms: Option<u64>,
@@ -181,6 +183,7 @@ pub async fn handle(st: &Shared, method: &Method, segs: &[&str], req: Request<Bo
                 "zoom" => done(c.zoom(&id, b.zoom.unwrap_or(1.0))),
                 "device" => done(c.device(&id, b.mobile.unwrap_or(false))),
                 "theme" => done(c.theme(&id, b.theme.filter(|t| t == "dark" || t == "light"))),
+                "pick" => done(c.set_picking(&id, b.picking.unwrap_or(false))),
                 "devtools" => done(c.devtools(&id)),
                 "focus" => done(c.focus(&id)),
                 "eval" => {
@@ -244,4 +247,26 @@ pub async fn message(st: &Shared, req: Request<Body>) -> Response {
         st.canvas.message(v);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::Canvas;
+    use tokio::sync::broadcast;
+
+    #[test]
+    fn pick_body_parses_picking_flag_and_rejects_unknown_canvas() {
+        let on: Body_ = serde_json::from_str(r#"{"picking":true}"#).unwrap();
+        assert_eq!(on.picking, Some(true));
+        let off: Body_ = serde_json::from_str(r#"{"picking":false}"#).unwrap();
+        assert_eq!(off.picking, Some(false));
+        let empty: Body_ = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.picking, None);
+
+        let (tx, _rx) = broadcast::channel(8);
+        let canvas = Canvas::new(tx);
+        let err = canvas.set_picking("nonexistent", on.picking.unwrap_or(false)).unwrap_err();
+        assert!(err.contains("No canvas nonexistent"));
+    }
 }

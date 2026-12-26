@@ -70,7 +70,16 @@ describe("All sites", () => {
       key: "p_docs:marketing",
       name: "Marketing Site",
       host: "marketing.example.com",
+      liveUrl: "https://marketing.example.com",
+      state: "Live",
       active: true,
     });
+    expect(cloudSiteCard({ ...studioSite, liveSiteUrl: "" }, "p_docs", "marketing")).toMatchObject({
+      key: "p_docs:marketing",
+      name: "Marketing Site",
+      liveUrl: null,
+      state: "Not published yet",
+    });
+    expect(cloudSiteCard({ ...studioSite, liveSiteUrl: undefined }, "p_docs", "marketing").liveUrl).toBeNull();
   });
 });

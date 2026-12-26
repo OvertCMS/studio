@@ -14,14 +14,14 @@ import { currentSite } from "../lib/api";
 import { CloudApiError, type CloudProject, type CloudStudioSite, type CloudUser } from "../lib/cloud";
 import { cloudLink, cloudLinkAppUrl, isOfflineError } from "../lib/sync/cloudLink";
 import { canDeleteLive, draftEntries, isTakenDown, resolveContent } from "../lib/sync/contentPlan";
-import { checkSync, ensureCloudProject, envDiff, isSyncRunning, linkSite, linkStore, markSyncOffline, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
+import { checkSync, ensureCloudProject, ensureStoreFlushedForSync, envDiff, isSyncRunning, linkSite, linkStore, markSyncOffline, runSync, unlinkSite, type CloudLinkRecord, type SyncCheck, type SyncProgress, type SyncResult } from "../lib/sync/engine";
 import { resolve, type Side } from "../lib/sync/plan";
 import { getLocalSyncEnvVars } from "../lib/siteEnv";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
-import { Button, FieldShell, Modal, Segmented, Switch, cx } from "../ui/controls";
+import { Confirm } from "../pages/settings/kit";
+import { Button, ExternalLink, FieldShell, MenuButton, Modal, Segmented, Skeleton, Switch, cx, type MenuItem } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { Select } from "../ui/Select";
-import { desktop } from "./desktop";
 
 type Step = "loading" | "account" | "where" | "review" | "running" | "done";
 
@@ -62,6 +62,25 @@ export function AccountSignInDialog() {
   );
 }
 
+/** Runs a sync/publish and translates offline or validation failures into Review-step errors. */
+export async function executeCloudSyncRun(
+  check: SyncCheck,
+  run: () => Promise<SyncResult>,
+): Promise<{ ok: true; link: CloudLinkRecord; result: SyncResult } | { ok: false; error: string }> {
+  try {
+    await ensureStoreFlushedForSync(check.site);
+    const res = await run();
+    const saved = (await linkStore.get().catch(() => null)) ?? check.link;
+    return { ok: true, link: saved, result: res };
+  } catch (err) {
+    if (isOfflineError(err)) {
+      markSyncOffline();
+      return { ok: false, error: "You're offline. Check your connection and try again." };
+    }
+    return { ok: false, error: message(err, "Could not publish this site.") };
+  }
+}
+
 function SyncFlow({ onClose }: { onClose: () => void }) {
   const s = useStore();
   const [step, setStep] = useState<Step>("loading");
@@ -74,6 +93,7 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
   const syncAbort = useRef<AbortController | null>(null);
 
   const [stopping, setStopping] = useState(false);
+  const [unlinking, setUnlinking] = useState(false);
 
   /** Asks the run to stop, and waits for it to say how far it came. Asked again, the dialog just closes. */
   const cancelSync = () => {
@@ -86,6 +106,7 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
     setStep("loading");
     setError(null);
     try {
+      await ensureStoreFlushedForSync(currentSite());
       setCheck(await checkSync(l));
       setStep("review");
     } catch (err) {
@@ -144,6 +165,7 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
     setError(null);
     setProgress({ step: "code", done: 0, total: 1, label: "Preparing your site…" });
     try {
+      await ensureStoreFlushedForSync(currentSite());
       const checked = await checkSync(l);
       setCheck(checked);
       // Stopped before anything was sent: what would go is there to review.
@@ -168,9 +190,8 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
   if (step === "loading")
     return (
       <Modal title={title} onClose={onClose} width={540}>
-        <div className="sync-loading" role="status" data-cloud-sync="loading">
-          <span className="spinner" />
-          <span className="muted">{link ? "Checking your live site…" : "Checking your account…"}</span>
+        <div data-cloud-sync="loading">
+          <Skeleton rows={3} />
         </div>
       </Modal>
     );
@@ -223,25 +244,10 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
         footer={
           <>
             {link && (
-              <span className="modal-foot-note">
-                <button
-                  type="button"
-                  className="link-btn small"
-                  onClick={async () => {
-                    await unlinkSite();
-                    setLink(null);
-                    setError(null);
-                    setStep("where");
-                  }}
-                  data-cloud-unlink=""
-                >
-                  Unlink
-                </button>
-              </span>
+              <Button kind="ghost" onClick={() => setUnlinking(true)} data-cloud-unlink="">
+                Unlink from Cloud
+              </Button>
             )}
-            <Button kind="ghost" onClick={onClose}>
-              Close
-            </Button>
             <Button kind="outline" icon="refresh" onClick={() => void (link ? compare(link) : start())}>
               Try again
             </Button>
@@ -251,6 +257,19 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
         <p className="field-error" role="alert" data-cloud-sync="error">
           {error ?? "Could not compare this site with Cloud."}
         </p>
+        {unlinking && link && (
+          <UnlinkConfirm
+            link={link}
+            onClose={() => setUnlinking(false)}
+            onUnlink={async () => {
+              await unlinkSite();
+              setUnlinking(false);
+              setLink(null);
+              setError(null);
+              setStep("where");
+            }}
+          />
+        )}
       </Modal>
     );
 
@@ -270,19 +289,32 @@ function SyncFlow({ onClose }: { onClose: () => void }) {
         setStep("running");
         setProgress(null);
         try {
-          const res = await runSync(check, { choices, contentChoices, content, publish, publishDrafts, deleteLive, signal: ctrl.signal, onProgress: setProgress });
-          setLink((await linkStore.get().catch(() => null)) ?? link);
-          setResult(res);
-          setStep("done");
-        } catch (err) {
-          setCheck(null);
-          setError(message(err, "Could not publish this site."));
-          setStep("review");
+          const outcome = await executeCloudSyncRun(check, () =>
+            runSync(check, { choices, contentChoices, content, publish, publishDrafts, deleteLive, signal: ctrl.signal, onProgress: setProgress }),
+          );
+          if (outcome.ok) {
+            setLink(outcome.link);
+            setResult(outcome.result);
+            setStep("done");
+          } else {
+            setCheck(null);
+            setError(outcome.error);
+            setStep("review");
+          }
         } finally {
           if (syncAbort.current === ctrl) syncAbort.current = null;
         }
       }}
     />
+  );
+}
+
+/** Forgetting which live site this one updates. Nothing is deleted on either side. */
+function UnlinkConfirm({ link, onUnlink, onClose }: { link: CloudLinkRecord; onUnlink: () => Promise<void>; onClose: () => void }) {
+  return (
+    <Confirm title={`Unlink ${link.siteName} from Cloud?`} action="Unlink from Cloud" onConfirm={onUnlink} onClose={onClose}>
+      The live site stays online, but you can no longer update it from here until you link it again. Nothing on this computer is deleted.
+    </Confirm>
   );
 }
 
@@ -329,9 +361,9 @@ function AccountStep({
         {oauth.pending && (
           <p className="auth-pending" role="status">
             Finish signing in in your browser, then come back here.{" "}
-            <button type="button" className="link-btn" onClick={oauth.cancel}>
+            <Button size="sm" kind="outline" onClick={oauth.cancel}>
               Cancel
-            </button>
+            </Button>
           </p>
         )}
         <div className="auth-divider" aria-hidden="true">
@@ -353,9 +385,7 @@ function AccountStep({
             {busy ? "Signing in…" : "Sign in"}
           </Button>
           <div className="auth-links">
-            <button type="button" className="link-btn" onClick={() => void desktop.openExternal(`${appUrl}/signup`)}>
-              Create account
-            </button>
+            <ExternalLink href={`${appUrl}/signup`}>Create account</ExternalLink>
           </div>
         </form>
       </div>
@@ -479,12 +509,13 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
       footer={
         <>
           <span className="modal-foot-note muted small ellipsis">{statusLabel ?? (user ? `Signed in as ${user.email}` : "")}</span>
-          <Button kind="ghost" onClick={onClose} disabled={busy}>
-            Cancel
-          </Button>
-          {limitHit && (
-            <Button kind="outline" icon="external" onClick={() => void desktop.openExternal(`${appUrl}/billing`)}>
+          {limitHit ? (
+            <ExternalLink kind="outline" href={`${appUrl}/billing`}>
               Upgrade plan
+            </ExternalLink>
+          ) : (
+            <Button kind="ghost" onClick={onClose} disabled={busy}>
+              Cancel
             </Button>
           )}
           <Button kind="primary" icon="upload" onClick={() => void go()} disabled={busy || !canSubmit} data-cloud-sync-link="">
@@ -495,10 +526,7 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
     >
       <div className="sync-where" data-cloud-sync="where">
         {projects === null && !error ? (
-          <div className="sync-loading" role="status">
-            <span className="spinner" />
-            <span className="muted">Preparing your account…</span>
-          </div>
+          <Skeleton rows={2} />
         ) : (
           <>
             {(projects?.length ?? 0) > 1 && (
@@ -531,17 +559,13 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
                 </FieldShell>
                 <FieldShell label="Address" htmlFor="sync-slug">
                   <input id="sync-slug" className="input mono" value={slug} disabled={busy} onChange={(e) => setSlug(e.target.value)} onBlur={() => setSlug(slugify(slug))} />
-                  <p className="muted small sync-hint">
-                    {needsNewProject
-                      ? "We'll spin up your OvertCMS Cloud workspace and publish your content, media, and site automatically."
-                      : "Content, media, and your built site publish together automatically."}
-                  </p>
+                  {needsNewProject && <p className="muted small sync-hint">This creates your OvertCMS Cloud workspace and publishes the site to it.</p>}
                 </FieldShell>
               </div>
             ) : (
               <FieldShell label="Existing live site" htmlFor="sync-site">
                 <Select id="sync-site" value={siteKey} placeholder={inProject.length ? "Choose a site" : "No published sites yet"} disabled={!inProject.length || busy} options={inProject.map((x) => ({ value: x.key, label: x.name, meta: x.siteSlug }))} onChange={setSiteKey} />
-                <p className="muted small sync-hint">We compare your local files and content before publishing updates.</p>
+                <p className="muted small sync-hint">You see the differences before anything is published.</p>
               </FieldShell>
             )}
           </>
@@ -558,40 +582,31 @@ function WhereStep({ user, onClose, onLinked }: { user: CloudUser | null; onClos
 
 // 3. What will move ---------------------------------------------------------------------------------
 
-function PathList({
-  title,
-  items,
-  tone,
-  icon,
-  defaultOpen = false,
-}: {
-  title: string;
-  items: { path: string; note?: string }[];
-  tone?: "muted";
-  icon: string;
-  defaultOpen?: boolean;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
+/** One line for a list: what it is and how many. It opens the whole list. */
+function PathList({ title, items, icon }: { title: string; items: { path: string; note?: string }[]; icon: string }) {
+  const [open, setOpen] = useState(false);
   if (!items.length) return null;
   return (
-    <section className={cx("sync-group", tone === "muted" && "muted")}>
-      <button type="button" className="sync-group-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+    <section className="sync-group">
+      <button type="button" className="sync-group-head" onClick={() => setOpen(true)} aria-haspopup="dialog">
         <Icon name={icon} size={14} />
         <span>{title}</span>
         <span className="sync-count">{items.length}</span>
-        <Icon name={open ? "chevron-down" : "chevron-right"} size={12} />
+        <Icon name="chevron-right" size={12} />
       </button>
       {open && (
-        <ul className="sync-paths">
-          {items.map((i) => (
-            <li key={i.path}>
-              <span className="mono ellipsis" data-tip={i.path} data-tip-overflow="">
-                {i.path}
-              </span>
-              {i.note && <span className="sync-note small ellipsis">{i.note}</span>}
-            </li>
-          ))}
-        </ul>
+        <Modal title={title} onClose={() => setOpen(false)} width={560}>
+          <ul className="sync-paths sync-paths-all">
+            {items.map((i) => (
+              <li key={i.path}>
+                <span className="mono ellipsis" data-tip={i.path} data-tip-overflow="">
+                  {i.path}
+                </span>
+                {i.note && <span className="sync-note small">{i.note}</span>}
+              </li>
+            ))}
+          </ul>
+        </Modal>
       )}
     </section>
   );
@@ -602,19 +617,21 @@ function AllSides({ n, what, onPick }: { n: number; what: string; onPick: (side:
   if (n < 2) return null;
   return (
     <span className="sync-draft-all">
-      <button type="button" className="link-btn small" onClick={() => onPick("here")} aria-label={`Keep the local version of all ${what}`}>
+      <Button size="sm" kind="outline" onClick={() => onPick("here")} aria-label={`Keep the local version of all ${what}`}>
         All local
-      </button>
-      <button type="button" className="link-btn small" onClick={() => onPick("cloud")} aria-label={`Keep the live version of all ${what}`}>
+      </Button>
+      <Button size="sm" kind="outline" onClick={() => onPick("cloud")} aria-label={`Keep the live version of all ${what}`}>
         All live
-      </button>
+      </Button>
     </span>
   );
 }
 
-const CHANGE: Record<string, string> = { added: "new", changed: "changed", removed: "removed" };
+const CHANGE: Record<string, string> = { added: "New", changed: "Changed", removed: "Removed" };
+/** "Blog post, changed": what an item is, then what happened to it. */
+const noteOf = (i: { detail?: string; change: string }) => (i.detail ? `${i.detail}, ${CHANGE[i.change]!.toLowerCase()}` : CHANGE[i.change]);
 
-function ReviewStep({
+export function ReviewStep({
   check,
   onClose,
   onUnlink,
@@ -625,7 +642,15 @@ function ReviewStep({
   onUnlink: () => Promise<void>;
   onRun: (choices: Record<string, Side>, contentChoices: Record<string, Side>, content: boolean, publish: boolean, publishDraftIds: string[], deleteLive: string[]) => Promise<void>;
 }) {
+  const s = useStore();
   const { link } = check;
+  const deferredRemoved = [...s.entries.values()].filter((e) => e.removed);
+  const storeBlockReason =
+    s.unsaved.length > 0
+      ? s.unsavedReason
+      : deferredRemoved.length > 0
+        ? `${deferredRemoved.slice(0, 3).map((e) => s.label(e)).join(", ")}${deferredRemoved.length > 3 ? ` and ${deferredRemoved.length - 3} more` : ""} ${deferredRemoved.length === 1 ? "was" : "were"} deleted in the editor and ${deferredRemoved.length === 1 ? "is" : "are"} waiting to be trashed. Publish or restore ${deferredRemoved.length === 1 ? "it" : "them"} in Changes before syncing with Cloud.`
+        : undefined;
   const [choices, setChoices] = useState<Record<string, Side>>({});
   const [contentChoices, setContentChoices] = useState<Record<string, Side>>({});
   const contentPlan = useMemo(() => resolveContent(check.contentPlan, contentChoices, check.localContent, check.cloudContent), [check, contentChoices]);
@@ -670,7 +695,14 @@ function ReviewStep({
   const extraDraftPublishes = publishIds.filter((id) => !pushKeys.has(`entry:${id}`)).length;
   const totalContentPublish = contentPlan.push.length + extraDraftPublishes;
   const nothing = !plan.push.length && !plan.pull.length && !totalContentPublish && !contentPlan.pull.length && !contentPlan.deletedHere.length && !mediaMissing.length && !mediaLost.length && !envChanges && !open;
-  const blockedHint = open > 0 ? "Choose Local or Live for each conflict above to continue" : undefined;
+  const blockedHint = storeBlockReason ?? (open > 0 ? "Choose Local or Live for each conflict above to continue" : undefined);
+  const toPublish = plan.push.length + totalContentPublish + mediaLost.length + envChanges;
+  const toHere = plan.pull.length + contentPlan.pull.length + mediaMissing.length;
+  const [unlinking, setUnlinking] = useState(false);
+  const more: MenuItem[] = [
+    ...(hasPull ? [{ label: "Bring live changes here only", icon: "download", disabled: Boolean(blockedHint), onSelect: () => void onRun(choices, contentChoices, true, false, [], deletions), data: { "data-cloud-sync-run": "" } }] : []),
+    { label: "Unlink from Cloud", icon: "cloud-off", danger: true, onSelect: () => setUnlinking(true), data: { "data-cloud-unlink": "" } },
+  ];
   const publishHint = blockedHint ?? (plan.unpublishable.length ? "Make the files over 10 MB smaller first" : undefined);
 
   return (
@@ -681,18 +713,11 @@ function ReviewStep({
       footer={
         <>
           <span className="modal-foot-note">
-            <button type="button" className="link-btn small" onClick={() => void onUnlink()} data-cloud-unlink="">
-              Disconnect live site
-            </button>
+            <MenuButton items={more} title="More" kind="quiet" size="md" placement="bottom-start" />
           </span>
           <Button kind="ghost" onClick={onClose}>
             Cancel
           </Button>
-          {hasPull && (
-            <Button kind="outline" onClick={() => void onRun(choices, contentChoices, true, false, [], deletions)} disabled={open > 0} data-tip={blockedHint} data-cloud-sync-run="">
-              Sync only
-            </Button>
-          )}
           <Button kind="primary" icon="upload" onClick={() => void onRun(choices, contentChoices, true, true, publishIds, deletions)} disabled={Boolean(publishHint)} data-tip={publishHint} data-cloud-sync-live="">
             {link.lastPublishAt ? "Publish updates" : "Publish now"}
           </Button>
@@ -704,28 +729,29 @@ function ReviewStep({
           <Icon name="link" size={14} />
           <span className="ellipsis">{link.siteName}</span>
           {link.liveUrl && (
-            <button type="button" className="link-btn small" onClick={() => void desktop.openExternal(link.liveUrl!)}>
+            <ExternalLink href={link.liveUrl} className="small">
               {link.liveUrl.replace(/^https?:\/\//, "")}
-            </button>
+            </ExternalLink>
           )}
         </p>
+
+        {storeBlockReason && (
+          <p className="form-error" role="alert" data-cloud-sync-blocked="">
+            {storeBlockReason}
+          </p>
+        )}
 
         <p className="sync-summary" data-cloud-sync-summary="">
           {nothing
             ? "Everything matches your live site. Publish anytime to rebuild."
             : [
-                plan.push.length && `${plural(plan.push.length, "file")} to publish`,
-                plan.pull.length && `${plural(plan.pull.length, "file")} to pull`,
-                totalContentPublish && `${plural(totalContentPublish, "content update")} to publish`,
-                contentPlan.pull.length && `${plural(contentPlan.pull.length, "live update")} to bring here`,
-                mediaMissing.length && `${plural(mediaMissing.length, "media file")} to bring here`,
-                mediaLost.length && `${plural(mediaLost.length, "media file")} to send again`,
+                toPublish && `${plural(toPublish, "change")} to publish`,
+                toHere && `${plural(toHere, "change")} to bring here`,
                 contentPlan.deletedHere.length && `${contentPlan.deletedHere.length} deleted here`,
-                envChanges && `${plural(envChanges, "environment variable")} to update`,
-                open && `${plural(open, "conflict")} to choose`,
+                open && `${plural(open, "conflict")} to settle`,
               ]
                 .filter(Boolean)
-                .join(" · ")}
+                .join(", ")}
         </p>
 
         {drafts.length > 0 && (
@@ -752,7 +778,7 @@ function ReviewStep({
                   <li key={d.id}>
                     <span className="sync-draft-label ellipsis" data-tip={d.detail ? `${d.label} (${d.detail})` : d.label} data-tip-overflow="">
                       {d.label}
-                      {!on && <span className="muted small"> · Draft</span>}
+                      {!on && <small className="muted">Stays a draft</small>}
                     </span>
                     <Switch
                       checked={on}
@@ -778,7 +804,7 @@ function ReviewStep({
                 <li key={d.id}>
                   <span className="sync-draft-label ellipsis" data-tip={d.detail ? `${d.label} (${d.detail})` : d.label} data-tip-overflow="">
                     {d.label}
-                    <span className="muted small"> · {putLive[d.id] ? "Will be published again" : d.kind === "offline" ? "Will be taken offline when you publish" : "Stays offline"}</span>
+                    <small className="muted">{putLive[d.id] ? "Will be published again" : d.kind === "offline" ? "Will be taken offline when you publish" : "Stays offline"}</small>
                   </span>
                   <Switch checked={Boolean(putLive[d.id])} onChange={(on) => setPutLive((prev) => ({ ...prev, [d.id]: on }))} label={d.kind === "offline" ? `Keep ${d.label} live` : `Publish ${d.label} again`} />
                 </li>
@@ -800,7 +826,7 @@ function ReviewStep({
                 <li key={c.key}>
                   <span className="ellipsis" data-tip={c.detail ? `${c.label} (${c.detail})` : c.label} data-tip-overflow="">
                     {c.label}
-                    {c.detail && <span className="muted small"> · {c.detail}</span>}
+                    {c.detail && <small className="muted">{c.detail}</small>}
                   </span>
                   <Segmented
                     size="sm"
@@ -808,8 +834,8 @@ function ReviewStep({
                     value={contentChoices[c.key]}
                     onChange={(v) => setContentChoices({ ...contentChoices, [c.key]: v })}
                     options={[
-                      { value: "here", label: "Local", title: `Local: ${CHANGE[c.here]}` },
-                      { value: "cloud", label: "Live", title: `Live: ${CHANGE[c.cloud]}` },
+                      { value: "here", label: "Local", title: `Local: ${CHANGE[c.here]!.toLowerCase()}` },
+                      { value: "cloud", label: "Live", title: `Live: ${CHANGE[c.cloud]!.toLowerCase()}` },
                     ]}
                   />
                 </li>
@@ -838,8 +864,8 @@ function ReviewStep({
                     value={choices[c.path]}
                     onChange={(v) => setChoices({ ...choices, [c.path]: v })}
                     options={[
-                      { value: "here", label: "Local", title: `Local: ${CHANGE[c.here]}` },
-                      { value: "cloud", label: "Live", title: `Live: ${CHANGE[c.cloud]}` },
+                      { value: "here", label: "Local", title: `Local: ${CHANGE[c.here]!.toLowerCase()}` },
+                      { value: "cloud", label: "Live", title: `Live: ${CHANGE[c.cloud]!.toLowerCase()}` },
                     ]}
                   />
                 </li>
@@ -860,7 +886,7 @@ function ReviewStep({
                 <li key={i.key}>
                   <span className="sync-draft-label ellipsis" data-tip={i.label} data-tip-overflow="">
                     {i.label}
-                    <span className="muted small"> · {deleteLive[i.key] ? "Will be removed from live" : "Stays live"}</span>
+                    <small className="muted">{deleteLive[i.key] ? "Will be removed from the live site" : "Stays live"}</small>
                   </span>
                   <Switch checked={Boolean(deleteLive[i.key])} onChange={(on) => setDeleteLive((prev) => ({ ...prev, [i.key]: on }))} label={`Remove ${i.label} from the live site`} />
                 </li>
@@ -869,7 +895,7 @@ function ReviewStep({
                 <li key={i.key}>
                   <span className="ellipsis" data-tip={i.label} data-tip-overflow="">
                     {i.label}
-                    {i.detail && <span className="muted small"> · {i.detail}</span>}
+                    {i.detail && <small className="muted">{i.detail}</small>}
                   </span>
                   <span className="sync-note small ellipsis">{i.kind === "form" ? "Stays live with its submissions" : "Stays live"}</span>
                 </li>
@@ -879,13 +905,13 @@ function ReviewStep({
         )}
         {staysLive.length > 0 && <p className="muted small">Publishing does not delete these from your live site. Remove them in its admin if you no longer need them.</p>}
 
-        <PathList title="Content to publish" icon="upload" items={contentPlan.push.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
-        <PathList title="Live content to bring here" icon="download" items={contentPlan.pull.map((i) => ({ path: i.label, note: i.detail ? `${i.detail} · ${CHANGE[i.change]}` : CHANGE[i.change] }))} />
+        <PathList title="Content to publish" icon="upload" items={contentPlan.push.map((i) => ({ path: i.label, note: noteOf(i) }))} />
+        <PathList title="Live content to bring here" icon="download" items={contentPlan.pull.map((i) => ({ path: i.label, note: noteOf(i) }))} />
         <PathList title="Media files to bring here" icon="download" items={mediaMissing.map((path) => ({ path }))} />
         <PathList title="Media files to send again" icon="upload" items={mediaLost.map((path) => ({ path }))} />
         <PathList title="Files to publish" icon="upload" items={plan.push.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
         <PathList title="Files to bring here" icon="download" items={plan.pull.map((i) => ({ path: i.path, note: CHANGE[i.change] }))} />
-        <PathList title="Skipped files" icon="clock" tone="muted" defaultOpen={held.some((b) => /MB/.test(b.reason))} items={held.map((b) => ({ path: b.path, note: b.reason }))} />
+        <PathList title="Skipped files" icon="clock" items={held.map((b) => ({ path: b.path, note: b.reason }))} />
 
         {envOnlyLive.length > 0 && (
           <p className="form-error" data-cloud-sync-env-missing="">
@@ -898,7 +924,8 @@ function ReviewStep({
           </p>
         ))}
 
-        {hasPull && <p className="muted small">Before pulling live content, Studio saves an automatic local backup.</p>}
+        {hasPull && <p className="muted small">Studio saves a backup here before it brings live changes in.</p>}
+        {unlinking && <UnlinkConfirm link={link} onUnlink={onUnlink} onClose={() => setUnlinking(false)} />}
       </div>
     </Modal>
   );
@@ -911,8 +938,8 @@ export function formWarnings(warnings: string[] | undefined, where: "live site" 
   const out = new Set<string>();
   for (const w of warnings ?? []) {
     const captcha = /^form "([^"]+)" uses .* CAPTCHA/.exec(w);
-    if (captcha) out.add(`The ${captcha[1]} form uses a CAPTCHA. Its secret key never leaves a Core, so if ${where === "live site" ? "the live site" : where} has none yet, add it there: the form refuses submissions until then.`);
-    else if (/ignored unknown record type "form"/.test(w)) out.add(`Forms were not published: ${where === "live site" ? "the live site's" : "this computer's"} OvertCMS Core is older than 0.4. They go with the next publish once it is updated.`);
+    if (captcha) out.add(`The ${captcha[1]} form uses a CAPTCHA. If ${where === "live site" ? "the live site" : where} has no secret key for it yet, add one there. Until then the form refuses submissions.`);
+    else if (/ignored unknown record type "form"/.test(w)) out.add(`Forms were not published: ${where === "live site" ? "the live site" : where} runs an older OvertCMS. They go with the next publish once it is updated.`);
   }
   return [...out];
 }
@@ -937,20 +964,18 @@ function DoneStep({ link, result, onClose, onCompare }: { link: CloudLinkRecord;
       width={500}
       footer={
         <>
-          {result.liveUrl && (
-            <Button kind="outline" icon="external" onClick={() => void desktop.openExternal(result.liveUrl!)}>
-              Open live site
-            </Button>
-          )}
-          {!result.liveUrl && result.maybeLive && link.liveUrl && (
-            <Button kind="outline" icon="external" onClick={() => void desktop.openExternal(link.liveUrl!)}>
-              Check live site
-            </Button>
-          )}
           {result.conflicts?.length ? (
             <Button kind="primary" icon="refresh" onClick={onCompare} data-cloud-sync-compare="">
               Compare again
             </Button>
+          ) : result.liveUrl ? (
+            <ExternalLink kind="outline" href={result.liveUrl}>
+              Open live site
+            </ExternalLink>
+          ) : result.maybeLive && link.liveUrl ? (
+            <ExternalLink kind="outline" href={link.liveUrl}>
+              Check live site
+            </ExternalLink>
           ) : null}
           <Button kind={result.conflicts?.length ? "ghost" : "primary"} onClick={onClose}>
             Done
@@ -961,12 +986,13 @@ function DoneStep({ link, result, onClose, onCompare }: { link: CloudLinkRecord;
       <div className="sync-done" data-cloud-sync="done">
         {result.liveUrl && (
           <p className="sync-live" data-cloud-live-url={result.liveUrl}>
-            <span className="live-dot" aria-hidden="true" /> {result.liveUrl.replace(/^https?:\/\//, "")}
+            <span className="live-dot" aria-hidden="true" />
+            <ExternalLink href={result.liveUrl}>{result.liveUrl.replace(/^https?:\/\//, "")}</ExternalLink>
           </p>
         )}
         <ul className="sync-facts">
           {(result.pushed.length > 0 || result.pulled.length > 0 || !result.failed.length) && <li>
-            <Icon name="check" size={14} /> {result.pushed.length || result.pulled.length ? [result.pushed.length && `${plural(result.pushed.length, "file")} updated`, result.pulled.length && `${plural(result.pulled.length, "file")} pulled`].filter(Boolean).join(", ") : "Code is up to date"}
+            <Icon name="check" size={14} /> {result.pushed.length || result.pulled.length ? [result.pushed.length && `${plural(result.pushed.length, "file")} updated`, result.pulled.length && `${plural(result.pulled.length, "file")} brought here`].filter(Boolean).join(", ") : "Site design is up to date"}
           </li>}
           {c && !contentFailed && (result.contentPushed ?? 0) > 0 && (
             <li>
@@ -987,11 +1013,6 @@ function DoneStep({ link, result, onClose, onCompare }: { link: CloudLinkRecord;
           {!result.cancelled && !result.conflicts && !result.contentPushed && !result.contentPulled && !contentFailed && !result.contentPullError && !formNotes.length && (
             <li>
               <Icon name="check" size={14} /> Content is up to date
-            </li>
-          )}
-          {result.builtLocally && result.liveUrl && (
-            <li>
-              <Icon name="check" size={14} /> Built locally and verified before going live
             </li>
           )}
         </ul>
@@ -1024,7 +1045,7 @@ function DoneStep({ link, result, onClose, onCompare }: { link: CloudLinkRecord;
         )}
         {contentFailed && (
           <div className="form-error" role="alert">
-            Content push reported an issue: {c!.errors!.slice(0, 3).join(" ")}
+            Some content was not published: {c!.errors!.slice(0, 3).join(" ")}
           </div>
         )}
         {result.contentPullError && (

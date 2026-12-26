@@ -574,7 +574,7 @@
   height: 22px;
   border-radius: 50%;
   background: var(--bg-btn);
-  color: #fff;
+  color: var(--on-image);
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
@@ -601,6 +601,7 @@
   white-space: nowrap;
 }
 .account-role {
+  margin-left: 6px;
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
@@ -798,15 +799,29 @@
 .btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 18%, transparent);
 }
-.link-btn {
+/* A link that opens outside Studio: its text, then the outside arrow (ui/controls.tsx). */
+.ext-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--ink);
-  font-size: inherit;
-  font-weight: 500;
   text-decoration: none;
 }
-.link-btn:hover {
+.ext-link > .ext-link-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ext-link:hover > .ext-link-text {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+.ext-link > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
 }
 
 /* ------------------------------------------------------------------ inputs */
@@ -824,9 +839,7 @@
   font-size: var(--fs-ui);
   line-height: 17px;
   outline: none;
-  transition:
-    border-color var(--dur) var(--ease),
-    box-shadow var(--dur) var(--ease);
+  transition: border-color var(--dur) var(--ease);
 }
 .input::placeholder {
   color: var(--ink-muted);
@@ -839,7 +852,9 @@
 .tags:focus-within,
 .search:focus-within {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--ring);
+  /* A crisp line drawn over the border: nothing glows, nothing moves. */
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
 }
 .input:disabled {
   opacity: 0.6;
@@ -865,9 +880,7 @@ textarea.input {
   border-radius: var(--r-field);
   background: var(--bg-input);
   color: var(--ink-muted);
-  transition:
-    border-color var(--dur) var(--ease),
-    box-shadow var(--dur) var(--ease);
+  transition: border-color var(--dur) var(--ease);
 }
 .search input {
   flex: 1;
@@ -900,9 +913,7 @@ textarea.input {
   border: 1px solid var(--input-line);
   border-radius: var(--r-field);
   background: var(--bg-input);
-  transition:
-    border-color var(--dur) var(--ease),
-    box-shadow var(--dur) var(--ease);
+  transition: border-color var(--dur) var(--ease);
 }
 .input-group .input {
   border: 0;
@@ -953,7 +964,7 @@ textarea.input {
   height: 16px;
   border-radius: 50%;
   background: var(--knob);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  box-shadow: var(--shadow-knob);
   transition: transform var(--dur) var(--ease);
 }
 .switch.on .switch-knob {
@@ -1266,9 +1277,7 @@ textarea.input {
   border: 1px solid var(--input-line);
   border-radius: var(--r-field);
   background: var(--bg-input);
-  transition:
-    border-color var(--dur) var(--ease),
-    box-shadow var(--dur) var(--ease);
+  transition: border-color var(--dur) var(--ease);
 }
 .select-field:hover:not(:disabled, [aria-expanded="true"]) {
   border-color: var(--input-line-hover);
@@ -1276,8 +1285,11 @@ textarea.input {
 .select-field:focus-visible,
 .select-field[aria-expanded="true"] {
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--ring);
   outline: none;
+}
+.select-field:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
 }
 .select-inline {
   min-height: var(--control-sm);
@@ -1735,25 +1747,6 @@ textarea.input {
   gap: 10px;
   flex-shrink: 0;
 }
-.template-card-link {
-  color: var(--ink-secondary);
-  text-decoration: none;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.template-card-link:hover {
-  color: var(--ink);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-.template-empty {
-  margin: 0;
-  padding: 20px 12px;
-  text-align: center;
-  font-size: var(--fs-secondary);
-  color: var(--ink-secondary);
-}
-
 /* ⌘K and the shortcut sheet. */
 .command {
   display: grid;
@@ -1794,17 +1787,17 @@ textarea.input {
 
 .publish-list {
   display: grid;
-  gap: 1px;
-  margin: 12px 0 0;
+  margin: 8px 0 0;
   padding: 0;
+  border-top: 1px solid var(--border-subtle);
   list-style: none;
 }
 .publish-row {
-  padding: 2px 8px;
-  border-radius: var(--r-row);
+  border-bottom: 1px solid var(--border-subtle);
 }
-.publish-row:nth-child(odd) {
-  background: var(--bg-chip);
+.publish-list + .publish-list {
+  margin-top: 0;
+  border-top: 0;
 }
 .publish-row.unchosen {
   color: var(--ink-secondary);
@@ -1813,14 +1806,26 @@ textarea.input {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 30px;
+  min-height: 41px;
 }
 .publish-row.failed .publish-line {
   flex-wrap: wrap;
 }
-.publish-row .badge {
-  justify-content: center;
-  width: 60px;
+/* A row that opens what changed. */
+.publish-open {
+  align-self: stretch;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+}
+.publish-open:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* The room of the … menu on a row without one, so the badges line up. */
+.publish-no-menu {
+  flex-shrink: 0;
+  width: var(--control-sm);
 }
 .publish-name {
   flex: 1;
@@ -1858,8 +1863,6 @@ textarea.input {
   display: grid;
   gap: 2px;
   margin: 12px 0 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
 }
 .publish-opt {
   display: flex;
@@ -2016,6 +2019,48 @@ textarea.input {
   word-break: break-all;
 }
 
+/* While a list or a page loads: its rows (or cards), without the words. */
+.skel-rows {
+  display: grid;
+}
+.skel-rows > .skel-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 52px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.skel-rows > .skel-item:last-child {
+  border-bottom: 0;
+}
+.skel-cards > .skel-item {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  min-height: 120px;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pop);
+}
+.skel-bar {
+  display: block;
+  width: 40%;
+  height: 10px;
+  border-radius: 4px;
+  background: var(--bg-btn);
+  animation: skel 1.4s ease-in-out infinite alternate;
+}
+.skel-bar.short {
+  width: 18%;
+}
+@keyframes skel {
+  to {
+    opacity: 0.5;
+  }
+}
+
 /* ------------------------------------------------------------------ toasts */
 
 .toasts {
@@ -2059,8 +2104,8 @@ textarea.input {
 }
 .toast-error {
   border-color: transparent;
-  background: #b42318;
-  color: #fff;
+  background: var(--bg-error);
+  color: var(--on-error);
 }
 .toast button,
 .toast a {
@@ -2075,7 +2120,7 @@ textarea.input {
 }
 .toast-error button,
 .toast-error a {
-  background: rgb(255 255 255 / 0.18);
+  background: var(--on-error-soft);
 }
 
 /* ------------------------------------------------------------------ sign in */
@@ -2147,9 +2192,12 @@ textarea.input {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px 16px;
-  margin-top: 12px;
-  font-size: var(--fs-small);
+  gap: 4px;
+  margin-top: 8px;
+}
+/* Another way to confirm it is you, under the code. */
+.other-ways {
+  margin-left: -8px;
 }
 .auth-overlay {
   position: fixed;
@@ -2252,9 +2300,6 @@ textarea.input {
   color: var(--ink);
   text-decoration-color: currentColor;
 }
-.totp-wait {
-  margin: 0 0 10px;
-}
 /* Narrow: the code above the key. */
 @media (max-width: 420px) {
   .totp-setup {
@@ -2307,12 +2352,6 @@ textarea.input {
 /* ------------------------------------------------------------------ desktop app */
 
 /* Going live on, and syncing with, OvertCMS Cloud (src/desktop/CloudSync.tsx). */
-.sync-loading {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 64px;
-}
 .sync-lead {
   margin: 0 0 16px;
   font-size: var(--fs-prose);
@@ -2343,9 +2382,8 @@ textarea.input {
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
-.sync-where-line .link-btn {
+.sync-where-line > .ext-link {
   margin-left: auto;
-  flex-shrink: 0;
 }
 .sync-summary {
   margin: 0;
@@ -2374,9 +2412,6 @@ button.sync-group-head:hover {
 .sync-group-head svg {
   color: var(--ink-secondary);
 }
-.sync-group.muted .sync-group-head {
-  color: var(--ink-secondary);
-}
 .sync-count {
   margin-left: auto;
   color: var(--ink-secondary);
@@ -2402,6 +2437,19 @@ button.sync-group-head:hover {
 .sync-paths .mono {
   flex: 1 1 auto;
   min-width: 0;
+}
+.sync-paths small {
+  margin-left: 8px;
+  font-size: inherit;
+}
+/* The whole list, in its own dialog. */
+.sync-paths-all {
+  max-height: none;
+  padding: 0;
+  border-top: 0;
+}
+.sync-paths-all li {
+  padding: 0;
 }
 .sync-note {
   flex: 0 1 auto;

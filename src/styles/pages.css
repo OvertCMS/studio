@@ -78,16 +78,25 @@
 .htable:has(tr.clickable) :is(th, td):last-child {
   padding-right: 8px;
 }
+/* The words of a row that open it, for the keyboard: they read as the row's text. */
+.row-open {
+  max-width: 100%;
+  color: inherit;
+  text-align: left;
+}
+.htable td.ellipsis > .row-open {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A row's buttons, at its end. */
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .htable tr.dim td {
   color: var(--muted-fg);
-}
-.htable tr.detail-row td {
-  height: auto;
-  padding: 8px 0 16px;
-  background: none;
-}
-.htable tr.detail-row:hover {
-  background: none;
 }
 .cell-2 {
   display: grid;
@@ -114,10 +123,6 @@
 }
 .import-counts td {
   text-align: right;
-}
-.import-counts tr.zero th,
-.import-counts tr.zero td {
-  color: var(--muted-fg);
 }
 
 /* The code viewer: machine-read text, line numbers, one Copy. */
@@ -280,7 +285,7 @@
   background: var(--danger-soft);
 }
 .import-notes.warn {
-  background: rgb(217 119 6 / 0.08);
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
 }
 .import-notes-title {
   margin: 0 0 4px;
@@ -370,19 +375,6 @@
 }
 .settings-head {
   padding-right: 8px;
-}
-/* Settings › AI models › Skills: a list after the AI settings, read only. */
-.skills-section {
-  padding-top: 26px;
-}
-.skills-intro {
-  margin: 0 0 4px;
-}
-.skill-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  white-space: nowrap;
 }
 .settings-frame {
   display: grid;
@@ -658,11 +650,6 @@
 .set-empty {
   margin: 4px 0;
 }
-.set-loading {
-  display: flex;
-  justify-content: center;
-  padding: 24px 0;
-}
 .set-divider {
   height: 1px;
   margin: 12px 0;
@@ -711,24 +698,14 @@
 .set-section .facts div {
   padding: 4px 0;
 }
-/* The audit log: filters as three menus of one size; rows of one line (the time, the action in
-   words, the kind of record and its short id, who). */
+/* The audit log: filters as menus of one size; rows of one line (the time, the action in words,
+   the kind of record, who). */
 .audit-filters > .select-trigger {
   flex: 1 1 130px;
 }
 .audit-table .audit-time {
   width: 128px;
   white-space: nowrap;
-}
-.audit-table .audit-action {
-  color: var(--ink);
-}
-.audit-table .audit-record {
-  white-space: nowrap;
-}
-.audit-table .audit-record .mono {
-  margin-left: 8px;
-  font-size: 13px;
 }
 .audit-table .audit-who {
   width: 24%;
@@ -742,7 +719,7 @@
 /*
  * A setting is a row: its label (13px) and a muted line at the left, its control at
  * the right (short inputs 206px, right-aligned; selects as words and a chevron with no box until
- * hovered), a #262626 hairline below. Long controls (text areas, lists of tags) sit under the label.
+ * hovered), a hairline below. Long controls (text areas, lists of tags) sit under the label.
  */
 .set-row,
 .set-section .field {
@@ -770,6 +747,7 @@
   font-size: var(--fs-ui);
 }
 .set-row-desc {
+  overflow-wrap: anywhere;
   color: var(--ink-secondary);
   font-size: var(--fs-ui);
   line-height: 1.4;
@@ -1010,12 +988,7 @@ button.set-avatar:hover .avatar {
   width: 100%;
 }
 
-/* Webhooks. */
-/*
- * Webhooks: a row each (the chevron, the name over its address, how many events, on/off), hovered
- * as a row; open, a quiet panel under the name: the events it sends on, as chips, then its
- * deliveries with the actions at the right of their header.
- */
+/* Webhooks: a row each (the name over its address, how many events, on/off) that opens in a dialog. */
 .hook-list {
   margin: 4px 0 0;
   padding: 0;
@@ -1033,8 +1006,7 @@ button.set-avatar:hover .avatar {
   border-radius: var(--r-row);
   transition: background var(--dur) var(--ease);
 }
-.hook-row:hover,
-.hook.open .hook-row {
+.hook-row:hover {
   background: var(--bg-hover);
 }
 .hook-main {
@@ -1046,23 +1018,11 @@ button.set-avatar:hover .avatar {
   min-height: 48px;
   text-align: left;
 }
-.hook-main .cell-2 {
-  gap: 2px;
-}
 .hook-main .cell-2 small {
   overflow: hidden;
   color: var(--ink-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.hook-chevron {
-  flex-shrink: 0;
-  width: 16px;
-  color: var(--ink-muted);
-  transition: transform var(--dur) var(--ease);
-}
-.hook.open .hook-chevron {
-  transform: rotate(90deg);
 }
 .hook-count {
   flex-shrink: 0;
@@ -1070,15 +1030,11 @@ button.set-avatar:hover .avatar {
   font-size: var(--fs-small);
   white-space: nowrap;
 }
-.webhook-detail {
+/* What a row's dialog holds: facts, then what was sent or changed. */
+.set-detail {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  margin: 8px 0 16px 28px;
-  padding: 12px 14px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-pop);
-  background: var(--bg-subtle);
+  gap: 14px;
 }
 .hook-label {
   flex-shrink: 0;
@@ -1105,32 +1061,11 @@ button.set-avatar:hover .avatar {
   line-height: 22px;
   white-space: nowrap;
 }
-.hook-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  min-height: 30px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-subtle);
-}
-.hook-bar .hook-label {
-  width: 80px;
-}
-.hook-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: auto;
-}
 .hook-empty {
   margin: 0;
   padding: 10px 0 2px;
   color: var(--ink-secondary);
   font-size: var(--fs-ui);
-}
-.webhook-detail .deliveries {
-  margin-top: -4px;
 }
 .deliveries td:first-child {
   width: 1%;
@@ -1138,8 +1073,7 @@ button.set-avatar:hover .avatar {
 
 /*
  * Domains (OvertCMS Cloud): the default address as rows, then each custom domain as a row (its
- * name, status, what it serves, Verify DNS, Remove) that opens its DNS setup under it, inset as a
- * webhook's deliveries are.
+ * name, status, what it serves, Verify DNS, Remove) that opens its DNS setup in a dialog.
  */
 .domain-list {
   margin: 0;
@@ -1157,27 +1091,13 @@ button.set-avatar:hover .avatar {
   min-height: 52px;
 }
 .domain-main {
-  display: flex;
   flex: 1;
-  align-items: center;
-  gap: 8px;
+  align-content: center;
   min-width: 0;
   min-height: 43px;
   color: var(--ink);
   font-size: var(--fs-ui);
   text-align: left;
-}
-.domain-host {
-  min-width: 0;
-  font-weight: 500;
-}
-.domain-chevron {
-  flex-shrink: 0;
-  color: var(--muted-fg);
-  transition: transform var(--dur) var(--ease);
-}
-.domain.open .domain-chevron {
-  transform: rotate(90deg);
 }
 .domain-row > .select-inline {
   max-width: 150px;
@@ -1186,21 +1106,12 @@ button.set-avatar:hover .avatar {
   display: none;
 }
 .domain-msg {
-  padding: 0 0 10px 20px;
-}
-.domain-link {
-  color: inherit;
-  text-decoration: none;
-}
-.domain-link:hover {
-  color: var(--ink);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  padding: 0 0 10px;
 }
 .domain-plan > .btn {
   flex-shrink: 0;
 }
-.domain-hint {
+.set-hint {
   margin: 6px 0 0;
   color: var(--ink-secondary);
   font-size: var(--fs-small);
@@ -1209,7 +1120,6 @@ button.set-avatar:hover .avatar {
 .dns-setup {
   display: grid;
   gap: 10px;
-  padding: 0 0 16px 20px;
 }
 .dns-head {
   display: flex;
@@ -1235,7 +1145,7 @@ button.set-avatar:hover .avatar {
   padding-top: 9px;
   padding-bottom: 9px;
 }
-.dns-records .copy-value {
+.htable .copy-value {
   max-width: 100%;
 }
 .dns-type {
@@ -1347,23 +1257,6 @@ button.set-avatar:hover .avatar {
   width: 50px;
   object-fit: contain;
 }
-/* A model's sitemap frequency, priority and the fields llms-full.txt reads. */
-.model-more {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 10px 14px;
-  padding: 4px 0 6px;
-}
-.model-more label {
-  display: grid;
-  gap: 4px;
-  color: var(--ink-secondary);
-  font-size: var(--fs-small);
-  text-align: left;
-}
-.model-more .input {
-  width: 100%;
-}
 .mcp-how {
   display: flex;
   flex-wrap: wrap;
@@ -1372,12 +1265,6 @@ button.set-avatar:hover .avatar {
 }
 .mcp-foot {
   margin: 10px 0 0;
-}
-.mcp-foot a {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--ink);
 }
 /* A new key: Advanced limits behind a disclosure, then the prompt Core writes for it. */
 .key-advanced {
@@ -1467,48 +1354,6 @@ button.set-avatar:hover .avatar {
 .bot-rule .select-trigger {
   width: auto;
 }
-/* Redirects. */
-.redirect-form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 150px auto;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 12px;
-}
-.redirect-arrow {
-  color: var(--muted-fg);
-}
-
-/* The agents' kill switch. */
-.kill-switch {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 0;
-}
-.kill-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 35px;
-  height: 35px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
-  color: color-mix(in srgb, var(--ok) 65%, var(--fg));
-}
-.kill-switch.paused .kill-icon {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-.kill-text {
-  display: grid;
-  flex: 1;
-  min-width: 0;
-}
-.kill-text strong {
-  font-weight: 500;
-}
 
 /* ------------------------------------------------------------------ narrow (800px windows) */
 
@@ -1516,23 +1361,17 @@ button.set-avatar:hover .avatar {
   .set-page {
     padding-inline: 16px;
   }
+  /* Two buttons beside a title would leave its line no room: they go under it. */
+  .set-head.with-desc:has(.set-actions > :nth-child(2)) {
+    display: grid;
+    gap: 8px;
+  }
+  .set-head.with-desc:has(.set-actions > :nth-child(2)) .set-actions {
+    margin-left: 0;
+  }
   .hide-narrow {
     display: none;
   }
-  .redirect-form {
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  }
-  .redirect-form > .select-trigger,
-  .redirect-form > .btn {
-    grid-row: 2;
-  }
-  .redirect-form > .select-trigger {
-    grid-column: 1 / 3;
-  }
-  .redirect-form > .btn {
-    justify-self: end;
-  }
-
   .set-section .facts dt {
     width: 120px;
   }
@@ -1540,39 +1379,7 @@ button.set-avatar:hover .avatar {
 
 /* ------------------------------------------------------------------ the publish queue */
 
-.publish-list.with-diff {
-  gap: 0;
-  border-top: 1px solid var(--border-subtle);
-}
-.publish-list.with-diff .publish-row {
-  padding: 4px 0;
-  border-radius: 0;
-  border-bottom: 1px solid var(--border-subtle);
-  background: none;
-}
-.publish-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.publish-chevron {
-  flex-shrink: 0;
-  color: var(--muted-fg);
-  transition: transform var(--dur) var(--ease);
-}
-.publish-row.expanded .publish-chevron {
-  transform: rotate(90deg);
-}
 .diff-table {
-  width: calc(100% - 32px);
-  margin: 4px 0 6px 32px;
   font-size: 13px;
 }
 .diff-table th,
@@ -1597,20 +1404,6 @@ button.set-avatar:hover .avatar {
   width: 20px;
   color: var(--muted-fg);
 }
-.diff-none {
-  margin: 4px 0 6px 32px;
-}
-
-@container page (max-width: 760px) {
-  .diff-table {
-    width: calc(100% - 8px);
-    margin-left: 8px;
-  }
-  .diff-table th {
-    width: 96px;
-  }
-}
-
 /* ------------------------------------------------------------------ media */
 
 /* The library fills the page; files dropped anywhere on it upload. */
@@ -1858,16 +1651,17 @@ button.set-avatar:hover .avatar {
   position: absolute;
   width: 19px;
   height: 19px;
-  border: 2px solid #fff;
+  border: 2px solid var(--on-image);
   border-radius: 50%;
   box-shadow:
-    0 0 0 1px rgb(0 0 0 / 0.45),
-    inset 0 0 0 1px rgb(0 0 0 / 0.45);
+    0 0 0 1px var(--image-edge),
+    inset 0 0 0 1px var(--image-edge);
   transform: translate(-50%, -50%);
   pointer-events: none;
 }
 .focal-line {
   display: flex;
+  min-height: var(--control-md);
   align-items: center;
   gap: 6px;
   color: var(--ink-secondary);
@@ -1876,13 +1670,6 @@ button.set-avatar:hover .avatar {
 .focal-line span {
   flex: 1;
 }
-.import-url {
-  padding: 10px;
-}
-.import-url form {
-  display: grid;
-  gap: 6px;
-}
 .inspect-side {
   display: grid;
   align-content: start;
@@ -1890,6 +1677,9 @@ button.set-avatar:hover .avatar {
   min-width: 0;
 }
 .inspect-facts {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
@@ -1898,7 +1688,7 @@ button.set-avatar:hover .avatar {
 }
 @media (max-width: 600px) {
   .media-bar .page-bar-meta,
-  .media-bar .page-bar-fill {
+  .media-bar:has(.media-search) .page-bar-fill {
     display: none;
   }
   .media-search {
@@ -1951,6 +1741,9 @@ button.set-avatar:hover .avatar {
   padding: 0;
   list-style: none;
 }
+.import-notes > .btn {
+  margin-top: 8px;
+}
 .used-in small {
   color: var(--ink-secondary);
 }
@@ -1991,8 +1784,6 @@ button.set-avatar:hover .avatar {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-
 
 /* Settings › Connect external AI: the MCP endpoint and the clients' setups, one card. */
 .mcp-card {
@@ -2157,16 +1948,14 @@ button.set-avatar:hover .avatar {
   color: var(--ink-secondary);
   font-size: var(--fs-small);
 }
-/* State · Updated on one line when they fit; otherwise "Updated …" moves to a
-   second line and its "·" (hung in the gap to its left) is clipped away with
-   it. A state too long even for a line of its own ends in an ellipsis. */
+/* The state on the left, when it changed on the right; on a narrow card the time takes a second line. */
 .site-card-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: 13px;
-  row-gap: 2px;
-  max-width: 100%;
+  justify-content: space-between;
+  gap: 2px 12px;
+  width: 100%;
   margin-top: auto;
   padding-top: 14px;
   overflow: hidden;
@@ -2185,15 +1974,6 @@ button.set-avatar:hover .avatar {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.site-card-foot > time {
-  position: relative;
-}
-.site-card-foot > time::before {
-  position: absolute;
-  left: -9px;
-  content: "·";
-  content: "·" / "";
 }
 .site-card-more {
   position: absolute;
@@ -2231,99 +2011,6 @@ button.set-avatar:hover .avatar {
 }
 
 /* Settings → Environment variables */
-.env-form {
-  display: grid;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.env-form-grid {
-  display: grid;
-  grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.4fr);
-  gap: 12px;
-}
-.env-val-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.env-val-wrap .input {
-  flex: 1;
-  min-width: 0;
-}
-.env-form-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-.env-empty {
-  margin: 8px 0 0;
-}
-.env-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-bubble);
-  overflow: hidden;
-}
-.env-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--border);
-}
-.env-row:first-child {
-  border-top: 0;
-}
-.env-row-main {
-  min-width: 0;
-  display: grid;
-  gap: 2px;
-}
-.env-row-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.env-row-key {
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.env-row-val {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.env-scope {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-chip);
-  color: var(--ink-secondary);
-  flex-shrink: 0;
-}
-.env-scope.public {
-  color: var(--ink);
-}
-.env-row-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-@media (max-width: 680px) {
-  .env-form-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .env-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .env-row-actions {
-    justify-content: flex-end;
-  }
+.env-key {
+  overflow-wrap: anywhere;
 }

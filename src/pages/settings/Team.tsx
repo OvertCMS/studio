@@ -159,11 +159,45 @@ function PersonDialog({ user, onClose, onChanged }: { user: User; onClose: () =>
       setConfirm(null);
     }
   };
+  const roleDirty = mayTouch && (role !== user.role || accessDirty);
   const profileDirty = displayName.trim() !== (user.displayName ?? "") || title.trim() !== (user.title ?? "") || bio.trim() !== (user.bio ?? "");
   const disabled = user.status === "disabled";
   const who = user.displayName || user.email;
+  const save = async () => {
+    setBusy("save");
+    let saved = false;
+    try {
+      if (profileDirty) {
+        await people.updateProfile(user.id, { displayName: displayName.trim(), title: title.trim(), bio: bio.trim() });
+        saved = true;
+      }
+      if (roleDirty) await people.setRole(user.id, { ...(role !== user.role ? { role } : {}), ...(accessDirty ? { allowedPostTypes: access } : {}) });
+      store.toast(roleDirty && role !== user.role ? `${who} is now ${roleLabel(role).toLowerCase()}.` : "Saved.", "success");
+      onChanged();
+      onClose();
+    } catch (err) {
+      if (!cancelled(err)) store.toast(errorText(err), "error");
+      if (saved) onChanged();
+    } finally {
+      setBusy(null);
+    }
+  };
   return (
-    <Modal title={who} onClose={onClose} width={480}>
+    <Modal
+      title={who}
+      onClose={onClose}
+      width={480}
+      footer={
+        <>
+          <Button kind="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button kind="primary" disabled={(!profileDirty && !roleDirty) || busy !== null || !displayName.trim()} onClick={() => void save()} data-person-save="">
+            {busy === "save" ? "Saving…" : "Save"}
+          </Button>
+        </>
+      }
+    >
       <div className="person" data-person={user.id}>
         <p className="muted person-mail">{user.email}</p>
         <div className="set-form">
@@ -176,51 +210,42 @@ function PersonDialog({ user, onClose, onChanged }: { user: User; onClose: () =>
           <FieldShell label="Bio" htmlFor="person-bio">
             <textarea id="person-bio" className="input textarea" rows={2} maxLength={1000} value={bio} onChange={(e) => setBio(e.target.value)} data-person-bio="" />
           </FieldShell>
-          <div className="set-buttons">
-            <Button size="sm" kind="outline" disabled={!profileDirty || busy !== null || !displayName.trim()} onClick={() => void run("profile", () => people.updateProfile(user.id, { displayName: displayName.trim(), title: title.trim(), bio: bio.trim() }), "Profile saved.")}>
-              Save profile
-            </Button>
-          </div>
-        </div>
-        {mayTouch && (
-          <>
-            <div className="set-divider" />
-            <div className="set-form">
+          {mayTouch && (
+            <>
               <FieldShell label="Role" htmlFor="person-role" help={ROLES.find((r) => r.value === role)?.help}>
-                <div className="inline-row">
-                  <Select<string> id="person-role" value={role} options={roles.map((r) => ({ value: r.value, label: r.label }))} onChange={setRole} disabled={disabled} data-person-role-select="" />
-                  <Button size="md" kind="outline" disabled={(role === user.role && !accessDirty) || busy !== null} onClick={() => void run("role", () => people.setRole(user.id, { ...(role !== user.role ? { role } : {}), ...(accessDirty ? { allowedPostTypes: access } : {}) }), role !== user.role ? `${who} is now ${roleLabel(role).toLowerCase()}.` : `${who}'s collections are saved.`)} data-person-role="">
-                    Change
-                  </Button>
-                </div>
+                <Select<string> id="person-role" value={role} options={roles.map((r) => ({ value: r.value, label: r.label }))} onChange={setRole} disabled={disabled} data-person-role-select="" />
               </FieldShell>
               {role !== "owner" && role !== "admin" && (
                 <FieldShell label="Collections" help="The collections they may work in. Owners and admins reach every one.">
                   <CollectionAccess value={access} onChange={setAccess} disabled={disabled} />
                 </FieldShell>
               )}
-            </div>
+            </>
+          )}
+        </div>
+        {mayTouch && (
+          <>
             <div className="set-divider" />
             <ul className="action-list">
               <li>
                 <span>Two-step sign-in</span>
                 {/* Core's user records do not say whether someone has it on: reset clears whatever there is. */}
                 <span className="muted">{user.mfaEnabled === undefined ? "" : user.mfaEnabled ? "On" : "Off"}</span>
-                <Button size="sm" kind="outline" disabled={user.mfaEnabled === false || busy !== null} onClick={() => setConfirm("mfa")} data-person-reset-mfa="">
+                <Button kind="outline" disabled={user.mfaEnabled === false || busy !== null} onClick={() => setConfirm("mfa")} data-person-reset-mfa="">
                   Reset
                 </Button>
               </li>
               <li>
                 <span>Sessions</span>
                 <span />
-                <Button size="sm" kind="outline" disabled={busy !== null} onClick={() => setConfirm("sessions")} data-person-revoke="">
+                <Button kind="outline" disabled={busy !== null} onClick={() => setConfirm("sessions")} data-person-revoke="">
                   Sign out everywhere
                 </Button>
               </li>
               <li>
                 <span>Password</span>
                 <span />
-                <Button size="sm" kind="outline" disabled={busy !== null || disabled} onClick={() => void run("reset", () => people.sendPasswordReset(user.id), `Password reset sent to ${user.email}.`)} data-person-password="">
+                <Button kind="outline" disabled={busy !== null || disabled} onClick={() => void run("reset", () => people.sendPasswordReset(user.id), `Password reset sent to ${user.email}.`)} data-person-password="">
                   Send reset link
                 </Button>
               </li>
@@ -228,11 +253,11 @@ function PersonDialog({ user, onClose, onChanged }: { user: User; onClose: () =>
                 <span>Access</span>
                 <span className="muted">{disabled ? "Removed" : "Active"}</span>
                 {disabled ? (
-                  <Button size="sm" kind="outline" disabled={busy !== null} onClick={() => void run("status", () => people.setRole(user.id, { status: "active" }), `${who} can sign in again.`)}>
+                  <Button kind="outline" disabled={busy !== null} onClick={() => void run("status", () => people.setRole(user.id, { status: "active" }), `${who} can sign in again.`)}>
                     Restore
                   </Button>
                 ) : (
-                  <Button size="sm" kind="danger" disabled={busy !== null} onClick={() => setConfirm("disable")} data-person-remove="">
+                  <Button kind="danger" disabled={busy !== null} onClick={() => setConfirm("disable")} data-person-remove="">
                     Remove
                   </Button>
                 )}
@@ -242,16 +267,18 @@ function PersonDialog({ user, onClose, onChanged }: { user: User; onClose: () =>
         )}
       </div>
       {confirm === "mfa" && (
-        <Confirm title={`Reset two-step sign-in for ${who}?`} action="Reset" onClose={() => setConfirm(null)} onConfirm={() => run("mfa", () => people.resetMfa(user.id), "Two-step sign-in reset.")}>
-          They set it up again at their next sign-in.
+        <Confirm title={`Reset two-step sign-in for ${who}?`} action="Reset two-step sign-in" onClose={() => setConfirm(null)} onConfirm={() => run("mfa", () => people.resetMfa(user.id), "Two-step sign-in reset.")}>
+          Their current codes stop working. They set it up again at their next sign-in.
         </Confirm>
       )}
       {confirm === "sessions" && (
-        <Confirm title={`Sign ${who} out everywhere?`} action="Sign out" onClose={() => setConfirm(null)} onConfirm={() => run("sessions", () => people.revokeSessions(user.id), `${who} is signed out everywhere.`)} />
+        <Confirm title={`Sign ${who} out everywhere?`} action="Sign out" onClose={() => setConfirm(null)} onConfirm={() => run("sessions", () => people.revokeSessions(user.id), `${who} is signed out everywhere.`)}>
+          They will need to sign in again on every device.
+        </Confirm>
       )}
       {confirm === "disable" && (
         <Confirm title={`Remove ${who}?`} action="Remove access" onClose={() => setConfirm(null)} onConfirm={() => run("status", () => people.setRole(user.id, { status: "disabled" }), `${who} can no longer sign in.`)}>
-          Their work stays.
+          They can no longer sign in. Their work stays, and you can restore their access later.
         </Confirm>
       )}
     </Modal>
@@ -306,7 +333,7 @@ function InviteDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
     >
       {link ? (
         <div className="set-form" data-invite-link>
-          <p>No email service: share this link yourself.</p>
+          <p>No email was sent. Send them this link yourself.</p>
           <OneTimeSecret value={link} label="Invitation link" />
         </div>
       ) : (
@@ -353,7 +380,7 @@ function PeopleSection() {
         meta={<span className="num">{seatLimit?.maxUsers ? `${seatLimit.activeUsers} of ${seatLimit.maxUsers} seats` : users.length}</span>}
         actions={
           canInvite && (
-            <Button size="sm" kind="primary" icon="plus" onClick={() => setInviting(true)} data-invite="">
+            <Button kind="primary" icon="plus" onClick={() => setInviting(true)} data-invite="">
               Invite
             </Button>
           )
@@ -364,29 +391,21 @@ function PeopleSection() {
             <tr>
               <th scope="col">Person</th>
               <th scope="col">Role</th>
-              <th scope="col">
-                <span className="sr-only">Open</span>
-              </th>
             </tr>
           </thead>
           <tbody>
             {users.map((u) => (
-              <tr key={u.id} className={cx(u.status === "disabled" && "dim")} data-person-row={u.email}>
+              <tr key={u.id} className={cx("clickable", u.status === "disabled" && "dim")} onClick={() => setOpen(u)} data-person-row={u.email}>
                 <td>
-                  <span className="cell-2">
+                  <button type="button" className="row-open cell-2" aria-haspopup="dialog" data-person-open={u.email}>
                     <strong>
                       {u.displayName || u.email}
                       {u.id === s.user?.id && <span className="muted"> (you)</span>}
                     </strong>
                     <small className="muted">{u.email}</small>
-                  </span>
+                  </button>
                 </td>
                 <td>{u.status === "disabled" ? <Badge>Removed</Badge> : roleLabel(String(u.role))}</td>
-                <td className="cell-end">
-                  <Button size="sm" kind="ghost" onClick={() => setOpen(u)} data-person-open={u.email}>
-                    Open
-                  </Button>
-                </td>
               </tr>
             ))}
           </tbody>
@@ -411,7 +430,7 @@ function PeopleSection() {
                   </td>
                   <td className="cell-end">
                     {canInvite && (
-                      <Button size="sm" kind="ghost" onClick={() => setRevoking(i)} data-invitation-revoke={i.email}>
+                      <Button kind="outline" onClick={() => setRevoking(i)} data-invitation-revoke={i.email}>
                         Revoke
                       </Button>
                     )}
@@ -446,7 +465,7 @@ function PeopleSection() {
       {revoking && (
         <Confirm
           title={`Revoke the invitation for ${revoking.email}?`}
-          action="Revoke"
+          action="Revoke invitation"
           onClose={() => setRevoking(null)}
           onConfirm={async () => {
             try {
@@ -459,7 +478,9 @@ function PeopleSection() {
               setRevoking(null);
             }
           }}
-        />
+        >
+          The link they were given stops working. You can invite them again.
+        </Confirm>
       )}
     </>
   );

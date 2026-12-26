@@ -232,11 +232,24 @@ export const canvasStateOf = (id: string) => canvases.get(id) ?? null;
 const post = <T = { ok: boolean }>(path: string, body?: unknown) => call<T>(`/canvas/${path}`, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
 const enc = encodeURIComponent;
 
+const navListeners = new Set<(id: string, url: string) => void>();
+/** Notifies listeners (e.g. NativeCanvas) immediately when Studio initiates a Canvas navigation. */
+export function onCanvasNavigate(fn: (id: string, url: string) => void): () => void {
+  navListeners.add(fn);
+  return () => void navListeners.delete(fn);
+}
+export function notifyCanvasNavigate(id: string, url: string) {
+  for (const fn of navListeners) fn(id, url);
+}
+
 export const canvasApi = {
   /** Opens a view (`existing`: it was open already, on whatever page it showed). */
   open: (id: string, url: string, bounds: Bounds, visible: boolean) => post<{ ok: boolean; existing?: boolean }>(`${enc(id)}/open`, { url, bounds, visible }),
   place: (id: string, bounds: Bounds, visible: boolean) => post(`${enc(id)}/place`, { bounds, visible }),
-  navigate: (id: string, url: string) => post(`${enc(id)}/navigate`, { url }),
+  navigate: (id: string, url: string) => {
+    notifyCanvasNavigate(id, url);
+    return post(`${enc(id)}/navigate`, { url });
+  },
   back: (id: string) => post(`${enc(id)}/back`),
   forward: (id: string) => post(`${enc(id)}/forward`),
   reload: (id: string, hard = false) => post(`${enc(id)}/reload`, { hard }),
@@ -244,6 +257,7 @@ export const canvasApi = {
   zoom: (id: string, zoom: number) => post(`${enc(id)}/zoom`, { zoom }),
   device: (id: string, mobile: boolean) => post(`${enc(id)}/device`, { mobile }),
   theme: (id: string, theme: "dark" | "light" | null) => post(`${enc(id)}/theme`, { theme }),
+  pick: (id: string, picking: boolean) => post(`${enc(id)}/pick`, { picking }),
   devtools: (id: string) => post(`${enc(id)}/devtools`),
   focus: (id: string) => post(`${enc(id)}/focus`),
   close: (id: string) => call<{ ok: boolean }>(`/canvas/${enc(id)}`, { method: "DELETE" }),

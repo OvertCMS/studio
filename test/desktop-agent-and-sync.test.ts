@@ -1,5 +1,25 @@
 /** Desktop local AI agent streaming adapter and Cloud static publish capabilities. */
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const desktopMock = vi.hoisted(() => ({ cloud: null as { apiUrl: string; appUrl: string } | null }));
+vi.mock("../src/desktop/desktop", async (orig) => ({
+  ...(await orig<object>()),
+  desktopInfo: () => (desktopMock.cloud ? { cloud: desktopMock.cloud } : null),
+}));
+vi.mock("react", async (orig) => ({
+  ...(await orig<object>()),
+  useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+}));
+vi.mock("react-dom", async (orig) => ({
+  ...(await orig<object>()),
+  createPortal: (node: unknown) => node,
+}));
+import { executeCloudSyncRun, ReviewStep } from "../src/desktop/CloudSync";
+import { CloudApiError } from "../src/lib/cloud";
+import { getSyncStatus, type SyncCheck } from "../src/lib/sync/engine";
+import { parsePortableNDJSON, planContentSync } from "../src/lib/sync/contentPlan";
+import { planSync } from "../src/lib/sync/plan";
 import { modelLabel, thinkingLevelsForModel } from "../src/ai/keys";
 import { cleanProviderError } from "../src/ai/providers";
 import { streamLocalAgent } from "../src/ai/providers/agent";
@@ -9,7 +29,7 @@ import { buildOpenAiRequest } from "../src/ai/providers/openai";
 import { ProviderError, type StreamEvent, type Thread } from "../src/ai/types";
 import { ChatRuntime, type LoopDeps } from "../src/ai/runtime";
 import { markWorkspaceCodeDirty, resetWorkspacePreview, workspacePreviewState } from "../src/lib/workspace";
-import { store } from "../src/lib/store";
+import { store, type Entry } from "../src/lib/store";
 import { isLocalDocPath } from "../src/lib/workspaceRules";
 
 function sseResponse(events: unknown[], status = 200): Response {
@@ -308,5 +328,109 @@ describe("Desktop local AI agent adapter", () => {
     expect(tool.kind === "tool" && tool.input).toEqual({ path: "docs/site-ideas.md" });
     expect(second.kind === "assistant" && second.text).toBe("Saved to docs/site-ideas.md.");
     expect(rt.thread.tabs.some((t) => t.kind === "document" && t.path === "docs/site-ideas.md")).toBe(true);
+  });
+});
+
+describe("CloudSync offline and store-flush handling", () => {
+  const mkSyncCheck = (): SyncCheck => {
+    const empty = parsePortableNDJSON("");
+    return {
+      site: "shop",
+      link: { version: 1, projectId: "p1", projectName: "Mine", siteSlug: "live", siteName: "Live", linkedAt: "", base: {} },
+      here: {},
+      cloud: {},
+      snapshot: "s".repeat(16),
+      plan: planSync({}, {}, {}),
+      caps: { workspaceRawUpload: true, mediaSync: false, staticPublish: true, siteEnvVars: false },
+      localContent: empty,
+      cloudContent: empty,
+      localContentRaw: "",
+      contentPlan: planContentSync(empty, empty, {}),
+    };
+  };
+
+  const mkEntry = (overrides: Partial<Entry> = {}): Entry => ({
+    id: "e1",
+    postType: "pages",
+    singleton: false,
+    slug: "home",
+    status: "published",
+    version: 1,
+    data: { title: "Edited" },
+    synced: { title: "Hi" },
+    syncedSlug: "home",
+    published: { title: "Hi" },
+    createdAt: "",
+    updatedAt: "",
+    rev: 1,
+    removed: false,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    desktopMock.cloud = { apiUrl: "https://cloud.example", appUrl: "https://app.example" };
+    vi.stubGlobal("HTMLElement", class {});
+    vi.stubGlobal("document", { activeElement: null, querySelector: () => null });
+  });
+
+  afterEach(() => {
+    desktopMock.cloud = null;
+    store.entries.clear();
+    store.errors.clear();
+    store.slug = null;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("marks sync status offline when onRun catches an offline error", async () => {
+    const outcome = await executeCloudSyncRun(mkSyncCheck(), async () => {
+      throw new CloudApiError("Can't reach OvertCMS Cloud right now.", 502, "upstream_unreachable");
+    });
+    expect(outcome).toEqual({ ok: false, error: "You're offline. Check your connection and try again." });
+    expect(getSyncStatus().phase).toBe("offline");
+  });
+
+  it("flushes store before running sync and blocks cleanly on unsaved errors or deferred deletions", async () => {
+    store.slug = "shop";
+    store.entries.set("e1", mkEntry());
+    store.errors.set("e1", { message: "Title is required." });
+    const flushSpy = vi.spyOn(store, "flush").mockResolvedValue(false);
+    const runSpy = vi.fn();
+
+    const unsavedOutcome = await executeCloudSyncRun(mkSyncCheck(), runSpy);
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(unsavedOutcome.ok).toBe(false);
+    if (!unsavedOutcome.ok) expect(unsavedOutcome.error).toMatch(/Title is required/);
+
+    const reviewHtmlUnsaved = renderToStaticMarkup(
+      createElement(ReviewStep, {
+        check: mkSyncCheck(),
+        onClose: () => undefined,
+        onUnlink: async () => undefined,
+        onRun: async () => undefined,
+      }),
+    );
+    expect(reviewHtmlUnsaved).toContain("data-cloud-sync-blocked");
+    expect(reviewHtmlUnsaved).toContain("Title is required.");
+
+    store.errors.clear();
+    store.entries.set("e1", mkEntry({ data: { title: "Hi" }, synced: { title: "Hi" }, removed: true }));
+    flushSpy.mockResolvedValue(true);
+    const removedOutcome = await executeCloudSyncRun(mkSyncCheck(), runSpy);
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(removedOutcome.ok).toBe(false);
+    if (!removedOutcome.ok) expect(removedOutcome.error).toMatch(/waiting to be trashed/i);
+
+    const reviewHtmlRemoved = renderToStaticMarkup(
+      createElement(ReviewStep, {
+        check: mkSyncCheck(),
+        onClose: () => undefined,
+        onUnlink: async () => undefined,
+        onRun: async () => undefined,
+      }),
+    );
+    expect(reviewHtmlRemoved).toContain("data-cloud-sync-blocked");
+    expect(reviewHtmlRemoved).toContain("waiting to be trashed");
   });
 });

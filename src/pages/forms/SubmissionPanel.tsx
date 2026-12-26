@@ -90,7 +90,6 @@ export function SubmissionPanel({ sub, columns, editable, onClose, onStep, actio
             {editable && notes !== (sub.notes ?? "") && (
               <Button
                 kind="outline"
-                size="sm"
                 disabled={saving}
                 onClick={() => {
                   setSaving(true);
@@ -116,8 +115,8 @@ export function SubmissionPanel({ sub, columns, editable, onClose, onStep, actio
           )}
         </dl>
         {editable && (
-          <Button kind="ghost" size="sm" icon="trash" onClick={() => actions.remove(sub)} data-submission-delete="">
-            Delete
+          <Button kind="danger" icon="trash" onClick={() => actions.remove(sub)} data-submission-delete="">
+            Delete submission
           </Button>
         )}
       </div>

@@ -23,6 +23,21 @@ import { NewSiteDialog } from "./NewSite";
 import { siteAddress, siteState, switchSite } from "./site";
 import { scaled } from "../ui/scale";
 
+/** A site in the switcher's menu: its name, address and state, and a check on the open one. */
+function SiteRow({ slug, name, host, state, active, onPick }: { slug: string; name: string; host: string; state: ReturnType<typeof siteState>; active: boolean; onPick: () => void }) {
+  return (
+    <button type="button" className={cx("menu-item site-row", active && "on")} aria-current={active ? "true" : undefined} onClick={onPick} data-pick-site={slug}>
+      <Icon name="globe" size={16} />
+      <span className="site-row-name">{name}</span>
+      <span className="site-row-host">{host.replace(/^https?:\/\//, "").replace(/\/+$/, "")}</span>
+      <span className={cx("status-dot", `status-${state.tone}`)} data-tip={state.text} aria-hidden="true" />
+      <span className="site-row-check" aria-hidden="true">
+        {active && <Icon name="check" size={16} />}
+      </span>
+    </button>
+  );
+}
+
 function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => void }) {
   const s = useStore();
   const cloud = useCloud();
@@ -37,6 +52,11 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
   const activeCloudSite = cloudMode
     ? runningStudioSites.find((x) => x.projectId === cloud.activeProjectId && (!s.slug || x.siteSlug === s.slug)) ?? null
     : null;
+  const pick = (open: () => Promise<unknown>) => {
+    setAt(null);
+    onPicked();
+    void open();
+  };
   const labelName = cur?.name || cur?.slug || activeCloudSite?.name || (cloudMode ? "All sites" : (s.slug ?? "…"));
   return (
     <>
@@ -49,7 +69,7 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
         aria-expanded={Boolean(at)}
         aria-label={`Site: ${cur?.name || cur?.slug || "none"}${state ? ` (${state.text})` : ""}. Switch site`}
         onClick={(e) => setAt(at ? null : e.currentTarget.getBoundingClientRect())}
-        data-tip={state ? `${labelName} · ${state.text}` : labelName}
+        data-tip={state ? `${labelName} (${state.text})` : labelName}
         data-tip-overflow=".site-switcher-name"
         data-site-switcher={s.slug ?? ""}
       >
@@ -74,75 +94,24 @@ function SiteSwitcher({ sites, onPicked }: { sites: SiteInfo[]; onPicked: () => 
             <Icon name="grid" size={16} />
             <span>All sites</span>
           </a>
-          {cloudMode ? (
-            runningStudioSites.length > 0 && (
-              <>
-                <div className="menu-sep" />
-                <p className="menu-label">Sites</p>
-                <div className="menu-scroll">
-                  {runningStudioSites.map((site) => {
-                    const active = site.projectId === cloud.activeProjectId && (s.slug ? site.siteSlug === s.slug : site.siteSlug === "default");
-                    const host = (site.liveSiteUrl || site.primaryDomain || site.siteSlug).replace(/^https?:\/\//, "").replace(/\/+$/, "");
-                    return (
-                      <button
-                        key={site.key}
-                        type="button"
-                        className={cx("menu-item site-row", active && "on")}
-                        aria-current={active ? "true" : undefined}
-                        onClick={() => {
-                          setAt(null);
-                          onPicked();
-                          void openCloudStudioSite(site);
-                        }}
-                        data-pick-site={site.siteSlug}
-                      >
-                        <Icon name="globe" size={16} />
-                        <span className="site-row-name">{site.name || site.siteSlug}</span>
-                        <span className="site-row-host">{host}</span>
-                        <span className={cx("status-dot", `status-${site.liveSiteUrl ? "live" : "none"}`)} data-tip={site.liveSiteUrl ? "Live" : "Not published yet"} aria-hidden="true" />
-                        <span className="site-row-check" aria-hidden="true">
-                          {active && <Icon name="check" size={16} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )
-          ) : (
-            sites.length > 0 && (
-              <>
-                <div className="menu-sep" />
-                <p className="menu-label">Sites</p>
-                <div className="menu-scroll">
-                  {sites.map((site) => {
-                    const st = siteState(site, s);
-                    return (
-                      <button
-                        key={site.slug}
-                        type="button"
-                        className={cx("menu-item site-row", site.slug === s.slug && "on")}
-                        aria-current={site.slug === s.slug ? "true" : undefined}
-                        onClick={() => {
-                          setAt(null);
-                          onPicked();
-                          void switchSite(site.slug);
-                        }}
-                        data-pick-site={site.slug}
-                      >
-                        <Icon name="globe" size={16} />
-                        <span className="site-row-name">{site.name || site.slug}</span>
-                        <span className="site-row-host">{(siteAddress(site) ?? site.slug).replace(/^https?:\/\//, "").replace(/\/$/, "")}</span>
-                        <span className={cx("status-dot", `status-${st.tone}`)} data-tip={st.text} aria-hidden="true" />
-                        <span className="site-row-check" aria-hidden="true">
-                          {site.slug === s.slug && <Icon name="check" size={16} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )
+          {(cloudMode ? runningStudioSites.length : sites.length) > 0 && (
+            <>
+              <div className="menu-sep" />
+              <p className="menu-label">Sites</p>
+              <div className="menu-scroll">
+                {cloudMode
+                  ? runningStudioSites.map((site) => {
+                      const active = site.projectId === cloud.activeProjectId && (s.slug ? site.siteSlug === s.slug : site.siteSlug === "default");
+                      const rowState = active
+                        ? siteState(cur ?? ({ slug: site.siteSlug, name: site.name } as SiteInfo), s)
+                        : site.liveSiteUrl
+                          ? { tone: "live" as const, text: "Live" }
+                          : { tone: "none" as const, text: "Not published yet" };
+                      return <SiteRow key={site.key} slug={site.siteSlug} name={site.name || site.siteSlug} host={site.liveSiteUrl || site.primaryDomain || site.siteSlug} state={rowState} active={active} onPick={() => pick(() => openCloudStudioSite(site))} />;
+                    })
+                  : sites.map((site) => <SiteRow key={site.slug} slug={site.slug} name={site.name || site.slug} host={siteAddress(site) ?? site.slug} state={siteState(site, s)} active={site.slug === s.slug} onPick={() => pick(() => switchSite(site.slug))} />)}
+              </div>
+            </>
           )}
           {(isCloudMode() || isLocalCore()) && (
             <>

@@ -21,6 +21,7 @@ jobs:
     runs-on: macos-latest
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
+      templates_sha: ${{ steps.templates.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
 
@@ -62,11 +63,16 @@ jobs:
           console.log(`Verified release version ${tagVer} and signing secrets across package.json, tauri.conf.json, and Cargo.toml.`);
           EOF
 
+      # Tracks OvertCMS/templates default branch; pin its resolved commit SHA so publish-tauri builds the exact verified templates.
       - name: Checkout OvertCMS Templates
         uses: actions/checkout@v4
         with:
           repository: OvertCMS/templates
           path: _overt-cms-templates
+
+      - name: Record verified OvertCMS Templates SHA
+        id: templates
+        run: echo "sha=$(git -C _overt-cms-templates rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v7
         with:
@@ -157,10 +163,12 @@ jobs:
           ref: v0.4.2
           path: _overt-cms-core
 
+      # Pin to the exact OvertCMS/templates commit verified in the verify job.
       - name: Checkout OvertCMS Templates
         uses: actions/checkout@v4
         with:
           repository: OvertCMS/templates
+          ref: ${{ needs.verify.outputs.templates_sha }}
           path: _overt-cms-templates
 
       - uses: actions/setup-node@v7
@@ -237,8 +245,9 @@ jobs:
         run: |
           APP_PATH="src-tauri/target/${{ matrix.target }}/release/bundle/macos/OvertCMS Studio.app"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          HELPER="$APP_PATH/Contents/Resources/bin/studio-speech"
-          codesign --verify --strict --verbose=2 "$HELPER"
+          for bin in node overtcms studio-speech; do
+            codesign --verify --strict --verbose=2 "$APP_PATH/Contents/Resources/bin/$bin"
+          done
           codesign -d --entitlements - "$APP_PATH" 2>/dev/null | grep -q "com.apple.security.device.audio-input"
           plutil -extract NSMicrophoneUsageDescription raw "$APP_PATH/Contents/Info.plist"
           plutil -extract NSSpeechRecognitionUsageDescription raw "$APP_PATH/Contents/Info.plist"

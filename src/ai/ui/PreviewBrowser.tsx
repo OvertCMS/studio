@@ -32,9 +32,9 @@ import { isCommandMod } from "../../lib/shortcuts";
 import { store, useStore, type Store, type View } from "../../lib/store";
 import { asThemePair, parseColor, toHex } from "../../lib/theme";
 import type { Data, Field, VisibilityArtifact } from "../../lib/types";
-import { isWorkspaceAvailable, setWorkspaceFiles, setWorkspacePreviewStatus, useWorkspacePreview, workspaceApi, type WorkspacePreviewState } from "../../lib/workspace";
+import { isCloudRebuildNeeded, isWorkspaceAvailable, isWorkspaceForSite, setWorkspaceFiles, setWorkspacePreviewStatus, useWorkspacePreview, workspaceApi, type WorkspacePreviewState } from "../../lib/workspace";
 import { ARTIFACTS, ArtifactPreview } from "../../pages/settings/Visibility";
-import { Button, FieldShell, Modal, Popover, cx } from "../../ui/controls";
+import { Button, FieldShell, MenuButton, Modal, Popover, Segmented, Skeleton, cx, useCopied } from "../../ui/controls";
 import { noteAdmin } from "../../canvas/admin";
 import { pageAction, type PageKey } from "../../canvas/pageKeys";
 import { MAIN, leftItsUrl, pathOnSite, tabHref, tabUrl, updateCanvasTabs, useCanvasTabs, viewIdFor, type CanvasTab } from "../../canvas/tabs";
@@ -44,7 +44,7 @@ import { Icon } from "../../ui/Icon";
 import { languageOption } from "../../ui/languages";
 import { Select } from "../../ui/Select";
 import { languageLabel } from "../../shell/LocaleTag";
-import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, keepViews, onDesktopEvent, onReloadCanvases, registerCanvasController, reloadCanvases, useCanvasState, useDevServer, viewFailure, type DevStatus, type PickedElement } from "../../desktop/browser";
+import { canvasApi, devServer, focusStudio, hasDevServer, hasNativeCanvas, isViewOpen, keepViews, notifyCanvasNavigate, onDesktopEvent, onReloadCanvases, registerCanvasController, reloadCanvases, setViewFailure, useCanvasState, useDevServer, viewFailure, type DevStatus, type PickedElement } from "../../desktop/browser";
 import type { ChatRuntime } from "../runtime";
 import type { ToolImage, Attachment } from "../types";
 import { ChangesView } from "./Changes";
@@ -290,7 +290,7 @@ function MarkdownFileView({ path, reloadKey, zoom, active = true }: { path: stri
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   const [retry, setRetry] = useState(0);
 
   useEffect(() => {
@@ -331,17 +331,6 @@ function MarkdownFileView({ path, reloadKey, zoom, active = true }: { path: stri
 
   const parsed = useMemo(() => splitFrontmatter(content ?? ""), [content]);
 
-  const copyRaw = () => {
-    if (content === null) return;
-    void navigator.clipboard?.writeText(content).then(
-      () => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1600);
-      },
-      () => undefined,
-    );
-  };
-
   return (
     <div className="md-doc" data-md-doc={path}>
       <div className="md-doc-bar">
@@ -350,17 +339,17 @@ function MarkdownFileView({ path, reloadKey, zoom, active = true }: { path: stri
           <span>{path}</span>
         </div>
         <div className="md-doc-actions">
-          <div className="md-doc-seg" role="tablist" aria-label="Markdown view">
-            <button type="button" role="tab" aria-selected={viewMode === "preview"} className={cx("md-doc-seg-btn", viewMode === "preview" && "on")} onClick={() => setViewMode("preview")} data-md-mode="preview">
-              Preview
-            </button>
-            <button type="button" role="tab" aria-selected={viewMode === "source"} className={cx("md-doc-seg-btn", viewMode === "source" && "on")} onClick={() => setViewMode("source")} data-md-mode="source">
-              Source
-            </button>
-          </div>
+          <Segmented
+            label="Show as"
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: "preview", label: "Preview" },
+              { value: "source", label: "Source" },
+            ]}
+          />
           {content !== null && (
-            <Button size="sm" kind="ghost" onClick={copyRaw} data-md-copy="">
-              <Icon name={copied ? "check" : "copy"} size={13} />
+            <Button kind="outline" icon={copied ? "check" : "copy"} onClick={() => copy(content)} data-md-copy="">
               {copied ? "Copied" : "Copy"}
             </Button>
           )}
@@ -368,13 +357,13 @@ function MarkdownFileView({ path, reloadKey, zoom, active = true }: { path: stri
       </div>
       <div className="md-doc-scroll">
         {loading && content === null ? (
-          <Loading />
+          <Skeleton rows={6} />
         ) : error ? (
           <div className="md-doc-error" role="alert">
             <Icon name="warning" size={18} />
             <p>{error}</p>
-            <Button size="sm" kind="outline" onClick={() => setRetry((n) => n + 1)}>
-              Retry
+            <Button kind="outline" onClick={() => setRetry((n) => n + 1)}>
+              Try again
             </Button>
           </div>
         ) : viewMode === "source" ? (
@@ -426,9 +415,9 @@ function NewTabPage({ onOpen, expectedSiteKey }: { onOpen: (address: string) => 
   }, [expectedSiteKey, wsPreview.revision]);
 
   const mdFiles = useMemo(() => {
-    const src = liveMdFiles ?? wsPreview.files.filter((p) => /\.(md|markdown)$/i.test(p));
+    const src = liveMdFiles ?? (wsPreview.siteKey === expectedSiteKey ? wsPreview.files : []).filter((p) => /\.(md|markdown)$/i.test(p));
     return [...src].sort((a, b) => a.localeCompare(b));
-  }, [liveMdFiles, wsPreview.files]);
+  }, [expectedSiteKey, liveMdFiles, wsPreview.files, wsPreview.siteKey]);
 
   let group = "";
   return (
@@ -749,7 +738,7 @@ function LanguageSwitch({ view, onShow }: { view: View; onShow: (v: View) => voi
   const current = s.viewLocale;
   const options = s.locales.map((l) => {
     const o = languageOption(l);
-    return { ...o, meta: l === s.defaultLocale ? `${l} · default` : l };
+    return { ...o, meta: l === s.defaultLocale ? `${l}, default` : l };
   });
   return (
     <span className="plang-switch">
@@ -793,12 +782,12 @@ function MissingTranslation({ view, onShow, onAsk }: { view: View; onShow: (v: V
       <p className="plang-missing-text">The assistant can translate it from {fromLanguage}. Nothing goes live until you publish.</p>
       <div className="plang-missing-actions">
         {onAsk && s.allows("entries.create") && (
-          <Button kind="primary" size="sm" icon="sparkle" onClick={() => onAsk(`Translate ${name} into ${language}`)} data-translate-ask={locale}>
+          <Button kind="primary" icon="sparkle" onClick={() => onAsk(`Translate ${name} into ${language}`)} data-translate-ask={locale}>
             Translate
           </Button>
         )}
         {home && home !== e?.id && (
-          <Button kind="ghost" size="sm" onClick={() => onShow({ kind: "page", id: home })} data-translation-home={locale}>
+          <Button kind="outline" onClick={() => onShow({ kind: "page", id: home })} data-translation-home={locale}>
             {language} home page
           </Button>
         )}
@@ -809,29 +798,39 @@ function MissingTranslation({ view, onShow, onAsk }: { view: View; onShow: (v: V
 
 // The browser -------------------------------------------------------------------------------------------
 
-function PublishPill() {
+export function PublishPill() {
   const s = useStore();
   const wsPreview = useWorkspacePreview();
   const n = s.changes.length;
-  const codePending = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
-  const total = n + (codePending ? 1 : 0);
-  const building = wsPreview.building || Boolean(s.build.waitingSince && s.canvas.capabilities.buildInfo);
+  const matchesSite = isWorkspaceForSite(wsPreview, s.slug);
+  const codePending = isWorkspaceAvailable() && matchesSite && wsPreview.hasUnpublishedCode;
+  const rebuildPending = isWorkspaceAvailable() && isCloudRebuildNeeded(wsPreview, s.slug);
+  const total = n + (codePending ? 1 : 0) + (rebuildPending ? 1 : 0);
+  const building = (matchesSite && wsPreview.building) || Boolean(s.build.waitingSince && s.canvas.capabilities.buildInfo);
   if (building)
     return (
       <span className="live-pill" role="status" data-publish-pill="publishing">
-        <span className="spinner" /> {wsPreview.building ? "Building…" : "Publishing…"}
+        <span className="spinner" /> {matchesSite && wsPreview.building ? "Building…" : "Publishing…"}
       </span>
     );
   if (total > 0 && s.allows("entries.publish"))
     return (
-      <button type="button" className="publish-pill" onClick={() => s.setUi({ publishOpen: true })} data-tip="Review and publish" data-tip-kbd="⌘P" data-publish-pill="drafts">
-        Publish {n > 0 ? <span className="num">· {total}</span> : null}
+      <button
+        type="button"
+        className="publish-pill"
+        onClick={() => s.setUi({ publishOpen: true })}
+        data-tip={rebuildPending && n === 0 && !codePending ? "Site settings changed. Publish to apply them." : "Review and publish"}
+        data-tip-kbd="⌘P"
+        data-publish-pill={rebuildPending && n === 0 && !codePending ? "rebuild" : "drafts"}
+      >
+        Publish <span className="pill-count num">{total}</span>
       </button>
     );
   if (total > 0)
     return (
-      <span className="live-pill" data-publish-pill="drafts">
-        <span className="draft-dot" aria-hidden="true" /> {total} {total === 1 ? "draft" : "drafts"}
+      <span className="live-pill" data-publish-pill={rebuildPending && n === 0 && !codePending ? "rebuild" : "drafts"}>
+        <span className="draft-dot" aria-hidden="true" />{" "}
+        {rebuildPending && n === 0 && !codePending ? "Settings not live yet" : `${total} ${total === 1 ? "draft" : "drafts"}`}
       </span>
     );
   return (
@@ -975,13 +974,13 @@ function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, o
           {liveHref ? (
             <a className="menu-item" href={liveHref} target="_blank" rel="noopener" onClick={close} data-open-live-menu="">
               <Icon name="globe" size={16} />
-              <span>Open live</span>
+              <span>Open live site</span>
               <Icon name="external" size={14} className="menu-chevron" />
             </a>
           ) : (
             <button type="button" className="menu-item" disabled>
               <Icon name="globe" size={16} />
-              <span>Open live</span>
+              <span>Open live site</span>
             </button>
           )}
           <button
@@ -1022,7 +1021,7 @@ function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, o
               data-restart-dev=""
             >
               <Icon name="server" size={16} />
-              <span>Restart dev server</span>
+              <span>Restart preview</span>
             </button>
           )}
           {onExport && (
@@ -1038,7 +1037,7 @@ function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, o
                 data-export-site-code=""
               >
                 <Icon name="download" size={16} />
-                <span>Export site code (.zip)</span>
+                <span>Download site code</span>
               </button>
             </>
           )}
@@ -1188,6 +1187,27 @@ function LinkMenuPopover({ menu, onClose, onOpen, onNewTab }: { menu: LinkMenu; 
   );
 }
 
+/** True when a candidate iframe preview URL shares Studio's own origin (preventing recursive embedding). */
+export function isSameStudioOrigin(url: string | null | undefined, studioOrigin = globalThis.location?.origin): boolean {
+  if (!url || !studioOrigin || studioOrigin === "null") return false;
+  try {
+    return new URL(url).origin === studioOrigin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Synchronously consumes an active Point-to-Ask gate before any async work runs, so rapid
+ * duplicate `"point"` events arriving before React re-renders cannot pass twice.
+ */
+export function consumePointPick(gate: { point: boolean }, onAccepted: () => void): boolean {
+  if (!gate.point) return false;
+  gate.point = false;
+  onAccepted();
+  return true;
+}
+
 /**
  * Double-buffered live site preview: uses the exact ResizeObserver + frameOf + .stage geometry
  * so Desktop fills the pane cleanly with crisp reflowing zoom, Mobile sits centered and auto-scaled
@@ -1195,7 +1215,7 @@ function LinkMenuPopover({ menu, onClose, onOpen, onNewTab }: { menu: LinkMenu; 
  * and cross-fading smoothly once fonts & paint are ready), internal link clicks sync the Canvas
  * page switcher/history, and Light/Dark toggles apply live with zero reload.
  */
-function LiveSiteFrame({
+export function LiveSiteFrame({
   baseUrl,
   path,
   revision,
@@ -1215,6 +1235,7 @@ function LiveSiteFrame({
   onZoomKey?: (key: string) => void;
 }) {
   const cleanBase = baseUrl.replace(/\/+$/, "");
+  if (isSameStudioOrigin(cleanBase)) return null;
   const cleanPath = (path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "") || "/";
   const sep = cleanPath.includes("?") ? "&" : "?";
   const targetSrc = `${cleanBase}${cleanPath}${revision > 0 ? `${sep}__v=${revision}` : ""}`;
@@ -1506,31 +1527,27 @@ function DevServerState({ dev, onBuilt, onAsk }: { dev: DevStatus; onBuilt?: () 
     setBusy(true);
     void devServer
       .restart()
-      .catch((err) => store.toast(err instanceof Error ? err.message : "The dev server did not start.", "error"))
+      .catch((err) => store.toast(err instanceof Error ? err.message : "The site preview did not start.", "error"))
       .finally(() => setBusy(false));
   };
-  const error = (dev.error ?? "The dev server stopped.").trim();
+  const error = (dev.error ?? "It stopped without saying why.").trim();
   const [first, ...rest] = error.split("\n");
   return (
     <div className="dev-state dev-error" role="alert" data-dev-state="error">
       <Icon name="warning" size={20} />
-      <p className="dev-state-title">The site’s dev server stopped</p>
+      <p className="dev-state-title">The site preview stopped</p>
       <p className="dev-state-text">{first}</p>
       {rest.join("\n").trim() && <pre className="dev-state-log mono">{rest.join("\n").trim()}</pre>}
       <div className="dev-state-actions">
-        <Button size="sm" kind="primary" onClick={restart} disabled={busy} data-dev-restart="">
+        <Button kind="primary" onClick={restart} disabled={busy} data-dev-restart="">
           {busy ? "Starting…" : "Restart"}
         </Button>
         {onAsk && (
-          <Button size="sm" kind="ghost" onClick={() => onAsk(`The site's dev server stopped with this error:\n\n${clipText(error, 3000)}\n\nFind the cause and fix it.`)} data-dev-ask="">
+          <Button kind="outline" onClick={() => onAsk(`The site's dev server stopped with this error:\n\n${clipText(error, 3000)}\n\nFind the cause and fix it.`)} data-dev-ask="">
             Ask to fix it
           </Button>
         )}
-        {onBuilt && (
-          <Button size="sm" kind="ghost" onClick={onBuilt} data-dev-built="">
-            Show the last build
-          </Button>
-        )}
+        {onBuilt && <MenuButton title="More" kind="quiet" size="md" items={[{ label: "Show the last build", icon: "history", onSelect: onBuilt, data: { "data-dev-built": "" } }]} />}
       </div>
     </div>
   );
@@ -1864,7 +1881,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       }
       if (!L?.on || !("canvas" in e) || e.canvas !== L.view) return;
       if (e.type === "state" || e.type === "page-nav") L.follow(e.url);
-      else if (e.type === "load" && e.finished && L.point) void canvasApi.eval(e.canvas, "window.__overtCanvas && window.__overtCanvas.pick(true)").catch(() => undefined);
+      else if (e.type === "load" && e.finished && L.point) void canvasApi.pick(e.canvas, true).catch(() => undefined);
       else if (e.type === "open") L.open(e.url);
       else if (e.type === "page-key") L.key(e);
       // Only while Studio is pointing: a page can send a pick nobody made.
@@ -1885,12 +1902,12 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
   // Point to ask, in the page itself.
   useEffect(() => {
     if (!native || !point || !isViewOpen(frontView)) return;
-    const pick = (on: boolean) => canvasApi.eval(frontView, `window.__overtCanvas && window.__overtCanvas.pick(${on})`);
-    void pick(true)
+    void canvasApi
+      .pick(frontView, true)
       .then(() => canvasApi.focus(frontView))
       .catch(() => undefined);
     // Off, another tab in front, or the Canvas hidden: the page stops picking with it.
-    return () => void pick(false).catch(() => undefined);
+    return () => void canvasApi.pick(frontView, false).catch(() => undefined);
   }, [native, point, frontView]);
   // Content changed in Core (the AI's turn, an undo): the pages load again to show it.
   useEffect(() => {
@@ -1926,14 +1943,15 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
 
   const path = pathOfView(s, view);
   const matchesSite = wsPreview.siteKey === expectedSiteKey;
-  const previewBase = isCloudMode()
+  const rawPreviewBase = isCloudMode()
     ? matchesSite
       ? wsPreview.previewUrl || (wsPreview.published ? wsPreview.liveUrl : null)
       : null
-    : wsPreview.previewUrl || s.config.previewUrl || (s.site?.baseUrl && /^https?:\/\//i.test(s.site.baseUrl) ? s.site.baseUrl.replace(/\/+$/, "") : null);
+    : (matchesSite ? wsPreview.previewUrl : null) || s.config.previewUrl || (s.site?.baseUrl && /^https?:\/\//i.test(s.site.baseUrl) ? s.site.baseUrl.replace(/\/+$/, "") : null);
+  const previewBase = rawPreviewBase && !isSameStudioOrigin(rawPreviewBase) ? rawPreviewBase : null;
   const waitingForStaticPreview = isCloudMode() && !previewBase && (wsPreview.building || !matchesSite);
   const live = Boolean(previewBase);
-  const codePending = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const codePending = isWorkspaceAvailable() && matchesSite && wsPreview.hasUnpublishedCode;
   const changes = s.changes.length + (codePending ? 1 : 0);
   const dark = s.ui.canvasTheme === "dark";
   const publicLiveBase = liveBaseOf(s, wsPreview, expectedSiteKey);
@@ -2006,7 +2024,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       }
     },
     picked: (info) => {
-      setPoint(false);
+      if (!latest.current || !consumePointPick(latest.current, () => setPoint(false))) return;
       void Promise.all([
         drawnPicture(frontView, info).catch(() => null),
         focusStudio(),
@@ -2036,7 +2054,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
     setMode("browser");
     const file = ARTIFACTS.find((f) => t === `/${f}` || t === f);
     if (file) return showFile(file);
-    const mdTarget = isWorkspaceAvailable() ? resolveMarkdownPath(t, wsPreview.files) : null;
+    const mdTarget = isWorkspaceAvailable() ? resolveMarkdownPath(t, matchesSite ? wsPreview.files : []) : null;
     if (mdTarget) return openMarkdownTab(mdTarget);
     let full: string | null = null;
     if (/^https?:\/\//i.test(t)) full = t;
@@ -2058,6 +2076,15 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
       if (tab && viewFailure(frontView)) {
         // The last address did not open: the tab moves on from it, so Try again asks for this one.
         setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, url: tabUrl(full!, siteBase), view: onSite !== null ? viewForPath(s, onSite) : x.view, reload: x.reload + 1 } : x)));
+      } else if (!tab && viewFailure(frontView)) {
+        // The main canvas failed on its previous address: clear failure state and navigate/reload cleanly.
+        setViewFailure(frontView, null);
+        if (onSite !== null) showIn(MAIN, viewForPath(s, onSite));
+        if (isViewOpen(frontView)) {
+          void canvasApi.navigate(frontView, full).catch((err) => store.toast(err instanceof Error ? err.message : "Could not open that address.", "error"));
+        } else {
+          notifyCanvasNavigate(frontView, full);
+        }
       } else if (tab?.blank || tab?.markdownPath) {
         setTabs((all) => all.map((x) => (x.id === tab.id ? { ...x, blank: false, markdownPath: undefined, url: tabUrl(full!, siteBase), view: onSite !== null ? viewForPath(s, onSite) : x.view } : x)));
       } else {
@@ -2288,7 +2315,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                       .restart()
                       // The Admin tabs (and every other canvas) load again with the restarted servers.
                       .then(() => reloadCanvases())
-                      .catch((err) => store.toast(err instanceof Error ? err.message : "The dev server did not start.", "error"))
+                      .catch((err) => store.toast(err instanceof Error ? err.message : "The site preview did not start.", "error"))
                 : undefined
             }
             onExport={
@@ -2296,7 +2323,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
                 ? () => {
                     void workspaceApi
                       .downloadExportZip(s.slug || "site")
-                      .then((name) => store.toast(`Exported ${name}`, "success"))
+                      .then((name) => store.toast(`Downloaded ${name}`, "success"))
                       .catch((err) => store.toast(err instanceof Error ? err.message : "Export failed.", "error"));
                   }
                 : undefined

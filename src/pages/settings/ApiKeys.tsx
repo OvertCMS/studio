@@ -13,7 +13,7 @@ import { PRESET_SCOPES } from "../../lib/permissions";
 import { store, useStore } from "../../lib/store";
 import type { ApiKey, ApiKeyPreset, ApiKeyScope } from "../../lib/types";
 import { CodeViewer } from "../../ui/CodeViewer";
-import { Badge, Button, FieldShell, Modal, Segmented, TextInput, cx } from "../../ui/controls";
+import { Badge, Button, FieldShell, Modal, Segmented, TextInput, cx, useCopied } from "../../ui/controls";
 import { DatePicker } from "../../ui/DatePicker";
 import { localZone, wallOf, ymd } from "../../ui/dates";
 import { Icon } from "../../ui/Icon";
@@ -27,8 +27,16 @@ export { PRESET_SCOPES };
 const AGENT_PRESETS: { value: ApiKeyPreset; label: string }[] = [
   { value: "agent_drafter", label: "Writes drafts" },
   { value: "agent_publisher", label: "Writes and publishes" },
-  { value: "schema_admin", label: "Also changes the schema and site" },
+  { value: "schema_admin", label: "Also changes content types and site settings" },
 ];
+
+/** What a scope lets a key do, in words ("entries:write": Edit entries). */
+const SCOPE_VERBS: Record<string, string> = { read: "Read", write: "Edit", publish: "Publish", delete: "Delete", submit: "Submit" };
+const SCOPE_THINGS: Record<string, string> = { delivery: "published content", schema: "content types", site: "site settings", entries: "entries", media: "media", forms: "forms", form_submissions: "form submissions" };
+export const scopeLabel = (scope: string) => {
+  const [thing = "", verb = ""] = scope.split(":");
+  return SCOPE_VERBS[verb] && SCOPE_THINGS[thing] ? `${SCOPE_VERBS[verb]} ${SCOPE_THINGS[thing]}` : scope;
+};
 
 export const presetLabel = (p: string) => (p === "public_read" ? "Delivery" : (AGENT_PRESETS.find((x) => x.value === p)?.label ?? p));
 
@@ -75,7 +83,7 @@ function Advanced({ value, onChange, writes }: { value: Limits; onChange: (l: Li
       <button type="button" className="key-advanced-toggle" aria-expanded={open} onClick={() => setOpen(!open)} data-key-advanced-toggle="">
         <Icon name={open ? "chevron-down" : "chevron-right"} size={14} />
         Advanced
-        {n > 0 && <span className="muted small">· {n} set</span>}
+        {n > 0 && <span className="muted small">{n} set</span>}
       </button>
       {open && (
         <div className="key-advanced-body">
@@ -131,7 +139,7 @@ function Advanced({ value, onChange, writes }: { value: Limits; onChange: (l: Li
 /** The prompt Core writes for a new key, while its secret is still here; nothing if it cannot. */
 function KeyPrompt({ secret, site }: { secret: string; site: string }) {
   const [prompt, setPrompt] = useState<string | null | undefined>(undefined);
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopied();
   useEffect(() => {
     let live = true;
     void agentPrompt(secret, site).then((p) => live && setPrompt(p));
@@ -147,18 +155,9 @@ function KeyPrompt({ secret, site }: { secret: string; site: string }) {
         <span className="field-label">Prompt to paste into your AI</span>
         <span className="fill" />
         <Button
-          size="sm"
           kind="outline"
           icon={copied ? "check" : "copy"}
-          onClick={() =>
-            void navigator.clipboard?.writeText(prompt).then(
-              () => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1400);
-              },
-              () => undefined,
-            )
-          }
+          onClick={() => copy(prompt)}
           data-key-prompt-copy=""
         >
           {copied ? "Copied" : "Copy"}
@@ -219,7 +218,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
   const today = ymd(wallOf(Date.now(), localZone()));
   return (
     <Modal
-      title="New API key"
+      title="Create an API key"
       onClose={onClose}
       keep={busy}
       width={520}
@@ -229,7 +228,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
             Cancel
           </Button>
           <Button kind="primary" disabled={busy || !name.trim() || scopes.length === 0} onClick={() => void submit()} data-key-create="">
-            {busy ? "Creating…" : "Create"}
+            {busy ? "Creating…" : "Create key"}
           </Button>
         </>
       }
@@ -245,7 +244,7 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
         <FieldShell label="Name" htmlFor="key-name">
           <TextInput id="key-name" value={name} onChange={(v) => setName(v ?? "")} maxLength={200} autoFocus placeholder={kind === "delivery" ? "Site build" : "Writing assistant"} />
         </FieldShell>
-        <FieldShell label="Kind" help="Delivery keys read what is published. Agent keys write through the Agent API and MCP.">
+        <FieldShell label="Kind" help="Delivery keys only read this site, for example to build it. Agent keys also let an assistant or a script make changes.">
           <Segmented
             value={kind}
             options={[
@@ -274,12 +273,12 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
           </FieldShell>
         )}
         <fieldset className="fset event-set">
-          <legend className="field-label">Scopes</legend>
+          <legend className="field-label">Allowed to</legend>
           <div className="event-grid">
             {PRESET_SCOPES[preset].map((sc) => (
               <label key={sc} className="check">
                 <input type="checkbox" checked={scopes.includes(sc)} onChange={(e) => setScopes(e.target.checked ? [...scopes, sc] : scopes.filter((x) => x !== sc))} data-scope={sc} />
-                <span className="mono">{sc}</span>
+                <span>{scopeLabel(sc)}</span>
               </label>
             ))}
           </div>
@@ -308,6 +307,8 @@ function CreateKey({ onClose, onCreated, initialKind = "delivery" }: { onClose: 
   );
 }
 
+const KEYS_DESC = "Let a site build, a script or an AI assistant reach this site.";
+
 /**
  * The site's API keys. `create` (from the MCP card's "New agent key") opens the form for an agent
  * key; `onCreating` hands the form's state back.
@@ -321,7 +322,7 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
   if (error || !keys)
     return (
-      <Section title="API keys" id="api-keys">
+      <Section title="API keys" id="api-keys" desc={KEYS_DESC}>
         {error ? <p className="field-error">{error}</p> : <Loading />}
       </Section>
     );
@@ -340,7 +341,7 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
       <td className="hide-narrow nowrap">{k.expiresAt ? <Time iso={k.expiresAt} date /> : <span className="muted">—</span>}</td>
       <td className="cell-end">
         {!k.revokedAt && (
-          <Button size="sm" kind="ghost" onClick={() => setRevoking(k)} data-key-revoke={k.name}>
+          <Button kind="outline" onClick={() => setRevoking(k)} data-key-revoke={k.name}>
             Revoke
           </Button>
         )}
@@ -352,10 +353,11 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
       <Section
         title="API keys"
         id="api-keys"
+        desc={KEYS_DESC}
         meta={active.length ? <span className="num">{active.length}</span> : undefined}
         actions={
-          <Button size="sm" kind="outline" icon="plus" onClick={() => setCreating(true)} data-key-new="">
-            API key
+          <Button kind="outline" icon="plus" onClick={() => setCreating(true)} data-key-new="">
+            Create key
           </Button>
         }
       >
@@ -391,7 +393,7 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
       {revoking && (
         <Confirm
           title={`Revoke ${revoking.name}?`}
-          action="Revoke"
+          action="Revoke key"
           onClose={() => setRevoking(null)}
           onConfirm={async () => {
             try {
@@ -405,7 +407,7 @@ export function ApiKeySettings({ create = null, onCreating }: { create?: "delive
             }
           }}
         >
-          Anything using it stops working at once.
+          Anything using this key stops working at once. A revoked key cannot be turned back on.
         </Confirm>
       )}
     </>

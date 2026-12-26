@@ -92,8 +92,7 @@
   --steps-hover: rgb(0 0 0 / 0.03);
   /* Focus: neutral, never the site's accent. */
   --focus: #6b6b6b;
-  --ring: rgb(0 0 0 / 0.06);
-  --border-focus: rgb(0 0 0 / 0.28);
+  --border-focus: rgb(0 0 0 / 0.4);
   /* Depth. */
   --backdrop: rgb(0 0 0 / 0.28);
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04);
@@ -106,6 +105,28 @@
 
 /* Shared by both themes. */
 :root {
+  /* An error message: white on a deep red, the same in both themes. */
+  --bg-error: #b42318;
+  --on-error: #ffffff;
+  --on-error-soft: rgb(255 255 255 / 0.18);
+  /* Controls and marks drawn over a picture, and the full-screen image viewer. */
+  --on-image: #ffffff;
+  --image-control: rgb(0 0 0 / 0.55);
+  --image-control-hover: rgb(0 0 0 / 0.75);
+  --image-edge: rgb(0 0 0 / 0.45);
+  --viewer: rgb(14 14 16 / 0.9);
+  --viewer-ink: #f4f4f5;
+  --viewer-line: rgb(255 255 255 / 0.16);
+  --viewer-btn: rgb(255 255 255 / 0.08);
+  --viewer-btn-hover: rgb(255 255 255 / 0.16);
+  --viewer-nav: rgb(24 24 27 / 0.8);
+  /* The pens that mark up an image, and the plate behind a label drawn on it. */
+  --pen-red: #ef4444;
+  --pen-amber: #f59e0b;
+  --pen-blue: #2563eb;
+  --pen-white: #ffffff;
+  --pen-label: rgb(15 15 17 / 0.86);
+  --shadow-knob: 0 1px 2px rgb(0 0 0 / 0.25);
   --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", Roboto, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --ease: cubic-bezier(0.2, 0, 0, 1);
@@ -211,8 +232,7 @@
   --steps-line: #242424;
   --steps-hover: rgb(255 255 255 / 0.03);
   --focus: #a0a0a0;
-  --ring: rgb(255 255 255 / 0.06);
-  --border-focus: rgb(255 255 255 / 0.26);
+  --border-focus: rgb(255 255 255 / 0.38);
   --backdrop: rgb(0 0 0 / 0.5);
   --shadow: 0 1px 2px rgb(0 0 0 / 0.3);
   --shadow-pop: 0 4px 16px rgb(0 0 0 / 0.35);

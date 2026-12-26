@@ -14,7 +14,7 @@ import { Icon } from "../ui/Icon";
 import "../styles/pages.css";
 
 const ROWS: { key: "postTypes" | "components" | "entries" | "media" | "redirects" | "forms"; label: string }[] = [
-  { key: "postTypes", label: "Models" },
+  { key: "postTypes", label: "Content types" },
   { key: "components", label: "Components" },
   { key: "entries", label: "Entries" },
   { key: "media", label: "Media" },
@@ -39,18 +39,20 @@ export function ImportPreview({ result, file }: { result: ImportResult; file?: s
       </p>
       <table className="htable import-counts">
         <tbody>
-          {ROWS.map((r) => (
-            <tr key={r.key} className={cx(!s[r.key] && "zero")}>
+          {ROWS.filter((r) => s[r.key]).map((r) => (
+            <tr key={r.key}>
               <th scope="row">{r.label}</th>
               <td className="num" data-import-count={r.key}>
-                {s[r.key] ?? 0}
+                {s[r.key]}
               </td>
             </tr>
           ))}
-          <tr className={cx(!s.siteUpdated && "zero")}>
-            <th scope="row">Site details</th>
-            <td>{s.siteUpdated ? "Updated" : "Unchanged"}</td>
-          </tr>
+          {s.siteUpdated && (
+            <tr>
+              <th scope="row">Site details</th>
+              <td>Updated</td>
+            </tr>
+          )}
         </tbody>
       </table>
       {errors.length > 0 && <Notes tone="bad" title="Errors" items={errors} />}
@@ -73,9 +75,9 @@ function Notes({ tone, title, items }: { tone: "bad" | "warn"; title: string; it
         ))}
       </ul>
       {items.length > shown.length && (
-        <button type="button" className="link-btn" onClick={() => setAll(true)}>
-          Show all
-        </button>
+        <Button kind="outline" onClick={() => setAll(true)}>
+          Show all {items.length}
+        </Button>
       )}
     </div>
   );
@@ -91,7 +93,7 @@ export function ImportDrop({ onFile, children, className }: { onFile: (file: Fil
     const f = files?.[0];
     if (!f) return;
     if (!isNdjson(f)) {
-      store.toast("Choose an .ndjson export.", "error");
+      store.toast("Choose a site export (.ndjson).", "error");
       return;
     }
     onFile(f);
@@ -114,8 +116,8 @@ export function ImportDrop({ onFile, children, className }: { onFile: (file: Fil
       {children ?? (
         <>
           <Icon name="upload" size={16} />
-          <span>Drop an .ndjson file</span>
-          <Button size="sm" kind="outline" onClick={() => input.current?.click()}>
+          <span>Drop a site export (.ndjson) here</span>
+          <Button kind="outline" onClick={() => input.current?.click()}>
             Choose file
           </Button>
         </>
@@ -209,7 +211,7 @@ export function ImportDialog({ site, siteName, file, onClose, onApplied }: { sit
               Cancel
             </Button>
             <Button kind="primary" disabled={busy || !valid} onClick={() => void apply()} data-import-apply="">
-              {busy && dry ? "Importing…" : "Apply import"}
+              {busy && dry ? "Importing…" : "Import"}
             </Button>
           </>
         )

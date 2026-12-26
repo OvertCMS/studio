@@ -1,7 +1,10 @@
 /** Local AI accounts ask first where API-key models do: the card's words, the click, and its way back. */
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approvalForAsk } from "../src/ai/agentAsks";
 import { ChatRuntime, newThread } from "../src/ai/runtime";
+import { PermissionOptions, PermissionPill } from "../src/ai/ui/Composer";
 import type { StreamEvent, TranscriptItem } from "../src/ai/types";
 import { Store, type Entry } from "../src/lib/store";
 
@@ -80,5 +83,19 @@ describe("in the chat", () => {
     await sent;
     await vi.waitFor(() => expect(card(rt).status).toBe("cancelled"));
     expect(answer).toHaveBeenCalledWith(false);
+  });
+});
+
+describe("permission mode copy", () => {
+  it("accurately describes Ask vs Full access runtime gating", () => {
+    const pillHtml = renderToStaticMarkup(createElement(PermissionPill));
+    expect(pillHtml).toContain("Asks before running commands, changing setup files, opening folders outside the site, or changing anything live.");
+    expect(pillHtml).toContain("still runs on this Mac with your access");
+
+    const optionsHtml = renderToStaticMarkup(createElement(PermissionOptions, { mode: "ask", onPick: () => {} }));
+    expect(optionsHtml).toContain("Edits the site freely. Asks before running commands, changing setup files, opening folders outside the site, or changing anything live.");
+    expect(optionsHtml).toContain("Still asks before publishing, deleting live content, or using signed-in browser and admin pages.");
+    expect(optionsHtml).not.toContain("runs without approval prompts");
+    expect(optionsHtml).not.toContain("Auto-approve actions");
   });
 });

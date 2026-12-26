@@ -74,6 +74,21 @@ fn snapshot_path(st: &Shared, id: &str) -> Result<PathBuf, Fail> {
     }
 }
 
+fn is_case_insensitive(dir: &Path) -> bool {
+    use rand::RngCore;
+    let mut b = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut b);
+    let token = hex::encode(b);
+    let probe = dir.join(format!(".overtcms-case-{token}"));
+    let upper = dir.join(format!(".OVERTCMS-CASE-{token}"));
+    if fs::write(&probe, b"").is_err() {
+        return false;
+    }
+    let insensitive = upper.exists();
+    let _ = fs::remove_file(&probe);
+    insensitive
+}
+
 /// Unpacks a site's export. Entries that would leave the folder, links, hidden and build folders
 /// are skipped; a single top folder (`my-site/…`) is taken off.
 pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
@@ -92,7 +107,9 @@ pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
     // One folder around everything: strip it.
     let top = names.first().and_then(|(_, p)| p.components().next()).map(|c| c.as_os_str().to_owned());
     let strip = top.filter(|t| names.len() > 0 && names.iter().all(|(_, p)| p.components().count() > 1 && p.components().next().map(|c| c.as_os_str()) == Some(t.as_os_str())));
-    let mut total = 0usize;
+    let mut entries: Vec<(usize, PathBuf)> = vec![];
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut collision: Option<(String, String)> = None;
     for (i, p) in names {
         let rel: PathBuf = match &strip {
             Some(t) => p.strip_prefix(t).map(Path::to_path_buf).unwrap_or(p),
@@ -105,6 +122,29 @@ pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
         if skip || rel.as_os_str().is_empty() {
             continue;
         }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let low = rel_str.to_lowercase();
+        if let Some(prev) = seen.insert(low, rel_str.clone()) {
+            if prev != rel_str && collision.is_none() {
+                collision = Some((prev, rel_str));
+            }
+        }
+        entries.push((i, rel));
+    }
+    if let Some((a, b)) = collision {
+        let created_dest = !dest.exists();
+        if fs::create_dir_all(dest).is_ok() {
+            let insensitive = is_case_insensitive(dest);
+            if insensitive {
+                if created_dest {
+                    let _ = fs::remove_dir_all(dest);
+                }
+                return Err(format!("Cloud's copy has two files whose names differ only in letter case ({a} and {b}), which this computer's file system cannot keep separate."));
+            }
+        }
+    }
+    let mut total = 0usize;
+    for (i, rel) in entries {
         let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
         let mut buf = Vec::with_capacity(f.size().min(MAX_FILE_BYTES as u64 * 4) as usize);
         f.by_ref().take(MAX_REMOTE_ZIP as u64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -139,8 +179,11 @@ struct PullBody {
 
 const EDITED_SINCE: &str = "It was edited here after the comparison, so your version was kept. Publish again to compare.";
 
-fn edited_since(full: &Path, path: &str, expected: &std::collections::HashMap<String, Option<String>>) -> bool {
-    expected.get(path).is_some_and(|want| fs::read(full).ok().map(|b| sha256_hex(&b)) != *want)
+fn edited_since(root: &Path, full: &Path, clean: &str, path: &str, expected: &std::collections::HashMap<String, Option<String>>) -> bool {
+    expected.get(path).is_some_and(|want| match want {
+        Some(hash) => fs::read(full).ok().map(|b| sha256_hex(&b)) != Some(hash.clone()),
+        None => spelled(root, clean).is_some() || fs::symlink_metadata(full).is_ok(),
+    })
 }
 
 const NOT_REPLACED: &str = "Its renamed version could not be taken from Cloud, so this one was kept.";
@@ -180,7 +223,8 @@ fn pull(root: &Path, snap: &Path, body: &PullBody) -> (Vec<String>, Vec<String>,
                 return Err(e);
             }
             let old = renamed.get(p.as_str()).copied();
-            if edited_since(&full, old.unwrap_or(p), &body.expected) {
+            let check_clean = old.and_then(|o| safe_path(root, o).ok().map(|(_, c)| c)).unwrap_or_else(|| clean.clone());
+            if edited_since(root, &full, &check_clean, old.unwrap_or(p), &body.expected) {
                 return Err(EDITED_SINCE.into());
             }
             let data = fs::read(snap.join(&clean)).map_err(|_| "Cloud's copy has no such file.".to_string())?;
@@ -222,7 +266,7 @@ fn pull(root: &Path, snap: &Path, body: &PullBody) -> (Vec<String>, Vec<String>,
             if let Some(e) = validate_writable(&clean) {
                 return Err(e);
             }
-            if edited_since(&full, p, &body.expected) {
+            if edited_since(root, &full, &clean, p, &body.expected) {
                 return Err(EDITED_SINCE.into());
             }
             if full.is_file() {
@@ -666,6 +710,56 @@ mod tests {
         fs::set_permissions(root.join("src"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!((plain.0.len(), plain.2.len(), renamed.0.len(), renamed.1.len(), renamed.2.len()), (0, 1, 0, 0, 2));
         assert_eq!(fs::read_to_string(root.join("src/index.astro")).unwrap(), "one\ntwo\nthree\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unpack_rejects_case_colliding_zip_entries_on_case_insensitive_disks() {
+        let base = std::env::temp_dir().join(format!("studio-unpack-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dest = base.join("unpacked");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("site/src/Header.astro", opts).unwrap();
+            zw.write_all(b"upper").unwrap();
+            zw.start_file("site/src/header.astro", opts).unwrap();
+            zw.write_all(b"lower").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = buf.into_inner();
+        let res = unpack(&zip_bytes, &dest);
+        if is_case_insensitive(&base) {
+            let err = res.unwrap_err();
+            assert!(err.contains("letter case"), "{err}");
+            assert!(!dest.exists());
+        } else {
+            res.unwrap();
+            assert!(dest.join("src/Header.astro").is_file() && dest.join("src/header.astro").is_file());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edited_since_detects_case_shifted_file_when_none_expected() {
+        use super::super::snapshots::tests::site;
+        let (base, root, _) = site("edited-none");
+        fs::create_dir_all(base.join("cloud/src")).unwrap();
+        fs::write(base.join("cloud/src/header.astro"), "cloud\n").unwrap();
+        fs::write(root.join("src/Header.astro"), "local\n").unwrap();
+        if root.join("src/header.astro").exists() {
+            let expected = HashMap::from([("src/header.astro".to_string(), None)]);
+            let (written, removed, skipped) = pull(
+                &root,
+                &base.join("cloud"),
+                &PullBody { paths: vec!["src/header.astro".into()], expected, ..Default::default() },
+            );
+            assert!(written.is_empty() && removed.is_empty());
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(fs::read_to_string(root.join("src/Header.astro")).unwrap(), "local\n");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

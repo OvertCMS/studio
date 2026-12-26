@@ -214,10 +214,13 @@ let state: CloudState = {
   activeProjectId: null,
 };
 
+type RefreshOutcome = "ok" | "transient" | "rejected";
+
 let version = 0;
 const listeners = new Set<() => void>();
 const signedOutListeners = new Set<() => void>();
-let refreshing: Promise<boolean> | null = null;
+let refreshing: Promise<RefreshOutcome> | null = null;
+const REFRESH_TIMEOUT_MS = 10_000;
 
 function emit() {
   version++;
@@ -284,34 +287,49 @@ export async function parseError(res: Response): Promise<CloudApiError> {
   }
 }
 
-/** Refreshes the Cloud access token using the same-site HttpOnly `om_refresh` cookie. */
-export async function refreshCloudSession(): Promise<boolean> {
-  if (!state.apiUrl) return false;
-  refreshing ??= (async () => {
+async function refreshCloudSessionOutcome(): Promise<RefreshOutcome> {
+  if (!state.apiUrl) return "rejected";
+  refreshing ??= (async (): Promise<RefreshOutcome> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new DOMException("Request timed out.", "TimeoutError")), REFRESH_TIMEOUT_MS);
     try {
       const res = await fetch(`${state.apiUrl}/v1/auth/refresh`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: "{}",
+        signal: ctrl.signal,
       });
+      if (res.status === 502 || res.status === 503 || res.status === 504 || res.status >= 500 || res.status === 429) {
+        return "transient";
+      }
       if (!res.ok) {
         state = { ...state, accessToken: null, user: null };
         emit();
-        return false;
+        return "rejected";
       }
       const data = (await res.json()) as { accessToken?: string; user?: CloudUser };
-      if (!data.accessToken) return false;
+      if (!data.accessToken) {
+        state = { ...state, accessToken: null, user: null };
+        emit();
+        return "rejected";
+      }
       state = { ...state, accessToken: data.accessToken, user: data.user ?? state.user };
       emit();
-      return true;
+      return "ok";
     } catch {
-      return false;
+      return "transient";
     } finally {
+      clearTimeout(timer);
       refreshing = null;
     }
   })();
   return refreshing;
+}
+
+/** Refreshes the Cloud access token using the same-site HttpOnly `om_refresh` cookie. */
+export async function refreshCloudSession(): Promise<boolean> {
+  return (await refreshCloudSessionOutcome()) === "ok";
 }
 
 export type CloudOAuthProvider = "google" | "github";
@@ -422,9 +440,10 @@ export async function cloudRequest(path: string, init: RequestInit = {}, retry =
   };
   let res = await make();
   if (res.status === 401 && retry) {
-    if (await refreshCloudSession()) {
+    const outcome = await refreshCloudSessionOutcome();
+    if (outcome === "ok") {
       res = await make();
-    } else {
+    } else if (outcome === "rejected") {
       for (const fn of signedOutListeners) fn();
     }
   }

@@ -3,8 +3,7 @@
  * directly onto a Canvas screenshot or attached reference image, then attach the flattened image.
  */
 import { useEffect, useRef, useState } from "react";
-import { Button, Modal, cx } from "../../ui/controls";
-import { Icon } from "../../ui/Icon";
+import { Button, Modal, Segmented, cx } from "../../ui/controls";
 import type { ToolImage } from "../types";
 
 type DrawTool = "pen" | "arrow" | "text";
@@ -14,12 +13,14 @@ type Shape =
   | { kind: "arrow"; color: string; x1: number; y1: number; x2: number; y2: number }
   | { kind: "text"; color: string; x: number; y: number; text: string };
 
-const COLORS = [
-  { id: "red", value: "#ef4444", label: "Red" },
-  { id: "amber", value: "#f59e0b", label: "Amber" },
-  { id: "blue", value: "#2563eb", label: "Blue" },
-  { id: "white", value: "#ffffff", label: "White" },
+/** The pens, each a token (styles/tokens.css). The canvas needs the colour itself: `inkOf`. */
+const PENS = [
+  { token: "--pen-red", label: "Red" },
+  { token: "--pen-amber", label: "Amber" },
+  { token: "--pen-blue", label: "Blue" },
+  { token: "--pen-white", label: "White" },
 ];
+const inkOf = (token: string) => getComputedStyle(document.documentElement).getPropertyValue(token).trim();
 
 function drawShapes(ctx: CanvasRenderingContext2D, img: HTMLImageElement, shapes: Shape[], scale: number) {
   ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
@@ -62,14 +63,14 @@ function drawShapes(ctx: CanvasRenderingContext2D, img: HTMLImageElement, shapes
       const metrics = ctx.measureText(s.text);
       const boxW = metrics.width + padX * 2;
       const boxH = fontSize + padY * 2;
-      ctx.fillStyle = "rgba(15, 15, 17, 0.86)";
+      ctx.fillStyle = inkOf("--pen-label");
       ctx.beginPath();
       ctx.roundRect(s.x - padX, s.y - fontSize, boxW, boxH, 6);
       ctx.fill();
       ctx.strokeStyle = s.color;
       ctx.lineWidth = Math.max(1.5, lineW * 0.5);
       ctx.stroke();
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = inkOf("--pen-white");
       ctx.fillText(s.text, s.x, s.y);
     }
     ctx.restore();
@@ -96,7 +97,8 @@ export function ImageAnnotatorModal({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [tool, setTool] = useState<DrawTool>("pen");
-  const [color, setColor] = useState(COLORS[0]!.value);
+  const [pen, setPen] = useState(PENS[0]!.token);
+  const color = inkOf(pen);
   const [shapes, setShapes] = useState<Shape[]>([]);
   const [draft, setDraft] = useState<Shape | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -192,42 +194,43 @@ export function ImageAnnotatorModal({
   };
 
   return (
-    <Modal title="Annotate screenshot" onClose={onClose} width={860}>
+    <Modal
+      title="Annotate image"
+      onClose={onClose}
+      width={860}
+      footer={
+        <>
+          <Button kind="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button kind="primary" disabled={!loaded} onClick={save} data-annotator-save="">
+            Attach annotated image
+          </Button>
+        </>
+      }
+    >
       <div className="annotator" data-annotator="">
         <div className="annotator-bar">
-          <div className="annotator-tools" role="group" aria-label="Annotation tools">
-            <Button size="sm" kind={tool === "pen" ? "primary" : "ghost"} onClick={() => setTool("pen")}>
-              <Icon name="pen" size={13} />
-              <span>Draw</span>
-            </Button>
-            <Button size="sm" kind={tool === "arrow" ? "primary" : "ghost"} onClick={() => setTool("arrow")}>
-              <Icon name="arrow-right" size={13} />
-              <span>Arrow</span>
-            </Button>
-            <Button size="sm" kind={tool === "text" ? "primary" : "ghost"} onClick={() => setTool("text")}>
-              <Icon name="type" size={13} />
-              <span>Label</span>
-            </Button>
-          </div>
+          <Segmented<DrawTool>
+            label="Annotation tools"
+            value={tool}
+            onChange={setTool}
+            options={[
+              { value: "pen", label: "Draw" },
+              { value: "arrow", label: "Arrow" },
+              { value: "text", label: "Label" },
+            ]}
+          />
           <div className="annotator-colors" role="group" aria-label="Color">
-            {COLORS.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                className={cx("annotator-swatch", color === c.value && "on")}
-                style={{ background: c.value }}
-                aria-label={c.label}
-                aria-pressed={color === c.value}
-                onClick={() => setColor(c.value)}
-              />
+            {PENS.map((p) => (
+              <button key={p.token} type="button" className={cx("annotator-swatch", pen === p.token && "on")} style={{ background: `var(${p.token})` }} aria-label={p.label} aria-pressed={pen === p.token} onClick={() => setPen(p.token)} />
             ))}
           </div>
           <div className="annotator-history">
-            <Button size="sm" kind="ghost" disabled={!shapes.length} onClick={() => setShapes((s) => s.slice(0, -1))}>
-              <Icon name="undo" size={13} />
-              <span>Undo</span>
+            <Button kind="outline" icon="undo" disabled={!shapes.length} onClick={() => setShapes((s) => s.slice(0, -1))}>
+              Undo
             </Button>
-            <Button size="sm" kind="ghost" disabled={!shapes.length} onClick={() => setShapes([])}>
+            <Button kind="outline" disabled={!shapes.length} onClick={() => setShapes([])}>
               Clear
             </Button>
           </div>
@@ -255,28 +258,20 @@ export function ImageAnnotatorModal({
             <input
               type="text"
               className="input"
-              placeholder="Type callout label and press Enter…"
+              placeholder="Type a label"
+              aria-label="Label"
               value={textInput.value}
               autoFocus
               onChange={(e) => setTextInput({ ...textInput, value: e.target.value })}
             />
-            <Button type="submit" size="sm" kind="primary">
-              Place label
+            <Button type="submit" kind="primary">
+              Add label
             </Button>
-            <Button type="button" size="sm" kind="ghost" onClick={() => setTextInput(null)}>
+            <Button kind="outline" onClick={() => setTextInput(null)}>
               Cancel
             </Button>
           </form>
         )}
-
-        <div className="annotator-foot">
-          <Button kind="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button kind="primary" disabled={!loaded} onClick={save} data-annotator-save="">
-            Attach annotated image
-          </Button>
-        </div>
       </div>
     </Modal>
   );

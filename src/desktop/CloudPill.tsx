@@ -9,7 +9,7 @@ import { useEffect, useRef } from "react";
 import { useStore } from "../lib/store";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { refreshSyncStatus, scheduleSyncRefresh, useSyncStatus } from "../lib/sync/engine";
-import { isWorkspaceAvailable, useWorkspacePreview } from "../lib/workspace";
+import { isWorkspaceAvailable, isWorkspaceForSite, useWorkspacePreview } from "../lib/workspace";
 import { cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 
@@ -50,7 +50,8 @@ export function CloudPill() {
   };
 
   const localDrafts = s.changes.length;
-  const localCodeDirty = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const matchesSite = isWorkspaceForSite(wsPreview, s.slug);
+  const localCodeDirty = isWorkspaceAvailable() && matchesSite && wsPreview.hasUnpublishedCode;
   const localChanges = localDrafts + (localCodeDirty ? 1 : 0);
 
   let label = "Publish";
@@ -63,7 +64,7 @@ export function CloudPill() {
     label = "Offline";
     icon = "cloud-off";
     tone = "offline";
-    tip = "Offline — retrying automatically";
+    tip = "You are offline. Studio keeps trying.";
   } else if (st.link) {
     const host = st.link.liveUrl?.replace(/^https?:\/\//, "") || st.link.siteName;
     if ((st.phase === "checking" || st.phase === "loading") && !st.summary && localChanges === 0) {
@@ -109,7 +110,7 @@ export function CloudPill() {
     <button type="button" className={cx("cloud-pill", tone && `cloud-pill-${tone}`)} onClick={open} data-tip={tip} data-cloud-pill={st.phase === "offline" ? "offline" : st.link ? st.phase : "unlinked"}>
       {st.phase === "checking" ? <span className="spinner" /> : <Icon name={icon} size={14} />}
       <span>{label}</span>
-      {count !== null && <span className="num">· {count}</span>}
+      {count !== null && <span className="pill-count num">{count}</span>}
     </button>
   );
 }

@@ -434,6 +434,32 @@ fn find_agent_bin(config_dir: &Path, a: &'static Agent) -> Option<PathBuf> {
     find_bin(a.bins)
 }
 
+const SCRUB_ENV_PREFIXES: &[&str] = &["OVERTCMS_", "STUDIO_", "OVERT_CLOUD_"];
+
+fn is_scrubbed_studio_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SCRUB_ENV_PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+}
+
+fn scrub_child_env_with<I>(cmd: &mut tokio::process::Command, keys: I)
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    // Always record explicit removal for OVERTCMS_API_KEY even when unset in the parent env.
+    cmd.env_remove("OVERTCMS_API_KEY");
+    for key in keys {
+        if key.to_str().is_some_and(is_scrubbed_studio_env_key) {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Strips Studio, Core, and Cloud variables (`OVERTCMS_*`, `STUDIO_*`, `OVERT_CLOUD_*`) from
+/// child processes while preserving OS basics and user provider keys (outside `antigravity`).
+fn scrub_child_env(cmd: &mut tokio::process::Command) {
+    scrub_child_env_with(cmd, std::env::vars_os().map(|(k, _)| k));
+}
+
 fn apply_agent_env(cmd: &mut tokio::process::Command, config_dir: &Path, agent_id: &str) {
     if agent_id == "claude" {
         for key in [
@@ -606,9 +632,9 @@ fn gemini_has_local_auth() -> bool {
     std::env::var("GEMINI_API_KEY").ok().is_some_and(|s| !s.trim().is_empty())
 }
 
-/// Runs a program the way the person's terminal would (their PATH), with a time limit.
-async fn run_for(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str], limit: Duration) -> Option<(bool, String)> {
+fn run_for_command(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
+    scrub_child_env(&mut cmd);
     cmd.args(args)
         .env("PATH", search_path())
         .env("NO_COLOR", "1")
@@ -617,6 +643,12 @@ async fn run_for(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str], l
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_agent_env(&mut cmd, config_dir, agent_id);
+    cmd
+}
+
+/// Runs a program the way the person's terminal would (their PATH), with a time limit.
+async fn run_for(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str], limit: Duration) -> Option<(bool, String)> {
+    let mut cmd = run_for_command(config_dir, agent_id, bin, args);
     let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     Some((out.status.success(), text.trim().to_string()))
@@ -1084,7 +1116,9 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
 
             if asset.is_tar_gz {
                 push_install_line(&st2, &id, "Extracting Antigravity CLI…");
-                let status = tokio::process::Command::new("tar")
+                let mut tar_cmd = tokio::process::Command::new("tar");
+                scrub_child_env(&mut tar_cmd);
+                let status = tar_cmd
                     .args(["-xzf"])
                     .arg(&download_path)
                     .arg("-C")
@@ -1213,6 +1247,25 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
     json_response(StatusCode::OK, json!({ "started": true }))
 }
 
+fn install_flow_command(install_cmd: &str, path_parts: &[String], npm_prefix: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("/bin/bash");
+    scrub_child_env(&mut cmd);
+    cmd.args(["-o", "pipefail", "-c", install_cmd])
+        .env("PATH", path_parts.join(":"))
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    if install_cmd.starts_with("npm install -g ") {
+        cmd.env("npm_config_prefix", npm_prefix);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 /// Only executes the fixed, official command declared in `AGENTS`.
 async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
     if a.id == "antigravity" {
@@ -1235,20 +1288,7 @@ async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
     let npm_prefix = home().join(".npm-global");
     let _ = std::fs::create_dir_all(npm_prefix.join("bin"));
 
-    let mut cmd = tokio::process::Command::new("/bin/bash");
-    cmd.args(["-o", "pipefail", "-c", a.install])
-        .env("PATH", path_parts.join(":"))
-        .env("NO_COLOR", "1")
-        .env("CI", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(false);
-    if a.install.starts_with("npm install -g ") {
-        cmd.env("npm_config_prefix", &npm_prefix);
-    }
-    #[cfg(unix)]
-    cmd.process_group(0);
+    let mut cmd = install_flow_command(a.install, &path_parts, &npm_prefix);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1358,6 +1398,22 @@ fn extract_sign_in_url(agent_id: &str, line: &str) -> Option<String> {
     is_allowed_sign_in_url(agent_id, &found).then_some(found)
 }
 
+fn oauth_flow_command(config_dir: &Path, agent_id: &str, bin: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin);
+    scrub_child_env(&mut cmd);
+    cmd.args(args)
+        .env("PATH", search_path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_agent_env(&mut cmd, config_dir, agent_id);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 /// Runs an agent's official OAuth sign-in flow (Claude Code, Codex, Antigravity).
 /// Always keeps stdin piped so any pasted one-time authorization code can be forwarded directly
 /// to the CLI, reads output chunk-by-chunk so non-newline prompts like Claude's
@@ -1379,17 +1435,7 @@ async fn start_oauth_flow(
             kill_pgid(prev_pid, false);
         }
     }
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(args)
-        .env("PATH", search_path())
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_agent_env(&mut cmd, &st.config_dir, a.id);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    let mut cmd = oauth_flow_command(&st.config_dir, a.id, &bin, args);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "spawn_failed", &format!("Could not start {}: {e}", a.name)),
@@ -2680,10 +2726,49 @@ fn claude_read_rules(approved: &[PathBuf]) -> Vec<String> {
         .iter()
         .take(12)
         .filter_map(|p| {
-            let path = p.to_str().filter(|s| s.starts_with('/') && !s.contains(['(', ')', ',', '*', '?', '[', ']', '{', '}', '!', '\\']))?;
-            Some(if p.is_dir() { format!("Read(/{path}/**)") } else { format!("Read(/{path})") })
+            let raw = p.to_str().filter(|s| s.starts_with('/') && !s.contains(['(', ')', ',', '*', '?', '[', ']', '{', '}', '!', '\\']))?;
+            let clean = if raw == "/" { "/" } else { raw.trim_end_matches('/') };
+            Some(if p.is_dir() {
+                if clean == "/" { "Read(/**)".to_string() } else { format!("Read({clean}/**)") }
+            } else {
+                format!("Read({clean})")
+            })
         })
         .collect()
+}
+
+fn claude_permission_args(full_access: bool) -> Vec<String> {
+    if full_access {
+        vec!["--dangerously-skip-permissions".to_string()]
+    } else {
+        let mut args = vec![
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
+            "--disallowedTools".to_string(),
+        ];
+        for f in SETUP_FILES {
+            args.push(format!("Edit({f})"));
+            args.push(format!("Write({f})"));
+        }
+        args
+    }
+}
+
+fn gemini_cli_args(full_access: bool, model: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        String::new(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+    ];
+    if full_access {
+        args.push("--yolo".to_string());
+    }
+    if let Some(m) = model {
+        args.push("-m".to_string());
+        args.push(m.to_string());
+    }
+    args
 }
 
 fn build_opencode_mcp_config_json(ep: &McpEndpoints<'_>, full_access: bool) -> Option<String> {
@@ -3767,6 +3852,45 @@ struct OpenCodeServeRun {
     _stdout_drain: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn opencode_serve_command(
+    config_dir: &Path,
+    bin: &Path,
+    cwd: &Path,
+    port: u16,
+    password: &str,
+    active_site_slug: &str,
+    core_url: Option<&str>,
+    studio_url: &str,
+    studio_token: &str,
+    mcp_json: Option<&str>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin);
+    scrub_child_env(&mut cmd);
+    cmd.current_dir(cwd)
+        .args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
+        .env("PATH", search_path())
+        .env("NO_COLOR", "1")
+        .env("OPENCODE_SERVER_PASSWORD", password)
+        .env("OPENCODE_PASSWORD", password)
+        .env("OVERTCMS_SITE", active_site_slug)
+        .env("OVERTCMS_STUDIO_MCP_URL", studio_url)
+        .env("OVERTCMS_STUDIO_MCP_TOKEN", studio_token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(u) = core_url {
+        cmd.env("OVERTCMS_URL", u);
+    }
+    if let Some(cfg) = mcp_json {
+        cmd.env("OPENCODE_CONFIG_CONTENT", cfg);
+    }
+    apply_agent_env(&mut cmd, config_dir, "opencode");
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 async fn spawn_opencode_serve(
     st: &Shared,
     bin: &Path,
@@ -3785,30 +3909,18 @@ async fn spawn_opencode_serve(
     let password = hex::encode(pw_bytes);
     let auth_header = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
 
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.current_dir(cwd)
-        .args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
-        .env("PATH", search_path())
-        .env("NO_COLOR", "1")
-        .env("OPENCODE_SERVER_PASSWORD", &password)
-        .env("OPENCODE_PASSWORD", &password)
-        .env("OVERTCMS_SITE", active_site_slug)
-        .env("OVERTCMS_STUDIO_MCP_URL", studio_url)
-        .env("OVERTCMS_STUDIO_MCP_TOKEN", studio_token)
-        .env_remove("OVERTCMS_API_KEY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(u) = core_url {
-        cmd.env("OVERTCMS_URL", u);
-    }
-    if let Some(cfg) = mcp_json {
-        cmd.env("OPENCODE_CONFIG_CONTENT", cfg);
-    }
-    apply_agent_env(&mut cmd, &st.config_dir, "opencode");
-    #[cfg(unix)]
-    cmd.process_group(0);
+    let mut cmd = opencode_serve_command(
+        &st.config_dir,
+        bin,
+        cwd,
+        port,
+        &password,
+        active_site_slug,
+        core_url,
+        studio_url,
+        studio_token,
+        mcp_json,
+    );
 
     let mut child = cmd.spawn().ok()?;
     let stderr_handle = child.stderr.take().map(|err_stream| {
@@ -3941,12 +4053,12 @@ fn unsupported_version(agent_id: &str, version: Option<&str>) -> Option<&'static
 /// where it has one, and never holding a Core key. It reaches Core through Studio only.
 fn agent_command(bin: &Path, cwd: &Path, config_dir: &Path, agent_id: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
+    scrub_child_env(&mut cmd);
     cmd.current_dir(cwd)
         .env("PATH", search_path())
         .env("NO_COLOR", "1")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .env_remove("OVERTCMS_API_KEY")
         .env("MCP_TOOL_TIMEOUT", super::agent_mcp::TOOL_TIMEOUT.as_millis().to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4086,10 +4198,12 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             }
         }
     }
+    let active_conn_id = active_conn.as_ref().map(|c| c.id.clone()).unwrap_or_default();
     // Register a per-run bearer token for Studio's loopback MCP server (`/__agent-mcp`).
     let studio_mcp_guard = super::agent_mcp::AgentMcp::register(
         st,
         workspace_root.clone(),
+        active_conn_id,
         active_site_slug.clone(),
         core_mcp_url,
         body.schema_tier != "auto",
@@ -4553,12 +4667,7 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
     match a.id {
         "claude" => {
             cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config"]);
-            if full_access {
-                cmd.arg("--dangerously-skip-permissions");
-            } else {
-                cmd.args(["--permission-mode", "acceptEdits", "--disallowedTools"]);
-                cmd.args(SETUP_FILES.map(|f| format!("Edit({f})")));
-            }
+            cmd.args(claude_permission_args(full_access));
             if let Some(ref sid) = resume_session_id {
                 cmd.args(["--resume", sid]);
             }
@@ -4649,16 +4758,13 @@ async fn chat(st: &Shared, a: &'static Agent, req: Request<Body>) -> Response {
             stdin_payload = None;
         }
         "gemini" => {
-            cmd.args(["-p", "", "--output-format", "stream-json", "--yolo"]);
+            cmd.args(gemini_cli_args(full_access, selected_model.as_deref()));
             let existing_sys = std::env::var_os("GEMINI_CLI_SYSTEM_SETTINGS_PATH").map(PathBuf::from);
             if let Some(guard) = write_ephemeral_gemini_settings(&mcp_endpoints, existing_sys.as_deref()) {
                 if let Some(p) = &guard.0 {
                     cmd.env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", p);
                 }
                 _mcp_guard = guard;
-            }
-            if let Some(m) = &selected_model {
-                cmd.args(["-m", m]);
             }
             cmd.stdin(Stdio::piped());
             stdin_payload = Some(combined);
@@ -5355,7 +5461,8 @@ opencode/old-model
         let (_, allowed) = materialize_file_attachments(&base, &[att("docs/brief.md"), att("docs/odd (1).md")]);
         assert_eq!(allowed, [docs.join("brief.md"), docs.join("odd (1).md")]);
         let rules = claude_read_rules(&[docs.join("brief.md"), docs.clone(), docs.join("odd (1).md")]);
-        assert_eq!(rules, [format!("Read(/{}/brief.md)", docs.display()), format!("Read(/{}/**)", docs.display())]);
+        assert_eq!(rules, [format!("Read({}/brief.md)", docs.display()), format!("Read({}/**)", docs.display())]);
+        assert!(!rules.iter().any(|r| r.contains("Read(//")));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5681,5 +5788,86 @@ claude-opus-5-5-high          Claude Opus 5.5 (High)\n";
         assert_eq!(sanitize_session_id(Some("ses_123-abc")).as_deref(), Some("ses_123-abc"));
         assert_eq!(sanitize_session_id(Some("--evil")), None);
         assert_eq!(sanitize_session_id(Some("bad id with spaces")), None);
+    }
+
+    #[test]
+    fn claude_ask_disallows_edit_and_write_for_setup_files() {
+        let ask_args = claude_permission_args(false);
+        assert!(ask_args.contains(&"--permission-mode".to_string()));
+        assert!(ask_args.contains(&"acceptEdits".to_string()));
+        assert!(ask_args.contains(&"--disallowedTools".to_string()));
+        assert!(!ask_args.contains(&"--dangerously-skip-permissions".to_string()));
+        for f in SETUP_FILES {
+            assert!(ask_args.contains(&format!("Edit({f})")), "missing Edit({f})");
+            assert!(ask_args.contains(&format!("Write({f})")), "missing Write({f})");
+        }
+
+        let full_args = claude_permission_args(true);
+        assert_eq!(full_args, vec!["--dangerously-skip-permissions"]);
+    }
+
+    #[test]
+    fn gemini_only_passes_yolo_in_full_access() {
+        let ask_args = gemini_cli_args(false, Some("gemini-2.5-pro"));
+        assert!(!ask_args.contains(&"--yolo".to_string()));
+        assert_eq!(ask_args, vec!["-p", "", "--output-format", "stream-json", "-m", "gemini-2.5-pro"]);
+
+        let full_args = gemini_cli_args(true, None);
+        assert!(full_args.contains(&"--yolo".to_string()));
+    }
+
+    #[test]
+    fn scrub_child_env_strips_studio_prefixes_and_preserves_provider_and_runtime_keys() {
+        use std::ffi::OsString;
+        let sample_keys = [
+            "OVERTCMS_API_KEY",
+            "OVERTCMS_ADMIN_TOKEN",
+            "STUDIO_CORE_BIN",
+            "STUDIO_TEMPLATES_DIR",
+            "OVERT_CLOUD_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "SSL_CERT_FILE",
+            "HTTPS_PROXY",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+
+        let mut cmd = tokio::process::Command::new("/bin/echo");
+        scrub_child_env_with(&mut cmd, sample_keys);
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+
+        for secret in ["OVERTCMS_API_KEY", "OVERTCMS_ADMIN_TOKEN", "STUDIO_CORE_BIN", "STUDIO_TEMPLATES_DIR", "OVERT_CLOUD_TOKEN"] {
+            assert_eq!(envs.get(secret), Some(&None), "{secret} must be scrubbed");
+        }
+        for preserved in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "PATH", "HOME", "TMPDIR", "LANG", "SSL_CERT_FILE", "HTTPS_PROXY"] {
+            assert!(!envs.contains_key(preserved), "{preserved} must remain inherited");
+        }
+
+        // Verify all 5 spawn command builders explicitly record OVERTCMS_API_KEY removal.
+        let dir = std::env::temp_dir().join(format!("overt-scrub-builders-{}", std::process::id()));
+        let check_removed = |c: tokio::process::Command, label: &str| {
+            let has_removed = c.as_std().get_envs().any(|(k, v)| k == "OVERTCMS_API_KEY" && v.is_none());
+            assert!(has_removed, "{label} must scrub OVERTCMS_API_KEY");
+        };
+        check_removed(agent_command(Path::new("/bin/echo"), &dir, &dir, "claude"), "agent_command");
+        check_removed(run_for_command(&dir, "claude", Path::new("/bin/echo"), &["--version"]), "run_for_command");
+        check_removed(oauth_flow_command(&dir, "claude", Path::new("/bin/echo"), &["auth"]), "oauth_flow_command");
+        check_removed(install_flow_command("echo ok", &["/usr/bin".into()], &dir), "install_flow_command");
+        check_removed(
+            opencode_serve_command(&dir, Path::new("/bin/echo"), &dir, 0, "pw", "default", None, "http://127.0.0.1:1/__agent-mcp", "tok", None),
+            "opencode_serve_command",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

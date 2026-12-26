@@ -1,7 +1,7 @@
 /**
  * Forms (`/forms`): the open site's headless forms, each with its status and what was sent, and one
- * form's submissions (`/forms/:slug`, forms/Inbox.tsx). A Core before 0.4 has no forms: the page
- * says so in place of an error.
+ * form's submissions (`/forms/:slug`, forms/Inbox.tsx). An older server has no forms: the page says
+ * so in place of an error.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { forms as api } from "../lib/api";
@@ -10,7 +10,7 @@ import { allows } from "../lib/permissions";
 import { store, useStore } from "../lib/store";
 import type { Form } from "../lib/types";
 import { navigate } from "../router";
-import { Button, Empty, MenuButton, SearchBox } from "../ui/controls";
+import { Button, Empty, MenuButton, NoMatch, SearchBox } from "../ui/controls";
 import { DeleteForm, Inbox } from "./forms/Inbox";
 import { EmbedDialog } from "./forms/Embed";
 import { FormEditor, StatusMark } from "./forms/FormEditor";
@@ -81,21 +81,25 @@ function FormList({ onUnsupported }: { onUnsupported: (err: unknown) => boolean 
           </div>
         ) : !list ? (
           <Loading />
-        ) : shown.length === 0 ? (
+        ) : list.length === 0 ? (
           <div className="fm-empty">
             <Empty
               icon="forms"
-              title={needle ? "Nothing matches" : "No forms yet"}
+              title="No forms yet"
               action={
-                !needle && canManage ? (
-                  <Button kind="outline" icon="plus" onClick={() => setDialog({ kind: "new" })} data-form-create-empty="">
-                    Create form
+                canManage ? (
+                  <Button kind="primary" icon="plus" onClick={() => setDialog({ kind: "new" })} data-form-create-empty="">
+                    New form
                   </Button>
                 ) : undefined
               }
             >
-              {needle ? undefined : "Collect messages, sign-ups and answers from your site."}
+              Collect messages, sign-ups and answers from your site.
             </Empty>
+          </div>
+        ) : shown.length === 0 ? (
+          <div className="fm-empty">
+            <NoMatch title="No forms match" onClear={() => setQ("")} />
           </div>
         ) : (
           <table className="htable fm-forms" data-forms={list.length}>
@@ -218,12 +222,19 @@ export default function FormsPage({ slug }: { slug: string | null }) {
       {s.loadError && !s.ready ? (
         message("warning", "The site could not be opened", s.loadError)
       ) : !s.ready ? (
-        <Loading />
+        <>
+          <header className="page-bar fm-bar" data-tauri-drag-region="deep">
+            <h1>Forms</h1>
+          </header>
+          <div className="fm-scroll">
+            <Loading />
+          </div>
+        </>
       ) : !allows(s.user, "forms.read") ? (
-        message("lock", "No access to forms", "Your account works with some collections only. Ask an admin.")
+        message("lock", "No access to forms", "Ask an admin to give your account access.")
       ) : unsupported ? (
         <div className="fm-old" data-forms-unsupported="">
-          {message("forms", "Forms need a newer Core", "This site runs on an OvertCMS Core from before 0.4. Update it to collect submissions.")}
+          {message("forms", "Forms need an update", "Update the OvertCMS server this site runs on to use forms.")}
         </div>
       ) : slug ? (
         <Inbox key={`${s.slug}/${slug}`} slug={slug} onUnsupported={onUnsupported} />

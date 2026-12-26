@@ -52,11 +52,17 @@ npm ci
 npm run dev
 ```
 
-For the native desktop app (with bundled local OvertCMS Core and native Canvas):
+For the native desktop app (with bundled local OvertCMS Core and native Canvas), you also need [OvertCMS Core](https://github.com/OvertCMS/overt-cms-core) (`v0.4.2+`) and [OvertCMS Templates](https://github.com/OvertCMS/templates) either cloned alongside this repository (`../overt-cms-core` and `../overt-cms-templates`) or configured via environment variables:
 
 ```bash
+# Optional when repositories are not in sibling folders (or using a prebuilt Core binary):
+export STUDIO_CORE_BIN=/path/to/overtcms         # or STUDIO_CORE_DIR=/path/to/overt-cms-core (requires Go)
+export STUDIO_TEMPLATES_DIR=/path/to/templates   # checkout of https://github.com/OvertCMS/templates
+
 npm run tauri dev
 ```
+
+For cross-architecture macOS builds (`TAURI_ENV_TARGET_TRIPLE`), set `STUDIO_NODE` to a Node.js binary matching the target architecture (`arm64` or `x86_64`).
 
 ## AI Providers
 
@@ -67,10 +73,17 @@ npm run tauri dev
 ## Development & Verification
 
 ```bash
-npm run typecheck         # Strict TypeScript check
-npm test                  # Unit tests (Vitest)
-npm run build             # Production frontend bundle
-cd src-tauri && cargo test --locked   # Rust desktop server & sync tests
+npm run typecheck                        # Strict TypeScript check
+npm test                                 # Unit tests (Vitest)
+npm run build                            # Production frontend bundle
+node scripts/css-classes.mjs             # Stylesheet class collision check
+cd src-tauri && cargo test --locked      # Rust desktop server & sync tests
+```
+
+To run the headless Chrome end-to-end suite (`npm run e2e`), provide an `overtcms` binary and a checkout of `OvertCMS/templates` (with client template dependencies installed in `clients/dock` and `clients/ledger`):
+
+```bash
+OVERTCMS_BIN=/path/to/overtcms TEMPLATES_DIR=/path/to/templates npm run e2e
 ```
 
 ## License & Governance

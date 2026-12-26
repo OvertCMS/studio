@@ -1,12 +1,15 @@
 /** What a sync does when part of it fails or it is cancelled: nothing half-finished goes live. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("react", async (orig) => ({ ...(await orig<object>()), useSyncExternalStore: (_sub: unknown, get: () => unknown) => get() }));
 vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), isDesktop: () => true, desktopInfo: () => ({ cloud: { apiUrl: "https://cloud.example", appUrl: "https://app.example" } }) }));
 import { setSite } from "../src/lib/api";
 import { CloudApiError, type CloudStudioSite } from "../src/lib/cloud";
+import { store } from "../src/lib/store";
 import { isOfflineError } from "../src/lib/sync/cloudLink";
 import { parsePortableNDJSON, planContentSync } from "../src/lib/sync/contentPlan";
-import { checkSync, envDiff, getSyncStatus, importCloudSite, isSyncRunning, notReadyToPublish, refreshSyncStatus, runSync, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
+import { checkSync, envDiff, getSyncStatus, importCloudSite, isSyncRunning, notReadyToPublish, refreshSyncStatus, runSync, unlinkSite, useSyncStatus, type CloudLinkRecord, type SyncCheck } from "../src/lib/sync/engine";
 import { planSync, type FileInfo } from "../src/lib/sync/plan";
+import { resetWorkspacePreview, setWorkspacePreviewStatus, workspaceApi, workspacePreviewState } from "../src/lib/workspace";
 
 const link: CloudLinkRecord = { version: 1, projectId: "p1", projectName: "Mine", siteSlug: "live", siteName: "Live", deliveryUrl: "https://c.example/delivery/v1", linkedAt: "", base: { "src/a.astro": "old", "src/b.astro": "old" } };
 const file = (path: string, sha256: string): FileInfo => ({ path, sha256, bytes: 3, binary: false });
@@ -416,5 +419,141 @@ describe("importing a published site", () => {
     answer = serve((c) => (/\/media\/[^?]+/.test(c.url) && c.method === "GET" ? json({ error: { message: "gone" } }, 404) : undefined)) as typeof answer;
     expect((await importCloudSite(from, "/tmp")).mediaFailed).toEqual(["a.png"]);
     expect(puts()).toHaveLength(1);
+  });
+});
+
+describe("site isolation, preview status, and draft publish recovery", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    store.slug = null;
+    store.site = null;
+    store.sites = [];
+    resetWorkspacePreview();
+  });
+
+  it("discards stale readLinkOnce() responses if the active site changed while awaiting", async () => {
+    let resolveLink!: (r: Response) => void;
+    answer = (c) => {
+      if (c.url.includes("/cloud-link")) {
+        return new Promise<Response>((res) => {
+          resolveLink = res;
+        });
+      }
+      return undefined;
+    };
+    setSite("site-a");
+    useSyncStatus();
+    setSite("site-b");
+    resolveLink(json({ link }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(getSyncStatus().link).toBeNull();
+  });
+
+  it("tracks SyncStatus.siteKey, clears stale link/summary/error immediately on site switch, and refreshes in unlinkSite()", async () => {
+    answer = (c) => {
+      if (c.url.includes("/cloud-link") && c.method === "GET") return json({ link: currentSiteIs("site-a") ? link : null });
+      if (c.url.includes("/cloud-link") && c.method === "DELETE") return json({ link: null });
+      if (c.url.includes("/v1/auth/refresh")) return json({ accessToken: "tok", user: { id: "u1", email: "a@b.com" } });
+      if (c.url.includes("/v1/auth/me")) return json({ user: { id: "u1", email: "a@b.com" } });
+      if (c.url.includes("/capabilities")) return json({ workspaceRawUpload: true, mediaSync: false, staticPublish: true, siteEnvVars: false });
+      if (c.url.includes("/manifest")) return json({ files: [] });
+      if (c.url.includes("/workspace/export") || c.url.includes("/export.zip")) return new Response("zip");
+      if (c.url.includes("/remote")) return json({ snapshot: "s".repeat(16), files: [] });
+      if (isContentExport(c)) return new Response(header);
+      return undefined;
+    };
+    let activeSlug = "site-a";
+    const currentSiteIs = (s: string) => activeSlug === s;
+    setSite("site-a");
+    await refreshSyncStatus();
+    expect(getSyncStatus().siteKey).toBe("site-a");
+    expect(getSyncStatus().link).toEqual(link);
+    expect(getSyncStatus().summary).not.toBeNull();
+
+    activeSlug = "site-b";
+    setSite("site-b");
+    const pending = refreshSyncStatus();
+    // Synchronously cleared before async linkStore.get() resolves.
+    expect(getSyncStatus().siteKey).toBe("site-b");
+    expect(getSyncStatus().link).toBeNull();
+    expect(getSyncStatus().summary).toBeNull();
+    expect(getSyncStatus().error).toBeNull();
+    await pending;
+    expect(getSyncStatus().phase).toBe("unlinked");
+
+    // unlinkSite() clears and triggers refreshSyncStatus().
+    activeSlug = "site-a";
+    setSite("site-a");
+    await refreshSyncStatus();
+    expect(getSyncStatus().link).toEqual(link);
+    activeSlug = "none";
+    await unlinkSite();
+    expect(getSyncStatus().phase).toBe("unlinked");
+    expect(getSyncStatus().link).toBeNull();
+  });
+
+  it("updates workspace preview with local:<site> while preserving previewUrl and updates store.sites baseUrl", async () => {
+    setSite("shop");
+    store.slug = "shop";
+    store.site = { id: "s1", name: "Shop", slug: "shop", defaultLocale: "en", locales: ["en"], baseUrl: "" } as typeof store.site;
+    store.sites = [{ id: "s1", name: "Shop", slug: "shop", defaultLocale: "en", locales: ["en"], baseUrl: "" }] as typeof store.sites;
+    setWorkspacePreviewStatus("local:shop", { previewUrl: "http://127.0.0.1:4321", published: false });
+    answer = (c) => {
+      if (c.url.includes("/sites/shop") && c.method === "PATCH") {
+        return json({ site: { ...store.site, baseUrl: "https://live.example" } });
+      }
+      return undefined;
+    };
+
+    const r = await runSync(mkCheck(), { publish: true });
+    expect(r.liveUrl).toBe("https://live.example");
+    expect(workspacePreviewState()).toMatchObject({
+      siteKey: "local:shop",
+      previewUrl: "http://127.0.0.1:4321",
+      liveUrl: "https://live.example",
+      published: true,
+      hasUnpublishedCode: false,
+    });
+    await vi.waitFor(() => {
+      expect(store.site?.baseUrl).toBe("https://live.example");
+      expect(store.sites[0]?.baseUrl).toBe("https://live.example");
+    });
+  });
+
+  it("still refreshes store inPlace and reports draftsPublished when a later draft fails to publish", async () => {
+    const draft1 = '{"type":"entry","data":{"id":"e1","postTypeSlug":"posts","locale":"en","status":"draft","slug":"hi","draftData":{"title":"Hi"}}}\n';
+    const draft2 = '{"type":"entry","data":{"id":"e2","postTypeSlug":"posts","locale":"en","status":"draft","slug":"two","draftData":{"title":"Two"}}}\n';
+    const localContent = parsePortableNDJSON(header + draft1 + draft2);
+    const cloudContent = parsePortableNDJSON(header);
+    setSite("shop");
+    store.slug = "shop";
+    const refreshSpy = vi.spyOn(store, "refreshInPlace").mockResolvedValue(undefined);
+    answer = (c) => {
+      if (c.url.includes("/posts/entries/e1/publish")) return json({ entry: { id: "e1", status: "published", version: 2 } });
+      if (c.url.includes("/posts/entries/e1")) return json({ entry: { id: "e1", status: "draft", version: 1 } });
+      if (c.url.includes("/posts/entries/e2")) return json({ error: { message: "Locked" } }, 423);
+      return undefined;
+    };
+    const r = await runSync(
+      mkCheck({ localContent, cloudContent, localContentRaw: header + draft1 + draft2, contentPlan: planContentSync(localContent, cloudContent, {}) }),
+      { publish: true, publishDrafts: ["e1", "e2"] },
+    );
+    expect(r.draftsPublished).toBe(1);
+    expect(r.content?.errors?.[0]).toMatch(/Could not publish local drafts/);
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    refreshSpy.mockRestore();
+  });
+
+  it("schedules sync refresh when workspaceApi.revert() completes", async () => {
+    vi.useFakeTimers();
+    setSite("shop");
+    answer = (c) => {
+      if (c.url.includes("/workspace-api/v1/revert")) return json({ initialized: true, hasPreview: false, fileCount: 1 });
+      if (c.url.includes("/cloud-link")) return json({ link: null });
+      return undefined;
+    };
+    await workspaceApi.revert("abc1234");
+    await vi.advanceTimersByTimeAsync(450);
+    expect(went("/cloud-link").length).toBeGreaterThanOrEqual(1);
   });
 });

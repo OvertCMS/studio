@@ -116,7 +116,7 @@ export const SETTINGS_INDEX: Readonly<Record<string, readonly { section: string;
   ai: [
     { section: "ai-accounts", title: "Your AI accounts", words: "accounts claude code codex antigravity opencode sign in login cli subscription" },
     { section: "providers", title: "Providers", words: "anthropic openai gemini deepseek openrouter custom model key provider" },
-    { section: "ai-keys", title: "Keys", words: "session saved keys wipe browser" },
+    { section: "ai-keys", title: "Keys", words: "session saved keys delete wipe browser" },
     { section: "ai-tools", title: "Tools", words: "schema changes approval ask first web search" },
   ],
   connect: [

@@ -5,17 +5,18 @@
  * addresses that move; now, or later for pages not yet live (Core schedules only those); a time
  * to take them down again; a change note kept with the version; and what happened afterwards.
  */
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isLocalCore } from "../desktop/desktop";
 import { sites as sitesApi } from "../lib/api";
 import { entryDiff } from "../lib/diff";
 import { publishedPathOf } from "../lib/routes";
 import { useStore, type Entry, type PublishItem, type PublishResult } from "../lib/store";
-import { isWorkspaceAvailable, useWorkspacePreview, workspaceApi } from "../lib/workspace";
-import { Badge, Button, MenuButton, cx } from "../ui/controls";
+import { isCloudRebuildNeeded, isWorkspaceAvailable, isWorkspaceForSite, useWorkspacePreview, workspaceApi, workspacePreviewState } from "../lib/workspace";
+import { Badge, Button, MenuButton, Modal, cx } from "../ui/controls";
 import { dateTimeLabel, inAnHourIn, localZone, parseInstant, validZone } from "../ui/dates";
 import { Icon } from "../ui/Icon";
 import { LocaleTag } from "../shell/LocaleTag";
+import { Confirm } from "./settings/kit";
 import "../styles/pages.css";
 
 export const KIND_LABEL = { new: "New", changed: "Changed", deleted: "Deleted" } as const;
@@ -50,7 +51,7 @@ export function inADay(from?: string): string {
   return new Date(Math.ceil((base + 24 * 60 * 60 * 1000) / quarter) * quarter).toISOString();
 }
 
-export type QueueResult = PublishResult & { scheduled?: number; unpublished?: number; at?: string; codePublished?: boolean; codeError?: string };
+export type QueueResult = PublishResult & { scheduled?: number; at?: string; codePublished?: boolean; rebuilt?: boolean; codeError?: string };
 
 /**
  * Chooses what is newly offered: a change starts chosen, a page that was taken down does not, also
@@ -69,13 +70,19 @@ export function offer(chosen: ReadonlySet<string>, seen: Map<string, boolean>, i
   return next;
 }
 
+/** Said when the content went through and the site itself did not build. The builder's own words are in the log. */
+const BUILD_FAILED = "The site could not be built, so your live site did not change.";
+
 /** The queue's state: what is chosen, when, the redirects offered, and publishing it. */
 export function usePublishQueue(active: boolean) {
   const s = useStore();
   const wsPreview = useWorkspacePreview();
   const items = s.pending;
-  const hasCodeChanges = isWorkspaceAvailable() && wsPreview.hasUnpublishedCode;
+  const matchesSite = isWorkspaceForSite(wsPreview, s.slug);
+  const hasCodeChanges = isWorkspaceAvailable() && matchesSite && wsPreview.hasUnpublishedCode;
+  const needsRebuild = isWorkspaceAvailable() && isCloudRebuildNeeded(wsPreview, s.slug);
   const [includeCode, setIncludeCode] = useState(true);
+  const [includeRebuild, setIncludeRebuild] = useState(true);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<QueueResult | null>(null);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
@@ -104,8 +111,9 @@ export function usePublishQueue(active: boolean) {
     [ids, s.getTick()],
   );
   // Every change but a page taken down starts chosen; redirects are offered for every moved address. Waits for the
-  // site to load, so a queue opened on a fresh page does not start from an empty list.
-  useEffect(() => {
+  // site to load, so a queue opened on a fresh page does not start from an empty list. Before paint, so
+  // the button never shows a count of none first.
+  useLayoutEffect(() => {
     if (!active) {
       seeded.current = false;
       return;
@@ -117,6 +125,7 @@ export function usePublishQueue(active: boolean) {
     seen.clear();
     setChosen(offer(new Set(), seen, items));
     setIncludeCode(true);
+    setIncludeRebuild(true);
     setRedirects(new Set(moved.map((m) => m.id)));
     setWhen("now");
     setAt(inAnHour(zone));
@@ -137,7 +146,7 @@ export function usePublishQueue(active: boolean) {
   const selected = items.filter((i) => chosen.has(i.entry.id));
   // "All" is every change; a page that was taken down is chosen on its own.
   const changes = items.filter((i) => !i.takenDown);
-  const all = changes.length > 0 || hasCodeChanges ? changes.every((i) => chosen.has(i.entry.id)) && (!hasCodeChanges || includeCode) : null;
+  const all = changes.length > 0 || hasCodeChanges || needsRebuild ? changes.every((i) => chosen.has(i.entry.id)) && (!hasCodeChanges || includeCode) && (!needsRebuild || includeRebuild) : null;
   const toggle = (id: string) => {
     const next = new Set(chosen);
     if (next.has(id)) next.delete(id);
@@ -145,9 +154,11 @@ export function usePublishQueue(active: boolean) {
     setChosen(next);
   };
   const toggleCode = () => setIncludeCode((v) => !v);
+  const toggleRebuild = () => setIncludeRebuild((v) => !v);
   const toggleAll = () => {
     setChosen(all ? new Set() : new Set([...chosen, ...changes.map((i) => i.entry.id)]));
     if (hasCodeChanges) setIncludeCode(!all);
+    if (needsRebuild) setIncludeRebuild(!all);
   };
   const toggleRedirect = (id: string) => {
     const next = new Set(redirects);
@@ -164,7 +175,6 @@ export function usePublishQueue(active: boolean) {
     const t = parseInstant(until);
     return t === null ? null : new Date(t).toISOString();
   };
-  const unpublishable = selected.filter((i) => i.kind === "changed" && s.can("entry:publish", i.entry.postType));
 
   const publish = async () => {
     setBusy(true);
@@ -207,12 +217,12 @@ export function usePublishQueue(active: boolean) {
           }
         }
       }
-      const shouldBuildLive = isWorkspaceAvailable() && r.failed.length === 0 && ((selected.length > 0) || (hasCodeChanges && includeCode));
+      const shouldBuildLive = isWorkspaceAvailable() && r.failed.length === 0 && ((selected.length > 0) || (hasCodeChanges && includeCode) || (needsRebuild && includeRebuild));
       if (shouldBuildLive) {
         try {
-          const buildRes = await workspaceApi.build("publish", { forceRebuild: selected.length > 0 });
+          const buildRes = await workspaceApi.build("publish", { forceRebuild: selected.length > 0 || (needsRebuild && includeRebuild) });
           if (buildRes.ok) {
-            r = { ...r, codePublished: hasCodeChanges && includeCode };
+            r = { ...r, codePublished: hasCodeChanges && includeCode, rebuilt: needsRebuild && includeRebuild };
           } else {
             r = { ...r, codeError: buildRes.error || buildRes.output || "Could not build the live site." };
           }
@@ -222,41 +232,19 @@ export function usePublishQueue(active: boolean) {
       }
       setResult(r);
       if (r.failed.length === 0 && !r.codeError) {
-        const liveUrl = wsPreview.liveUrl || s.site?.baseUrl;
+        const curWs = workspacePreviewState();
+        const liveUrl = (isWorkspaceForSite(curWs, s.slug) ? curWs.liveUrl : null) || s.site?.baseUrl;
         if (isLocalCore()) s.toast("Published on this computer. It is not online yet.", "success");
         else s.toast("Published.", "success", liveUrl ? { href: { label: "View site", url: liveUrl } } : {});
       } else if (r.codeError) {
-        s.toast(r.codeError, "error");
+        s.toast(BUILD_FAILED, "error");
       }
     } finally {
       setBusy(false);
     }
   };
 
-  /** Takes the chosen published entries off the site; their drafts stay. */
-  const unpublish = async () => {
-    setBusy(true);
-    const failed: PublishResult["failed"] = [];
-    let done = 0;
-    try {
-      for (const i of unpublishable) {
-        try {
-          await s.unpublish(i.entry.id);
-          done++;
-        } catch (err) {
-          failed.push({ entry: i.entry, message: err instanceof Error ? err.message : String(err) });
-        }
-      }
-      setResult({ published: [], deleted: [], failed, unpublished: done });
-      if (failed.length === 0 && done > 0 && isWorkspaceAvailable()) {
-        void workspaceApi.build("publish", { forceRebuild: true }).catch(() => undefined);
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return { items, selected, chosen, all, toggle, toggleAll, hasCodeChanges, includeCode, toggleCode, when: schedulable ? when : "now", setWhen, zone, at, setAt, until, setUntil, note, setNote, moved, redirects, toggleRedirect, problem, schedulable, laterable, unpublishable, busy, result, setResult, publish, unpublish };
+  return { items, selected, chosen, all, toggle, toggleAll, hasCodeChanges, includeCode, toggleCode, needsRebuild, includeRebuild, toggleRebuild, when: schedulable ? when : "now", setWhen, zone, at, setAt, until, setUntil, note, setNote, moved, redirects, toggleRedirect, problem, schedulable, laterable, busy, result, setResult, publish };
 }
 export type Queue = ReturnType<typeof usePublishQueue>;
 
@@ -266,7 +254,7 @@ export { entryDiff, type FieldChange } from "../lib/diff";
 
 function Diff({ entry }: { entry: Entry }) {
   const changes = entryDiff(entry);
-  if (changes.length === 0) return <p className="muted small diff-none">Only its order or hidden details changed.</p>;
+  if (changes.length === 0) return <p className="muted">Only its order or hidden details changed.</p>;
   return (
     <table className="htable diff-table" data-diff={entry.id}>
       <tbody>
@@ -287,107 +275,92 @@ function Diff({ entry }: { entry: Entry }) {
 
 // The list -------------------------------------------------------------------------------------
 
-/**
- * The staged changes, with a checkbox each; `diff` lets each row open what changed (open from the
- * start when there are three or fewer); `onOpen` shows an entry.
- */
-export function QueueList({ q, onOpen, diff = false }: { q: Queue; onOpen?: (e: Entry) => void; diff?: boolean }) {
+/** The staged changes, with a checkbox each. A row opens what changed; `onOpen` shows an entry on the canvas. */
+export function QueueList({ q, onOpen }: { q: Queue; onOpen: (e: Entry) => void }) {
   const s = useStore();
-  const [open, setOpen] = useState<Set<string>>(() => new Set(diff && q.items.length <= 3 ? q.items.filter((i) => i.kind !== "deleted").map((i) => i.entry.id) : []));
+  const [viewing, setViewing] = useState<Entry | null>(null);
+  const [removing, setRemoving] = useState<Entry | null>(null);
   return (
-    <ul className={cx("publish-list", diff && "with-diff")} data-publish-list>
-      {q.items.map((item) => {
-        const { entry, kind } = item;
-        const fix = q.problem(item);
-        const expanded = open.has(entry.id);
-        return (
-          <li key={entry.id} className={cx("publish-row", !q.chosen.has(entry.id) && "unchosen", expanded && "expanded")}>
-            <div className="publish-line">
-              <input type="checkbox" checked={q.chosen.has(entry.id)} onChange={() => q.toggle(entry.id)} aria-label={`Publish ${s.label(entry)}${item.takenDown ? " again" : ""}`} data-publish-pick={entry.id} />
-              <Badge tone={kind === "deleted" ? "danger" : kind === "new" ? "draft" : "changed"}>{item.takenDown ? "Taken down" : KIND_LABEL[kind]}</Badge>
-              {diff && kind !== "deleted" ? (
-                <button
-                  type="button"
-                  className="publish-name publish-toggle"
-                  aria-expanded={expanded}
-                  onClick={() => {
-                    const next = new Set(open);
-                    if (expanded) next.delete(entry.id);
-                    else next.add(entry.id);
-                    setOpen(next);
-                  }}
-                  data-publish-diff={entry.id}
-                >
-                  <Icon name="chevron" size={12} className="publish-chevron" />
-                  {s.label(entry)}<LocaleTag entry={entry} /> <small>{s.postType(entry.postType)?.singularName}</small>
-                </button>
-              ) : (
-                <span className="publish-name">
-                  {s.label(entry)}<LocaleTag entry={entry} /> <small>{s.postType(entry.postType)?.singularName}</small>
-                </span>
-              )}
-              {fix && (
-                <>
-                  <span className="publish-msg">{fix}</span>
-                  {onOpen && (
-                    <Button size="sm" kind="outline" onClick={() => onOpen(entry)}>
-                      Fix
-                    </Button>
-                  )}
-                </>
-              )}
-              {kind === "changed" && s.can("entry:publish", entry.postType) && (
-                <MenuButton
-                  title="More"
-                  items={[
-                    ...(onOpen ? [{ label: "Open", icon: "external", onSelect: () => onOpen(entry) }] : []),
-                    {
-                      label: "Take it off the site",
-                      icon: "eye-off",
-                      danger: true,
-                      onSelect: () =>
-                        void s.unpublish(entry.id).then(
-                          () => s.toast(`${s.label(entry)} is off the site. Its draft stays.`, "info"),
-                          (err: unknown) => s.toast(err instanceof Error ? err.message : "Could not unpublish.", "error"),
-                        ),
-                    },
-                  ]}
-                />
-              )}
-            </div>
-            {expanded && <Diff entry={entry} />}
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      <ul className="publish-list" data-publish-list>
+        {q.items.map((item) => {
+          const { entry, kind } = item;
+          const fix = q.problem(item);
+          const name = (
+            <>
+              {s.label(entry)}
+              <LocaleTag entry={entry} /> <small>{s.postType(entry.postType)?.singularName}</small>
+            </>
+          );
+          return (
+            <li key={entry.id} className={cx("publish-row", !q.chosen.has(entry.id) && "unchosen")}>
+              <div className="publish-line">
+                <input type="checkbox" checked={q.chosen.has(entry.id)} onChange={() => q.toggle(entry.id)} aria-label={`Publish ${s.label(entry)}${item.takenDown ? " again" : ""}`} data-publish-pick={entry.id} />
+                {kind === "deleted" ? (
+                  <span className="publish-name">{name}</span>
+                ) : (
+                  <button type="button" className="publish-name publish-open" onClick={() => setViewing(entry)} aria-haspopup="dialog" data-tip="See what changed" data-publish-diff={entry.id}>
+                    {name}
+                  </button>
+                )}
+                {fix && <span className="publish-msg">{fix}</span>}
+                {fix && s.pathOf(entry) && (
+                  <Button size="sm" kind="outline" onClick={() => onOpen(entry)}>
+                    Fix
+                  </Button>
+                )}
+                <Badge tone={kind === "deleted" ? "danger" : kind === "new" ? "draft" : "changed"}>{item.takenDown ? "Taken down" : KIND_LABEL[kind]}</Badge>
+                {kind === "changed" && s.can("entry:publish", entry.postType) ? (
+                  <MenuButton
+                    title={`More for ${s.label(entry)}`}
+                    kind="quiet"
+                    items={[
+                      ...(s.pathOf(entry) ? [{ label: "Show on the canvas", icon: "eye", onSelect: () => onOpen(entry) }] : []),
+                      { label: "Take it off the site", icon: "eye-off", danger: true, onSelect: () => setRemoving(entry), data: { "data-publish-take-down": entry.id } },
+                    ]}
+                  />
+                ) : (
+                  <span className="publish-no-menu" aria-hidden="true" />
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      {viewing && (
+        <Modal title={`Changes to ${s.label(viewing)}`} onClose={() => setViewing(null)} width={640}>
+          <Diff entry={viewing} />
+        </Modal>
+      )}
+      {removing && (
+        <Confirm
+          title={`Take ${s.label(removing)} off the site?`}
+          action="Take it off"
+          onClose={() => setRemoving(null)}
+          onConfirm={async () => {
+            try {
+              await s.unpublish(removing.id);
+              s.toast(`${s.label(removing)} is off the site. Its draft stays.`, "info");
+            } catch (err) {
+              s.toast(err instanceof Error ? err.message : "Could not take it off the site.", "error");
+            }
+            setRemoving(null);
+          }}
+        >
+          Visitors can no longer open it. Its draft stays here, so you can publish it again.
+        </Confirm>
+      )}
+    </>
   );
 }
 
-/** All or some; the redirects offered; now or later (`schedule`). */
-export function QueueOptions({ q, select = true, schedule = true }: { q: Queue; select?: boolean; schedule?: boolean }) {
+/** The redirects offered; now or later; when to take it down; a note. */
+export function QueueOptions({ q }: { q: Queue }) {
   // Core wants scheduled times at least 30 seconds ahead.
   const soon = new Date(Date.now() + 60_000).toISOString();
-  useEffect(() => {
-    if (schedule) void loadPicker();
-  }, [schedule]);
+  useEffect(() => void loadPicker(), []);
   return (
     <>
-      {select && q.all !== null && (
-        <div className="publish-select">
-          <label className="check-line">
-            <input
-              type="checkbox"
-              checked={q.all}
-              ref={(el) => {
-                if (el) el.indeterminate = !q.all && q.selected.length > 0;
-              }}
-              onChange={q.toggleAll}
-              data-publish-all
-            />
-            <span>{q.all ? "All changes" : `${q.selected.length} chosen`}</span>
-          </label>
-        </div>
-      )}
       {q.moved.length > 0 && q.when === "now" && (
         <div className="publish-redirects">
           <p className="field-label">Addresses that change</p>
@@ -401,59 +374,60 @@ export function QueueOptions({ q, select = true, schedule = true }: { q: Queue; 
           ))}
         </div>
       )}
-      {schedule && (
-        <div className="publish-options">
-          <div className="publish-opt">
-            <span className="publish-opt-label">When</span>
-            <div className="publish-when" role="radiogroup" aria-label="When">
-              <label className="check-line">
-                <input type="radio" name="when" checked={q.when === "now"} onChange={() => q.setWhen("now")} />
-                <span>Now</span>
-              </label>
-              <label className={cx("check-line", !q.schedulable && "disabled")} data-tip={q.schedulable ? undefined : "Live pages publish their changes now"}>
-                <input type="radio" name="when" checked={q.when === "later"} disabled={!q.schedulable} onChange={() => q.setWhen("later")} data-schedule />
-                <span>Later</span>
-              </label>
-              {q.when === "later" && (
-                <Suspense fallback={<span className="select-trigger select-field date-trigger unset" />}>
-                  <DateTimePicker value={q.at} onChange={q.setAt} timeZone={q.zone} min={soon} label="Publish at" data-schedule-at="" />
-                </Suspense>
-              )}
-            </div>
-          </div>
-          <div className="publish-opt">
+      <div className="publish-options">
+        <div className="publish-opt">
+          <span className="publish-opt-label">When</span>
+          <div className="publish-when" role="radiogroup" aria-label="When">
             <label className="check-line">
-              <input type="checkbox" checked={Boolean(q.until)} onChange={(e) => q.setUntil(e.target.checked ? inADay(q.when === "later" ? q.at : undefined) : "")} data-takedown />
-              <span>Take down at</span>
+              <input type="radio" name="when" checked={q.when === "now"} onChange={() => q.setWhen("now")} />
+              <span>Now</span>
             </label>
-            {q.until && (
+            <label className={cx("check-line", !q.schedulable && "disabled")} data-tip={q.schedulable ? undefined : "Live pages publish their changes now"}>
+              <input type="radio" name="when" checked={q.when === "later"} disabled={!q.schedulable} onChange={() => q.setWhen("later")} data-schedule />
+              <span>Later</span>
+            </label>
+            {q.when === "later" && (
               <Suspense fallback={<span className="select-trigger select-field date-trigger unset" />}>
-                <DateTimePicker value={q.until} onChange={q.setUntil} timeZone={q.zone} min={q.when === "later" ? q.at : soon} label="Take down at" data-takedown-at="" />
+                <DateTimePicker value={q.at} onChange={q.setAt} timeZone={q.zone} min={soon} label="Publish at" data-schedule-at="" />
               </Suspense>
             )}
           </div>
-          <div className="publish-opt">
-            <label className="publish-opt-label" htmlFor="publish-note">
-              Note
-            </label>
-            <input id="publish-note" className="input" value={q.note} maxLength={500} placeholder="What changed, for the history (optional)" onChange={(e) => q.setNote(e.target.value)} data-publish-note />
-          </div>
-          {q.when === "later" && q.laterable.length < q.selected.length && (
-            <p className="muted small" data-schedule-skip="">
-              {q.selected.length - q.laterable.length} {q.selected.length - q.laterable.length === 1 ? "change is" : "changes are"} to live pages or deletions: those publish now only, so they wait here.
-            </p>
+        </div>
+        <div className="publish-opt">
+          <label className="check-line">
+            <input type="checkbox" checked={Boolean(q.until)} onChange={(e) => q.setUntil(e.target.checked ? inADay(q.when === "later" ? q.at : undefined) : "")} data-takedown />
+            <span>Take down at</span>
+          </label>
+          {q.until && (
+            <Suspense fallback={<span className="select-trigger select-field date-trigger unset" />}>
+              <DateTimePicker value={q.until} onChange={q.setUntil} timeZone={q.zone} min={q.when === "later" ? q.at : soon} label="Take down at" data-takedown-at="" />
+            </Suspense>
           )}
         </div>
-      )}
+        <div className="publish-opt">
+          <label className="publish-opt-label" htmlFor="publish-note">
+            Note
+          </label>
+          <input id="publish-note" className="input" value={q.note} maxLength={500} placeholder="What changed, for the history (optional)" onChange={(e) => q.setNote(e.target.value)} data-publish-note />
+        </div>
+        {q.when === "later" && q.laterable.length < q.selected.length && (
+          <p className="muted small" data-schedule-skip="">
+            {q.selected.length - q.laterable.length === 1 ? "1 change to a live page or a deletion cannot be scheduled. It stays here." : `${q.selected.length - q.laterable.length} changes to live pages or deletions cannot be scheduled. They stay here.`}
+          </p>
+        )}
+      </div>
     </>
   );
 }
 
-export function publishLabel(q: Queue): string {
-  if (q.busy) return q.when === "later" ? "Scheduling…" : "Publishing…";
-  if (q.when === "later") return `Schedule ${q.laterable.length} ${q.laterable.length === 1 ? "change" : "changes"}`;
-  const n = q.items.length;
-  return `Publish ${q.all ? "" : `${q.selected.length} of `}${n} ${n === 1 ? "change" : "changes"}`;
+const changesOf = (n: number) => `${n} ${n === 1 ? "change" : "changes"}`;
+
+/** The dialog's action, naming its outcome: "Publish 3 changes live". `n` counts every chosen change. */
+export function publishLabel(q: Queue, n: number, here: boolean): string {
+  if (q.when === "later") return q.busy ? "Scheduling…" : `Schedule ${changesOf(q.laterable.length)}`;
+  if (q.busy) return "Publishing…";
+  if (n === 0) return here ? "Publish on this computer" : "Publish live";
+  return here ? `Publish ${changesOf(n)} on this computer` : `Publish ${changesOf(n)} live`;
 }
 
 /** What publishing did. */
@@ -463,21 +437,29 @@ export function QueueResultView({ result, onOpen }: { result: QueueResult; onOpe
   const count = result.published.length + result.deleted.length;
   const building = s.canvas.capabilities.buildInfo;
   const here = isLocalCore();
-  const done = [count > 0 && `${count} ${count === 1 ? "content change" : "content changes"}`, result.codePublished && "your site design changes"].filter(Boolean).join(" and ");
+  const done = [
+    count > 0 && `${count} ${count === 1 ? "content change" : "content changes"}`,
+    result.codePublished && "your site design changes",
+    result.rebuilt && "your site settings changes",
+  ]
+    .filter(Boolean)
+    .join(" and ");
   const text =
     result.codeError
-      ? `Site build failed: ${result.codeError}`
+      ? `${count > 0 ? `${changesOf(count)} published. ` : ""}${BUILD_FAILED}`
       : result.scheduled !== undefined
         ? `${result.scheduled} ${result.scheduled === 1 ? "change goes" : "changes go"} live on ${dateTimeLabel(Date.parse(result.at!), siteZone(s.site?.timezone))}.`
-        : result.unpublished !== undefined
-          ? `${result.unpublished} ${result.unpublished === 1 ? "entry is" : "entries are"} off the site. Their drafts stay.`
-          : here
+        : here
             ? `${done ? `Published on this computer: ${done}. ` : ""}Nothing went online. To update your live site, use Publish at the top of the window.`
-          : count === 0 && result.codePublished
-            ? "Site design changes are live."
-            : result.codePublished
-              ? `${count} ${count === 1 ? "content change" : "content changes"} and your site design changes are live.`
-              : `${count} ${count === 1 ? "change is" : "changes are"} live in OvertCMS.${building ? "" : " The site shows them after its next build."}`;
+            : count === 0 && result.codePublished && result.rebuilt
+              ? "Site design and settings changes are live."
+              : count === 0 && result.codePublished
+                ? "Site design changes are live."
+                : count === 0 && result.rebuilt
+                  ? "Live site rebuilt with your updated settings."
+                  : result.codePublished || result.rebuilt
+                    ? `${count} ${count === 1 ? "content change" : "content changes"} and your site updates are live.`
+                    : `${count} ${count === 1 ? "change is" : "changes are"} live in OvertCMS.${building ? "" : " The site shows them after its next build."}`;
   return (
     <>
       <div className="publish-done" data-publish-result={ok ? "ok" : "failed"}>

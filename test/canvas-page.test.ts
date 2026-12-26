@@ -56,14 +56,19 @@ describe.skipIf(!CHROME)("the Canvas's script in a page", () => {
     await page?.close();
     posted = [];
     page = await browser.newPage({ viewport: { width: 900, height: 700 } });
-    const config = JSON.stringify({ id: "t", key: "k", post: `${base}/post`, root: "" });
+    const config = JSON.stringify({ id: "t", key: "k", cap: "test-cap", post: `${base}/post`, root: "" });
     // The picker's panel sits in a closed shadow root: opened here so the test can press its buttons.
     await page.addInitScript(`{const a=Element.prototype.attachShadow;Element.prototype.attachShadow=function(){return a.call(this,{mode:"open"})}}`);
     await page.addInitScript(readFileSync("src-tauri/src/canvas.js", "utf8").replace("__OVERT_CANVAS__", config));
     await page.goto(base);
   }, 30_000);
 
-  const canvas = <T = string>(call: string) => page.evaluate(`window.__overtCanvas.${call}`) as Promise<T>;
+  const canvas = async <T = string>(call: string): Promise<T> => {
+    const raw = await page.evaluate(`window.__overtCanvas.__eval("test-cap",function(){return window.__overtCanvas.${call};})`);
+    const parsed = JSON.parse(raw as string) as { ok: boolean; value: T; error?: string };
+    if (!parsed.ok) throw new Error(parsed.error || "Canvas call failed");
+    return parsed.value;
+  };
   const picked = async () => {
     await expect.poll(() => posted.find((m) => m.type === "point"), { timeout: 5000 }).toBeTruthy();
     return posted.find((m) => m.type === "point")!.info as unknown as Record<string, any>;

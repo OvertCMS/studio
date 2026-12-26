@@ -17,7 +17,7 @@ import { fromB64, toB64, webauthnSupported } from "../lib/webauthn";
 import { navigate } from "../router";
 import { Confirm } from "../pages/settings/kit";
 import { Avatar } from "../ui/Avatar";
-import { Button, FieldShell, Popover, cx } from "../ui/controls";
+import { Button, FieldShell, Popover, Skeleton, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { clearCloudRuntime } from "./cloudSession";
 import { setUiTheme, uiTheme, type UiTheme } from "./uiTheme";
@@ -103,7 +103,7 @@ export function AccountMenu() {
         )}
         <span className="account-name">
           {name}
-          {role && <span className="account-role"> · {role}</span>}
+          {role && <span className="account-role">{role}</span>}
         </span>
         <Icon name="chevron-down" size={14} className="account-more" />
       </button>
@@ -219,7 +219,7 @@ export function AccountMenu() {
           {isCloudMode() && cloud.activeProject?.adminUrl && /^https?:\/\//i.test(cloud.activeProject.adminUrl) && (
             <a className="menu-item" href={cloud.activeProject.adminUrl} target="_blank" rel="noreferrer" onClick={close} data-open-default-admin="">
               <Icon name="globe" size={16} />
-              <span>Open Default Admin</span>
+              <span>Open content admin</span>
               <Icon name="external" size={14} className="menu-chevron" />
             </a>
           )}
@@ -354,6 +354,7 @@ export function SecurityKeysBody({ onDone }: { onDone?: () => void }) {
   const [label, setLabel] = useState("Security key");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState<WebAuthnCredential | null>(null);
   const supported = webauthnSupported();
   const load = () =>
     auth.keys().then(
@@ -398,7 +399,7 @@ export function SecurityKeysBody({ onDone }: { onDone?: () => void }) {
       if (!cred) throw new Error("No security key answered.");
       const r = cred.response as AuthenticatorAttestationResponse;
       const spki = r.getPublicKey();
-      if (!spki) throw new Error("This key did not share a public key Core can use (it needs ES256).");
+      if (!spki) throw new Error("This security key is not supported. Try another one.");
       await auth.keyFinish({
         label: label.trim() || "Security key",
         credentialId: toB64(cred.rawId),
@@ -420,8 +421,21 @@ export function SecurityKeysBody({ onDone }: { onDone?: () => void }) {
 
   return (
     <div className="form" data-keys>
+      {removing && (
+        <Confirm
+          title={`Remove ${removing.label || "this security key"}?`}
+          action="Remove key"
+          onClose={() => setRemoving(null)}
+          onConfirm={async () => {
+            await remove(removing);
+            setRemoving(null);
+          }}
+        >
+          It can no longer confirm your sign-ins. You can add it again later.
+        </Confirm>
+      )}
       {keys === null && !error ? (
-        <p className="muted">Loading…</p>
+        <Skeleton rows={2} />
       ) : keys && keys.length > 0 ? (
         <ul className="key-list">
           {keys.map((k) => (
@@ -429,12 +443,9 @@ export function SecurityKeysBody({ onDone }: { onDone?: () => void }) {
               <Icon name="lock" size={16} />
               <span>
                 <strong>{k.label || "Security key"}</strong>
-                <small className="muted">
-                  Added {new Date(k.createdAt).toLocaleDateString()}
-                  {k.lastUsedAt ? ` · last used ${new Date(k.lastUsedAt).toLocaleDateString()}` : ""}
-                </small>
+                <small className="muted">{k.lastUsedAt ? `Last used ${new Date(k.lastUsedAt).toLocaleDateString()}` : `Added ${new Date(k.createdAt).toLocaleDateString()}, not used yet`}</small>
               </span>
-              <Button kind="ghost" size="sm" icon="trash" data-tip="Remove" aria-label={`Remove ${k.label || "security key"}`} disabled={busy} onClick={() => void remove(k)} />
+              <Button kind="ghost" size="sm" icon="trash" data-tip="Remove" aria-label={`Remove ${k.label || "security key"}`} disabled={busy} onClick={() => setRemoving(k)} />
             </li>
           ))}
         </ul>

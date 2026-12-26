@@ -12,13 +12,12 @@ import { trashOpenSite } from "../shell/site";
 import { AI_SETTINGS, SITE_SETTINGS, aiSettingsFor, siteSettingsFor } from "../lib/surfaces";
 import type { Redirect, SiteInfo } from "../lib/types";
 import { rebaseDraft, useUnsaved } from "../lib/unsaved";
-import { isWorkspaceAvailable, refreshPreview, workspaceApi } from "../lib/workspace";
+import { isWorkspaceAvailable, markCloudRebuildNeeded, refreshPreview, workspaceApi } from "../lib/workspace";
 import { cloudLinkAvailable } from "../lib/sync/cloudLink";
 import { useSyncStatus } from "../lib/sync/engine";
-import { desktop, isLocalCore } from "../desktop/desktop";
-import { Button, Empty, FieldShell, HelpTip, Modal, TextInput, cx } from "../ui/controls";
+import { isLocalCore } from "../desktop/desktop";
+import { Button, Empty, ExternalLink, FieldShell, Modal, NoMatch, TextInput } from "../ui/controls";
 import { TimeZoneSelect } from "../ui/TimeZoneSelect";
-import { Icon } from "../ui/Icon";
 import { LanguagesField } from "../ui/LanguageSelect";
 import { Select } from "../ui/Select";
 import { ImportDialog, ImportDrop, exportSite } from "./ImportPreview";
@@ -26,7 +25,7 @@ import { ApiKeySettings } from "./settings/ApiKeys";
 import { DomainsSettings } from "./settings/Domains";
 import { EnvVarsSettings } from "./settings/EnvVars";
 import { McpConnect } from "./settings/McpConnect";
-import { Confirm, Facts, Loading, Section, Time, cancelled, errorText, useLoad } from "./settings/kit";
+import { Confirm, Facts, Loading, Row, Section, Time, cancelled, errorText, useLoad } from "./settings/kit";
 import { VisibilitySettings } from "./settings/Visibility";
 import { WebhookSettings } from "./settings/Webhooks";
 import "../styles/pages.css";
@@ -51,7 +50,7 @@ function General() {
   const from = useRef({ slug: site?.slug, values: draft });
   const [busy, setBusy] = useState(false);
   const [issues, setIssues] = useState<Record<string, string>>({});
-  const [trashStep, setTrashStep] = useState<"closed" | "warn" | "verify">("closed");
+  const [trashing, setTrashing] = useState(false);
   const [trashConfirmSlug, setTrashConfirmSlug] = useState("");
   const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
@@ -93,6 +92,7 @@ function General() {
       store.site = next;
       store.sites = store.sites.map((x) => (x.slug === next.slug ? { ...x, ...next } : x));
       store.emit();
+      markCloudRebuildNeeded();
       void refreshPreview({ content: true });
       store.toast("Saved.", "success");
     } catch (err) {
@@ -111,7 +111,7 @@ function General() {
     try {
       await trashOpenSite(site.slug);
       store.toast(`Moved ${site.name} to Trash.`, "success");
-      setTrashStep("closed");
+      setTrashing(false);
     } catch (err) {
       if (!cancelled(err)) setTrashError(errorText(err));
     } finally {
@@ -120,12 +120,12 @@ function General() {
   };
   return (
     <>
-      <Section title="Site" id="general" meta={<span className="mono muted">{site.slug}</span>}>
+      <Section title="Site" id="general" meta={<span className="mono muted">{site.slug}</span>} desc="The name, address and languages of this site.">
         <fieldset className="fset fields" disabled={!can}>
           <FieldShell label="Name" htmlFor="site-name" error={issues.name}>
             <TextInput id="site-name" value={name} onChange={(v) => edit({ name: v ?? "" })} maxLength={200} />
           </FieldShell>
-          <FieldShell label="Address" htmlFor="site-url" help="Where the site is published. Studio finds the site's canvas page here." error={issues.baseUrl}>
+          <FieldShell label="Address" htmlFor="site-url" help="Where visitors find the published site." error={issues.baseUrl}>
             <TextInput id="site-url" className="mono" value={baseUrl} onChange={(v) => edit({ baseUrl: v ?? "" })} type="url" placeholder="https://example.com" />
           </FieldShell>
           <FieldShell label="Time zone" htmlFor="site-tz" help="Scheduled publishing and the site's dates use it." error={issues.timezone}>
@@ -162,10 +162,9 @@ function General() {
           </Button>
         </div>
       )}
-      <Section title="Details" id="facts">
+      <Section title="Details" id="facts" desc="When this site was created and last changed.">
         <Facts
           rows={[
-            ["Schema", <span className="num">{`version ${site.schemaVersion ?? 0}`}</span>],
             ["Created", <Time iso={site.createdAt} date />],
             ["Updated", <Time iso={site.updatedAt} />],
           ]}
@@ -178,26 +177,15 @@ function General() {
           <Section
             title="Move site to trash"
             id="danger"
-            desc={
-              isLocalCore() ? (
-                <>
-                  Moves <span className="mono">{site.slug}</span> and its local files to Trash on this computer. You can restore it or delete it permanently anytime in Settings → Trash.
-                </>
-              ) : (
-                <>
-                  Takes <span className="mono">{site.slug}</span> offline immediately (live address, Delivery API, and Agent API disabled) and keeps it recoverable in Settings → Trash for 30 days. Other sites in this project are unaffected.
-                </>
-              )
-            }
+            desc={isLocalCore() ? "You can restore it from Settings, Trash at any time." : "Takes the site offline. You can restore it from Settings, Trash for 30 days."}
             actions={
               <Button
-                size="sm"
                 kind="danger"
                 icon="trash"
                 onClick={() => {
                   setTrashConfirmSlug("");
                   setTrashError(null);
-                  setTrashStep("warn");
+                  setTrashing(true);
                 }}
                 data-site-trash=""
               >
@@ -205,64 +193,19 @@ function General() {
               </Button>
             }
           />
-          {trashStep === "warn" && (
+          {trashing && (
             <Modal
               title={`Move ${site.name} to trash?`}
-              onClose={() => setTrashStep("closed")}
-              width={440}
-              footer={
-                <>
-                  <Button kind="ghost" onClick={() => setTrashStep("closed")}>
-                    Cancel
-                  </Button>
-                  <Button
-                    kind="danger"
-                    onClick={() => {
-                      setTrashConfirmSlug("");
-                      setTrashError(null);
-                      setTrashStep("verify");
-                    }}
-                    data-site-trash-continue=""
-                  >
-                    Continue
-                  </Button>
-                </>
-              }
-            >
-              <p className="muted">
-                {isLocalCore() ? (
-                  <>
-                    <span className="mono">{site.slug}</span> will be moved to Trash on this computer. Your content and files stay recoverable anytime from Settings → Trash until you permanently delete them.
-                  </>
-                ) : (
-                  <>
-                    The live site and all API endpoints for <span className="mono">{site.slug}</span> will turn off immediately. You can restore it from Settings → Trash within 30 days. Other sites in this project stay unaffected.
-                  </>
-                )}
-              </p>
-            </Modal>
-          )}
-          {trashStep === "verify" && (
-            <Modal
-              title={`Confirm moving ${site.name} to trash`}
               onClose={() => {
-                if (!trashBusy) setTrashStep("closed");
+                if (!trashBusy) setTrashing(false);
               }}
               width={440}
               footer={
                 <>
-                  <Button kind="ghost" disabled={trashBusy} onClick={() => setTrashStep("warn")}>
-                    Back
-                  </Button>
-                  <Button kind="ghost" disabled={trashBusy} onClick={() => setTrashStep("closed")}>
+                  <Button kind="ghost" disabled={trashBusy} onClick={() => setTrashing(false)}>
                     Cancel
                   </Button>
-                  <Button
-                    kind="danger"
-                    disabled={trashBusy || trashConfirmSlug.trim() !== site.slug}
-                    onClick={() => void moveToTrash()}
-                    data-site-trash-confirm=""
-                  >
+                  <Button kind="danger" disabled={trashBusy || trashConfirmSlug.trim() !== site.slug} onClick={() => void moveToTrash()} data-site-trash-confirm="">
                     {trashBusy ? "Moving…" : "Move to trash"}
                   </Button>
                 </>
@@ -275,17 +218,12 @@ function General() {
                 }}
               >
                 <p className="muted">
-                  To confirm moving <span className="mono">{site.slug}</span> to Trash, type <strong className="mono">{site.slug}</strong> below.
+                  {isLocalCore()
+                    ? "The site and its files move to Trash on this computer. They stay there until you restore the site or delete it permanently."
+                    : "Visitors, and anything that reads this site's content, lose access at once. After 30 days in Trash the site is deleted permanently. Other sites in this project are not affected."}
                 </p>
                 <FieldShell label={`Type "${site.slug}" to confirm`} htmlFor="trash-site-confirm" error={trashError ?? undefined}>
-                  <TextInput
-                    id="trash-site-confirm"
-                    className="mono"
-                    value={trashConfirmSlug}
-                    onChange={(v) => setTrashConfirmSlug(v ?? "")}
-                    placeholder={site.slug}
-                    autoFocus
-                  />
+                  <TextInput id="trash-site-confirm" className="mono" value={trashConfirmSlug} onChange={(v) => setTrashConfirmSlug(v ?? "")} placeholder={site.slug} autoFocus />
                 </FieldShell>
               </form>
             </Modal>
@@ -314,10 +252,10 @@ function SiteCode({ slug }: { slug: string }) {
     <Section
       title="Site code"
       id="code"
-      desc="The site's templates, styles and build setup, ready to run or host anywhere. Content stays in OvertCMS."
+      desc="The site's templates and styles, to keep or host elsewhere. Content is not included."
       actions={
-        <Button size="sm" kind="outline" icon="download" disabled={busy} onClick={() => void download()} data-export-code="">
-          {busy ? "Preparing…" : "Export .zip"}
+        <Button kind="outline" icon="download" disabled={busy} onClick={() => void download()} data-export-code="">
+          {busy ? "Preparing…" : "Export code"}
         </Button>
       }
     />
@@ -337,17 +275,17 @@ function CloudLink() {
       id="cloud"
       desc={
         link
-          ? `Linked to ${link.siteName}${link.liveUrl ? ` (${link.liveUrl.replace(/^https?:\/\//, "")})` : ""} on OvertCMS Cloud. ${when ? `Last published ${when}.` : "Nothing published from this computer yet."}`
-          : "This site lives on this computer. Publish it when you are ready to put it online."
+          ? `Linked to ${link.siteName} on OvertCMS Cloud. ${when ? `Last published ${when}.` : "Nothing published from this computer yet."}`
+          : "This site is only on this computer until you publish it."
       }
       actions={
         <>
           {link?.liveUrl && (
-            <Button size="sm" kind="ghost" icon="external" onClick={() => void desktop.openExternal(link.liveUrl!)}>
+            <ExternalLink kind="outline" href={link.liveUrl}>
               Open live site
-            </Button>
+            </ExternalLink>
           )}
-          <Button size="sm" kind="outline" icon="upload" onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
+          <Button kind="outline" icon="upload" onClick={() => s.setUi({ cloudSyncOpen: true })} data-cloud-settings="">
             {link ? "Publish updates…" : "Publish…"}
           </Button>
         </>
@@ -355,6 +293,10 @@ function CloudLink() {
     />
   );
 }
+
+const REDIRECTS_DESC = "Send visitors from an old address to a new one.";
+const REDIRECT_KINDS: Record<number, string> = { 301: "Permanent", 302: "Temporary", 307: "Temporary", 308: "Permanent" };
+const redirectKind = (code: number) => (REDIRECT_KINDS[code] ? `${REDIRECT_KINDS[code]} (${code})` : String(code));
 
 function Redirects() {
   const s = useStore();
@@ -365,17 +307,25 @@ function Redirects() {
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Redirect | null>(null);
   const can = s.allows("redirects.change");
-  useUnsaved(Boolean(from.trim() || to.trim()));
+  const typed = Boolean(from.trim() || to.trim());
+  useUnsaved(typed);
+  const close = () => {
+    setAdding(false);
+    setFrom("");
+    setTo("");
+    setErr(null);
+  };
   const add = async () => {
     setBusy(true);
     setErr(null);
     try {
       await sitesApi.addRedirect({ fromPath: from.trim(), toPath: to.trim(), statusCode: code });
-      setFrom("");
-      setTo("");
+      close();
       reload();
+      markCloudRebuildNeeded();
       store.toast("Redirect added.", "success");
     } catch (e) {
       if (!cancelled(e)) setErr(errorText(e));
@@ -385,7 +335,7 @@ function Redirects() {
   };
   if (error)
     return (
-      <Section title="Redirects" id="redirects">
+      <Section title="Redirects" id="redirects" desc={REDIRECTS_DESC}>
         <p className="field-error">{error}</p>
       </Section>
     );
@@ -397,48 +347,20 @@ function Redirects() {
       <Section
         title="Redirects"
         id="redirects"
-        meta={
-          <>
-            {list?.length ? <span className="num">{list.length} </span> : null}
-            <HelpTip label="About redirects and webhooks">The assistant can set up redirects and webhooks from a chat, too: ask it.</HelpTip>
-          </>
+        desc={REDIRECTS_DESC}
+        meta={list?.length ? <span className="num">{list.length}</span> : undefined}
+        actions={
+          can && (
+            <Button kind="outline" icon="plus" onClick={() => setAdding(true)} data-redirect-new="">
+              Add redirect
+            </Button>
+          )
         }
       >
-        {can && (
-          <form
-            className="redirect-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (from.trim() && to.trim()) void add();
-            }}
-            data-redirect-form
-          >
-            <input className="input mono" aria-label="From" value={from} onChange={(e) => setFrom(e.target.value)} placeholder="/old-address" data-redirect-from />
-            <Icon name="chevron" size={14} className="redirect-arrow" />
-            <input className="input mono" aria-label="To" value={to} onChange={(e) => setTo(e.target.value)} placeholder="/new-address" data-redirect-to />
-            <Select<string>
-              value={String(code)}
-              onChange={(v) => setCode(Number(v))}
-              label="Kind"
-              options={[
-                { value: "301", label: "Permanent", meta: "301" },
-                { value: "302", label: "Temporary", meta: "302" },
-                { value: "307", label: "Temporary", meta: "307" },
-                { value: "308", label: "Permanent", meta: "308" },
-              ]}
-              display={`${code === 301 || code === 308 ? "Permanent" : "Temporary"} · ${code}`}
-              data-redirect-code=""
-            />
-            <Button type="submit" kind="primary" disabled={busy || !from.trim() || !to.trim()} data-redirect-add="">
-              Add
-            </Button>
-          </form>
-        )}
-        {err && <p className="field-error">{err}</p>}
         {list === null ? (
           <Loading />
         ) : list.length === 0 ? (
-          <p className="muted set-empty">No redirects</p>
+          <p className="muted set-empty">No redirects yet</p>
         ) : (
           <>
             {searchable && (
@@ -446,55 +368,99 @@ function Redirects() {
                 <input className="input" type="search" placeholder="Find a path" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find a path" />
               </div>
             )}
-            <table className="htable" data-redirects>
-              <thead>
-                <tr>
-                  <th scope="col">From</th>
-                  <th scope="col">To</th>
-                  <th scope="col" className="num-col">
-                    Code
-                  </th>
-                  <th scope="col">
-                    <span className="sr-only">Actions</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {shown.map((r) => (
-                  <tr key={r.id} data-redirect={r.fromPath}>
-                    <td className="mono ellipsis">{r.fromPath}</td>
-                    <td className="mono ellipsis">{r.toPath}</td>
-                    <td className="num-col num">{r.statusCode}</td>
-                    <td className="cell-end">{can && <Button size="sm" kind="quiet" icon="trash" title={`Remove ${r.fromPath}`} onClick={() => setRemoving(r)} data-redirect-remove={r.fromPath} />}</td>
+            {shown.length === 0 ? (
+              <NoMatch title="No redirects match" onClear={() => setQ("")} />
+            ) : (
+              <table className="htable" data-redirects>
+                <thead>
+                  <tr>
+                    <th scope="col">From</th>
+                    <th scope="col">To</th>
+                    <th scope="col">Kind</th>
+                    <th scope="col">
+                      <span className="sr-only">Actions</span>
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {shown.map((r) => (
+                    <tr key={r.id} data-redirect={r.fromPath}>
+                      <td className="mono ellipsis">{r.fromPath}</td>
+                      <td className="mono ellipsis">{r.toPath}</td>
+                      <td className="nowrap num">{redirectKind(r.statusCode)}</td>
+                      <td className="cell-end">{can && <Button size="sm" kind="quiet" icon="trash" title={`Remove ${r.fromPath}`} onClick={() => setRemoving(r)} data-redirect-remove={r.fromPath} />}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </>
         )}
       </Section>
+      {adding && (
+        <Modal
+          title="Add a redirect"
+          onClose={close}
+          keep={typed || busy}
+          width={440}
+          footer={
+            <>
+              <Button kind="ghost" disabled={busy} onClick={close}>
+                Cancel
+              </Button>
+              <Button type="submit" form="redirect-form" kind="primary" disabled={busy || !from.trim() || !to.trim()} data-redirect-add="">
+                {busy ? "Adding…" : "Add redirect"}
+              </Button>
+            </>
+          }
+        >
+          <form
+            id="redirect-form"
+            className="set-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!busy && from.trim() && to.trim()) void add();
+            }}
+            data-redirect-form
+          >
+            <FieldShell label="From" htmlFor="redirect-from">
+              <input id="redirect-from" className="input mono" value={from} onChange={(e) => setFrom(e.target.value)} placeholder="/old-address" autoFocus data-redirect-from />
+            </FieldShell>
+            <FieldShell label="To" htmlFor="redirect-to">
+              <input id="redirect-to" className="input mono" value={to} onChange={(e) => setTo(e.target.value)} placeholder="/new-address" data-redirect-to />
+            </FieldShell>
+            <FieldShell label="Kind" htmlFor="redirect-code" help="Permanent tells search engines to use the new address from now on.">
+              <Select<string> id="redirect-code" value={String(code)} onChange={(v) => setCode(Number(v))} options={[301, 302, 307, 308].map((c) => ({ value: String(c), label: redirectKind(c) }))} data-redirect-code="" />
+            </FieldShell>
+            {err && <p className="field-error">{err}</p>}
+          </form>
+        </Modal>
+      )}
       {removing && (
         <Confirm
           title={`Remove the redirect from ${removing.fromPath}?`}
-          action="Remove"
+          action="Remove redirect"
           onClose={() => setRemoving(null)}
           onConfirm={async () => {
             try {
               await sitesApi.removeRedirect(removing.id);
               reload();
+              markCloudRebuildNeeded();
             } catch (e) {
               if (!cancelled(e)) store.toast(errorText(e), "error");
             } finally {
               setRemoving(null);
             }
           }}
-        />
+        >
+          Visitors to {removing.fromPath} will no longer be redirected.
+        </Confirm>
       )}
     </>
   );
 }
 
-/** The kill switch: while paused, API keys and MCP may read but not write. */
+/** Pausing agents: while paused, API keys and MCP may read but not write. */
 function Agents() {
   const s = useStore();
   const site = s.site;
@@ -509,7 +475,7 @@ function Agents() {
       store.site = next;
       store.sites = store.sites.map((x) => (x.slug === next.slug ? { ...x, ...next } : x));
       store.emit();
-      store.toast(next.agentWritesPaused ? "Agent writes paused." : "Agent writes resumed.", "success");
+      store.toast(next.agentWritesPaused ? "AI agents can no longer make changes." : "AI agents can make changes again.", "success");
     } catch (err) {
       if (!cancelled(err)) store.toast(errorText(err), "error");
     } finally {
@@ -519,29 +485,24 @@ function Agents() {
   };
   return (
     <>
-      <Section title="Agent writes" id="agents">
-        <div className={cx("kill-switch", paused ? "paused" : "running")} data-agents={paused ? "paused" : "running"}>
-          <span className="kill-icon">
-            <Icon name={paused ? "pause" : "bolt"} size={18} />
-          </span>
-          <div className="kill-text">
-            <strong>{paused ? "Paused" : "Allowed"}</strong>
-            <span className="muted">{paused ? "Agents and API keys can read, not write." : "Agents and API keys write within their scopes."}</span>
-          </div>
-          {paused ? (
-            <Button kind="primary" icon="play" disabled={busy} onClick={() => void flip()} data-agents-resume="">
-              {busy ? "Resuming…" : "Resume"}
-            </Button>
-          ) : (
-            <Button kind="danger" icon="pause" disabled={busy} onClick={() => setConfirm(true)} data-agents-pause="">
-              Pause all
-            </Button>
-          )}
+      <Section title="Agent writes" id="agents" desc="Changes made by AI agents and API keys.">
+        <div data-agents={paused ? "paused" : "running"}>
+          <Row label={paused ? "Paused" : "Allowed"} desc={paused ? "Agents and API keys can read this site, not change it." : "Each agent and key can change what its access allows."}>
+            {paused ? (
+              <Button kind="primary" icon="play" disabled={busy} onClick={() => void flip()} data-agents-resume="">
+                {busy ? "Resuming…" : "Resume"}
+              </Button>
+            ) : (
+              <Button kind="danger" icon="pause" disabled={busy} onClick={() => setConfirm(true)} data-agents-pause="">
+                Pause all
+              </Button>
+            )}
+          </Row>
         </div>
       </Section>
       {confirm && (
-        <Confirm title="Pause every agent write?" action="Pause" onClose={() => setConfirm(false)} onConfirm={flip}>
-          Drafts in flight are refused until you resume.
+        <Confirm title="Pause changes by AI agents?" action="Pause changes" onClose={() => setConfirm(false)} onConfirm={flip}>
+          Agents and API keys can still read this site, but anything they try to change is refused until you resume.
         </Confirm>
       )}
     </>
@@ -568,9 +529,10 @@ function Portability({ site }: { site: string }) {
       <Section
         title="Export & import"
         id="export"
+        desc="Download this site's content as a file, or bring one in."
         actions={
-          <Button size="sm" kind="outline" icon="download" disabled={busy} onClick={() => void download()} data-export="">
-            {busy ? "Preparing…" : "Export .ndjson"}
+          <Button kind="outline" icon="download" disabled={busy} onClick={() => void download()} data-export="">
+            {busy ? "Preparing…" : "Export content"}
           </Button>
         }
       >

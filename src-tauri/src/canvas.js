@@ -12,47 +12,138 @@
   // What a message to Studio goes through, taken before the page's scripts can replace it: a page
   // that swaps JSON.stringify would otherwise be handed the key.
   const stringify = JSON.stringify;
+  const parseJson = JSON.parse;
+  const defineProperty = Object.defineProperty;
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const getPrototypeOf = Object.getPrototypeOf;
+  const freeze = Object.freeze;
+  const keysOf = Object.keys;
+  const isArray = Array.isArray;
+  const reflectApply = Reflect.apply;
+  const promiseResolve = Promise.resolve.bind(Promise);
+  const promiseThen = Promise.prototype.then;
+  const weakSetHas = WeakSet.prototype.has;
+  const weakSetAdd = WeakSet.prototype.add;
+  const weakSetDelete = WeakSet.prototype.delete;
+  const setHas = Set.prototype.has;
+  const mapGet = Map.prototype.get;
+  const mapSet = Map.prototype.set;
+  const mapDelete = Map.prototype.delete;
+  const mapKeys = Map.prototype.keys;
+  const mapValues = Map.prototype.values;
+  const mapSizeGet = getOwnPropertyDescriptor(Map.prototype, "size").get;
+  const mapIterNext = getPrototypeOf(new Map().keys()).next;
+  const dateToISOString = Date.prototype.toISOString;
   const now = Date.now;
   const POST = CFG.post;
   const KEY = CFG.key;
+  const CAP = typeof CFG.cap === "string" && CFG.cap.length > 0 ? CFG.cap : null;
+  const ROOT = CFG.root || "";
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
   const one = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+  let unlocked = false;
+  const requireAuth = () => {
+    if (!unlocked) throw new Error("Unauthorized");
+  };
+  const relock = () => {
+    unlocked = false;
+  };
+  const errText = (e) => {
+    try {
+      return String((e && e.message) || e);
+    } catch {
+      return "Script error";
+    }
+  };
+  const safeStringify = (root) => {
+    const seen = new WeakSet();
+    const ser = (v) => {
+      if (v === null || v === undefined) return "null";
+      const t = typeof v;
+      if (t === "boolean") return v ? "true" : "false";
+      if (t === "number") return Number.isFinite(v) ? String(v) : "null";
+      if (t === "string") return stringify(v);
+      if (t === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
+      if (t !== "object") return "null";
+      if (reflectApply(weakSetHas, seen, [v])) throw new TypeError("Converting circular structure to JSON");
+      reflectApply(weakSetAdd, seen, [v]);
+      try {
+        if (v instanceof Date) return stringify(reflectApply(dateToISOString, v, []));
+        if (isArray(v)) {
+          let out = "[";
+          for (let i = 0; i < v.length; i++) {
+            if (i > 0) out += ",";
+            const el = v[i];
+            const et = typeof el;
+            out += el === undefined || et === "function" || et === "symbol" ? "null" : ser(el);
+          }
+          return `${out}]`;
+        }
+        const ks = keysOf(v);
+        let out = "{";
+        let first = true;
+        for (let i = 0; i < ks.length; i++) {
+          const k = ks[i];
+          const pv = v[k];
+          const pt = typeof pv;
+          if (pv === undefined || pt === "function" || pt === "symbol") continue;
+          if (!first) out += ",";
+          first = false;
+          out += `${stringify(k)}:${ser(pv)}`;
+        }
+        return `${out}}`;
+      } finally {
+        reflectApply(weakSetDelete, seen, [v]);
+      }
+    };
+    return ser(root);
+  };
 
   // ------------------------------------------------------------------ messages to Studio
   let seq = 0;
-  const outbox = [];
+  const outbox = new Map();
   function send(msg) {
-    const item = { msg: { ...msg, canvas: CFG.id, page, seq: ++seq }, sent: false, at: now() };
-    // (By hand, as all of this: the page can replace what arrays do.)
-    outbox[outbox.length] = item;
-    if (outbox.length > 40) {
-      for (let i = 1; i < outbox.length; i++) outbox[i - 1] = outbox[i];
-      outbox.length--;
+    const item = { __proto__: null, msg: { __proto__: null, ...msg, canvas: CFG.id, page, seq: ++seq }, sent: false, at: now() };
+    reflectApply(mapSet, outbox, [item.msg.seq, item]);
+    while (reflectApply(mapSizeGet, outbox, []) > 40) {
+      const oldest = reflectApply(mapIterNext, reflectApply(mapKeys, outbox, []), []).value;
+      if (oldest === undefined) break;
+      reflectApply(mapDelete, outbox, [oldest]);
     }
     if (!nativeFetch) return;
     try {
       // The key travels in the body, never in the address (pages can list the addresses fetched).
       // No prototype on either object: a getter or toJSON the page puts on Object.prototype would see them.
-      const body = stringify({ __proto__: null, ...item.msg, k: KEY });
-      nativeFetch(POST, { __proto__: null, method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", keepalive: true, body }).then(
+      const body = safeStringify({ __proto__: null, ...item.msg, k: KEY });
+      reflectApply(promiseThen, nativeFetch(POST, { __proto__: null, method: "POST", mode: "no-cors", credentials: "omit", cache: "no-store", keepalive: true, body }), [
         () => (item.sent = true),
         () => undefined,
-      );
+      ]);
     } catch {
       // The page's policy may forbid it: Studio collects the message itself (drain).
     }
   }
   /** What could not be posted (a page's Content-Security-Policy): Studio picks it up. */
   function drain() {
+    requireAuth();
+    relock();
     const old = now() - 800;
-    const out = [];
-    for (let i = 0; i < outbox.length; i++) {
-      const item = outbox[i];
+    let json = "[";
+    let first = true;
+    const iter = reflectApply(mapValues, outbox, []);
+    for (;;) {
+      const step = reflectApply(mapIterNext, iter, []);
+      if (step.done) break;
+      const item = step.value;
       if (item.at >= old) continue;
-      if (!item.sent) out[out.length] = item.msg;
+      if (!item.sent) {
+        if (!first) json += ",";
+        first = false;
+        json += safeStringify(item.msg);
+      }
       item.sent = true;
     }
-    return out;
+    return `${json}]`;
   }
 
   // ------------------------------------------------------------------ console
@@ -64,10 +155,10 @@
     if (v instanceof Element) return `<${v.tagName.toLowerCase()}${v.id ? `#${v.id}` : ""}>`;
     try {
       const seen = new WeakSet();
-      return JSON.stringify(v, (_k, x) => {
+      return stringify(v, (_k, x) => {
         if (typeof x === "object" && x) {
-          if (seen.has(x)) return "[Circular]";
-          seen.add(x);
+          if (reflectApply(weakSetHas, seen, [x])) return "[Circular]";
+          reflectApply(weakSetAdd, seen, [x]);
         }
         return typeof x === "bigint" ? `${x}n` : typeof x === "function" ? `[Function ${x.name || ""}]` : x;
       }) ?? String(v);
@@ -174,7 +265,7 @@
     new PerformanceObserver((list) => {
       for (const e of list.getEntries()) {
         if (e.initiatorType === "fetch" || e.initiatorType === "xmlhttprequest") continue;
-        if (String(e.name).startsWith(CFG.post)) continue;
+        if (String(e.name).startsWith(POST)) continue;
         record({ kind: e.initiatorType || "resource", method: "GET", url: e.name, status: e.responseStatus || undefined, ms: Math.round(e.duration), size: e.transferSize || undefined, at: Date.now() });
       }
     }).observe({ type: "resource", buffered: true });
@@ -332,7 +423,7 @@
     const file = el.getAttribute("data-astro-source-file");
     if (!file) return null;
     const loc = el.getAttribute("data-astro-source-loc");
-    return `${file.replace(CFG.root || "\u0000", "").replace(/^\/+/, "")}${loc ? `:${loc.split(":")[0]}` : ""}`;
+    return `${file.replace(ROOT || "\u0000", "").replace(/^\/+/, "")}${loc ? `:${loc.split(":")[0]}` : ""}`;
   };
   /** The file and line that rendered an element: its own tag, else (once, where it changes) its nearest tagged parent's. */
   function sourceTag(el, opts) {
@@ -348,7 +439,7 @@
     const bits = [`${"  ".repeat(depth)}- ${role}`];
     const name = nameOf(el);
     const leaf = ["link", "button", "heading", "paragraph", "img", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "slider", "summary", "listitem", "blockquote"].includes(role);
-    if (name && (leaf || name.length <= 80)) bits.push(JSON.stringify(clip(name, role === "paragraph" || role === "listitem" || role === "blockquote" ? 180 : 100)));
+    if (name && (leaf || name.length <= 80)) bits.push(stringify(clip(name, role === "paragraph" || role === "listitem" || role === "blockquote" ? 180 : 100)));
     bits.push(`[ref=${refOf(el)}]`);
     if (role === "heading") bits.push(`[level=${el.tagName.slice(1) || el.getAttribute("aria-level") || "2"}]`);
     if (el.tagName === "A" && el.getAttribute("href")) {
@@ -359,9 +450,9 @@
       if ("value" in el) {
         const isSecret = el.type === "password" || getComputedStyle(el).webkitTextSecurity === "disc";
         const val = isSecret && el.value ? "••••••••" : clip(String(el.value), 80);
-        bits.push(`value=${JSON.stringify(val)}`);
+        bits.push(`value=${stringify(val)}`);
       }
-      if (el.getAttribute("placeholder")) bits.push(`placeholder=${JSON.stringify(el.getAttribute("placeholder"))}`);
+      if (el.getAttribute("placeholder")) bits.push(`placeholder=${stringify(el.getAttribute("placeholder"))}`);
     }
     if (role === "checkbox" || role === "radio") bits.push(el.checked ? "[checked]" : "[unchecked]");
     if (el.disabled) bits.push("[disabled]");
@@ -379,7 +470,7 @@
       if (cut) return;
       for (const child of el.children) {
         if (cut) return;
-        if (SKIP.has(child.tagName) || child.id === "overt-canvas-pick") continue;
+        if (reflectApply(setHas, SKIP, [child.tagName]) || child.id === "overt-canvas-pick") continue;
         if (hidden(child)) continue;
         const role = roleOf(child);
         if (role === "paragraph" || role === "heading" || role === "link" || role === "button" || role === "img" || role === "textbox" || role === "searchbox" || role === "checkbox" || role === "radio" || role === "combobox" || role === "slider") {
@@ -408,7 +499,7 @@
           for (const n of child.childNodes) if (n.nodeType === 3) own += n.textContent;
           own = one(own);
           if (own && child.children.length === 0) {
-            const l = `${"  ".repeat(depth)}- text ${JSON.stringify(clip(own, 180))} [ref=${refOf(child)}]${sourceTag(child, opts)}`;
+            const l = `${"  ".repeat(depth)}- text ${stringify(clip(own, 180))} [ref=${refOf(child)}]${sourceTag(child, opts)}`;
             lines.push(l);
             size += l.length + 1;
           } else walk(child, depth);
@@ -544,7 +635,7 @@
       if (cursorEl) cursorEl.style.opacity = "0";
     }, 900);
   }
-  function click(t) {
+  function doClick(t) {
     const el = find(t);
     const { x, y, r } = center(el);
     showAgentCursor(x, y);
@@ -580,9 +671,9 @@
   }
   const setter = (el) => {
     const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-    return Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    return getOwnPropertyDescriptor(proto, "value")?.set;
   };
-  function fill(t, field) {
+  function doFill(t, field) {
     const el = field || find(t);
     el.scrollIntoView({ block: "center", behavior: "instant" });
     el.focus({ preventScroll: true });
@@ -590,7 +681,8 @@
     if (el instanceof HTMLSelectElement) {
       const opt = [...el.options].find((o) => o.value === value || one(o.textContent).toLowerCase() === value.toLowerCase());
       if (!opt) throw new Error(`${describe(el)} has no option “${value}”: ${[...el.options].map((o) => one(o.textContent)).join(", ")}`);
-      setter(el)?.call(el, opt.value);
+      const set = setter(el);
+      if (set) reflectApply(set, el, [opt.value]);
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return `Chose “${one(opt.textContent)}” in ${describe(el)}`;
@@ -601,9 +693,10 @@
       return `${want ? "Checked" : "Unchecked"} ${describe(el)}`;
     }
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const set = setter(el);
       if (t.append !== true) {
         el.select?.();
-        setter(el)?.call(el, "");
+        if (set) reflectApply(set, el, [""]);
       }
       let typed = false;
       try {
@@ -612,12 +705,12 @@
         typed = false;
       }
       if (!typed || el.value !== (t.append ? el.value : value)) {
-        setter(el)?.call(el, t.append ? el.value + value : value);
+        if (set) reflectApply(set, el, [t.append ? el.value + value : value]);
         el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
       }
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      if (t.submit) return `${press({ key: "Enter", submit: true }, el)} after typing in ${describe(el)}`;
-      return `Typed ${JSON.stringify(clip(value, 80))} in ${describe(el)}`;
+      if (t.submit) return `${doPress({ key: "Enter", submit: true }, el)} after typing in ${describe(el)}`;
+      return `Typed ${stringify(clip(value, 80))} in ${describe(el)}`;
     }
     if (el.isContentEditable) {
       if (t.append !== true) {
@@ -628,11 +721,11 @@
         sel.addRange(range);
       }
       document.execCommand("insertText", false, value);
-      return `Typed ${JSON.stringify(clip(value, 80))} in ${describe(el)}`;
+      return `Typed ${stringify(clip(value, 80))} in ${describe(el)}`;
     }
     throw new Error(`${describe(el)} is not a field that takes text.`);
   }
-  function press(t, on) {
+  function doPress(t, on) {
     const el = on || (t.ref || t.selector || t.text ? find(t) : document.activeElement || document.body);
     const key = t.key;
     const opts = { key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key, bubbles: true, cancelable: true, composed: true, metaKey: Boolean(t.meta), ctrlKey: Boolean(t.ctrl), shiftKey: Boolean(t.shift), altKey: Boolean(t.alt) };
@@ -673,7 +766,7 @@
     el.dispatchEvent(new KeyboardEvent("keyup", opts));
     return `Pressed ${[t.meta && "⌘", t.ctrl && "Ctrl", t.alt && "⌥", t.shift && "⇧", key].filter(Boolean).join("")} on ${describe(el)}${go ? effect : " (the page handled it)"}`;
   }
-  function scroll(t) {
+  function doScroll(t) {
     if (t.ref || t.selector || t.text) {
       const el = find(t);
       el.scrollIntoView({ block: t.block || "center", behavior: "instant" });
@@ -1258,7 +1351,7 @@
   }, true);
 
   // ------------------------------------------------------------------ the site's light or dark
-  function theme(t) {
+  function applyTheme(t) {
     if (t !== "dark" && t !== "light") return null;
     const root = document.documentElement;
     if (root.hasAttribute("data-theme") || root.hasAttribute("data-theme-default")) root.setAttribute("data-theme", t);
@@ -1269,30 +1362,32 @@
   // ------------------------------------------------------------------ results of scripts Studio runs
   const results = new Map();
   const storeResult = (id, payload) => {
-    results.set(id, payload);
-    while (results.size > 50) {
-      const oldest = results.keys().next().value;
+    reflectApply(mapSet, results, [id, payload]);
+    while (reflectApply(mapSizeGet, results, []) > 50) {
+      const oldest = reflectApply(mapIterNext, reflectApply(mapKeys, results, []), []).value;
       if (oldest === undefined) break;
-      results.delete(oldest);
+      reflectApply(mapDelete, results, [oldest]);
     }
   };
   function start(id, fn) {
-    Promise.resolve()
-      .then(fn)
-      .then(
-        (v) => storeResult(id, { ok: true, value: v === undefined ? null : v }),
-        (e) => storeResult(id, { ok: false, error: e && e.message ? e.message : String(e) }),
-      );
+    requireAuth();
+    relock();
+    reflectApply(promiseThen, reflectApply(promiseThen, promiseResolve(), [fn]), [
+      (v) => storeResult(id, { ok: true, value: v === undefined ? null : v }),
+      (e) => storeResult(id, { ok: false, error: errText(e) }),
+    ]);
     return id;
   }
   function take(id) {
-    const r = results.get(id);
+    requireAuth();
+    relock();
+    const r = reflectApply(mapGet, results, [id]);
     if (!r) return null;
-    results.delete(id);
+    reflectApply(mapDelete, results, [id]);
     try {
-      return JSON.stringify(r);
+      return safeStringify(r);
     } catch {
-      return JSON.stringify({ ok: true, value: show(r.value) });
+      return safeStringify({ __proto__: null, ok: true, value: show(r.value) });
     }
   }
 
@@ -1348,7 +1443,7 @@
     if (scrollW > vw + 1) {
       let worstRight = vw;
       for (const el of document.querySelectorAll("body *")) {
-        if (SKIP.has(el.tagName) || el.id === "overt-canvas-pick" || hidden(el)) continue;
+        if (reflectApply(setHas, SKIP, [el.tagName]) || el.id === "overt-canvas-pick" || hidden(el)) continue;
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.right > worstRight + 1) {
           worstRight = r.right;
@@ -1367,7 +1462,7 @@
     const jsonLdErrors = [];
     for (let i = 0; i < jsonLdScripts.length; i++) {
       try {
-        JSON.parse(jsonLdScripts[i].textContent || "");
+        parseJson(jsonLdScripts[i].textContent || "");
       } catch (err) {
         jsonLdErrors.push(`block ${i + 1}: ${err && err.message ? err.message : "invalid JSON"}`);
       }
@@ -1495,35 +1590,113 @@
     };
   }
 
-  Object.defineProperty(window, "__overtCanvas", {
-    value: Object.freeze({
+  defineProperty(window, "__overtCanvas", {
+    value: freeze({
       page,
       drain,
-      outline,
-      where,
-      review,
-      click,
-      hover,
-      fill,
+      outline: (opts) => {
+        relock();
+        return outline(opts);
+      },
+      where: () => {
+        relock();
+        return where();
+      },
+      review: () => {
+        relock();
+        return review();
+      },
+      click: (t) => {
+        requireAuth();
+        relock();
+        return doClick(t);
+      },
+      hover: (t) => {
+        relock();
+        return hover(t);
+      },
+      fill: (t, field) => {
+        requireAuth();
+        relock();
+        return doFill(t, field);
+      },
       // `text` is what to type here, never the element to look for.
-      type: (t) => fill({ value: t.text ?? t.value ?? "", append: t.append, submit: t.submit }, findField(t)),
-      press: (t) => press(t),
-      scroll,
-      idle,
-      theme,
-      pick: setPicking,
-      picking: () => picking,
-      errorOverlay,
+      type: (t) => {
+        requireAuth();
+        relock();
+        return doFill({ value: t.text ?? t.value ?? "", append: t.append, submit: t.submit }, findField(t));
+      },
+      press: (t) => {
+        requireAuth();
+        relock();
+        return doPress(t);
+      },
+      scroll: (t) => {
+        requireAuth();
+        relock();
+        return doScroll(t);
+      },
+      idle: (quiet) => {
+        relock();
+        return idle(quiet);
+      },
+      theme: (t) => {
+        requireAuth();
+        relock();
+        return applyTheme(t);
+      },
+      pick: (on) => {
+        requireAuth();
+        relock();
+        return setPicking(on);
+      },
+      picking: () => {
+        relock();
+        return picking;
+      },
+      errorOverlay: () => {
+        relock();
+        return errorOverlay();
+      },
       start,
       take,
-      logs: (since = 0, level) => logs.filter((l) => l.n > since && (!level || l.level === level || (level === "warn+" && (l.level === "warn" || l.level === "error")))),
-      network: (since = 0) => net.filter((r) => r.n > since),
-      net: (since = 0, failedOnly = false) => net.filter((r) => r.n > since && (!failedOnly || r.status === 0 || Boolean(r.error) || (typeof r.status === "number" && r.status >= 400))),
+      logs: (since = 0, level) => {
+        relock();
+        return logs.filter((l) => l.n > since && (!level || l.level === level || (level === "warn+" && (l.level === "warn" || l.level === "error"))));
+      },
+      network: (since = 0) => {
+        relock();
+        return net.filter((r) => r.n > since);
+      },
+      net: (since = 0, failedOnly = false) => {
+        relock();
+        return net.filter((r) => r.n > since && (!failedOnly || r.status === 0 || Boolean(r.error) || (typeof r.status === "number" && r.status >= 400)));
+      },
       clearLogs: () => {
+        requireAuth();
+        relock();
         logs.length = 0;
         net.length = 0;
       },
+      __eval: (cap, fn) => {
+        if (typeof cap !== "string" || CAP === null || cap !== CAP || typeof fn !== "function") {
+          throw new Error("Unauthorized");
+        }
+        unlocked = true;
+        try {
+          const v = fn();
+          unlocked = false;
+          return safeStringify({ __proto__: null, ok: true, value: v === undefined ? null : v });
+        } catch (e) {
+          unlocked = false;
+          return safeStringify({ __proto__: null, ok: false, error: errText(e) });
+        } finally {
+          unlocked = false;
+        }
+      },
     }),
     enumerable: false,
+    writable: false,
+    configurable: false,
   });
 })();

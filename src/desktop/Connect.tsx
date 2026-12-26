@@ -9,7 +9,8 @@ import { cloudLink } from "../lib/sync/cloudLink";
 import { importCloudSite } from "../lib/sync/engine";
 import { OAuthButtons, useCloudOAuth } from "../shell/Auth";
 import { preferSite } from "../shell/site";
-import { Button, FieldShell, cx } from "../ui/controls";
+import { Confirm } from "../pages/settings/kit";
+import { Button, FieldShell, Skeleton, cx } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 import { Select } from "../ui/Select";
 import { desktop, DesktopError, restartStudio, type DesktopConnection, type DesktopState, type PickedFolder } from "./desktop";
@@ -37,13 +38,14 @@ function Frame({ title, lead, children }: { title: string; lead?: string; childr
   );
 }
 
-const detail = (c: DesktopConnection) => (c.kind === "cloud" ? "overtcms.com" : c.builtin ? "Built-in local engine" : [c.coreUrl?.replace(/^https?:\/\//, ""), c.folderName].filter(Boolean).join(" · "));
+const detail = (c: DesktopConnection) => (c.kind === "cloud" ? "overtcms.com" : c.builtin ? "On this computer" : [c.coreUrl?.replace(/^https?:\/\//, ""), c.folderName].filter(Boolean).join(", "));
 
 export function Connect() {
   const [state, setState] = useState<DesktopState | null>(null);
   const [step, setStep] = useState<"choose" | "core" | "clone">("choose");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [forgetting, setForgetting] = useState<DesktopConnection | null>(null);
 
   useEffect(() => {
     void desktop.state().then(setState, (err: unknown) => setError(message(err, "Studio could not read its connections.")));
@@ -93,7 +95,7 @@ export function Connect() {
                   {c.id === state?.active && <Icon name="check" size={14} className="connect-check" />}
                 </button>
                 {!c.builtin && (
-                  <button type="button" className="icon-btn connect-forget" aria-label={`Forget ${c.name}`} data-tip="Forget" disabled={busy} onClick={() => void forget(c.id)}>
+                  <button type="button" className="icon-btn connect-forget" aria-label={`Forget ${c.name}`} data-tip="Forget" disabled={busy} onClick={() => setForgetting(c)}>
                     <Icon name="x" size={14} />
                   </button>
                 )}
@@ -116,6 +118,19 @@ export function Connect() {
         </Button>
       </div>
       <ErrorLine error={error} />
+      {forgetting && (
+        <Confirm
+          title={`Forget ${forgetting.name}?`}
+          action="Forget connection"
+          onClose={() => setForgetting(null)}
+          onConfirm={async () => {
+            await forget(forgetting.id);
+            setForgetting(null);
+          }}
+        >
+          Studio stops listing it and forgets which live site it updates. The sites themselves stay as they are, and you can connect again.
+        </Confirm>
+      )}
     </Frame>
   );
 }
@@ -164,15 +179,15 @@ function CoreForm({ onBack }: { onBack: () => void }) {
             <span>{name ?? "Choose a folder…"}</span>
           </button>
         </FieldShell>
-        {folder?.folder && folder.folder.isSite && !folder.folder.installed && <p className="connect-note">Packages are not installed yet — Studio will install them automatically when it opens.</p>}
+        {folder?.folder && folder.folder.isSite && !folder.folder.installed && <p className="connect-note">Packages are not installed yet. Studio installs them when it opens.</p>}
         <ErrorLine error={error} />
         <Button kind="primary" type="submit" disabled={busy || !coreUrl.trim()} className="auth-submit">
           {busy ? "Connecting…" : "Connect"}
         </Button>
         <div className="auth-links">
-          <button type="button" className="link-btn" onClick={onBack}>
+          <Button kind="ghost" onClick={onBack}>
             Back
-          </button>
+          </Button>
         </div>
       </form>
     </Frame>
@@ -283,14 +298,12 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
 
   if (checking) {
     return (
-      <Frame title="Import a published site" lead="Checking your account…">
-        <div className="sync-loading" role="status">
-          <span className="spinner" />
-        </div>
+      <Frame title="Import a published site" lead="Looking for your published sites.">
+        <Skeleton rows={2} />
         <div className="auth-links">
-          <button type="button" className="link-btn" onClick={onBack}>
+          <Button kind="ghost" onClick={onBack}>
             Back
-          </button>
+          </Button>
         </div>
       </Frame>
     );
@@ -304,9 +317,9 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
         {oauth.pending && (
           <p className="auth-pending" role="status">
             Finish signing in in your browser, then come back here.{" "}
-            <button type="button" className="link-btn" onClick={oauth.cancel}>
+            <Button kind="ghost" onClick={oauth.cancel}>
               Cancel
-            </button>
+            </Button>
           </p>
         )}
         <div className="auth-divider" aria-hidden="true">
@@ -324,9 +337,9 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
             {busy ? "Signing in…" : "Sign in"}
           </Button>
           <div className="auth-links">
-            <button type="button" className="link-btn" onClick={onBack}>
+            <Button kind="ghost" onClick={onBack}>
               Back
-            </button>
+            </Button>
           </div>
         </form>
       </Frame>
@@ -334,7 +347,7 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
   }
 
   return (
-    <Frame title="Import a published site" lead={`Signed in as ${user.email}. Download a published site to edit locally and publish updates.`}>
+    <Frame title="Import a published site" lead={`Signed in as ${user.email}.`}>
       <form className={cx("form", busy && "busy")} onSubmit={clone} data-connect-clone="">
         <FieldShell label="Published site" htmlFor="clone-site">
           <Select
@@ -342,11 +355,11 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
             value={siteKey}
             placeholder={sites.length ? "Choose a site" : "No published sites found"}
             disabled={!sites.length || busy}
-            options={sites.map((x) => ({ value: x.key, label: x.name, meta: `${x.projectName} · ${x.siteSlug}` }))}
+            options={sites.map((x) => ({ value: x.key, label: x.name, meta: x.projectName }))}
             onChange={setSiteKey}
           />
         </FieldShell>
-        <FieldShell label="Save into folder" help="Empty folder is used directly; otherwise a subfolder is created for the site." htmlFor="clone-folder">
+        <FieldShell label="Save into folder" help="If the folder is not empty, the site goes into a new folder inside it." htmlFor="clone-folder">
           <button id="clone-folder" type="button" className={cx("input", "connect-folder", !folder?.path && "unset")} onClick={() => void pick()} disabled={busy} data-pick-folder="">
             <Icon name="folder" size={14} />
             <span>{folder?.folder?.name ?? "Choose a folder…"}</span>
@@ -358,9 +371,9 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
           {busy ? "Importing…" : "Import and open"}
         </Button>
         <div className="auth-links">
-          <button type="button" className="link-btn" onClick={onBack} disabled={busy}>
+          <Button kind="ghost" onClick={onBack} disabled={busy}>
             Back
-          </button>
+          </Button>
         </div>
       </form>
     </Frame>
@@ -370,8 +383,8 @@ function CloneCloudForm({ onBack }: { onBack: () => void }) {
 /** "Switch connection" on the screens before Studio opens (signing in, Core not reachable). */
 export function SwitchConnectionLink({ onSwitch }: { onSwitch: () => void }) {
   return (
-    <button type="button" className="link-btn" onClick={onSwitch} data-switch-connection="">
+    <Button kind="ghost" onClick={onSwitch} data-switch-connection="">
       Switch connection
-    </button>
+    </Button>
   );
 }

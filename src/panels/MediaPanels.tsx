@@ -1,14 +1,15 @@
 /**
  * Pieces of the active site's media (pages/MediaPage.tsx lays out the library): multi-file upload
  * with progress, thumbnails, where a file is used, and the picker other screens open to choose a
- * file. Files are stored in Core's media library.
+ * file.
  */
 import { useState } from "react";
 import { mediaSrc } from "../lib/api";
 import { references } from "../lib/refs";
 import { store, useStore } from "../lib/store";
 import type { MediaAsset } from "../lib/types";
-import { Modal, SearchBox } from "../ui/controls";
+import { navigate } from "../router";
+import { Button, Empty, Modal, NoMatch, SearchBox } from "../ui/controls";
 import { Icon } from "../ui/Icon";
 
 export const size = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
@@ -65,17 +66,31 @@ export function Uploads() {
 }
 
 const NOUN: Record<string, string> = { image: "an image", video: "a video", audio: "an audio file", file: "a file" };
+const PLURAL: Record<string, string> = { image: "images", video: "videos", audio: "audio files" };
 
 /** Choose a file of the active site's media (a sharing image, say). */
 export function MediaLibrary({ kind, onPick, onClose }: { kind: string; onPick: (a: MediaAsset) => void; onClose: () => void }) {
   const s = useStore();
   const [q, setQ] = useState("");
-  const list = s.assets.filter((a) => (kind === "file" ? true : a.kind === kind) && (a.filename + (a.defaultAlt ?? "")).toLowerCase().includes(q.toLowerCase()));
+  const all = s.assets.filter((a) => kind === "file" || a.kind === kind);
+  const list = all.filter((a) => (a.filename + (a.defaultAlt ?? "")).toLowerCase().includes(q.trim().toLowerCase()));
   return (
     <Modal title={`Choose ${NOUN[kind] ?? "a file"}`} onClose={onClose} width={720}>
-      <SearchBox value={q} onChange={setQ} placeholder="Search media" autoFocus />
-      {list.length === 0 ? (
-        <p className="muted pad">No files yet</p>
+      {all.length > 0 && <SearchBox value={q} onChange={setQ} placeholder="Search media" autoFocus />}
+      {all.length === 0 ? (
+        <Empty
+          icon="media"
+          title={`No ${PLURAL[kind] ?? "files"} yet`}
+          action={
+            <Button kind="primary" onClick={() => navigate("/media")}>
+              Open Media
+            </Button>
+          }
+        >
+          Upload one in Media, then choose it here.
+        </Empty>
+      ) : list.length === 0 ? (
+        <NoMatch title="No media matches" onClear={() => setQ("")} />
       ) : (
         <ul className="library">
           {list.map((a) => (

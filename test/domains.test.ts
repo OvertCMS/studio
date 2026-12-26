@@ -9,6 +9,7 @@ import { configureApiTransport } from "../src/lib/api";
 import { cloudState, configureCloud, setActiveCloudProject, type CloudCustomDomain, type CloudProject, type CloudProjectDomainsOverview } from "../src/lib/cloud";
 import {
   DomainsController,
+  canRouteAdmin,
   defaultRoute,
   dnsRecordsOf,
   dnsSteps,
@@ -23,7 +24,7 @@ import {
 } from "../src/lib/domains";
 import { store } from "../src/lib/store";
 import { workspacePreviewState } from "../src/lib/workspace";
-import { AddDomainDialog, DomainsLocalNote, DomainsView, type DomainsActions } from "../src/pages/settings/Domains";
+import { AddDomainDialog, DemoProjectDomains, DomainsLocalNote, DomainsView, type DomainsActions } from "../src/pages/settings/Domains";
 import { bindCloudProjectTransport, clearCloudRuntime } from "../src/shell/cloudSession";
 
 // A dialog and a field's help are drawn into the page's body, and there is no page here: their contents alone.
@@ -204,9 +205,9 @@ describe("Domains: loading the overview", () => {
     await c.load();
     const html = page(c.state);
     expect(c.state.overview?.primaryDomain).toBe("field-notes.overtcms.app");
-    expect(html).toContain(`href="${APP}/orgs/org_1/projects/${PID}/sites" target="_blank" rel="noreferrer" data-open-cloud="">Open Cloud`);
+    expect(html).toContain(`href="${APP}/orgs/org_1/projects/${PID}/sites" target="_blank" rel="noopener noreferrer" data-open-cloud="">Open Cloud`);
     expect(html).toContain('href="https://field-notes.overtcms.app" target="_blank"');
-    expect(html).toMatch(/<a class="btn btn-outline btn-sm" href="https:\/\/field-notes\.overtcms\.app\/admin" target="_blank" rel="noreferrer" data-open-admin="">Open Admin/);
+    expect(html).toMatch(/<a class="btn btn-outline btn-md" href="https:\/\/field-notes\.overtcms\.app\/admin" target="_blank" rel="noopener noreferrer" data-open-admin="">Open Admin/);
     expect(html).toContain('data-copy="Admin address"');
     expect(html).toContain("https://field-notes.overtcms.app/delivery/v1");
     expect(text(html)).toContain("Site + Admin");
@@ -272,7 +273,7 @@ describe("Domains: adding a domain and its DNS records", () => {
     expect(html).toContain('data-domain="www.example.com"');
     expect(t).toContain("Pending DNS");
     expect(t).toContain("DNS managed by Cloudflare");
-    expect(html).toMatch(/href="https:\/\/dash\.cloudflare\.com\/domainconnect\/v2\/apply\?x=1" target="_blank" rel="noreferrer" data-dns-autoconfig="">Set up in Cloudflare/);
+    expect(html).toMatch(/href="https:\/\/dash\.cloudflare\.com\/domainconnect\/v2\/apply\?x=1" target="_blank" rel="noopener noreferrer" data-dns-autoconfig="">Set up in Cloudflare/);
     expect(html).toContain('href="https://dash.cloudflare.com/domainconnect/v2/apply?x=1"');
     // The backend gives no records: they come from the domain itself, each copyable.
     expect(html).toContain('data-dns-records="2"');
@@ -283,7 +284,7 @@ describe("Domains: adding a domain and its DNS records", () => {
     expect(html).toContain("overtcms-verify=0123abcd");
     expect(t).toContain("keep the CNAME as DNS only");
     expect(t).toContain("ada.ns.cloudflare.com");
-    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain('data-dns-setup="www.example.com"');
   });
 
   it("uses Cloud's own records, steps and setup link when it gives them", () => {
@@ -380,11 +381,27 @@ describe("Domains: what a new domain serves, by role", () => {
     expect(calls.find((x) => x.method === "POST")?.body).toEqual({ hostname: "www.example.com", target: "client" });
   });
 
-  it("owners and admins start on Site + Admin, as does a role that is not known", async () => {
+  it("owners and admins start on Site + Admin, while an unknown role fails closed to Site only", async () => {
     for (const role of ["owner", "admin"]) expect(defaultRoute((await asRole(role)).c.state.role), role).toBe("client_with_admin");
+    expect(canRouteAdmin(undefined)).toBe(false);
     const { c } = await asRole(null);
     expect([c.state.role, c.state.error]).toEqual([undefined, null]);
-    expect(dialog(undefined)).toContain("Site + Admin");
+    expect(defaultRoute(undefined)).toBe("client");
+    expect(dialog(undefined)).toContain("Site only");
+    expect(dialog(undefined)).not.toContain("Site + Admin");
+  });
+
+  it("unknown role locks existing routing controls in DomainsView and DemoProjectDomains starts as owner", async () => {
+    const { c } = await asRole(null);
+    c.state = { ...c.state, overview: { ...c.state.overview!, domains: [domain("shop.example.com", { target: "client" }), domain("www.example.com")] } };
+    const html = page(c.state);
+    const off = (mark: string) => / disabled=""/.test(new RegExp(`<button[^>]*${mark}[^>]*>`).exec(html)![0]);
+    expect(["data-primary-route", 'data-domain-route="shop.example.com"', 'data-domain-route="www.example.com"', 'data-domain-remove="www.example.com"'].map(off)).toEqual([true, true, true, true]);
+    expect(off('data-domain-remove="shop.example.com"')).toBe(false);
+
+    const demoHtml = renderToStaticMarkup(createElement(DemoProjectDomains));
+    expect(demoHtml).toContain("Local preview of Cloud Domains");
+    expect(/<button[^>]*data-primary-route[^>]*>/.exec(demoHtml)?.[0]).not.toMatch(/ disabled=""/);
   });
 
   it("a member can choose nothing Cloud would refuse, and is not locked out of Site only before the site is deployed", () => {
@@ -499,12 +516,14 @@ describe("Domains: words and choices", () => {
     expect(domainStatus({ status: "failed" })).toEqual({ label: "Error", tone: "danger" });
   });
 
-  it("offers Automatic only while an address is on it, and Site only once a site is deployed", () => {
+  it("offers Automatic only while an address is on it, Site only once a site is deployed, and fails closed without an admin role", () => {
     const site = [{ id: "cl_1", name: "Site", status: "running" }];
-    expect(routeOptions(site, "client_with_admin").map((o) => o.value)).toEqual(["client_with_admin", "client", "admin"]);
-    expect(routeOptions(site, "auto").map((o) => o.value)).toEqual(["auto", "client_with_admin", "client", "admin"]);
-    expect(routeOptions([], "admin").find((o) => o.value === "client")?.disabled).toBe(true);
-    expect(routeOptions(site, "admin").find((o) => o.value === "client")?.disabled).toBe(false);
+    expect(routeOptions(site, "client_with_admin", false, "owner").map((o) => o.value)).toEqual(["client_with_admin", "client", "admin"]);
+    expect(routeOptions(site, "auto", false, "owner").map((o) => o.value)).toEqual(["auto", "client_with_admin", "client", "admin"]);
+    expect(routeOptions([], "admin", false, "owner").find((o) => o.value === "client")?.disabled).toBe(true);
+    expect(routeOptions(site, "admin", false, "owner").find((o) => o.value === "client")?.disabled).toBe(false);
+    expect(routeOptions(site, "client_with_admin").filter((o) => o.disabled).map((o) => o.value)).toEqual(["client_with_admin", "admin"]);
+    expect(routeOptions([], "client_with_admin").find((o) => o.value === "client")?.disabled).toBe(false);
   });
 
   it("reads a hostname out of what was typed", () => {

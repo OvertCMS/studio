@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../src/desktop/desktop", async (orig) => ({ ...(await orig<object>()), isDesktop: () => true, desktopInfo: () => ({ cloud: { apiUrl: "https://cloud.example", appUrl: "https://app.example" } }) }));
 import { setSite } from "../src/lib/api";
+import { store, type Entry } from "../src/lib/store";
 import { buildPortablePatch, draftEntries, parsePortableNDJSON, planContentSync } from "../src/lib/sync/contentPlan";
 import { checkSync, getSyncStatus, refreshSyncStatus, runSync, type CloudLinkRecord, type SyncOptions } from "../src/lib/sync/engine";
 import { planSync } from "../src/lib/sync/plan";
@@ -645,5 +646,54 @@ describe("a first publish that broke off", () => {
     const [a, b] = [parsePortableNDJSON(JSON.stringify(entry("Mine"))), parsePortableNDJSON(JSON.stringify(entry("Theirs")))];
     expect(planContentSync(a, b, { "site:settings": "x" }, { prefer: "here" })).toMatchObject({ push: [{ key: `entry:${PAGE}` }], conflicts: [] });
     expect(planContentSync(a, b, { "site:settings": "x" }).conflicts).toHaveLength(1);
+  });
+});
+
+describe("flushing editor drafts and deferred deletions before sync", () => {
+  const mkEntry = (overrides: Partial<Entry> = {}): Entry => ({
+    id: PAGE,
+    postType: "pages",
+    singleton: false,
+    slug: "home",
+    status: "published",
+    version: 1,
+    data: { title: "Edited" },
+    synced: { title: "Hi" },
+    syncedSlug: "home",
+    published: { title: "Hi" },
+    createdAt: "",
+    updatedAt: "",
+    rev: 1,
+    removed: false,
+    ...overrides,
+  });
+
+  afterEach(() => {
+    store.entries.clear();
+    store.errors.clear();
+    store.slug = null;
+  });
+
+  it("flushes store before checkSync() and blocks when unsaved validation errors remain", async () => {
+    store.slug = "shop";
+    store.entries.set(PAGE, mkEntry());
+    store.errors.set(PAGE, { message: "Title is required." });
+    const flushSpy = vi.spyOn(store, "flush").mockResolvedValue(false);
+    await expect(checkSync(link)).rejects.toThrow(/Title is required/);
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+    expect(sent("/sync/manifest")).toEqual([]);
+    expect(sent("/export")).toEqual([]);
+    flushSpy.mockRestore();
+  });
+
+  it("blocks checkSync() and runSync() when deferred e.removed deletions exist", async () => {
+    store.slug = "shop";
+    const check = await checkSync(link);
+    store.entries.set(PAGE, mkEntry({ data: { title: "Hi" }, synced: { title: "Hi" }, removed: true }));
+    await expect(checkSync(link)).rejects.toThrow(/waiting to be trashed/i);
+    calls = [];
+    await expect(runSync(check, { content: true, publish: true })).rejects.toThrow(/waiting to be trashed/i);
+    expect(sent("/import")).toEqual([]);
+    expect(builds).toEqual([]);
   });
 });

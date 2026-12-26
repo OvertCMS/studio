@@ -3,7 +3,8 @@
  * inside a chat, with keyboard navigation, pinch/click zoom, re-attach, and annotation handoff.
  */
 import { createPortal } from "react-dom";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useFocusTrap } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import type { UserMediaAttachment } from "../types";
 
@@ -23,6 +24,8 @@ export function ImageLightbox({
   onAnnotate?: (img: UserMediaAttachment) => void;
 }) {
   const [zoom, setZoom] = useState(1);
+  const box = useRef<HTMLDivElement>(null);
+  useFocusTrap(box);
   const current = images[index];
 
   useEffect(() => {
@@ -60,6 +63,7 @@ export function ImageLightbox({
   // On the page itself: fixed inside the chat pane it would fill only the pane (a size container).
   return createPortal(
     <div
+      ref={box}
       className="lightbox-backdrop"
       role="dialog"
       aria-modal="true"
@@ -72,7 +76,7 @@ export function ImageLightbox({
       <div className="lightbox-bar">
         <span className="lightbox-name">
           {current.label}
-          {images.length > 1 ? ` (${index + 1} / ${images.length})` : ""}
+          {images.length > 1 ? ` (${index + 1} of ${images.length})` : ""}
         </span>
         <div className="lightbox-actions">
           <button

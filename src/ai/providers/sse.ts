@@ -135,7 +135,7 @@ export function httpError(provider: string, status: number, body: string, model?
 export function networkError(provider: string, err: unknown, signal?: AbortSignal): ProviderError {
   if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return new ProviderError("Stopped.", 0, "aborted");
   if (err instanceof ProviderError) return err;
-  return new ProviderError(`Could not reach ${provider}. Check the address and the connection, and that it accepts requests from this page (CORS).`, 0, "network");
+  return new ProviderError(`Could not reach ${provider.replace(/^The /, "the ")}. Check the address and your connection, and that the server allows requests from this app (CORS).`, 0, "network");
 }
 
 /** fetch, with failures as ProviderErrors. */

@@ -4,9 +4,9 @@
  * (The CLI agents' tools hold the same line in src-tauri/src/server/agent_mcp.rs.)
  */
 import type { Approval } from "../ai/types";
-import { call, isDesktop } from "../desktop/desktop";
+import { call, desktopInfo, isDesktop } from "../desktop/desktop";
 import { currentSite } from "../lib/api";
-import { activeCloudProject, isCloudMode } from "../lib/cloud";
+import { activeCloudProject, cloudState, isCloudMode, loadProjectDomains } from "../lib/cloud";
 
 const parse = (u: string | null | undefined): URL | null => {
   try {
@@ -65,11 +65,36 @@ export function noteAdmin(url: string) {
   }
 }
 
+const cloudCustomAdmins = new Map<string, string[]>();
+
 /** The admins known without asking: those opened, and the Cloud project's. */
 export function knownAdmins(): string[] {
-  const cloud = isCloudMode() ? activeCloudProject()?.adminUrl : null;
-  if (cloud) noteAdmin(cloud);
-  return [...opened];
+  const out = new Set(opened);
+  if (isCloudMode()) {
+    const p = activeCloudProject();
+    if (p) {
+      const add = (raw: string | null | undefined) => {
+        const u = parse(raw);
+        if (u && /^https?:$/.test(u.protocol)) out.add(u.origin);
+      };
+      add(p.adminUrl);
+      if (p.primaryDomain && p.primaryDomainTarget !== "client") {
+        add(`https://${p.primaryDomain}`);
+      }
+      const slug = currentSite() ?? "";
+      const site = cloudState().studioSites.find((s) => s.projectId === p.id && s.siteSlug === slug);
+      if (site) {
+        add(site.adminUrl);
+        if (site.primaryDomain && p.primaryDomainTarget !== "client") {
+          add(`https://${site.primaryDomain}`);
+        }
+      }
+      for (const origin of cloudCustomAdmins.get(p.id) ?? []) {
+        out.add(origin);
+      }
+    }
+  }
+  return [...out];
 }
 
 /** Sites whose admin was looked up, and when: finding there is none takes the app a few seconds. */
@@ -78,9 +103,37 @@ const looked = new Map<string, number>();
 /** The addresses of the admins the person may be signed in to here. */
 export async function adminAddresses(): Promise<string[]> {
   const slug = currentSite() ?? "";
-  if (!isCloudMode() && isDesktop() && Date.now() - (looked.get(slug) ?? 0) > 60_000) {
+  if (isCloudMode()) {
+    const p = activeCloudProject();
+    const key = p ? `cloud:${p.id}:${slug}` : "";
+    if (p && Date.now() - (looked.get(key) ?? 0) > 60_000) {
+      looked.set(key, Date.now());
+      const overview = await loadProjectDomains(p.id, slug || undefined).catch(() => null);
+      if (overview) {
+        const origins = new Set<string>();
+        const addOrigin = (raw: string | null | undefined) => {
+          const u = parse(raw);
+          if (u && /^https?:$/.test(u.protocol)) origins.add(u.origin);
+        };
+        addOrigin(overview.adminUrl);
+        if (overview.primaryDomain && overview.primaryDomainTarget !== "client") {
+          addOrigin(`https://${overview.primaryDomain}`);
+        }
+        for (const d of overview.domains ?? []) {
+          if (d.target !== "client" && d.hostname) {
+            addOrigin(`https://${d.hostname}`);
+          }
+        }
+        cloudCustomAdmins.set(p.id, [...origins]);
+      }
+    }
+    return knownAdmins();
+  }
+  const connId = desktopInfo()?.connection?.id ?? "";
+  const key = `${connId}:${slug}`;
+  if (isDesktop() && Date.now() - (looked.get(key) ?? 0) > 60_000) {
     const r = await call<{ url: string | null }>(`/admin${slug ? `?site=${encodeURIComponent(slug)}` : ""}`);
-    looked.set(slug, Date.now());
+    looked.set(key, Date.now());
     if (r.url) noteAdmin(r.url);
   }
   return knownAdmins();

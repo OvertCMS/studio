@@ -10,7 +10,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { frameOf } from "../../canvas/Canvas";
-import { canvasApi, freshStart, onDesktopEvent, setViewFailure, setViewOpen, setViewRect, type Bounds } from "../../desktop/browser";
+import { canvasApi, freshStart, onCanvasNavigate, onDesktopEvent, setViewFailure, setViewOpen, setViewRect, type Bounds } from "../../desktop/browser";
 import { Button } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 
@@ -98,10 +98,47 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
   // Why the page is not on screen (the view did not open, or its first page did not load).
   const [failed, setFailed] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const live = useRef({ front, url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, failed: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null, epoch: 0 });
+  const [lookSeq, setLookSeq] = useState(0);
+  const [navUrl, setNavUrl] = useState<string | null>(url);
+  const live = useRef({ front, url, navUrl: url, cover: false, coverGen: 0, picturing: false, opened: false, opening: false, failed: false, last: "", sending: false, pending: null as null | { b: Bounds; v: boolean }, cache: null as string | null, cacheAt: 0, shown: null as string | null, epoch: 0 });
   live.current.front = front;
   live.current.url = url;
+  live.current.navUrl = navUrl;
   live.current.failed = failed !== null;
+  const prevIdRef = useRef(id);
+  const prevUrlRef = useRef(url);
+  useEffect(() => {
+    if (prevIdRef.current !== id) {
+      prevIdRef.current = id;
+      prevUrlRef.current = url;
+      setNavUrl(url);
+    } else if (prevUrlRef.current !== url) {
+      prevUrlRef.current = url;
+      setNavUrl((cur) => (cur && url && samePage(cur, url) ? cur : url));
+    }
+  }, [id, url]);
+  useEffect(() => {
+    const offNav = onCanvasNavigate((targetId, targetUrl) => {
+      if (targetId !== id) return;
+      setFailed(null);
+      setNavUrl(targetUrl);
+      live.current.navUrl = targetUrl;
+      setLookSeq((n) => n + 1);
+      if (!live.current.opened && !live.current.opening) {
+        setAttempt((n) => n + 1);
+      }
+    });
+    const offEvt = onDesktopEvent((e) => {
+      if (!("canvas" in e) || e.canvas !== id) return;
+      if ((e.type === "load" || e.type === "state" || e.type === "page-nav") && e.url && e.url !== "about:blank") {
+        setNavUrl(e.url);
+      }
+    });
+    return () => {
+      offNav();
+      offEvt();
+    };
+  }, [id]);
   useEffect(() => {
     setViewFailure(id, failed);
     return () => setViewFailure(id, null);
@@ -303,10 +340,10 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
   }, [id]);
 
   // Opens the view the first time there is somewhere to go (does NOT cancel on url changes).
-  const hasUrl = Boolean(url);
+  const hasUrl = Boolean(navUrl ?? url);
   useEffect(() => {
     const L = live.current;
-    const initialUrl = L.url;
+    const initialUrl = L.navUrl ?? L.url;
     if (!hasUrl || !initialUrl || L.opened || L.opening) return;
     L.opening = true;
     void (async () => {
@@ -318,7 +355,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       const el = stage.current;
       const r = el?.getBoundingClientRect();
       const b = r ? { x: Math.round(r.left), y: Math.round(r.top), w: Math.max(1, Math.round(r.width)), h: Math.max(1, Math.round(r.height)) } : { x: 0, y: 0, w: 1, h: 1 };
-      const openUrl = L.url ?? initialUrl;
+      const openUrl = L.navUrl ?? L.url ?? initialUrl;
       try {
         const res = await canvasApi.open(id, openUrl, b, false);
         if (mountedId.current !== id) {
@@ -334,7 +371,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
         setViewOpen(id, true);
         setOpen(true);
         // Navigate to the latest requested URL if it changed while opening, or if reusing an existing view.
-        const want = live.current.url;
+        const want = live.current.navUrl ?? live.current.url;
         if (want && !samePage(openUrl, want)) {
           void canvasApi.navigate(id, want).catch(() => undefined);
         } else if (res.existing && asked.get(id) !== want) {
@@ -342,7 +379,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
           void canvasApi
             .state(id)
             .then((st) => {
-              const latestWant = live.current.url;
+              const latestWant = live.current.navUrl ?? live.current.url;
               if (latestWant && !samePage(st.url, latestWant)) return canvasApi.navigate(id, latestWant);
             })
             .catch(() => undefined);
@@ -357,7 +394,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
 
   // WebKit tells nobody when a page cannot be reached: the view stops loading with no address.
   useEffect(() => {
-    if (!open || !url) return;
+    if (!open || !navUrl) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     let empty = 0;
@@ -366,7 +403,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       if (!alive) return;
       if (st && st.url && st.url !== "about:blank") return setFailed(null);
       empty = st && !st.loading ? empty + 1 : 0;
-      if (empty >= 3) return setFailed(`${hostOf(url)} could not be reached.`);
+      if (empty >= 3) return setFailed(`${hostOf(navUrl)} could not be reached.`);
       timer = setTimeout(() => void look(), 500);
     };
     timer = setTimeout(() => void look(), 500);
@@ -374,11 +411,12 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
       alive = false;
       clearTimeout(timer);
     };
-  }, [open, id, url, attempt]);
+  }, [open, id, navUrl, attempt, lookSeq]);
   const retry = () => {
+    const target = live.current.navUrl ?? url;
     setFailed(null);
     setAttempt((n) => n + 1);
-    if (open && url) void canvasApi.navigate(id, url).catch(() => undefined);
+    if (open && target) void canvasApi.navigate(id, target).catch(() => undefined);
   };
 
   // Goes where Studio says (a page picked in the address bar, a tool, a link in the chat), unless it is there.
@@ -483,7 +521,7 @@ export function NativeCanvas({ id, url, front, device, zoom, mobile, theme, relo
             <p className="dev-state-title">This page did not open</p>
             <p className="dev-state-text">{failed}</p>
             <div className="dev-state-actions">
-              <Button size="sm" kind="primary" onClick={retry} data-canvas-retry="">
+              <Button kind="primary" onClick={retry} data-canvas-retry="">
                 Try again
               </Button>
             </div>

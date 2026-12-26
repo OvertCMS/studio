@@ -13,9 +13,8 @@ import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import { follow, navigate } from "../router";
 import { openCloudStudioSite, switchCloudProject } from "../shell/cloudSession";
 import { NewSiteDialog } from "../shell/NewSite";
-import { canCreateSites, mark, siteAddress, siteState, switchSite, useSites } from "../shell/site";
-import { Button, Empty, MenuButton, cx, type MenuItem } from "../ui/controls";
-import { Loading } from "./settings/kit";
+import { canCreateSites, liveAt, mark, siteAddress, siteState, switchSite, useSites } from "../shell/site";
+import { Button, Empty, MenuButton, Skeleton, cx, type MenuItem } from "../ui/controls";
 import "../styles/pages.css";
 
 interface Card {
@@ -63,25 +62,25 @@ const CLOUD_STATE: Record<string, { tone: Card["tone"]; text: string }> = {
 
 function exported(run: () => Promise<string>) {
   void run()
-    .then((name) => store.toast(`Exported ${name}`, "success"))
-    .catch((err: unknown) => store.toast(err instanceof Error ? err.message : "Export failed.", "error"));
+    .then((name) => store.toast(`Downloaded ${name}`, "success"))
+    .catch((err: unknown) => store.toast(err instanceof Error ? err.message : "The download failed.", "error"));
 }
 
 /** A project always has an address of its own; only a published site is live there. */
 const published = (live: boolean) => (live ? { tone: "live" as const, text: "Live" } : { tone: "none" as const, text: "Not published yet" });
 
 export function cloudSiteCard(site: CloudStudioSite, activeProjectId: string | null, activeSiteSlug: string | null): Card {
-  const liveUrl = site.liveSiteUrl || (site.primaryDomain ? `https://${site.primaryDomain}` : null);
+  const liveUrl = site.liveSiteUrl?.trim() || null;
   const running = site.status === "running";
   const st = running
-    ? published(Boolean(site.liveSiteUrl))
+    ? published(Boolean(liveUrl))
     : (CLOUD_STATE[site.status] ?? { tone: "none" as const, text: site.status });
   const active = site.projectId === activeProjectId && (activeSiteSlug ? site.siteSlug === activeSiteSlug : site.siteSlug === "default");
   return {
     key: site.key,
     name: site.name || site.siteSlug,
     letter: (site.name || site.siteSlug).slice(0, 1).toUpperCase(),
-    host: liveUrl ? bare(liveUrl) : site.siteSlug,
+    host: liveUrl ? bare(liveUrl) : site.primaryDomain ? bare(site.primaryDomain) : site.siteSlug,
     liveUrl: running ? liveUrl : null,
     tone: st.tone,
     state: st.text,
@@ -123,7 +122,8 @@ function localCard(site: SiteInfo, s: ReturnType<typeof useStore>, cloudProjectI
     letter: mark(site),
     // The state line of a site on a Core of one's own is its address already.
     host: address && bare(address) !== st.text ? bare(address) : site.slug,
-    liveUrl: address,
+    // Studio knows what is online for its own sites; elsewhere the typed address is all there is.
+    liveUrl: liveAt(site.slug) !== undefined || !canCreateSites() ? address : null,
     tone: st.tone,
     state: st.text,
     updatedAt: site.updatedAt,
@@ -140,8 +140,8 @@ function localCard(site: SiteInfo, s: ReturnType<typeof useStore>, cloudProjectI
 function SiteCard({ c }: { c: Card }) {
   const updated = updatedText(c.updatedAt);
   const items: MenuItem[] = [];
-  if (c.liveUrl) items.push({ label: "Open live", icon: "external", onSelect: () => window.open(c.liveUrl!, "_blank", "noopener,noreferrer") });
-  if (c.exportCode) items.push({ label: "Export site code (.zip)", icon: "download", onSelect: () => exported(c.exportCode!) });
+  if (c.liveUrl) items.push({ label: "Open live site", icon: "globe", href: c.liveUrl });
+  if (c.exportCode) items.push({ label: "Download site code", icon: "download", onSelect: () => exported(c.exportCode!) });
   return (
     <li className={cx("site-card", c.active && "on", !c.open && "off")} data-site-card={c.key}>
       <button type="button" className="site-card-open" onClick={c.open ?? undefined} disabled={!c.open} aria-current={c.active ? "true" : undefined} data-open-site={c.key}>
@@ -225,26 +225,26 @@ export default function SitesPage() {
         <span className="page-bar-fill" />
         {/* With no site open there is no Settings to find Trash in. */}
         {cloudMode && !cloud.activeProject && (
-          <a className="btn btn-ghost btn-sm" href="/settings/trash" onClick={follow} data-sites-trash="">
+          <a className="btn btn-ghost btn-md" href="/settings/trash" onClick={follow} data-sites-trash="">
             Trash
           </a>
         )}
         {canCreate && (
-          <Button kind="outline" size="sm" icon="plus" onClick={() => setCreating(true)} data-new-site="">
+          <Button kind="outline" icon="plus" onClick={() => setCreating(true)} data-new-site="">
             New site
           </Button>
         )}
       </header>
       <div className="sites-body">
         {waiting ? (
-          <Loading />
+          <Skeleton cards className="site-grid" />
         ) : error ? (
           <div className="page-center">
             <Empty
               icon="warning"
               title="Sites could not load"
               action={
-                <Button size="sm" kind="outline" icon="refresh" onClick={cloudMode ? loadCloud : reloadLocal} data-sites-retry="">
+                <Button kind="outline" icon="refresh" onClick={cloudMode ? loadCloud : reloadLocal} data-sites-retry="">
                   Try again
                 </Button>
               }
@@ -265,7 +265,7 @@ export default function SitesPage() {
                 ) : undefined
               }
             >
-              {canCreate ? "Create a site to start building it with the assistant." : "This OvertCMS has no sites yet."}
+              {canCreate ? "Create one, then build it by chatting." : undefined}
             </Empty>
           </div>
         ) : (
@@ -277,7 +277,7 @@ export default function SitesPage() {
         )}
         {!canCreate && !waiting && (
           <p className="sites-note" data-sites-note="">
-            Connect Studio to a managed server or local Studio to create sites here.
+            To create a site, use OvertCMS Cloud or the Studio app.
           </p>
         )}
       </div>

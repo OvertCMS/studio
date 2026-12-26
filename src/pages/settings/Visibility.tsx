@@ -8,15 +8,15 @@
  * frequency, priority and the fields its summary and body come from. A live preview of each file as
  * Core would serve it now; the viewer is shared (ArtifactPreview) with the chat's Visibility tab.
  */
-import { Fragment, useEffect, useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { mediaSrc, sites as sitesApi, siteApi } from "../../lib/api";
 import { store, useStore } from "../../lib/store";
 import { useUnsaved } from "../../lib/unsaved";
-import { refreshPreview } from "../../lib/workspace";
+import { markCloudRebuildNeeded, refreshPreview } from "../../lib/workspace";
 import type { Visibility, VisibilityArtifact, VisibilityPreview, VisibilityView } from "../../lib/types";
 import { MediaLibrary } from "../../panels/MediaPanels";
 import { CodeViewer } from "../../ui/CodeViewer";
-import { Button, FieldShell, HelpTip, Switch, TextInput, cx } from "../../ui/controls";
+import { Button, FieldShell, HelpTip, Modal, Switch, TextInput, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Select } from "../../ui/Select";
 import { TagInput } from "../../ui/TagInput";
@@ -83,11 +83,11 @@ function BotRules({ value, onChange, disabled }: { value: Record<string, string>
           <Select<string>
             look="inline"
             value={rule}
-            label={`${name}: allow or disallow`}
+            label={`${name}: allow or block`}
             disabled={disabled}
             options={[
               { value: "allow", label: "Allow" },
-              { value: "disallow", label: "Disallow" },
+              { value: "disallow", label: "Block" },
             ]}
             onChange={(v) => onChange({ ...value, [name]: v })}
             data-bot-rule={name}
@@ -113,7 +113,7 @@ function BotRules({ value, onChange, disabled }: { value: Record<string, string>
           className="input mono"
           value={bot}
           placeholder="GPTBot"
-          aria-label="A crawler's user-agent"
+          aria-label="A crawler's name"
           disabled={disabled}
           onChange={(e) => setBot(e.target.value)}
           onKeyDown={(e) => {
@@ -124,11 +124,44 @@ function BotRules({ value, onChange, disabled }: { value: Record<string, string>
           }}
           data-bot-name=""
         />
-        <Button size="sm" kind="outline" icon="plus" disabled={disabled || !BOT_NAME.test(bot.trim())} onClick={add} data-bot-add="">
+        <Button kind="outline" icon="plus" disabled={disabled || !BOT_NAME.test(bot.trim())} onClick={add} data-bot-add="">
           Add rule
         </Button>
       </div>
     </div>
+  );
+}
+
+/** One model's own sitemap values and the fields the AI files read; saved with the rest of the tab. */
+function ModelDialog({ name, slug, value, priority, fields, disabled, onChange, onClose }: { name: string; slug: string; value: Visibility["models"][string]; priority: number; fields: { key: string; label: string }[]; disabled: boolean; onChange: (p: Partial<Visibility["models"][string]>) => void; onClose: () => void }) {
+  const uid = useId();
+  const from = [{ value: "", label: "Automatic" }, "-" as const, ...fields.map((f) => ({ value: f.key, label: f.label }))];
+  return (
+    <Modal
+      title={name}
+      onClose={onClose}
+      width={440}
+      footer={
+        <Button kind="outline" onClick={onClose} data-model-done="">
+          Done
+        </Button>
+      }
+    >
+      <fieldset className="fset set-form" disabled={disabled} data-model-detail={slug}>
+        <FieldShell label="Pages change" htmlFor={`${uid}-freq`}>
+          <Select<string> id={`${uid}-freq`} value={value.changeFreq ?? ""} options={[{ value: "", label: "Same as the site" }, "-", ...FREQ_OPTIONS]} onChange={(v) => onChange({ changeFreq: v || undefined })} data-model-freq={slug} />
+        </FieldShell>
+        <FieldShell label="Priority" htmlFor={`${uid}-priority`} help="0 to 1. Leave empty to use the site's.">
+          <input id={`${uid}-priority`} className="input input-number num" type="number" min={0} max={1} step={0.1} placeholder={String(priority)} value={value.priority ?? ""} onChange={(e) => onChange({ priority: e.target.value === "" ? undefined : Math.min(1, Math.max(0, Number(e.target.value))) })} />
+        </FieldShell>
+        <FieldShell label="Summary comes from" htmlFor={`${uid}-summary`}>
+          <Select<string> id={`${uid}-summary`} value={value.summaryField ?? ""} options={from} onChange={(v) => onChange({ summaryField: v || undefined })} data-model-summary={slug} />
+        </FieldShell>
+        <FieldShell label="Full text comes from" htmlFor={`${uid}-body`}>
+          <Select<string> id={`${uid}-body`} value={value.bodyField ?? ""} options={from} onChange={(v) => onChange({ bodyField: v || undefined })} data-model-body={slug} />
+        </FieldShell>
+      </fieldset>
+    </Modal>
   );
 }
 
@@ -165,6 +198,7 @@ export function VisibilitySettings() {
       const next = await sitesApi.updateVisibility({ seo: draft.seo, aeo: draft.aeo, models: draft.models });
       setView(next);
       setVersion((v) => v + 1);
+      markCloudRebuildNeeded();
       void refreshPreview({ content: true });
       store.toast("Saved.", "success");
     } catch (err) {
@@ -191,11 +225,13 @@ export function VisibilitySettings() {
   const logo = aeo.entity?.logoAssetId ?? "";
   const ai = aeo.enabled;
   const fieldsOf = (slug: string) => (s.postType(slug)?.fields ?? []).filter((f) => ["text", "textarea", "rich_text", "rich_html", "markdown", "string"].includes(f.type));
+  const patchModel = (slug: string, p: Partial<Visibility["models"][string]>) => set((d) => void (d.models[slug] = { ...(d.models[slug] ?? {}), ...p }));
+  const model = view.models.find((m) => m.slug === open);
   return (
     <>
       <Section title="Search engines" id="seo">
         <fieldset className="fset fields" disabled={!can}>
-          {toggle("Let search engines index the site", "Off adds noindex everywhere and disallows crawling in robots.txt.", seo.allowIndexing, (v) => set((d) => void (d.seo.allowIndexing = v)))}
+          {toggle("Let search engines index the site", "Turned off, search engines are asked not to list any page.", seo.allowIndexing, (v) => set((d) => void (d.seo.allowIndexing = v)))}
           <FieldShell label="Title template" htmlFor={idOf("title")} help="How page titles read in search results; %s is the page's own title.">
             <TextInput id={idOf("title")} value={seo.titleTemplate} onChange={(v) => set((d) => void (d.seo.titleTemplate = v ?? ""))} placeholder="%s · Site name" />
           </FieldShell>
@@ -205,11 +241,11 @@ export function VisibilitySettings() {
           <FieldShell label="Default sharing image" help="Shown when a link to the site is shared, unless a page has its own.">
             <div className="og-pick">
               {og ? <img src={mediaSrc(og)} alt="" /> : <span className="muted small">None</span>}
-              <Button size="sm" kind="outline" onClick={() => setPicker("og")}>
+              <Button kind="outline" onClick={() => setPicker("og")}>
                 {og ? "Change" : "Choose"}
               </Button>
               {og && (
-                <Button size="sm" kind="quiet" onClick={() => set((d) => void (d.seo.defaultOgImageAssetId = ""))}>
+                <Button kind="outline" onClick={() => set((d) => void (d.seo.defaultOgImageAssetId = ""))}>
                   Remove
                 </Button>
               )}
@@ -233,8 +269,8 @@ export function VisibilitySettings() {
       </Section>
       <Section title="robots.txt" id="robots">
         <fieldset className="fset fields" disabled={!can}>
-          {toggle("Point to the sitemap", "Adds a Sitemap: line so crawlers find sitemap.xml.", seo.robots.includeSitemapDirective, (v) => set((d) => void (d.seo.robots.includeSitemapDirective = v)))}
-          <FieldShell label="Paths kept out of search" help="robots.txt disallows these, for example /drafts/.">
+          {toggle("Point to the sitemap", "Tells search engines where to find sitemap.xml.", seo.robots.includeSitemapDirective, (v) => set((d) => void (d.seo.robots.includeSitemapDirective = v)))}
+          <FieldShell label="Paths kept out of search" help="Search engines are asked to skip these, for example /drafts/.">
             <TagInput value={seo.robots.disallowPaths ?? []} onChange={(v) => set((d) => void (d.seo.robots.disallowPaths = v))} label="Add a path" />
           </FieldShell>
           <FieldShell label="Custom rules" htmlFor={idOf("robots")} help="Added to robots.txt as written, at most 8 KB." error={issues["seo.robots.customRules"]}>
@@ -262,7 +298,7 @@ export function VisibilitySettings() {
       </Section>
       <Section title="Identity" id="identity">
         <fieldset className="fset fields" disabled={!can}>
-          <FieldShell label="The site is" htmlFor={idOf("entity")} help="Who the site belongs to, in the structured data search engines and AI assistants read.">
+          <FieldShell label="The site is" htmlFor={idOf("entity")} help="Tells search engines and AI assistants who the site belongs to.">
             <Select<string>
               id={idOf("entity")}
               look="inline"
@@ -281,24 +317,24 @@ export function VisibilitySettings() {
           <FieldShell label={aeo.entity?.type === "Person" ? "Photo" : "Logo"} error={issues["aeo.entity.logoAssetId"]}>
             <div className="og-pick">
               {logo ? <img src={mediaSrc(logo)} alt="" className="logo" /> : <span className="muted small">None</span>}
-              <Button size="sm" kind="outline" onClick={() => setPicker("logo")} data-entity-logo="">
+              <Button kind="outline" onClick={() => setPicker("logo")} data-entity-logo="">
                 {logo ? "Change" : "Choose"}
               </Button>
               {logo && (
-                <Button size="sm" kind="quiet" onClick={() => set((d) => void (d.aeo.entity = { ...d.aeo.entity, logoAssetId: "" }))}>
+                <Button kind="outline" onClick={() => set((d) => void (d.aeo.entity = { ...d.aeo.entity, logoAssetId: "" }))}>
                   Remove
                 </Button>
               )}
             </div>
           </FieldShell>
-          <FieldShell label="Profiles elsewhere" help="Full addresses of the same organization or person on other sites (sameAs), for example a LinkedIn page." error={Object.entries(issues).find(([k]) => k.startsWith("aeo.entity.sameAs"))?.[1]}>
+          <FieldShell label="Profiles elsewhere" help="Full addresses of the same organization or person on other sites, for example a LinkedIn page." error={Object.entries(issues).find(([k]) => k.startsWith("aeo.entity.sameAs"))?.[1]}>
             <TagInput value={aeo.entity?.sameAs ?? []} onChange={(v) => set((d) => void (d.aeo.entity = { ...d.aeo.entity, sameAs: v }))} max={20} label="Add an address" />
           </FieldShell>
         </fieldset>
       </Section>
       <Section title="AI assistants" id="aeo">
         <fieldset className="fset fields" disabled={!can}>
-          {toggle("AI files", "Serves llms.txt and llms-full.txt. Off turns both off.", ai, (v) => set((d) => void (d.aeo.enabled = v)))}
+          {toggle("AI files", "The two files below, which help AI assistants read the site.", ai, (v) => set((d) => void (d.aeo.enabled = v)))}
           {toggle("llms.txt", "A plain summary of the site for AI assistants.", aeo.llmsTxtEnabled, (v) => set((d) => void (d.aeo.llmsTxtEnabled = v)), !ai)}
           {toggle("llms-full.txt", "The full text of published entries, for AI assistants.", aeo.llmsFullEnabled, (v) => set((d) => void (d.aeo.llmsFullEnabled = v)), !ai)}
           {aeo.llmsFullEnabled && (
@@ -329,7 +365,7 @@ export function VisibilitySettings() {
             />
           </FieldShell>
           {aeo.crawlerPolicy === "custom" && (
-            <FieldShell label="Rules per crawler" help="Each crawler's user-agent, allowed or not, in robots.txt.">
+            <FieldShell label="Rules per crawler" help="Allow or block each AI crawler by name, for example GPTBot.">
               <BotRules value={aeo.customBotRules ?? {}} onChange={(v) => set((d) => void (d.aeo.customBotRules = v))} disabled={!can} />
             </FieldShell>
           )}
@@ -355,53 +391,23 @@ export function VisibilitySettings() {
                 {view.models.map((m) => {
                   const o = draft.models[m.slug] ?? {};
                   const eff = m.effective ?? {};
-                  const patch = (p: Partial<Visibility["models"][string]>) => set((d) => void (d.models[m.slug] = { ...(d.models[m.slug] ?? {}), ...p }));
+                  const patch = (p: Partial<Visibility["models"][string]>) => patchModel(m.slug, p);
                   const cell = (k: "includeInSitemap" | "includeInRss" | "includeInLlmsTxt" | "includeInLlmsFull", name: string) => (
                     <td>
                       <input type="checkbox" aria-label={`${m.pluralName ?? m.slug} in ${name}`} checked={o[k] ?? eff[k] ?? false} onChange={(e) => patch({ [k]: e.target.checked })} />
                     </td>
                   );
-                  const fields = fieldsOf(m.slug);
-                  const isOpen = open === m.slug;
                   return (
-                    <Fragment key={m.slug}>
-                      <tr>
-                        <th scope="row">{m.pluralName ?? m.slug}</th>
-                        {cell("includeInSitemap", "the sitemap")}
-                        {cell("includeInRss", "the feed")}
-                        {cell("includeInLlmsTxt", "llms.txt")}
-                        {cell("includeInLlmsFull", "llms-full.txt")}
-                        <td className="cell-end">
-                          <button type="button" className="copy-btn" aria-expanded={isOpen} aria-label={`More for ${m.pluralName ?? m.slug}`} data-tip="More" onClick={() => setOpen(isOpen ? null : m.slug)} data-model-more={m.slug}>
-                            <Icon name={isOpen ? "chevron-up" : "chevron-down"} size={14} />
-                          </button>
-                        </td>
-                      </tr>
-                      {isOpen && (
-                        <tr className="detail-row">
-                          <td colSpan={6}>
-                            <div className="model-more" data-model-detail={m.slug}>
-                              <label>
-                                <span>Changes</span>
-                                <Select<string> size="sm" label="Changes" value={o.changeFreq ?? ""} options={[{ value: "", label: "As the site" }, "-", ...FREQ_OPTIONS]} onChange={(v) => patch({ changeFreq: v || undefined })} data-model-freq={m.slug} />
-                              </label>
-                              <label>
-                                <span>Priority</span>
-                                <input className="input input-number num" type="number" min={0} max={1} step={0.1} placeholder={String(seo.sitemap.defaultPriority)} value={o.priority ?? ""} onChange={(e) => patch({ priority: e.target.value === "" ? undefined : Math.min(1, Math.max(0, Number(e.target.value))) })} />
-                              </label>
-                              <label>
-                                <span>Summary from</span>
-                                <Select<string> size="sm" label="Summary from" value={o.summaryField ?? ""} options={[{ value: "", label: "Core's choice" }, "-", ...fields.map((f) => ({ value: f.key, label: f.label }))]} onChange={(v) => patch({ summaryField: v || undefined })} data-model-summary={m.slug} />
-                              </label>
-                              <label>
-                                <span>Body from</span>
-                                <Select<string> size="sm" label="Body from" value={o.bodyField ?? ""} options={[{ value: "", label: "Core's choice" }, "-", ...fields.map((f) => ({ value: f.key, label: f.label }))]} onChange={(v) => patch({ bodyField: v || undefined })} data-model-body={m.slug} />
-                              </label>
-                            </div>
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
+                    <tr key={m.slug}>
+                      <th scope="row">{m.pluralName ?? m.slug}</th>
+                      {cell("includeInSitemap", "the sitemap")}
+                      {cell("includeInRss", "the feed")}
+                      {cell("includeInLlmsTxt", "llms.txt")}
+                      {cell("includeInLlmsFull", "llms-full.txt")}
+                      <td className="cell-end">
+                        <Button size="sm" kind="quiet" icon="settings" title={`Settings for ${m.pluralName ?? m.slug}`} aria-haspopup="dialog" onClick={() => setOpen(m.slug)} data-model-more={m.slug} />
+                      </td>
+                    </tr>
                   );
                 })}
               </tbody>
@@ -425,6 +431,7 @@ export function VisibilitySettings() {
       <Section title="Preview" id="preview">
         <ArtifactPreview site={s.slug} version={version} />
       </Section>
+      {model && <ModelDialog name={model.pluralName ?? model.slug} slug={model.slug} value={draft.models[model.slug] ?? {}} priority={seo.sitemap.defaultPriority} fields={fieldsOf(model.slug)} disabled={!can} onChange={(p) => patchModel(model.slug, p)} onClose={() => setOpen(null)} />}
       {picker && (
         <MediaLibrary
           kind="image"

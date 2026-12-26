@@ -1,8 +1,9 @@
 /**
  * Settings → Trash: in local Studio, deleted sites stay on your computer until you restore or
  * permanently delete them (no expiry). On OvertCMS Cloud, sites stay recoverable for 30 days.
+ * Both draw the same list (`TrashList`) and ask for the site's name before a permanent delete.
  */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { deleteThread } from "../../ai/threads";
 import { desktop, isLocalCore } from "../../desktop/desktop";
 import { sites as sitesApi } from "../../lib/api";
@@ -10,112 +11,128 @@ import { isCloudMode, loadStudioTrash, purgeCloudSite, restoreCloudSite, useClou
 import { store } from "../../lib/store";
 import type { SiteInfo } from "../../lib/types";
 import { switchSite } from "../../shell/site";
-import { Badge, Button, FieldShell, Modal, TextInput } from "../../ui/controls";
-import { Icon } from "../../ui/Icon";
+import { Badge, Button, FieldShell, MenuButton, Modal, TextInput } from "../../ui/controls";
 import { Loading, Section, Time, errorText, useLoad } from "./kit";
 
 type LocalTrashed = SiteInfo & { deletedAt?: string };
 
-function LocalTrashSettings() {
-  const { value: sites, error, reload } = useLoad<LocalTrashed[]>(() => sitesApi.trash(), []);
-  const [busySlug, setBusySlug] = useState<string | null>(null);
-  const [purging, setPurging] = useState<LocalTrashed | null>(null);
-  const [confirmSlug, setConfirmSlug] = useState("");
-  const [purgeError, setPurgeError] = useState<string | null>(null);
+interface TrashRow<T> {
+  key: string;
+  slug: string;
+  name: string;
+  deletedAt?: string;
+  /** On Cloud: the project it belongs to, and how long it can still be restored. */
+  project?: string;
+  daysLeft?: number;
+  item: T;
+}
 
-  const restore = async (item: LocalTrashed) => {
-    setBusySlug(item.slug);
+function TrashList<T>({ rows, error, reload, desc, lost, restore, purge }: { rows: TrashRow<T>[] | null; error: string | null; reload: () => void; desc: string; lost: (row: TrashRow<T>) => ReactNode; restore: (item: T) => Promise<void>; purge: (item: T) => Promise<void> }) {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [purging, setPurging] = useState<TrashRow<T> | null>(null);
+  const [typed, setTyped] = useState("");
+  const [purgeError, setPurgeError] = useState<string | null>(null);
+  const cloud = Boolean(rows?.some((r) => r.project !== undefined));
+
+  const onRestore = async (row: TrashRow<T>) => {
+    setBusyKey(row.key);
     try {
-      await desktop.restoreLocalSite(item.slug);
-      await store.loadSites().catch(() => undefined);
-      // The window stays on its site, and the app's server with it.
-      if (store.slug) await switchSite(store.slug);
-      store.toast(`Restored ${item.name}.`, "success");
+      await restore(row.item);
+      store.toast(`Restored ${row.name}.`, "success");
       reload();
     } catch (err) {
       store.toast(errorText(err), "error");
     } finally {
-      setBusySlug(null);
+      setBusyKey(null);
     }
   };
 
-  const confirmPurge = async () => {
-    if (!purging) return;
-    setBusySlug(purging.slug);
+  const onPurge = async () => {
+    if (!purging || busyKey || typed.trim() !== purging.slug) return;
+    setBusyKey(purging.key);
     setPurgeError(null);
     try {
-      const { chats } = await desktop.purgeLocalSite(purging.slug);
-      for (const id of chats) deleteThread(id); // the copies this window holds
+      await purge(purging.item);
       store.toast(`Permanently deleted ${purging.name}.`, "success");
       setPurging(null);
-      setConfirmSlug("");
       reload();
     } catch (err) {
       setPurgeError(errorText(err));
     } finally {
-      setBusySlug(null);
+      setBusyKey(null);
     }
   };
 
   return (
     <div className="set-body">
-      <Section
-        title="Deleted sites"
-        id="trash"
-        meta={sites?.length ? <span className="num">{sites.length}</span> : undefined}
-        desc="Sites you delete stay on this computer until you restore them or permanently remove them."
-        actions={
-          <Button size="sm" kind="ghost" icon="refresh" onClick={reload} data-trash-refresh="">
-            Refresh
-          </Button>
-        }
-      >
+      <Section title="Deleted sites" id="trash" meta={rows?.length ? <span className="num">{rows.length}</span> : undefined} desc={desc} actions={<Button kind="quiet" icon="refresh" title="Refresh" onClick={reload} data-trash-refresh="" />}>
         {error && <p className="field-error">{error}</p>}
-        {sites === null ? (
-          <Loading />
-        ) : sites.length === 0 ? (
+        {rows === null ? (
+          !error && <Loading />
+        ) : rows.length === 0 ? (
           <p className="muted set-empty" data-trash-empty="">
-            Trash is empty.
+            Trash is empty
           </p>
         ) : (
           <table className="htable" data-trash-list="">
             <thead>
               <tr>
                 <th scope="col">Site</th>
-                <th scope="col">Deleted</th>
+                {cloud && (
+                  <th scope="col" className="hide-narrow">
+                    Project
+                  </th>
+                )}
+                <th scope="col" className="hide-narrow">
+                  Deleted
+                </th>
+                {cloud && <th scope="col">Time left</th>}
                 <th scope="col">
                   <span className="sr-only">Actions</span>
                 </th>
               </tr>
             </thead>
             <tbody>
-              {sites.map((item) => {
-                const busy = busySlug === item.slug;
+              {rows.map((row) => {
+                const busy = busyKey === row.key;
                 return (
-                  <tr key={item.slug} data-trash-site={item.slug}>
+                  <tr key={row.key} data-trash-site={row.slug}>
                     <td>
-                      <strong>{item.name}</strong>
-                      <div className="mono muted">{item.slug}</div>
+                      <span className="cell-2">
+                        <strong>{row.name}</strong>
+                        <small className="mono muted">{row.slug}</small>
+                      </span>
                     </td>
-                    <td>{item.deletedAt ? <Time iso={item.deletedAt} date /> : <span className="muted">—</span>}</td>
+                    {cloud && <td className="muted hide-narrow">{row.project}</td>}
+                    <td className="hide-narrow nowrap">
+                      <Time iso={row.deletedAt} date />
+                    </td>
+                    {cloud && <td className="nowrap">{row.daysLeft !== undefined && <Badge tone={row.daysLeft <= 5 ? "danger" : "neutral"}>{row.daysLeft === 1 ? "1 day" : `${row.daysLeft} days`}</Badge>}</td>}
                     <td className="cell-end">
-                      <Button size="sm" kind="outline" icon="undo" disabled={busy} onClick={() => void restore(item)} data-trash-restore={item.slug}>
-                        {busy ? "Restoring…" : "Restore"}
-                      </Button>{" "}
-                      <Button
-                        size="sm"
-                        kind="danger"
-                        icon="trash"
-                        disabled={busy}
-                        onClick={() => {
-                          setPurging(item);
-                          setConfirmSlug("");
-                          setPurgeError(null);
-                        }}
-                        data-trash-purge={item.slug}
-                      >
-                        Delete permanently
-                      </Button>
+                      <span className="row-actions">
+                        <Button kind="outline" icon="undo" disabled={busy} onClick={() => void onRestore(row)} data-trash-restore={row.slug}>
+                          {busy && !purging ? "Restoring…" : "Restore"}
+                        </Button>
+                        <MenuButton
+                          kind="quiet"
+                          size="md"
+                          title={`More for ${row.name}`}
+                          items={[
+                            {
+                              label: "Delete permanently…",
+                              icon: "trash",
+                              danger: true,
+                              disabled: busy,
+                              onSelect: () => {
+                                setPurging(row);
+                                setTyped("");
+                                setPurgeError(null);
+                              },
+                              data: { "data-trash-purge": row.slug },
+                            },
+                          ]}
+                        />
+                      </span>
                     </td>
                   </tr>
                 );
@@ -124,34 +141,54 @@ function LocalTrashSettings() {
           </table>
         )}
       </Section>
-
       {purging && (
         <Modal
           title={`Permanently delete ${purging.name}?`}
           onClose={() => {
-            if (!busySlug) setPurging(null);
+            if (!busyKey) setPurging(null);
           }}
           width={440}
           footer={
             <>
-              <Button kind="ghost" disabled={Boolean(busySlug)} onClick={() => setPurging(null)}>
+              <Button kind="ghost" disabled={Boolean(busyKey)} onClick={() => setPurging(null)}>
                 Cancel
               </Button>
-              <Button kind="danger" disabled={Boolean(busySlug) || confirmSlug.trim() !== purging.slug} onClick={() => void confirmPurge()} data-trash-purge-confirm="">
-                {busySlug ? "Deleting…" : "Delete permanently"}
+              <Button kind="danger" disabled={Boolean(busyKey) || typed.trim() !== purging.slug} onClick={() => void onPurge()} data-trash-purge-confirm="">
+                {busyKey ? "Deleting…" : "Delete permanently"}
               </Button>
             </>
           }
         >
-          <p className="muted">
-            This permanently deletes all content and local files for <span className="mono">{purging.slug}</span> on this computer. This cannot be undone.
-          </p>
-          <FieldShell label={`Type "${purging.slug}" to confirm`} htmlFor="local-trash-purge-slug" error={purgeError ?? undefined}>
-            <TextInput id="local-trash-purge-slug" className="mono" value={confirmSlug} onChange={(v) => setConfirmSlug(v ?? "")} placeholder={purging.slug} autoFocus />
+          <p className="muted">{lost(purging)}</p>
+          <FieldShell label={`Type "${purging.slug}" to confirm`} htmlFor="purge-site-confirm" error={purgeError ?? undefined}>
+            <TextInput id="purge-site-confirm" className="mono" value={typed} onChange={(v) => setTyped(v ?? "")} placeholder={purging.slug} autoFocus />
           </FieldShell>
         </Modal>
       )}
     </div>
+  );
+}
+
+function LocalTrashSettings() {
+  const { value: sites, error, reload } = useLoad<LocalTrashed[]>(() => sitesApi.trash(), []);
+  return (
+    <TrashList<LocalTrashed>
+      rows={sites?.map((item) => ({ key: item.slug, slug: item.slug, name: item.name, deletedAt: item.deletedAt, item })) ?? null}
+      error={error}
+      reload={reload}
+      desc="They stay on this computer until you restore them or delete them permanently."
+      lost={() => "All of its content and files on this computer are deleted, and its chats. This cannot be undone."}
+      restore={async (item) => {
+        await desktop.restoreLocalSite(item.slug);
+        await store.loadSites().catch(() => undefined);
+        // The window stays on its site, and the app's server with it.
+        if (store.slug) await switchSite(store.slug);
+      }}
+      purge={async (item) => {
+        const { chats } = await desktop.purgeLocalSite(item.slug);
+        for (const id of chats) deleteThread(id); // the copies this window holds
+      }}
+    />
   );
 }
 
@@ -166,183 +203,31 @@ function CloudTrashSettings() {
     () => (enabled ? loadStudioTrash() : Promise.resolve({ sites: [], retentionDays: 30 })),
     [enabled],
   );
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [purging, setPurging] = useState<CloudTrashedSite | null>(null);
-  const [confirmSlug, setConfirmSlug] = useState("");
-  const [purgeError, setPurgeError] = useState<string | null>(null);
-
   if (!enabled) {
     return (
       <div className="set-body">
-        <Section title="Deleted sites" id="trash">
-          <p className="notice">
-            <Icon name="trash" size={14} />
-            <span>Site trash and 30-day recovery are available for sites managed in OvertCMS Cloud.</span>
-          </p>
-        </Section>
+        <Section title="Deleted sites" id="trash" desc="Only sites on OvertCMS Cloud can be restored from here." />
       </div>
     );
   }
-
-  const sites = value?.sites ?? null;
-  const retentionDays = value?.retentionDays ?? 30;
-
-  const restore = async (item: CloudTrashedSite) => {
-    setBusyKey(item.key);
-    try {
-      await restoreCloudSite(item.projectId, item.siteSlug);
-      if (cloud.activeProject?.id === item.projectId) {
-        await store.loadSites().catch(() => undefined);
-      }
-      store.toast(`Restored ${item.name}.`, "success");
-      reload();
-    } catch (err) {
-      store.toast(errorText(err), "error");
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const confirmPurge = async () => {
-    if (!purging) return;
-    setBusyKey(purging.key);
-    setPurgeError(null);
-    try {
-      await purgeCloudSite(purging.projectId, purging.siteSlug);
-      store.toast(`Permanently deleted ${purging.name}.`, "success");
-      setPurging(null);
-      setConfirmSlug("");
-      reload();
-    } catch (err) {
-      setPurgeError(errorText(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   return (
-    <div className="set-body">
-      <Section
-        title="Deleted sites"
-        id="trash"
-        meta={sites?.length ? <span className="num">{sites.length}</span> : undefined}
-        desc={`Sites moved to Trash are immediately taken offline (live address, Delivery API, and Agent API disabled) and permanently deleted after ${retentionDays} days. Other sites in the same project stay untouched.`}
-        actions={
-          <Button size="sm" kind="ghost" icon="refresh" onClick={reload} data-trash-refresh="">
-            Refresh
-          </Button>
-        }
-      >
-        {error && <p className="field-error">{error}</p>}
-        {sites === null ? (
-          <Loading />
-        ) : sites.length === 0 ? (
-          <p className="muted set-empty" data-trash-empty="">
-            Trash is empty.
-          </p>
-        ) : (
-          <table className="htable" data-trash-list="">
-            <thead>
-              <tr>
-                <th scope="col">Site</th>
-                <th scope="col">Project</th>
-                <th scope="col">Deleted</th>
-                <th scope="col">Retention</th>
-                <th scope="col">
-                  <span className="sr-only">Actions</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {sites.map((item) => {
-                const busy = busyKey === item.key;
-                return (
-                  <tr key={item.key} data-trash-site={item.siteSlug}>
-                    <td>
-                      <strong>{item.name}</strong>
-                      <div className="mono muted">{item.siteSlug}</div>
-                    </td>
-                    <td className="muted">{item.projectName}</td>
-                    <td>
-                      <Time iso={item.deletedAt} date />
-                    </td>
-                    <td>
-                      <Badge tone={item.daysLeft <= 5 ? "danger" : "neutral"}>
-                        {item.daysLeft === 1 ? "1 day left" : `${item.daysLeft} days left`}
-                      </Badge>
-                    </td>
-                    <td className="cell-end">
-                      <Button
-                        size="sm"
-                        kind="outline"
-                        icon="undo"
-                        disabled={busy}
-                        onClick={() => void restore(item)}
-                        data-trash-restore={item.siteSlug}
-                      >
-                        {busy ? "Restoring…" : "Restore"}
-                      </Button>{" "}
-                      <Button
-                        size="sm"
-                        kind="danger"
-                        icon="trash"
-                        disabled={busy}
-                        onClick={() => {
-                          setPurging(item);
-                          setConfirmSlug("");
-                          setPurgeError(null);
-                        }}
-                        data-trash-purge={item.siteSlug}
-                      >
-                        Delete permanently
-                      </Button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        )}
-      </Section>
-
-      {purging && (
-        <Modal
-          title={`Permanently delete ${purging.name}?`}
-          onClose={() => {
-            if (busyKey !== purging.key) setPurging(null);
-          }}
-          width={440}
-          footer={
-            <>
-              <Button kind="ghost" disabled={busyKey === purging.key} onClick={() => setPurging(null)}>
-                Cancel
-              </Button>
-              <Button
-                kind="danger"
-                disabled={busyKey === purging.key || confirmSlug.trim() !== purging.siteSlug}
-                onClick={() => void confirmPurge()}
-                data-trash-purge-confirm=""
-              >
-                {busyKey === purging.key ? "Deleting…" : "Delete permanently"}
-              </Button>
-            </>
-          }
-        >
-          <p className="muted">
-            This permanently deletes all content models, entries, media, code, and chat threads belonging only to <span className="mono">{purging.siteSlug}</span>. Other sites in <strong>{purging.projectName}</strong> are not affected. This cannot be undone.
-          </p>
-          <FieldShell label={`Type "${purging.siteSlug}" to confirm`} htmlFor="purge-site-confirm" error={purgeError ?? undefined}>
-            <TextInput
-              id="purge-site-confirm"
-              className="mono"
-              value={confirmSlug}
-              onChange={(v) => setConfirmSlug(v ?? "")}
-              placeholder={purging.siteSlug}
-              autoFocus
-            />
-          </FieldShell>
-        </Modal>
+    <TrashList<CloudTrashedSite>
+      rows={value?.sites.map((item) => ({ key: item.key, slug: item.siteSlug, name: item.name, deletedAt: item.deletedAt, project: item.projectName, daysLeft: item.daysLeft, item })) ?? null}
+      error={error}
+      reload={reload}
+      desc={`They are offline, and are deleted permanently after ${value?.retentionDays ?? 30} days.`}
+      lost={(row) => (
+        <>
+          All of its content, media, code and chats are deleted. Other sites in <strong>{row.project}</strong> are not affected. This cannot be undone.
+        </>
       )}
-    </div>
+      restore={async (item) => {
+        await restoreCloudSite(item.projectId, item.siteSlug);
+        if (cloud.activeProject?.id === item.projectId) await store.loadSites().catch(() => undefined);
+      }}
+      purge={async (item) => {
+        await purgeCloudSite(item.projectId, item.siteSlug);
+      }}
+    />
   );
 }

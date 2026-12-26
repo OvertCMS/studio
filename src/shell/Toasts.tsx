@@ -1,6 +1,6 @@
 /** Short messages at the bottom of the window, with an optional action or link. */
 import { useStore } from "../lib/store";
-import { cx } from "../ui/controls";
+import { ExternalLink, cx } from "../ui/controls";
 
 export function Toasts() {
   const s = useStore();
@@ -21,9 +21,7 @@ export function Toasts() {
             </button>
           )}
           {t.href && /^https?:\/\//i.test(t.href.url) && (
-            <a href={t.href.url} target="_blank" rel="noopener">
-              {t.href.label}
-            </a>
+            <ExternalLink href={t.href.url}>{t.href.label}</ExternalLink>
           )}
         </div>
       ))}

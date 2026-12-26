@@ -1,26 +1,221 @@
 /**
  * The site model is inferred from Core's schema alone (plus an optional canvas manifest). These
- * tests run it over every client template's schema in this repository, and check what it finds
- * for three very different ones: Dock (pages of blocks, a dock), Ledger (pages, rows) and devlog
- * (posts and series, no pages at all).
+ * tests exercise self-contained fixtures for three distinct site architectures: Dock (pages of
+ * blocks and a dock), Ledger (pages and tabular rows), and a headless blog (posts and series,
+ * no pages at all).
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildSiteModel, fillPath, groupOf, matchPath, orderedFields, publishOrder, textKind } from "../src/lib/model";
 import type { Field, Schema } from "../src/lib/types";
 
-const CLIENTS = join(__dirname, "../../../clients");
-const schemaOf = (name: string): Schema | null => {
-  const file = join(CLIENTS, name, "schema/schema.json");
-  return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Schema) : null;
+const dockSchema: Schema = {
+  components: [],
+  postTypes: [
+    {
+      slug: "pages",
+      singularName: "Page",
+      pluralName: "Pages",
+      kind: "collection",
+      fields: [
+        { key: "title", label: "Title", type: "string", required: true },
+        { key: "slug", label: "Slug", type: "slug", required: true },
+        { key: "hidden", label: "Hidden", type: "boolean" },
+        {
+          key: "blocks",
+          label: "Blocks",
+          type: "list",
+          constraints: {
+            of: {
+              variants: [{ type: "hero", label: "Hero", fields: [{ key: "heading", label: "Heading", type: "string" }] }],
+            },
+          },
+        },
+      ],
+    },
+    {
+      slug: "categories",
+      singularName: "Category",
+      pluralName: "Categories",
+      kind: "collection",
+      fields: [{ key: "name", label: "Name", type: "string", required: true }],
+    },
+    {
+      slug: "experiences",
+      singularName: "Experience",
+      pluralName: "Experiences",
+      kind: "collection",
+      fields: [
+        { key: "role", label: "Role", type: "string", required: true },
+        { key: "category", label: "Category", type: "reference", constraints: { targets: ["categories"] } },
+      ],
+    },
+    {
+      slug: "photos",
+      singularName: "Photo",
+      pluralName: "Photos",
+      kind: "collection",
+      fields: [
+        { key: "caption", label: "Caption", type: "string", required: true },
+        { key: "order", label: "Order", type: "number" },
+      ],
+    },
+    {
+      slug: "posts",
+      singularName: "Post",
+      pluralName: "Posts",
+      kind: "collection",
+      fields: [
+        { key: "title", label: "Title", type: "string", required: true },
+        { key: "body_markdown", label: "Body", type: "text", required: true },
+      ],
+    },
+    {
+      slug: "social_links",
+      singularName: "Social link",
+      pluralName: "Social links",
+      kind: "collection",
+      fields: [
+        { key: "label", label: "Label", type: "string", required: true },
+        { key: "url", label: "URL", type: "url" },
+      ],
+    },
+    {
+      slug: "settings",
+      singularName: "Settings",
+      pluralName: "Settings",
+      kind: "singleton",
+      fields: [
+        { key: "site_title", label: "Site title", type: "string" },
+        { key: "home_page", label: "Home page", type: "reference", constraints: { targets: ["pages"] } },
+        {
+          key: "dock",
+          label: "Dock",
+          type: "list",
+          constraints: {
+            of: {
+              variants: [{ type: "dock_link", label: "Link", fields: [{ key: "label", label: "Label", type: "string" }] }],
+            },
+          },
+        },
+        { key: "social", label: "Social links", type: "reference", constraints: { targets: ["social_links"] } },
+      ],
+    },
+  ],
 };
-const all = existsSync(CLIENTS) ? readdirSync(CLIENTS).filter((n) => existsSync(join(CLIENTS, n, "schema/schema.json"))) : [];
 
-describe("every client schema", () => {
-  it.each(all.length ? all : ["(none)"])("%s builds a model", (name) => {
-    const schema = schemaOf(name);
-    if (!schema) return;
+const ledgerSchema: Schema = {
+  components: [],
+  postTypes: [
+    {
+      slug: "pages",
+      singularName: "Page",
+      pluralName: "Pages",
+      kind: "collection",
+      fields: [
+        { key: "title", label: "Title", type: "string", required: true },
+        { key: "slug", label: "Slug", type: "slug", required: true },
+        {
+          key: "blocks",
+          label: "Blocks",
+          type: "list",
+          constraints: {
+            of: {
+              variants: [{ type: "section", label: "Section", fields: [{ key: "heading", label: "Heading", type: "string" }] }],
+            },
+          },
+        },
+      ],
+    },
+    {
+      slug: "categories",
+      singularName: "Category",
+      pluralName: "Categories",
+      kind: "collection",
+      fields: [{ key: "name", label: "Name", type: "string", required: true }],
+    },
+    {
+      slug: "rows",
+      singularName: "Row",
+      pluralName: "Rows",
+      kind: "collection",
+      fields: [
+        { key: "label", label: "Label", type: "string", required: true },
+        { key: "amount", label: "Amount", type: "number" },
+        { key: "category", label: "Category", type: "reference", constraints: { targets: ["categories"] } },
+      ],
+    },
+    {
+      slug: "posts",
+      singularName: "Post",
+      pluralName: "Posts",
+      kind: "collection",
+      fields: [
+        { key: "title", label: "Title", type: "string", required: true },
+        { key: "body_markdown", label: "Body", type: "text", required: true },
+      ],
+    },
+    {
+      slug: "settings",
+      singularName: "Settings",
+      pluralName: "Settings",
+      kind: "singleton",
+      fields: [
+        { key: "title", label: "Title", type: "string" },
+        {
+          key: "navigation",
+          label: "Navigation",
+          type: "list",
+          constraints: {
+            of: {
+              variants: [{ type: "nav_item", label: "Item", fields: [{ key: "label", label: "Label", type: "string" }] }],
+            },
+          },
+        },
+      ],
+    },
+  ],
+};
+
+const headlessBlogSchema: Schema = {
+  components: [],
+  postTypes: [
+    {
+      slug: "series",
+      singularName: "Series",
+      pluralName: "Series",
+      kind: "collection",
+      fields: [{ key: "title", label: "Title", type: "string", required: true }],
+    },
+    {
+      slug: "posts",
+      singularName: "Post",
+      pluralName: "Posts",
+      kind: "collection",
+      fields: [
+        { key: "title", label: "Title", type: "string", required: true },
+        { key: "series", label: "Series", type: "reference", constraints: { targets: ["series"] } },
+        { key: "body_markdown", label: "Body", type: "text", required: true },
+      ],
+    },
+    {
+      slug: "site",
+      singularName: "Site",
+      pluralName: "Site",
+      kind: "singleton",
+      fields: [
+        { key: "title", label: "Title", type: "string" },
+        { key: "tagline", label: "Tagline", type: "text" },
+      ],
+    },
+  ],
+};
+
+describe("site architecture invariants", () => {
+  it.each([
+    ["dock", dockSchema],
+    ["ledger", ledgerSchema],
+    ["headless blog", headlessBlogSchema],
+  ])("%s builds a consistent model", (_name, schema) => {
     const m = buildSiteModel(schema);
     expect(m.publishOrder.length).toBe(schema.postTypes.length);
     // Singletons publish last.
@@ -33,9 +228,8 @@ describe("every client schema", () => {
 });
 
 describe("Dock", () => {
-  const schema = schemaOf("dock");
-  it.skipIf(!schema)("finds pages, home, navigation, order and long-form", () => {
-    const m = buildSiteModel(schema!);
+  it("finds pages, home, navigation, order and long-form", () => {
+    const m = buildSiteModel(dockSchema);
     expect(m.pages).toMatchObject({ postType: "pages", blocksField: "blocks", slugField: "slug", hiddenField: "hidden" });
     expect(m.home).toEqual({ singleton: "settings", field: "home_page" });
     expect(m.navigation).toMatchObject({ singleton: "settings", field: "dock" });
@@ -50,19 +244,17 @@ describe("Dock", () => {
 });
 
 describe("Ledger", () => {
-  const schema = schemaOf("ledger");
-  it.skipIf(!schema)("finds pages and a navigation list", () => {
-    const m = buildSiteModel(schema!);
+  it("finds pages and a navigation list", () => {
+    const m = buildSiteModel(ledgerSchema);
     expect(m.pages?.postType).toBe("pages");
     expect(m.navigation?.field).toBe("navigation");
     expect(m.collections).toEqual(expect.arrayContaining(["rows", "posts", "categories"]));
   });
 });
 
-describe("devlog", () => {
-  const schema = schemaOf("devlog");
-  it.skipIf(!schema)("has no pages: Content and Settings only", () => {
-    const m = buildSiteModel(schema!);
+describe("headless blog", () => {
+  it("has no pages: Content and Settings only", () => {
+    const m = buildSiteModel(headlessBlogSchema);
     expect(m.pages).toBeNull();
     expect(m.home).toBeNull();
     expect(m.collections).toEqual(expect.arrayContaining(["posts", "series"]));

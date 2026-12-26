@@ -135,7 +135,7 @@ export default function SettingsPage({ tab }: { tab: string | null }) {
               [site, ai, workspace]
                 .filter((g) => g.length > 0)
                 .map((g, i) => (
-                  <ul key={i} className="set-nav-list" aria-label={i === 0 ? (s.site?.name ? `Site · ${s.site.name}` : "Site") : undefined}>
+                  <ul key={i} className="set-nav-list" aria-label={i === 0 ? (s.site?.name ? `Site: ${s.site.name}` : "Site") : undefined}>
                     {g.map((t: Surface) => (
                       <li key={t.id}>
                         <a

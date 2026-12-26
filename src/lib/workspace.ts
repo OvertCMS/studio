@@ -9,7 +9,7 @@ import { hasDevServer, reloadCanvases } from "../desktop/browser";
 import { isDesktop, saveDownload } from "../desktop/desktop";
 import { useSyncExternalStore } from "react";
 import { currentSite } from "./api";
-import { activeCloudProject, cloudJson, cloudRequest, isCloudMode, loadCloudStudioSites } from "./cloud";
+import { activeCloudProject, cloudJson, cloudRequest, cloudState, isCloudMode, loadCloudStudioSites } from "./cloud";
 import { store } from "./store";
 import { isLocalDocPath } from "./workspaceRules";
 
@@ -121,6 +121,7 @@ export interface WorkspacePreviewState {
   liveUrl: string | null;
   published: boolean;
   hasUnpublishedCode: boolean;
+  needsRebuild: boolean;
   changedFiles: string[];
   files: string[];
   lastBuildMs: number | null;
@@ -135,11 +136,67 @@ let previewState: WorkspacePreviewState = {
   liveUrl: null,
   published: false,
   hasUnpublishedCode: false,
+  needsRebuild: false,
   changedFiles: [],
   files: [],
   lastBuildMs: null,
   lastError: null,
 };
+
+/** Per-site (`${projectId}:${siteSlug}`) Cloud rebuild-needed flag, preserved across site switches and resetWorkspacePreview(). */
+const rebuildNeededSites = new Set<string>();
+const revertListeners = new Set<() => void>();
+
+export function onWorkspaceRevert(fn: () => void): () => void {
+  revertListeners.add(fn);
+  return () => revertListeners.delete(fn);
+}
+
+export function workspaceSiteKey(siteSlug?: string | null): string {
+  const activeProjectId = isCloudMode() ? (activeCloudProject()?.id ?? "") : "local";
+  const activeSite = (siteSlug ?? store.slug ?? currentSite()).trim() || "default";
+  return `${activeProjectId}:${activeSite}`;
+}
+
+export function isWorkspaceForSite(ws: WorkspacePreviewState, siteSlug?: string | null): boolean {
+  if (!ws.siteKey || siteSlug === null) return false;
+  const slug = (siteSlug ?? store.slug ?? "").trim();
+  if (!slug) return false;
+  const expected = isCloudMode()
+    ? `${activeCloudProject()?.id ?? ""}:${slug}`
+    : `local:${slug}`;
+  return ws.siteKey === expected;
+}
+
+export function isCloudRebuildNeeded(ws: WorkspacePreviewState, siteSlug?: string | null): boolean {
+  if (!isCloudMode() || siteSlug === null) return false;
+  const project = activeCloudProject();
+  const slug = (siteSlug ?? store.slug ?? "").trim();
+  if (!project || !slug) return false;
+  const key = `${project.id}:${slug}`;
+  return (ws.siteKey === key && ws.needsRebuild) || rebuildNeededSites.has(key);
+}
+
+export function markCloudRebuildNeeded(siteSlug?: string): boolean {
+  if (!isCloudMode()) return false;
+  const project = activeCloudProject();
+  if (!project) return false;
+  const slug = (siteSlug ?? store.slug ?? currentSite()).trim() || "default";
+  const key = `${project.id}:${slug}`;
+  const studioSite = cloudState().studioSites.find((x) => x.projectId === project.id && x.siteSlug === slug);
+  const published =
+    (previewState.siteKey === key && previewState.published) ||
+    Boolean(studioSite?.liveSiteUrl) ||
+    (!studioSite && slug === "default" && Boolean(project.liveSiteUrl));
+  if (!published) return false;
+  rebuildNeededSites.add(key);
+  previewState =
+    previewState.siteKey === key || !previewState.siteKey
+      ? { ...previewState, needsRebuild: true }
+      : { ...previewState };
+  emit();
+  return true;
+}
 
 const listeners = new Set<() => void>();
 function emit() {
@@ -174,6 +231,7 @@ export function setWorkspacePreviewStatus(
   const cleanLive = status.liveUrl ? status.liveUrl.trim().replace(/\/+$/, "") : null;
   const published = Boolean(status.published);
   const hasUnpublishedCode = status.hasUnpublishedCode ?? (previewState.siteKey === siteKey ? previewState.hasUnpublishedCode : false);
+  const needsRebuild = rebuildNeededSites.has(siteKey);
   const changedFiles = status.changedFiles ?? (previewState.siteKey === siteKey ? previewState.changedFiles : []);
   const files = status.files ?? (previewState.siteKey === siteKey ? previewState.files : []);
   if (
@@ -182,6 +240,7 @@ export function setWorkspacePreviewStatus(
     previewState.liveUrl === cleanLive &&
     previewState.published === published &&
     previewState.hasUnpublishedCode === hasUnpublishedCode &&
+    previewState.needsRebuild === needsRebuild &&
     previewState.changedFiles === changedFiles &&
     previewState.files === files
   ) {
@@ -194,6 +253,7 @@ export function setWorkspacePreviewStatus(
     liveUrl: cleanLive,
     published,
     hasUnpublishedCode,
+    needsRebuild,
     changedFiles,
     files,
   };
@@ -257,6 +317,7 @@ export function resetWorkspacePreview() {
     liveUrl: null,
     published: false,
     hasUnpublishedCode: false,
+    needsRebuild: false,
     changedFiles: [],
     files: [],
     lastBuildMs: null,
@@ -264,6 +325,8 @@ export function resetWorkspacePreview() {
   };
   emit();
 }
+
+store.onSiteChange(() => resetWorkspacePreview());
 
 export function bumpWorkspacePreview(url?: string | null) {
   const nextUrl = url !== undefined ? (url ? url.trim().replace(/\/+$/, "") : null) : previewState.previewUrl;
@@ -404,9 +467,10 @@ export const workspaceApi = {
       lastCodeChange = Date.now();
       previewState = {
         ...previewState,
-        hasUnpublishedCode: Boolean(st.hasUnpublishedCode),
+        hasUnpublishedCode: st.hasUnpublishedCode !== undefined ? Boolean(st.hasUnpublishedCode) : previewState.hasUnpublishedCode,
       };
       emit();
+      for (const fn of revertListeners) fn();
       return st;
     }),
   async build(mode: "preview" | "publish" = "preview", options?: { forceRebuild?: boolean }): Promise<WorkspaceBuildResult> {
@@ -420,6 +484,7 @@ export const workspaceApi = {
         method: "POST",
         body: JSON.stringify({ mode, ...(options?.forceRebuild ? { forceRebuild: true } : {}) }),
       });
+      if (mode === "publish" && res.ok) rebuildNeededSites.delete(siteKey);
       // When instant-promoting an already-built draft preview to live, Canvas is already showing
       // that exact build — keep revision and previewUrl untouched so the Canvas never reloads or flickers.
       const keepCurrentFrame = Boolean(res.ok && res.promoted && previewState.previewUrl);
@@ -436,6 +501,7 @@ export const workspaceApi = {
         liveUrl: res.liveUrl ? res.liveUrl.replace(/\/+$/, "") : previewState.liveUrl,
         published: mode === "publish" && res.ok ? true : previewState.published,
         hasUnpublishedCode: mode === "publish" && res.ok ? false : (res.hasUnpublishedCode ?? previewState.hasUnpublishedCode),
+        needsRebuild: mode === "publish" && res.ok ? false : rebuildNeededSites.has(siteKey),
         changedFiles: mode === "publish" && res.ok ? [] : previewState.changedFiles,
         lastBuildMs: res.durationMs,
         lastError: res.ok ? null : res.output || res.error || "Build failed",
