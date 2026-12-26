@@ -473,11 +473,13 @@ export function PermissionPill() {
         aria-expanded={Boolean(at)}
         aria-label={`Permissions: ${PERMISSION_MODE_COPY[mode].label}`}
         data-permission-pill={mode}
-        data-tip={PERMISSION_MODE_COPY[mode].summary}
+        data-tip={`${PERMISSION_MODE_COPY[mode].label} — ${PERMISSION_MODE_COPY[mode].summary}`}
       >
         <Icon name={mode === "full" ? "bolt" : "shield"} size={12} />
-        <span>{PERMISSION_MODE_COPY[mode].label}</span>
-        <Icon name="chevron-down" size={11} />
+        <span className="permission-pill-label">{PERMISSION_MODE_COPY[mode].label}</span>
+        <span className="permission-pill-caret" aria-hidden="true">
+          <Icon name="chevron-down" size={11} />
+        </span>
       </button>
       {at && (
         <Popover anchor={at} onClose={() => setAt(null)} within={btnRef} className="menu" placement="top-end" width={scaled(320)} label="Permissions">

@@ -232,16 +232,19 @@ describe("SplitView trashed-site cleanup and narrow CSS overflow guards", () => 
     expect(chatPane).toMatch(/syncSplitSite\(s,\s*site\);\s*\/\/ eslint-disable-next-line react-hooks\/exhaustive-deps\s*\},\s*\[site,\s*s\.sitesLoaded\]\)/);
   });
 
-  it("keeps narrow SplitView grid tracks and flex bars wrappable without stylesheet collisions", () => {
+  it("keeps narrow SplitView grid tracks bounded and composer footer single-row without stylesheet collisions", () => {
     const css = readFileSync("src/styles/chat.css", "utf8");
     for (const selector of [".composer-wrap", ".chat-lines", ".turn", ".approval"]) {
       const rule = new RegExp(`\\${selector}\\s*\\{[^}]*grid-template-columns:\\s*minmax\\(0,\\s*1fr\\)`, "s");
       expect(css, selector).toMatch(rule);
     }
-    for (const selector of [".composer-bar", ".composer-foot", ".approval-actions"]) {
+    for (const selector of [".composer-bar", ".approval-actions"]) {
       const rule = new RegExp(`\\${selector}\\s*\\{[^}]*flex-wrap:\\s*wrap`, "s");
       expect(css, selector).toMatch(rule);
     }
+    expect(css).toMatch(/\.composer-foot\s*\{[^}]*flex-wrap:\s*nowrap/s);
+    expect(css).toMatch(/\.composer-foot\s*\{[^}]*container-type:\s*inline-size/s);
+    expect(css).toMatch(/@container\s*\(max-width:\s*390px\)\s*\{[\s\S]*?\.permission-pill-label[\s\S]*?display:\s*none/);
     expect(collisions()).toEqual([]);
   });
 });

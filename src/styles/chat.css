@@ -162,27 +162,29 @@
   background: var(--bg-btn);
   color: var(--ink);
 }
-/* Under the card: the site on the left, the model on the right; 12px, quiet icons. */
+/* Under the card: one non-wrapping row — site on the left, permission & model on the right. */
 .composer-foot {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 4px 8px;
+  gap: 6px;
   min-width: 0;
   min-height: 24px;
   padding: 0 4px 0 8px;
   color: var(--ink-secondary);
   font-size: var(--fs-small);
+  container-type: inline-size;
 }
 .composer-foot-fill {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
 }
 .composer-site {
   display: inline-flex;
   flex: 0 1 auto;
   align-items: center;
   gap: 5px;
-  min-width: 72px;
+  min-width: 0;
   max-width: 34%;
   overflow: hidden;
   white-space: nowrap;
@@ -227,7 +229,7 @@
    keeps its name (up to 45% of the line, then it too ends in "…"). */
 .ghost-pill.model-pill {
   flex: 0 1 auto;
-  min-width: 64px;
+  min-width: 0;
   max-width: 300px;
 }
 .model-pill > .model-pill-level {
@@ -1571,9 +1573,31 @@
 .permission-pill {
   gap: 4px;
 }
+.permission-pill-caret {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
 .permission-pill.full {
   color: var(--ink);
   font-weight: 500;
+}
+@container (max-width: 390px) {
+  .composer-foot .permission-pill {
+    width: 24px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+  .composer-foot .permission-pill-label,
+  .composer-foot .permission-pill-caret {
+    display: none;
+  }
+}
+@container (max-width: 260px) {
+  .composer-foot .composer-site span {
+    display: none;
+  }
 }
 .perm-opt-text {
   display: grid;
