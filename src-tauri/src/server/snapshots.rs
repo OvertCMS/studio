@@ -26,7 +26,9 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Never in a snapshot, at any depth: other histories, installed packages, builds, Studio's own files.
 const IGNORED: &[&str] = &[".git", "node_modules", ".astro", "dist", ".next", ".ds_store", ".overtcms", ".agents", ".cache", ".vercel", ".netlify", ".wrangler"];

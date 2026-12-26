@@ -5,7 +5,9 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 const MAX_DISK_BYTES: u64 = 20 * 1024 * 1024;
