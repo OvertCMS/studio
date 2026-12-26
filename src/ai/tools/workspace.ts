@@ -23,10 +23,35 @@ const requirePath = (input: Data) => {
   return p;
 };
 
+/** Strips trailing `/` or `\` separators unless the path is a filesystem or Windows drive root (`/` or `C:\`). */
+function stripTrailingSeps(p: string): string {
+  if (!p) return "";
+  if (/^\/+$/.test(p)) return "/";
+  if (/^[A-Za-z]:[\\/]+$/.test(p)) return p.slice(0, 3);
+  return p.replace(/[\\/]+$/, "");
+}
+
+function pathBasename(p: string): string {
+  const clean = stripTrailingSeps(p);
+  if (!clean || clean === "/" || /^[A-Za-z]:[\\/]$/.test(clean)) return "";
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function pathDirname(p: string): string {
+  const clean = stripTrailingSeps(p);
+  if (!clean) return "";
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  if (idx < 0) return clean;
+  if (idx === 0) return clean[0]!;
+  if (idx === 2 && /^[A-Za-z]:$/.test(clean.slice(0, 2))) return clean.slice(0, 3);
+  return clean.slice(0, idx);
+}
+
 /** Maps a workspace path to a plain human site area for chat step pills (full path stays in expandable tool details). */
 function humanArea(path: string): string {
   const p = path.toLowerCase();
-  if (/\.(md|markdown)$/i.test(p)) return path.split("/").pop() || "markdown document";
+  if (/\.(md|markdown)$/i.test(p)) return pathBasename(path) || "markdown document";
   if (p.includes("style") || p.endsWith(".css") || p.endsWith(".scss")) return "site styles";
   if (p.includes("layout") || p.includes("base.astro") || p.includes("render.")) return "site layout";
   if (p.includes("footer")) return "footer";
@@ -173,7 +198,7 @@ export const writeFileTool: ToolDef = {
       });
     }
     const mdTab = /\.(md|markdown)$/i.test(res.path)
-      ? ({ id: `doc:${res.path}`, kind: "document", title: res.path.split("/").pop() || res.path, path: res.path } as const)
+      ? ({ id: `doc:${res.path}`, kind: "document", title: pathBasename(res.path) || res.path, path: res.path } as const)
       : undefined;
     return {
       output: res,
@@ -244,7 +269,7 @@ export const editFileTool: ToolDef = {
       });
     }
     const mdTab = /\.(md|markdown)$/i.test(res.path)
-      ? ({ id: `doc:${res.path}`, kind: "document", title: res.path.split("/").pop() || res.path, path: res.path } as const)
+      ? ({ id: `doc:${res.path}`, kind: "document", title: pathBasename(res.path) || res.path, path: res.path } as const)
       : undefined;
     return {
       output: res,
@@ -350,7 +375,7 @@ async function readWithAccess<T>(env: ToolEnv, card: { title: string; label: str
     const folder = card.folderOf(path);
     const ok = await env.approveAction({
       title: card.title,
-      rows: [{ label: card.label, mono: path }, ...(folder !== path ? [{ label: "Folder", mono: folder }] : [])],
+      rows: [{ label: card.label, mono: path }, ...(folder && stripTrailingSeps(folder) !== stripTrailingSeps(path) ? [{ label: "Folder", mono: folder }] : [])],
       facts: [["Access", "Read-only"]],
       action: "Allow once",
       allowSession: true,
@@ -378,7 +403,7 @@ export const readLocalFileTool: ToolDef = {
   unfit: () => (isDesktop() ? null : "Local file reading is only available in OvertCMS Studio Desktop."),
   describe: (_env, input) => {
     const p = text(input.path).trim();
-    const name = p.split("/").pop() || "local file";
+    const name = pathBasename(p) || "local file";
     return `Reading ${name}`;
   },
   async run(env, input) {
@@ -387,9 +412,9 @@ export const readLocalFileTool: ToolDef = {
     const startLine = typeof input.startLine === "number" ? input.startLine : undefined;
     const endLine = typeof input.endLine === "number" ? input.endLine : undefined;
     const res = await runWorkspace(() =>
-      readWithAccess(env, { title: "Read a local file", label: "File", folderOf: (p) => p.slice(0, p.lastIndexOf("/")) || "/" }, (access) => desktop.readLocalFile(rawPath, access, startLine, endLine)),
+      readWithAccess(env, { title: "Read a local file", label: "File", folderOf: (p) => pathDirname(p) || "/" }, (access) => desktop.readLocalFile(rawPath, access, startLine, endLine)),
     );
-    const name = res.path.split("/").pop() || res.path;
+    const name = pathBasename(res.path) || res.path;
     return {
       output: res,
       summary: `Read ${name}`,
@@ -412,15 +437,15 @@ export const listLocalDirTool: ToolDef = {
   unfit: () => (isDesktop() ? null : "Local folder listing is only available in OvertCMS Studio Desktop."),
   describe: (_env, input) => {
     const p = text(input.path).trim();
-    const name = p.replace(/\/+$/, "").split("/").pop() || "local folder";
+    const name = pathBasename(p) || "local folder";
     return `Listing ${name}`;
   },
   async run(env, input) {
     const rawPath = text(input.path).trim();
     if (!rawPath) throw new ToolError("Provide an absolute folder path (e.g. ~/Documents).");
     const limit = typeof input.limit === "number" ? input.limit : undefined;
-    const res = await runWorkspace(() => readWithAccess(env, { title: "List a local folder", label: "Folder", folderOf: (p) => p }, (access) => desktop.listLocalDir(rawPath, access, limit)));
-    const name = res.path.split("/").pop() || res.path;
+    const res = await runWorkspace(() => readWithAccess(env, { title: "List a local folder", label: "Folder", folderOf: (p) => stripTrailingSeps(p) || p }, (access) => desktop.listLocalDir(rawPath, access, limit)));
+    const name = pathBasename(res.path) || res.path;
     return {
       output: res,
       summary: `Listed ${name}`,

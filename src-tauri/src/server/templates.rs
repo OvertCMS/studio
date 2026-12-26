@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -286,22 +286,19 @@ fn unpack_subdir(zip_bytes: &[u8], subdir: &str, dest: &Path) -> Result<(), Stri
             continue;
         }
         let Ok(name) = f.name() else { continue };
-        if name.split(['/', '\\']).any(|seg| seg == "..") {
+        if name.contains('\0') || name.starts_with('/') || name.starts_with('\\') {
             continue;
         }
-        let Some(p) = f.enclosed_name() else { continue };
-        let mut comps: Vec<String> = Vec::new();
-        let mut unsafe_comp = false;
-        for c in p.components() {
-            match c {
-                Component::Normal(s) => comps.push(s.to_string_lossy().into_owned()),
-                _ => {
-                    unsafe_comp = true;
-                    break;
-                }
-            }
+        let norm = name.replace('\\', "/");
+        let comps: Vec<String> = norm
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(str::to_string)
+            .collect();
+        if comps.is_empty() || comps.iter().any(|seg| seg == "..") {
+            continue;
         }
-        if unsafe_comp {
+        if comps[0].as_bytes().get(1) == Some(&b':') && comps[0].as_bytes()[0].is_ascii_alphabetic() {
             continue;
         }
         // Strip the single top-level GitHub archive directory (e.g. `templates-main/`).
@@ -322,6 +319,16 @@ fn unpack_subdir(zip_bytes: &[u8], subdir: &str, dest: &Path) -> Result<(), Stri
         });
         if skip {
             continue;
+        }
+        for seg in rel_parts {
+            if crate::process_guard::is_windows_reserved_name(seg)
+                || seg.split('.').next().is_some_and(|stem| crate::process_guard::is_windows_reserved_name(stem.trim_end_matches(' ')))
+                || crate::process_guard::has_invalid_ntfs_chars(seg)
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
+            {
+                return Err(format!("Template archive contains a file name this computer cannot store ({}).", rel_parts.join("/")));
+            }
         }
         let mut rel = PathBuf::new();
         for part in rel_parts {
@@ -433,7 +440,7 @@ pub async fn unpack_template_live(http: &reqwest::Client, slug: &str, dest: &Pat
             return extracted;
         }
         // Clean up any partial live extraction before falling back.
-        let _ = fs::remove_dir_all(dest);
+        let _ = crate::process_guard::remove_dir_all_retry(dest);
     }
 
     if zip_for(&clean).is_some() {
@@ -498,6 +505,40 @@ mod tests {
         assert!(dir.join(".env.example").is_file());
         assert!(!dir.join("node_modules").exists());
         assert!(!dir.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_subdir_rejects_windows_reserved_names_and_invalid_ntfs_chars() {
+        let make_zip = |entry: &str| {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default();
+                z.start_file("templates-main/clients/dock/package.json", opts).unwrap();
+                z.write_all(b"{}").unwrap();
+                z.start_file(entry, opts).unwrap();
+                z.write_all(b"bad").unwrap();
+                z.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+        let dir = std::env::temp_dir().join(format!("studio-subdir-reserved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        for bad in [
+            "templates-main/clients/dock/src/CON.astro",
+            r"templates-main\clients\dock\src\NUL.txt",
+            "templates-main/clients/dock/src/bad?.astro",
+            "templates-main/clients/dock/src/trailing.",
+        ] {
+            assert!(unpack_subdir(&make_zip(bad), "clients/dock", &dir).is_err(), "expected rejection for {bad}");
+            assert!(!dir.exists());
+        }
+
+        // Backslash-separated valid path normalizes cleanly.
+        unpack_subdir(&make_zip(r"templates-main\clients\dock\src\Header.astro"), "clients/dock", &dir).unwrap();
+        assert!(dir.join("src/Header.astro").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 

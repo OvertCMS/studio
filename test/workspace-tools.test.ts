@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+const desktopState = vi.hoisted(() => ({ desktop: false }));
+vi.mock("../src/desktop/desktop", async (orig) => {
+  const real = await orig<typeof import("../src/desktop/desktop")>();
+  return { ...real, isDesktop: () => desktopState.desktop };
+});
 import { runTool, toolsFor, type ToolEnv } from "../src/ai/tools";
+import { desktop, DesktopError } from "../src/desktop/desktop";
 import { Store, store } from "../src/lib/store";
 import { workspacePreviewState } from "../src/lib/workspace";
 import type { User } from "../src/lib/types";
@@ -7,6 +13,7 @@ import type { User } from "../src/lib/types";
 const owner: User = { id: "u-owner", email: "owner@example.com", role: "owner" };
 
 afterEach(() => {
+  desktopState.desktop = false;
   store.config = {};
   vi.restoreAllMocks();
 });
@@ -96,5 +103,100 @@ describe("workspace code, build & web_fetch tools", () => {
     await runTool("delete_file", { path: "src/a.astro" }, env, how);
     for (const undo of undoFns) await undo();
     expect(sent).toEqual(["PUT", "PATCH", "PATCH", "DELETE", "POST", "POST", "POST", "POST"].map((m) => `${m} chat-1`));
+  });
+
+  it("handles Windows paths and trailing separators in read_local_file and list_local_dir", async () => {
+    desktopState.desktop = true;
+    const approveAction = vi.fn(async () => true);
+    const env: ToolEnv = {
+      store: new Store(),
+      api: {} as ToolEnv["api"],
+      listSites: async () => [],
+      compensate: () => undefined,
+      approveAction,
+    };
+
+    const readSpy = vi
+      .spyOn(desktop, "readLocalFile")
+      .mockRejectedValueOnce(new DesktopError("Approval needed", "approval_required", "C:\\Users\\dev\\brief.md"))
+      .mockResolvedValueOnce({
+        path: "C:\\Users\\dev\\brief.md",
+        kind: "text",
+        bytes: 12,
+        startLine: 1,
+        endLine: 1,
+        totalLines: 1,
+        truncated: false,
+        content: "# Brand brief",
+      })
+      .mockRejectedValueOnce(new DesktopError("Approval needed", "approval_required", "C:\\brief.md"))
+      .mockResolvedValueOnce({
+        path: "C:\\brief.md",
+        kind: "text",
+        bytes: 12,
+        startLine: 1,
+        endLine: 1,
+        totalLines: 1,
+        truncated: false,
+        content: "# Root brief",
+      });
+
+    const listSpy = vi
+      .spyOn(desktop, "listLocalDir")
+      .mockRejectedValueOnce(new DesktopError("Approval needed", "approval_required", "C:\\Users\\dev"))
+      .mockResolvedValueOnce({
+        path: "C:\\Users\\dev",
+        entries: [{ name: "brief.md", path: "C:\\Users\\dev\\brief.md", kind: "file", bytes: 12 }],
+        truncated: false,
+      });
+
+    const how = { schemaTier: "confirm" as const, user: owner, approve: async () => true };
+
+    const fileTool = toolsFor(owner, store).find((t) => t.name === "read_local_file")!;
+    expect(fileTool.describe(env, { path: "C:\\Users\\dev\\brief.md" })).toBe("Reading brief.md");
+
+    const fileRes = await runTool("read_local_file", { path: "C:\\Users\\dev\\brief.md" }, env, how);
+    expect(fileRes.ok).toBe(true);
+    if (fileRes.ok) expect(fileRes.outcome.summary).toBe("Read brief.md");
+    expect(approveAction).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        rows: [
+          { label: "File", mono: "C:\\Users\\dev\\brief.md" },
+          { label: "Folder", mono: "C:\\Users\\dev" },
+        ],
+        sessionKey: "folder:C:\\Users\\dev",
+      }),
+    );
+
+    const rootRes = await runTool("read_local_file", { path: "C:\\brief.md" }, env, how);
+    expect(rootRes.ok).toBe(true);
+    expect(approveAction).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        rows: [
+          { label: "File", mono: "C:\\brief.md" },
+          { label: "Folder", mono: "C:\\" },
+        ],
+        sessionKey: "folder:C:\\",
+      }),
+    );
+
+    const dirTool = toolsFor(owner, store).find((t) => t.name === "list_local_dir")!;
+    expect(dirTool.describe(env, { path: "C:\\Users\\dev\\" })).toBe("Listing dev");
+
+    const dirRes = await runTool("list_local_dir", { path: "C:\\Users\\dev\\" }, env, how);
+    expect(dirRes.ok).toBe(true);
+    if (dirRes.ok) expect(dirRes.outcome.summary).toBe("Listed dev");
+    expect(approveAction).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        rows: [{ label: "Folder", mono: "C:\\Users\\dev" }],
+        sessionKey: "folder:C:\\Users\\dev",
+      }),
+    );
+
+    expect(readSpy).toHaveBeenCalledTimes(4);
+    expect(listSpy).toHaveBeenCalledTimes(2);
   });
 });

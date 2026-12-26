@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error: zero-dependency .mjs script without type declarations.
+import { resolveNpmCommand } from "../scripts/desktop-admin.mjs";
+// @ts-expect-error: zero-dependency .mjs script without type declarations.
 import { darwinArchsForTriple, isMatchingNpmStamp, parseLipoArchs, verifyDarwinNodeArch } from "../scripts/desktop-node.mjs";
 // @ts-expect-error: zero-dependency .mjs script without type declarations.
 import { resolveTemplatesDir } from "../scripts/desktop-templates.mjs";
@@ -50,6 +52,37 @@ describe("desktop-node helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("desktop-admin and build/CI config", () => {
+  it("invokes npm via npm_execpath or non-shell fallback without Node DEP0190 shell option", () => {
+    const src = readFileSync("scripts/desktop-admin.mjs", "utf8");
+    expect(src).not.toMatch(/\bshell\s*:\s*process\.platform/);
+
+    const dir = mkdtempSync(join(tmpdir(), "desktop-admin-"));
+    try {
+      const cli = join(dir, "npm-cli.js");
+      writeFileSync(cli, "// npm cli\n");
+      expect(resolveNpmCommand("/usr/bin/node", { npm_execpath: cli }, "win32")).toEqual({
+        cmd: "/usr/bin/node",
+        args: [cli],
+      });
+      expect(resolveNpmCommand(join(dir, "missing-node.exe"), { ComSpec: "C:\\Windows\\System32\\cmd.exe" }, "win32")).toEqual({
+        cmd: "C:\\Windows\\System32\\cmd.exe",
+        args: ["/c", "npm.cmd"],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets tauri bundle targets to all and enforces RUSTFLAGS -D warnings in CI", () => {
+    const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")) as { bundle?: { targets?: unknown } };
+    expect(conf.bundle?.targets).toBe("all");
+
+    const ci = readFileSync(".github/workflows/ci.yml", "utf8");
+    expect(ci).toMatch(/RUSTFLAGS:\s*"-D warnings"/);
   });
 });
 

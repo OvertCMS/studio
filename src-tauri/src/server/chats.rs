@@ -217,7 +217,7 @@ impl ChatStore {
                     .map_err(|e| e.to_string())
             })?;
             if !shown {
-                let _ = fs::remove_dir_all(dir);
+                let _ = crate::process_guard::remove_dir_all_retry(&dir);
             }
         }
         Ok(())
@@ -307,7 +307,10 @@ impl ChatStore {
         let path = dir.join(&id);
         let tmp = dir.join(format!("{id}.tmp"));
         fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        if let Err(e) = crate::process_guard::rename_retry(&tmp, &path) {
+            let _ = crate::process_guard::remove_file_retry(&tmp);
+            return Err(e.to_string());
+        }
         let url = format!("/desktop-api/v1/attachments/{safe_chat}/{id}");
         Ok((id, url))
     }

@@ -95,7 +95,7 @@ pub struct DevServer {
     events: tokio::sync::broadcast::Sender<Value>,
     /// Serializes ensure/start/restart so concurrent boot calls never double-spawn or cancel each other.
     ensure_lock: tokio::sync::Mutex<()>,
-    running: tokio::sync::Mutex<Option<Running>>,
+    running: Mutex<Option<Running>>,
     /// The key currently starting or running (set before npm install begins).
     active_key: Mutex<Option<String>>,
     status: Mutex<Status>,
@@ -111,7 +111,7 @@ impl DevServer {
         Self {
             events,
             ensure_lock: tokio::sync::Mutex::new(()),
-            running: tokio::sync::Mutex::new(None),
+            running: Mutex::new(None),
             active_key: Mutex::new(None),
             status: Mutex::new(Status { state: "idle", ..Default::default() }),
             logs: Mutex::new(VecDeque::new()),
@@ -315,15 +315,17 @@ impl DevServer {
         if let Ok(mut k) = self.active_key.lock() {
             *k = None;
         }
-        let mut running = self.running.lock().await;
-        if let Some(r) = running.take() {
-            if let Some(pid) = r.pid {
-                kill_group(pid, false);
-                let pid2 = pid;
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    kill_group(pid2, true);
-                });
+        {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = running.take() {
+                if let Some(pid) = r.pid {
+                    kill_group(pid, false);
+                    let pid2 = pid;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        kill_group(pid2, true);
+                    });
+                }
             }
         }
         self.set(|s| {
@@ -338,7 +340,8 @@ impl DevServer {
         if let Ok(mut k) = self.active_key.lock() {
             *k = None;
         }
-        if let Ok(mut running) = self.running.try_lock() {
+        {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = running.take() {
                 if let Some(pid) = r.pid {
                     kill_group(pid, false);
@@ -489,7 +492,7 @@ impl DevServer {
         }
         drop(ready_tx);
         {
-            let mut running = self.running.lock().await;
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::SeqCst) != generation {
                 // Stopped while it was being started: `stop` could not see it yet.
                 if let Some(p) = pid {
@@ -537,8 +540,10 @@ impl DevServer {
                 if let Ok(mut k) = dev.active_key.lock() {
                     *k = None;
                 }
-                if let Ok(mut r) = dev.running.try_lock() {
-                    *r = None;
+                if let Ok(mut r) = dev.running.lock() {
+                    if r.as_ref().is_some_and(|cur| cur.pid == pid) {
+                        *r = None;
+                    }
                 }
             });
         }

@@ -10,6 +10,7 @@
 import { useState, useSyncExternalStore } from "react";
 import { cancelAgentInstall, cancelAgentSignIn, installAgent, isPrimaryAgent, refreshAgents, signInAgent, signOutAgent, submitAgentSignInCode, useAgents, type LocalAgent } from "../agents";
 import { activeConfig, keysVersion, subscribeKeys, useLocalAgent } from "../keys";
+import { isMacPlatform } from "../../lib/shortcuts";
 import { useStore } from "../../lib/store";
 import { Badge, Button, ExternalLink, Modal, Skeleton, cx } from "../../ui/controls";
 
@@ -88,7 +89,9 @@ export function AgentList({ compact = false, onUsed }: { compact?: boolean; onUs
                 ? "Completing sign-in…"
                 : `Paste the code from ${a.name}`
               : "Waiting for your browser…"
-            : "Finish in Terminal, then come back"
+            : isMacPlatform()
+              ? "Finish in Terminal, then come back"
+              : "Finish in the terminal window, then come back"
         : statusOf(a);
     return (
       <li key={a.id} className={cx("agent", !a.installed && "off")} data-agent={a.id} data-agent-auth={a.installed ? a.auth : "missing"} data-agent-primary={isPrimaryAgent(a) ? "" : undefined}>

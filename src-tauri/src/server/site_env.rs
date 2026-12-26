@@ -89,6 +89,17 @@ pub fn is_reserved_env_key(raw: &str) -> bool {
             | "IFS"
             | "CDPATH"
             | "GLOBIGNORE"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "SYSTEMDRIVE"
+            | "PROGRAMDATA"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "TEMP"
+            | "TMP"
     )
 }
 
@@ -210,7 +221,7 @@ fn value_digest(master: &[u8; 32], scope: &str, key: &str, value: &str) -> Strin
 
 /// Deletes a site's saved environment variables (when the site is permanently deleted).
 pub fn forget(config_dir: &Path, conn_id: &str, site_slug: &str) -> Result<(), String> {
-    match fs::remove_file(env_file_path(config_dir, conn_id, site_slug)) {
+    match crate::process_guard::remove_file_retry(&env_file_path(config_dir, conn_id, site_slug)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
     }
@@ -253,7 +264,7 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
     f.write_all(content).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     drop(f);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::process_guard::rename_retry(&tmp, path).map_err(|e| e.to_string())
 }
 
 /// Loads the master key using an abstract keychain getter/setter (so tests can inject a fake keychain
@@ -289,7 +300,7 @@ where
         Ok(Some(raw)) => {
             let k = decode_hex_key(&raw).ok_or_else(|| "Stored environment encryption key is corrupted.".to_string())?;
             // Clean up any leftover fallback key now that Keychain holds it.
-            let _ = fs::remove_file(&fallback_path);
+            let _ = crate::process_guard::remove_file_retry(&fallback_path);
             if use_session_cache {
                 if let Ok(mut c) = CACHED_MASTER_KEY.lock() {
                     *c = Some(k);
@@ -302,7 +313,7 @@ where
             if let Ok(raw) = fs::read_to_string(&fallback_path) {
                 if let Some(k) = decode_hex_key(&raw) {
                     if kc_set(raw.trim()).is_ok() {
-                        let _ = fs::remove_file(&fallback_path);
+                        let _ = crate::process_guard::remove_file_retry(&fallback_path);
                     }
                     if use_session_cache {
                         if let Ok(mut c) = CACHED_MASTER_KEY.lock() {
@@ -388,7 +399,7 @@ fn read_store_unlocked(config_dir: &Path, conn_id: &str, site_slug: &str) -> Res
 fn write_store_unlocked(config_dir: &Path, conn_id: &str, site_slug: &str, map: &BTreeMap<String, StoredEnvEntry>) -> Result<(), String> {
     let path = env_file_path(config_dir, conn_id, site_slug);
     if map.is_empty() {
-        let _ = fs::remove_file(&path);
+        let _ = crate::process_guard::remove_file_retry(&path);
         return Ok(());
     }
     let master = load_master_key(config_dir, true)?;
@@ -634,6 +645,24 @@ mod tests {
         assert!(validate_env_key("1BAD").is_err());
         assert!(validate_env_value("ok_value").is_ok());
         assert!(validate_env_value("bad\0val").is_err());
+
+        for win_var in [
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "SYSTEMDRIVE",
+            "PROGRAMDATA",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+        ] {
+            assert!(is_reserved_env_key(win_var), "{win_var}");
+            assert!(is_reserved_env_key(&win_var.to_ascii_lowercase()), "lowercase {win_var}");
+            assert!(validate_env_key(win_var).is_err(), "validate {win_var}");
+        }
     }
 
     #[test]

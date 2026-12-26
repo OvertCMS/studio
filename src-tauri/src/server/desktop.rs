@@ -287,7 +287,7 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
                 tokio::task::spawn_blocking(move || {
                     app.dialog()
                         .file()
-                        .set_title("Add files, images, or folders")
+                        .set_title("Add files or images")
                         .blocking_pick_files()
                 })
                 .await
@@ -733,12 +733,16 @@ fn import_folder(parent: &Path, name: &str) -> PathBuf {
 /// Removes what an import wrote. The folder was new or empty, so nothing of the person's is in it.
 fn clear_import_folder(dest: &Path, existed: bool) {
     if !existed {
-        let _ = std::fs::remove_dir_all(dest);
+        let _ = crate::process_guard::remove_dir_all_retry(dest);
         return;
     }
     for ent in std::fs::read_dir(dest).into_iter().flatten().flatten() {
         let p = ent.path();
-        let _ = if ent.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        let _ = if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            crate::process_guard::remove_dir_all_retry(&p)
+        } else {
+            crate::process_guard::remove_file_retry(&p)
+        };
     }
 }
 
@@ -1058,7 +1062,7 @@ async fn create_local_site(st: &Shared, req: Request<Body>) -> Response {
         let http = st.http.clone();
         let st2 = st.clone();
         async move {
-            let _ = std::fs::remove_dir_all(&dest);
+            let _ = crate::process_guard::remove_dir_all_retry(&dest);
             let cookie = if builtin { st2.local_core.ensure_fresh_auth(&http).await } else { None };
             let mut del = http
                 .delete(format!("{core_url}/admin-api/v1/sites/{slug}"))
@@ -1453,9 +1457,15 @@ fn parked_from(trash: &Path, slug: &str) -> Option<PathBuf> {
 
 /// Whether a site of any connection has its code in this folder.
 fn in_use(connections: &[Connection], folder: &Path) -> bool {
-    let real = |p: &Path| crate::process_guard::canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| {
+        crate::process_guard::canonicalize_clean(p)
+            .unwrap_or_else(|_| crate::process_guard::strip_windows_verbatim_prefix(p.to_path_buf()))
+    };
     let folder = real(folder);
-    connections.iter().flat_map(|c| c.site_folders.values().chain(&c.workspace_dir)).any(|dir| real(Path::new(dir.trim())) == folder)
+    connections
+        .iter()
+        .flat_map(|c| c.site_folders.values().chain(&c.workspace_dir))
+        .any(|dir| crate::process_guard::path_eq(&real(Path::new(dir.trim())), &folder))
 }
 
 fn park_folder(trash: &Path, slug: &str, src: &Path) {
@@ -1465,9 +1475,9 @@ fn park_folder(trash: &Path, slug: &str, src: &Path) {
     let _ = std::fs::write(trash.join(format!("{slug}.path")), from.to_string_lossy().as_bytes());
     if src.exists() {
         let dst = trash.join(slug);
-        let _ = std::fs::remove_dir_all(&dst);
+        let _ = crate::process_guard::remove_dir_all_retry(&dst);
         // On another disk it can't be moved: it stays where it is, and Restore finds it there.
-        let _ = std::fs::rename(src, &dst);
+        let _ = crate::process_guard::rename_retry(src, &dst);
     }
 }
 
@@ -1482,41 +1492,68 @@ fn unpark_folder(sites_root: &Path, slug: &str) -> Option<PathBuf> {
         let more = (1u32..).map(|n| sites_root.join(if n == 1 { format!("{slug}-restored") } else { format!("{slug}-restored-{n}") }));
         let dest = std::iter::once(first).chain(more).find(|p| !p.exists())?;
         let _ = dest.parent().map(std::fs::create_dir_all);
-        std::fs::rename(&parked, &dest).ok()?;
+        crate::process_guard::rename_retry(&parked, &dest).ok()?;
         dest
     } else {
         original.filter(|p| p.is_dir())?
     };
-    let _ = std::fs::remove_file(trash.join(format!("{slug}.path")));
+    let _ = crate::process_guard::remove_file_retry(&trash.join(format!("{slug}.path")));
     Some(dest)
 }
 
 fn remove_parked(trash: &Path, slug: &str) -> Result<(), String> {
     let dir = trash.join(slug);
     if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::process_guard::remove_dir_all_retry(&dir).map_err(|e| e.to_string())?;
     }
-    let _ = std::fs::remove_file(trash.join(format!("{slug}.path")));
+    let _ = crate::process_guard::remove_file_retry(&trash.join(format!("{slug}.path")));
     Ok(())
 }
 
-fn save_download(st: &Shared, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    use tauri::Manager;
-    let dir = st.app.path().download_dir().map_err(|e| e.to_string())?;
-    let clean: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '-' } else { c }).collect();
-    let clean = clean.trim_start_matches('.').trim();
-    let clean = if clean.is_empty() { "download" } else { clean };
+fn sanitize_download_filename(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20 {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).trim();
+    let base = if trimmed.is_empty() { "download" } else { trimmed };
+    let stem_reserved = base
+        .split('.')
+        .next()
+        .is_some_and(|stem| crate::process_guard::is_windows_reserved_name(stem.trim_end_matches(' ')));
+    if crate::process_guard::is_windows_reserved_name(base) || stem_reserved {
+        format!("_{base}")
+    } else {
+        base.to_string()
+    }
+}
+
+fn save_download_to_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let clean = sanitize_download_filename(name);
     let (stem, ext) = match clean.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (clean.to_string(), String::new()),
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.trim_end_matches(['.', ' ']).to_string(), format!(".{e}")),
+        _ => (clean.clone(), String::new()),
     };
-    let mut path = dir.join(clean);
+    let mut path = dir.join(&clean);
     let mut n = 2;
     while path.exists() {
         path = dir.join(format!("{stem} ({n}){ext}"));
         n += 1;
     }
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn save_download(st: &Shared, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = st.app.path().download_dir().map_err(|e| e.to_string())?;
+    let path = save_download_to_dir(&dir, name, bytes)?;
     let _ = st.app.opener().reveal_item_in_dir(&path);
     Ok(path)
 }
@@ -1622,14 +1659,7 @@ pub fn oauth_return(st: &Shared, req: &Request<Body>) -> Response {
         }
     };
     let _ = st.events.send(json!({ "type": "cloud-auth" }));
-    {
-        use tauri::Manager;
-        if let Some(w) = st.app.get_window("main") {
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
-    }
+    crate::reveal_main_window(&st.app);
     match outcome {
         Some(true) => oauth_page(true, "You are signed in. Go back to OvertCMS Studio; you can close this tab."),
         Some(false) => oauth_page(false, "Signing in did not finish. Go back to OvertCMS Studio and try again."),
@@ -1698,7 +1728,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("studio-trash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let root = std::fs::canonicalize(&root).unwrap();
+        let root = crate::process_guard::canonicalize_clean(&root).unwrap();
         let sites = root.join("sites");
         let trash = sites.join(".trash");
         let src = root.join("work/my-site");
@@ -1727,7 +1757,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("studio-in-use-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("shop")).unwrap();
-        let shop = std::fs::canonicalize(root.join("shop")).unwrap();
+        let shop = crate::process_guard::canonicalize_clean(root.join("shop")).unwrap();
         let mut a = Connection::local("http://127.0.0.1:1".into());
         let b = a.clone();
         assert!(!in_use(&[a.clone(), b.clone()], &shop));
@@ -1748,7 +1778,7 @@ mod tests {
         let dest = root.join("sites/shop");
         std::fs::create_dir_all(dest.join("src")).unwrap();
         std::fs::write(dest.join("src/index.astro"), "hi").unwrap();
-        let canon = std::fs::canonicalize(&dest).unwrap();
+        let canon = crate::process_guard::canonicalize_clean(&dest).unwrap();
         let repo = super::super::snapshots::Snapshots::at(&config_dir, &canon, super::super::turns::Turns::default());
         repo.ensure();
         assert!(!repo.head().is_empty());
@@ -1757,5 +1787,46 @@ mod tests {
         assert!(!dest.exists());
         assert_eq!(std::fs::read_dir(config_dir.join("snapshots")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_download_sanitizes_reserved_names_and_ntfs_chars() {
+        let dir = std::env::temp_dir().join(format!("studio-download-sanitize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = save_download_to_dir(&dir, "CON", b"a").unwrap();
+        assert_eq!(p1.file_name().unwrap().to_string_lossy(), "_CON");
+        let p2 = save_download_to_dir(&dir, "nul.txt", b"b").unwrap();
+        assert_eq!(p2.file_name().unwrap().to_string_lossy(), "_nul.txt");
+        let p3 = save_download_to_dir(&dir, "COM1 .tar.gz", b"c").unwrap();
+        assert_eq!(p3.file_name().unwrap().to_string_lossy(), "_COM1 .tar.gz");
+        let p4 = save_download_to_dir(&dir, "a<b>c:d\"e/f\\g|h?i*j.. ", b"d").unwrap();
+        let name4 = p4.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(name4, "a-b-c-d-e-f-g-h-i-j");
+        assert!(!crate::process_guard::has_invalid_ntfs_chars(&name4));
+        let p5 = save_download_to_dir(&dir, "...", b"e").unwrap();
+        assert_eq!(p5.file_name().unwrap().to_string_lossy(), "download");
+        let p6 = save_download_to_dir(&dir, "...", b"f").unwrap();
+        assert_eq!(p6.file_name().unwrap().to_string_lossy(), "download (2)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_use_matches_nonexistent_paths_and_windows_case_insensitively() {
+        let mut conn = Connection::local("http://127.0.0.1:1".into());
+        #[cfg(windows)]
+        {
+            conn.site_folders.insert("shop".into(), r"C:\Users\Dev\Sites\MyShop\".into());
+            assert!(in_use(&[conn.clone()], Path::new(r"c:\users\dev\sites\myshop")));
+            assert!(in_use(&[conn], Path::new(r"\\?\C:\Users\Dev\Sites\MYSHOP")));
+        }
+        #[cfg(not(windows))]
+        {
+            conn.site_folders.insert("shop".into(), "/tmp/overtcms-nonexistent/MyShop/".into());
+            assert!(in_use(&[conn.clone()], Path::new("/tmp/overtcms-nonexistent/MyShop")));
+            assert!(!in_use(&[conn], Path::new("/tmp/overtcms-nonexistent/myshop")));
+        }
     }
 }

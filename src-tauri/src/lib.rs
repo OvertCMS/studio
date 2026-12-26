@@ -15,7 +15,6 @@ mod state;
 mod updates;
 #[cfg(target_os = "macos")]
 mod webkit;
-#[cfg(target_os = "windows")]
 mod webview2;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,12 +52,14 @@ fn activate_windows_foreground(hwnd: windows::Win32::Foundation::HWND) {
     }
 }
 
-/// Unminimizes, shows, and brings the main Studio window to the foreground (even from background apps).
+/// Unminimizes (when minimized), shows, and brings the main Studio window to the foreground.
 pub fn reveal_main_window(app: &tauri::AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = handle.get_window("main") {
-            let _ = win.unminimize();
+            if win.is_minimized().unwrap_or(false) {
+                let _ = win.unminimize();
+            }
             let _ = win.show();
             let _ = win.set_focus();
             #[cfg(target_os = "windows")]
@@ -127,9 +128,7 @@ pub(crate) fn confirm_quit_if_busy(app: &tauri::AppHandle) -> bool {
             if confirmed {
                 ALLOW_FORCE_QUIT.store(true, Ordering::SeqCst);
                 if let Some(st) = handle.try_state::<state::Shared>() {
-                    st.agents.stop_all();
-                    st.dev.stop_now();
-                    st.local_core.stop_now();
+                    cleanup_on_exit(&st);
                 }
                 handle.exit(0);
             }
@@ -150,9 +149,21 @@ fn activation_socket_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("studio.sock")
 }
 
-#[cfg(windows)]
 fn activation_port_path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("studio.focus-port")
+}
+
+pub(crate) fn cleanup_activation_files(config_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(activation_socket_path(config_dir));
+    let _ = std::fs::remove_file(activation_port_path(config_dir));
+}
+
+/// Stops child services (`agents`, `dev`, `local_core`) and removes single-instance activation files.
+pub(crate) fn cleanup_on_exit(st: &state::AppState) {
+    st.agents.stop_all();
+    st.dev.stop_now();
+    st.local_core.stop_now();
+    cleanup_activation_files(&st.config_dir);
 }
 
 fn signal_existing_instance(config_dir: &std::path::Path) {
@@ -256,24 +267,34 @@ fn acquire_single_instance(config_dir: &std::path::Path) -> Option<SingleInstanc
     }
 }
 
-fn bounds_visible_on_any_monitor(bounds: &settings::WindowBounds, window: &tauri::WebviewWindow) -> bool {
-    let Ok(monitors) = window.available_monitors() else {
-        return false;
-    };
+fn bounds_visible_on_rects(bounds: &settings::WindowBounds, monitors: &[(i32, i32, u32, u32)]) -> bool {
     if monitors.is_empty() || bounds.width < 600 || bounds.height < 400 {
         return false;
     }
     let cx = bounds.x.saturating_add((bounds.width / 2) as i32);
     let cy = bounds.y.saturating_add(40);
-    monitors.iter().any(|m| {
-        let pos = m.position();
-        let size = m.size();
-        let left = pos.x - 2;
-        let top = pos.y - 2;
-        let right = pos.x.saturating_add(size.width as i32) + 2;
-        let bottom = pos.y.saturating_add(size.height as i32) + 2;
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        let left = mx - 2;
+        let top = my - 2;
+        let right = mx.saturating_add(mw as i32) + 2;
+        let bottom = my.saturating_add(mh as i32) + 2;
         cx >= left && cx <= right && cy >= top && cy <= bottom
     })
+}
+
+fn bounds_visible_on_any_monitor(bounds: &settings::WindowBounds, window: &tauri::WebviewWindow) -> bool {
+    let Ok(monitors) = window.available_monitors() else {
+        return false;
+    };
+    let rects: Vec<(i32, i32, u32, u32)> = monitors
+        .iter()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            (pos.x, pos.y, size.width, size.height)
+        })
+        .collect();
+    bounds_visible_on_rects(bounds, &rects)
 }
 
 fn capture_window_bounds(window: &tauri::WebviewWindow) -> Option<settings::WindowBounds> {
@@ -435,12 +456,14 @@ pub fn run() {
             let home = format!("{origin}/");
             let downloads = app.path().download_dir().ok();
 
+            #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 .title("OvertCMS Studio")
                 .inner_size(SIZE.0, SIZE.1)
                 .min_inner_size(MIN.0, MIN.1)
                 .center()
                 .visible(false)
+                .disable_drag_drop_handler()
                 // Frames (the site's preview, its embeds) may go anywhere on the web; other kinds of
                 // address (mail, phone) open in the app that handles them.
                 .on_navigation(move |u| {
@@ -501,8 +524,8 @@ pub fn run() {
             let allow_bounds_save = Arc::new(AtomicBool::new(saved_bounds.is_none()));
             if let Some(ref b) = saved_bounds {
                 if bounds_visible_on_any_monitor(b, &window) {
-                    let _ = window.set_size(PhysicalSize::new(b.width, b.height));
                     let _ = window.set_position(PhysicalPosition::new(b.x, b.y));
+                    let _ = window.set_size(PhysicalSize::new(b.width, b.height));
                     if b.maximized {
                         let _ = window.maximize();
                     }
@@ -583,13 +606,71 @@ pub fn run() {
                     set_dock_badge(app, None);
                     // Quitting stops active AI agent subprocesses, the site's dev server, and bundled local Core.
                     if let Some(st) = app.try_state::<state::Shared>() {
-                        st.agents.stop_all();
-                        st.dev.stop_now();
-                        st.local_core.stop_now();
-                        let _ = std::fs::remove_file(activation_socket_path(&st.config_dir));
+                        cleanup_on_exit(&st);
                     }
                 }
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_activation_files_removes_socket_and_port_markers() {
+        let dir = std::env::temp_dir().join(format!("studio-lib-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = activation_socket_path(&dir);
+        let port = activation_port_path(&dir);
+        std::fs::write(&sock, b"1").unwrap();
+        std::fs::write(&port, b"12345").unwrap();
+        cleanup_activation_files(&dir);
+        assert!(!sock.exists());
+        assert!(!port.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_bounds_visibility_rejects_offscreen_and_undersized_bounds() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        let on_primary = settings::WindowBounds {
+            x: 100,
+            y: 80,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert!(bounds_visible_on_rects(&on_primary, &monitors));
+
+        let on_secondary = settings::WindowBounds {
+            x: 2000,
+            y: 120,
+            width: 1280,
+            height: 900,
+            maximized: true,
+        };
+        assert!(bounds_visible_on_rects(&on_secondary, &monitors));
+
+        let unplugged_monitor = settings::WindowBounds {
+            x: 5000,
+            y: 100,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert!(!bounds_visible_on_rects(&unplugged_monitor, &monitors));
+
+        let too_small = settings::WindowBounds {
+            x: 100,
+            y: 80,
+            width: 400,
+            height: 300,
+            maximized: false,
+        };
+        assert!(!bounds_visible_on_rects(&too_small, &monitors));
+        assert!(!bounds_visible_on_rects(&on_primary, &[]));
+    }
 }

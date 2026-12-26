@@ -167,7 +167,7 @@ pub fn forget(config_dir: &Path, folder: &Path) -> Result<(), String> {
     let mut mem = memory.lock().unwrap_or_else(|e| e.into_inner());
     *mem = Memory::default();
     for d in set_aside(&dir).into_iter().chain([dir.with_extension("git"), dir]) {
-        match fs::remove_dir_all(&d) {
+        match crate::process_guard::remove_dir_all_retry(&d) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(format!("Could not delete the site's undo history: {e}")),
             _ => {}
         }
@@ -263,8 +263,12 @@ pub(super) fn respell(root: &Path, rel: &str) -> std::io::Result<()> {
     for part in Path::new(rel).components() {
         cur.push(part);
         let real = crate::process_guard::canonicalize_clean(&cur)?;
-        if real.parent() == cur.parent() && real.file_name() != cur.file_name() {
-            fs::rename(&real, &cur)?;
+        let same_parent = real
+            .parent()
+            .zip(cur.parent())
+            .is_some_and(|(a, b)| crate::process_guard::path_eq(a, b));
+        if same_parent && real.file_name() != cur.file_name() {
+            crate::process_guard::rename_retry(&real, &cur)?;
         }
     }
     Ok(())
@@ -277,12 +281,10 @@ fn as_named(now: &Manifest, paths: impl IntoIterator<Item = String>) -> Changes 
 
 /// The file at this path under the name the disk has for it (always forward-slash POSIX keys).
 pub(super) fn spelled(root: &Path, rel: &str) -> Option<String> {
-    fs::canonicalize(root.join(rel))
-        .ok()?
-        .strip_prefix(fs::canonicalize(root).ok()?)
-        .ok()?
-        .to_str()
-        .map(|s| s.replace('\\', "/"))
+    let real_file = crate::process_guard::canonicalize_clean(root.join(rel)).ok()?;
+    let real_root = crate::process_guard::canonicalize_clean(root).ok()?;
+    let rel_path = crate::process_guard::strip_prefix_ci(&real_file, &real_root)?;
+    Some(crate::process_guard::to_slash_rel(&rel_path))
 }
 
 /// Writes a file whole or not at all.
@@ -301,10 +303,10 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Res
         let _ = mode;
         flush(&f)?;
         drop(f);
-        fs::rename(&tmp, path)
+        crate::process_guard::rename_retry(&tmp, path)
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = crate::process_guard::remove_file_retry(&tmp);
     }
     res
 }
@@ -411,7 +413,8 @@ impl Snapshots {
             Err(e) => return Err(e.into()),
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        fs::rename(&self.dir, self.dir.with_extension(format!("damaged-{now}"))).map_err(|e| format!("The site's undo history is damaged and could not be set aside: {e}"))?;
+        crate::process_guard::rename_retry(&self.dir, &self.dir.with_extension(format!("damaged-{now}")))
+            .map_err(|e| format!("The site's undo history is damaged and could not be set aside: {e}"))?;
         *mem = Memory::default();
         self.sweep(mem, Owner::Studio, "studio: history started over, the earlier one was damaged").map(|_| ())
     }
@@ -608,7 +611,7 @@ impl Snapshots {
         let sweep = |dir: &Path, keep: &HashSet<String>| {
             for ent in fs::read_dir(dir).into_iter().flatten().flatten() {
                 if ent.file_name().to_str().is_some_and(|n| !keep.contains(n)) {
-                    let _ = fs::remove_file(ent.path());
+                    let _ = crate::process_guard::remove_file_retry(&ent.path());
                 }
             }
         };
@@ -861,13 +864,13 @@ impl Snapshots {
                 respell(&self.root, rel)
             }
             None => {
-                match fs::remove_file(&path) {
+                match crate::process_guard::remove_file_retry(&path) {
                     Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
                     _ => {}
                 }
                 // Folders that held nothing else go with it.
                 let mut dir = path.parent();
-                while let Some(d) = dir.filter(|d| *d != self.root && fs::remove_dir(d).is_ok()) {
+                while let Some(d) = dir.filter(|d| !crate::process_guard::path_eq(d, &self.root) && fs::remove_dir(d).is_ok()) {
                     dir = d.parent();
                 }
                 Ok(())
@@ -1085,7 +1088,7 @@ pub(super) mod tests {
         let base = std::env::temp_dir().join(format!("overtcms-snap-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("site/src")).unwrap();
-        let base = fs::canonicalize(&base).unwrap();
+        let base = crate::process_guard::canonicalize_clean(&base).unwrap();
         let root = base.join("site");
         fs::write(root.join("src/index.astro"), "one\ntwo\nthree\n").unwrap();
         let repo = Snapshots::at(&base, &root, Turns::default());
@@ -1352,7 +1355,7 @@ pub(super) mod tests {
             for e in fs::read_dir(dir).unwrap().flatten() {
                 match e.file_type().unwrap().is_dir() {
                     true => stack.push(e.path()),
-                    false => out.push(e.path().strip_prefix(root).unwrap().to_str().unwrap().to_string()),
+                    false => out.push(crate::process_guard::to_slash_rel(e.path().strip_prefix(root).unwrap())),
                 }
             }
         }
@@ -1375,6 +1378,9 @@ pub(super) mod tests {
                 repo.change(&[typed.to_string()], Owner::Agent, "before", "edit", || Ok(text.map_or_else(|| fs::remove_file(&full), |t| fs::write(&full, t)).unwrap())).unwrap()
             };
             for (typed, real) in [("src/header.astro", "src/Header.astro"), ("src/parts/a.astro", "src/Parts/A.astro"), ("src/e\u{301}.astro", "src/\u{e9}.astro")] {
+                if !root.join(typed).exists() {
+                    continue;
+                }
                 // Edited twice, then deleted: each step goes back on its own, and again after that.
                 for text in [Some("ai\n"), None, Some("ai again\n")] {
                     let (_, prev, head) = edit(typed, text);

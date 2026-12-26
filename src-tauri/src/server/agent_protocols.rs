@@ -210,37 +210,39 @@ pub fn is_path_inside_workspace(raw: &str, workspace_root: Option<&Path>, approv
         return false;
     }
     if let Some(root) = workspace_root {
-        if let Ok(root_c) = std::fs::canonicalize(root) {
-            if canon.starts_with(&root_c) {
+        if let Ok(root_c) = crate::process_guard::canonicalize_clean(root) {
+            if crate::process_guard::path_starts_with(&canon, &root_c) {
                 return true;
             }
         }
     }
     approved_folders.iter().any(|dir| {
-        std::fs::canonicalize(dir)
+        crate::process_guard::canonicalize_clean(dir)
             .ok()
-            .is_some_and(|dc| canon.starts_with(&dc))
+            .is_some_and(|dc| crate::process_guard::path_starts_with(&canon, &dc))
     })
 }
 
 fn canonicalize_with_ancestor(path: &Path) -> Option<PathBuf> {
-    if let Ok(c) = std::fs::canonicalize(path) {
+    if let Ok(c) = crate::process_guard::canonicalize_clean(path) {
         return Some(c);
     }
-    let mut cur = path.to_path_buf();
+    let mut cur = crate::process_guard::strip_windows_verbatim_prefix(path.to_path_buf());
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while let Some(name) = cur.file_name() {
         tail.push(name.to_os_string());
         if !cur.pop() {
             break;
         }
-        if let Ok(base) = std::fs::canonicalize(&cur) {
+        if let Ok(base) = crate::process_guard::canonicalize_clean(&cur) {
             let mut out = base;
             for part in tail.into_iter().rev() {
                 if part == ".." {
                     return None;
                 }
-                out.push(part);
+                if part != "." {
+                    out.push(part);
+                }
             }
             return Some(out);
         }
@@ -417,7 +419,18 @@ fn tool_call_paths(call: &Value) -> Option<Vec<String>> {
     let mut out = vec![];
     let mut take = |v: &Value| match v.as_str().map(str::trim) {
         Some(s) if !s.is_empty() => {
-            out.push(s.strip_prefix("file://").unwrap_or(s).to_string());
+            let normalized = s
+                .strip_prefix("file://")
+                .map(|rest| {
+                    let b = rest.as_bytes();
+                    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                        &rest[1..]
+                    } else {
+                        rest
+                    }
+                })
+                .unwrap_or(s);
+            out.push(normalized.to_string());
             true
         }
         _ => false,
@@ -460,9 +473,14 @@ fn acp_reach(call: &Value) -> Option<Reach> {
 
 /// A path as the site's folder names it, when it is in there.
 fn path_in_site(raw: &str, root: &Path) -> Option<String> {
-    let full = canonicalize_with_ancestor(&root.join(raw))?;
-    let rel = full.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?;
-    Some(rel.to_string_lossy().replace('\\', "/"))
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = canonicalize_with_ancestor(&root.join(trimmed))?;
+    let root_c = crate::process_guard::canonicalize_clean(root).ok()?;
+    let rel = crate::process_guard::strip_prefix_ci(&full, &root_c)?;
+    Some(crate::process_guard::to_slash_rel(&rel))
 }
 
 /// Whether this edit only changes what the site shows: never its setup or a whole folder, and no code
@@ -1277,97 +1295,15 @@ struct CodexTurn {
     last_error: Option<String>,
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("studio-proto-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::canonicalize(&dir).unwrap()
-    }
-
-    /// Stands in for a CLI: `script` answers each line it reads, with `$id` and `$line` set.
-    fn fake_cli(dir: &Path, script: &str) -> tokio::process::Command {
-        let file = dir.join("fake-cli.sh");
-        let body = format!(
-            "say() {{ printf '%s\\n' \"$1\"; }}\nok() {{ say \"{{\\\"id\\\":$id,\\\"result\\\":$1}}\"; }}\nno() {{ say \"{{\\\"id\\\":$id,\\\"error\\\":{{\\\"code\\\":$1,\\\"message\\\":\\\"$2\\\"}}}}\"; }}\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> '{log}'\nid=$(printf '%s' \"$line\" | sed -n 's/^.*\"id\":\\([0-9][0-9]*\\)[,}}].*$/\\1/p')\ncase \"$line\" in\n{script}\nesac\ndone\n",
-            log = dir.join("log").display()
-        );
-        std::fs::write(&file, body).unwrap();
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg(&file);
-        cmd
-    }
-
-    fn sent(dir: &Path) -> Vec<Value> {
-        std::fs::read_to_string(dir.join("log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
-    }
-
-    fn sent_as(dir: &Path, method: &str) -> Value {
-        sent(dir).into_iter().find(|m| m["method"] == method).unwrap_or_else(|| panic!("{method} was not sent"))["params"].clone()
-    }
-
-    fn host(dir: &Path, answer: Answer) -> TurnHost {
-        TurnHost {
-            config_dir: dir.to_path_buf(),
-            version: "0.0.0".into(),
-            steer_hub: SteerHub::default(),
-            active_chats: ActiveChats::default(),
-            ask: Arc::new(move |_, _, _| {
-                let a = answer.clone();
-                Box::pin(async move { a })
-            }),
-            touch: Arc::new(|_| {}),
-        }
-    }
-
-    fn turn(dir: &Path) -> TurnParams {
-        TurnParams {
-            cwd: dir.to_path_buf(),
-            workspace_root: Some(dir.to_path_buf()),
-            system: "Rules".into(),
-            prompt: "Hello".into(),
-            model: None,
-            thinking_level: None,
-            resume_session_id: None,
-            full_access: false,
-            approved_paths: vec![],
-            studio_mcp_url: "http://127.0.0.1:1/__agent-mcp".into(),
-            studio_mcp_token: "t".into(),
-            core_mcp_url: None,
-            site_slug: "default".into(),
-            run_id: Some("run".into()),
-            images: vec![],
-            image_paths: vec![],
-        }
-    }
-
-    const CODEX_OPEN: &str = r#"
-*'"initialize"'*) ok '{}' ;;
-*'"thread/start"'*) ok '{"thread":{"id":"main"}}' ;;
-"#;
-
-    async fn finish(mut session: AgentSession, h: &TurnHost, p: &TurnParams) -> (ProtocolTurnResult, Vec<Value>) {
-        let (tx, mut rx) = mpsc::channel(64);
-        let res = tokio::time::timeout(Duration::from_secs(20), session.run(h, p, &tx)).await.expect("the turn ends");
-        drop(session);
-        drop(tx);
-        let mut events = vec![];
-        while let Some(e) = rx.recv().await {
-            events.push(e);
-        }
-        (res, events)
-    }
-
-    fn said(events: &[Value]) -> String {
-        events.iter().filter(|e| e["type"] == "text").filter_map(|e| e["text"].as_str()).collect()
-    }
-
-    async fn connect(agent: &str, h: &TurnHost, cmd: tokio::process::Command, p: &TurnParams) -> Result<AgentSession, ConnectError> {
-        let (tx, _rx) = mpsc::channel(16);
-        AgentSession::connect(agent, h, cmd, p, &tx).await
+        crate::process_guard::canonicalize_clean(&dir).unwrap()
     }
 
     #[test]
@@ -1389,10 +1325,61 @@ mod tests {
     #[test]
     fn fail_closed_workspace_containment_blocks_escape_and_secrets() {
         let root = temp("contain");
-        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("src").join("pages")).unwrap();
         assert!(is_path_inside_workspace("src/pages/index.astro", Some(&root), &[]));
         assert!(!is_path_inside_workspace("../../etc/passwd", Some(&root), &[]));
         assert!(!is_path_inside_workspace(".env", Some(&root), &[]));
+        assert!(!is_path_inside_workspace("src/nonexistent/../../outside.txt", Some(&root), &[]));
+        assert_eq!(path_in_site("src/pages/index.astro", &root), Some("src/pages/index.astro".into()));
+        assert_eq!(path_in_site("../outside.txt", &root), None);
+        assert_eq!(path_in_site("", &root), None);
+
+        let win_uri_paths = tool_call_paths(&json!({
+            "locations": [
+                { "path": "file:///C:/Users/dev/site/src/index.astro" },
+                { "path": "file:///tmp/notes.md" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            win_uri_paths,
+            vec!["C:/Users/dev/site/src/index.astro".to_string(), "/tmp/notes.md".to_string()]
+        );
+
+        #[cfg(windows)]
+        {
+            std::fs::write(root.join("src").join("pages").join("index.astro"), "<h1>Hi</h1>").unwrap();
+            let root_str = root.to_string_lossy().to_string();
+            let root_lower = PathBuf::from(root_str.to_ascii_lowercase());
+            let root_verbatim = PathBuf::from(format!(r"\\?\{root_str}"));
+            let file_verbatim = format!(r"\\?\{root_str}\src\pages\index.astro");
+            let file_mixed = format!(r"{}\SRC\Pages\new-page.astro", root_str.to_ascii_lowercase());
+            let file_uri = format!("file:///{}/src/pages/index.astro", root_str.replace('\\', "/"));
+
+            assert!(is_path_inside_workspace(r"src\pages\index.astro", Some(&root_lower), &[]));
+            assert!(is_path_inside_workspace(&file_verbatim, Some(&root_lower), &[]));
+            assert!(is_path_inside_workspace(&file_mixed, Some(&root_verbatim), &[]));
+            assert!(is_path_inside_workspace(
+                &file_verbatim,
+                None,
+                std::slice::from_ref(&root_lower),
+            ));
+            assert_eq!(
+                path_in_site(&file_verbatim, &root_lower),
+                Some("src/pages/index.astro".into())
+            );
+            assert_eq!(
+                path_in_site(r"src\pages\new-page.astro", &root_verbatim),
+                Some("src/pages/new-page.astro".into())
+            );
+            let extracted = tool_call_paths(&json!({ "locations": [{ "path": file_uri }] })).unwrap();
+            assert_eq!(
+                path_in_site(&extracted[0], &root_lower),
+                Some("src/pages/index.astro".into())
+            );
+            assert!(is_path_inside_workspace(&extracted[0], Some(&root_lower), &[]));
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1526,6 +1513,94 @@ mod tests {
         task.await.unwrap();
         assert!(!hub.steer("run-1", "After end".into()).await);
         assert!(hub.senders.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::tests::temp;
+    use super::*;
+
+    /// Stands in for a CLI: `script` answers each line it reads, with `$id` and `$line` set.
+    fn fake_cli(dir: &Path, script: &str) -> tokio::process::Command {
+        let file = dir.join("fake-cli.sh");
+        let body = format!(
+            "say() {{ printf '%s\\n' \"$1\"; }}\nok() {{ say \"{{\\\"id\\\":$id,\\\"result\\\":$1}}\"; }}\nno() {{ say \"{{\\\"id\\\":$id,\\\"error\\\":{{\\\"code\\\":$1,\\\"message\\\":\\\"$2\\\"}}}}\"; }}\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> '{log}'\nid=$(printf '%s' \"$line\" | sed -n 's/^.*\"id\":\\([0-9][0-9]*\\)[,}}].*$/\\1/p')\ncase \"$line\" in\n{script}\nesac\ndone\n",
+            log = dir.join("log").display()
+        );
+        std::fs::write(&file, body).unwrap();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(&file);
+        cmd
+    }
+
+    fn sent(dir: &Path) -> Vec<Value> {
+        std::fs::read_to_string(dir.join("log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    fn sent_as(dir: &Path, method: &str) -> Value {
+        sent(dir).into_iter().find(|m| m["method"] == method).unwrap_or_else(|| panic!("{method} was not sent"))["params"].clone()
+    }
+
+    fn host(dir: &Path, answer: Answer) -> TurnHost {
+        TurnHost {
+            config_dir: dir.to_path_buf(),
+            version: "0.0.0".into(),
+            steer_hub: SteerHub::default(),
+            active_chats: ActiveChats::default(),
+            ask: Arc::new(move |_, _, _| {
+                let a = answer.clone();
+                Box::pin(async move { a })
+            }),
+            touch: Arc::new(|_| {}),
+        }
+    }
+
+    fn turn(dir: &Path) -> TurnParams {
+        TurnParams {
+            cwd: dir.to_path_buf(),
+            workspace_root: Some(dir.to_path_buf()),
+            system: "Rules".into(),
+            prompt: "Hello".into(),
+            model: None,
+            thinking_level: None,
+            resume_session_id: None,
+            full_access: false,
+            approved_paths: vec![],
+            studio_mcp_url: "http://127.0.0.1:1/__agent-mcp".into(),
+            studio_mcp_token: "t".into(),
+            core_mcp_url: None,
+            site_slug: "default".into(),
+            run_id: Some("run".into()),
+            images: vec![],
+            image_paths: vec![],
+        }
+    }
+
+    const CODEX_OPEN: &str = r#"
+*'"initialize"'*) ok '{}' ;;
+*'"thread/start"'*) ok '{"thread":{"id":"main"}}' ;;
+"#;
+
+    async fn finish(mut session: AgentSession, h: &TurnHost, p: &TurnParams) -> (ProtocolTurnResult, Vec<Value>) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let res = tokio::time::timeout(Duration::from_secs(20), session.run(h, p, &tx)).await.expect("the turn ends");
+        drop(session);
+        drop(tx);
+        let mut events = vec![];
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        (res, events)
+    }
+
+    fn said(events: &[Value]) -> String {
+        events.iter().filter(|e| e["type"] == "text").filter_map(|e| e["text"].as_str()).collect()
+    }
+
+    async fn connect(agent: &str, h: &TurnHost, cmd: tokio::process::Command, p: &TurnParams) -> Result<AgentSession, ConnectError> {
+        let (tx, _rx) = mpsc::channel(16);
+        AgentSession::connect(agent, h, cmd, p, &tx).await
     }
 
     #[tokio::test]

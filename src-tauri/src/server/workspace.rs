@@ -170,6 +170,14 @@ pub(super) fn safe_path(root: &Path, rel: &str) -> Result<(PathBuf, String), Fai
         if IGNORED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(s)) || s.starts_with('.') {
             return Err(fail(StatusCode::FORBIDDEN, "invalid_path", format!("Path \"{clean}\" is managed or hidden and cannot be accessed.")));
         }
+        if crate::process_guard::is_windows_reserved_name(s)
+            || s.split('.').next().is_some_and(|stem| crate::process_guard::is_windows_reserved_name(stem.trim_end_matches(' ')))
+            || crate::process_guard::has_invalid_ntfs_chars(s)
+            || s.ends_with('.')
+            || s.ends_with(' ')
+        {
+            return Err(fail(StatusCode::BAD_REQUEST, "invalid_path", format!("Path \"{clean}\" uses a reserved or unsupported file name.")));
+        }
     }
     let full = root.join(&clean);
     // No step of the way may be a link (it could point outside the workspace).
@@ -437,7 +445,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             }
             let raw = fs::read(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
             let text = String::from_utf8_lossy(&raw);
-            let lines: Vec<&str> = text.split('\n').collect();
+            let lines = split_lines_crlf(&text);
             let total = lines.len();
             let want_raw = q.get("raw").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             if want_raw {
@@ -479,31 +487,8 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                 Some(e) if !e.is_empty() => e,
                 _ => vec![Edit { target: b.target.unwrap_or_default(), replacement: b.replacement.unwrap_or_default(), replace_all: b.replace_all }],
             };
-            let mut src = fs::read_to_string(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
-            let mut replacements = 0usize;
-            for e in &edits {
-                if e.target.is_empty() {
-                    return Err(fail(StatusCode::BAD_REQUEST, "invalid_target", "target is required"));
-                }
-                let count = src.matches(e.target.as_str()).count();
-                if count == 0 {
-                    return Err(fail(StatusCode::BAD_REQUEST, "target_not_found", format!("Target text not found in {clean}.")));
-                }
-                if count > 1 && !e.replace_all {
-                    return Err(fail(
-                        StatusCode::BAD_REQUEST,
-                        "target_ambiguous",
-                        format!("Target matched {count} places in {clean}; include more surrounding context or pass replaceAll: true."),
-                    ));
-                }
-                if e.replace_all {
-                    src = src.replace(e.target.as_str(), &e.replacement);
-                    replacements += count;
-                } else {
-                    src = src.replacen(e.target.as_str(), &e.replacement, 1);
-                    replacements += 1;
-                }
-            }
+            let src = fs::read_to_string(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))?;
+            let (src, replacements) = apply_patch_edits(src, &edits, &clean)?;
             let step = [clean.clone()];
             let (_, before, head) = repo.change(&step, Owner::Agent, "studio: before edit", &format!("studio: edit {clean}"), || write_checked(&root, &full, &clean, &src))?;
             Ok(json_response(StatusCode::OK, json!({ "path": clean, "bytes": src.len(), "replacements": replacements, "commit": head, "prevCommit": before })))
@@ -519,7 +504,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
             }
             let step = [clean.clone()];
             let (_, before, head) = repo.change(&step, Owner::Agent, "studio: before delete", &format!("studio: delete {clean}"), || {
-                fs::remove_file(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))
+                crate::process_guard::remove_file_retry(&full).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", e.to_string()))
             })?;
             Ok(json_response(StatusCode::OK, json!({ "path": clean, "commit": head, "prevCommit": before })))
         }
@@ -554,7 +539,7 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
                     continue;
                 }
                 let text = String::from_utf8_lossy(&buf);
-                let lines: Vec<&str> = text.split('\n').collect();
+                let lines = split_lines_crlf(&text);
                 for (i, line) in lines.iter().enumerate() {
                     let found = match &re {
                         Some(r) => r.is_match(line),
@@ -661,6 +646,97 @@ async fn route(st: &Shared, path: &str, req: Request<Body>) -> Result<Response, 
 
         _ => Err(fail(StatusCode::NOT_FOUND, "not_found", "Unknown workspace route")),
     }
+}
+
+fn split_lines_crlf(text: &str) -> Vec<&str> {
+    text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
+}
+
+fn crlf_offset_map(src: &str) -> (String, Vec<usize>) {
+    let mut lf = String::with_capacity(src.len());
+    let mut map = Vec::with_capacity(src.len() + 1);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            map.push(i);
+            lf.push('\n');
+            i += 2;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            for j in 0..ch_len {
+                map.push(i + j);
+            }
+            lf.push(ch);
+            i += ch_len;
+        }
+    }
+    map.push(bytes.len());
+    (lf, map)
+}
+
+fn apply_patch_edits(mut src: String, edits: &[Edit], clean: &str) -> Result<(String, usize), Fail> {
+    let mut replacements = 0usize;
+    for e in edits {
+        if e.target.is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "invalid_target", "target is required"));
+        }
+        let count = src.matches(e.target.as_str()).count();
+        if count > 0 {
+            if count > 1 && !e.replace_all {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "target_ambiguous",
+                    format!("Target matched {count} places in {clean}; include more surrounding context or pass replaceAll: true."),
+                ));
+            }
+            if e.replace_all {
+                src = src.replace(e.target.as_str(), &e.replacement);
+                replacements += count;
+            } else {
+                src = src.replacen(e.target.as_str(), &e.replacement, 1);
+                replacements += 1;
+            }
+            continue;
+        }
+
+        if src.contains("\r\n") && !e.target.contains("\r\n") {
+            let (lf, map) = crlf_offset_map(&src);
+            let matches: Vec<(usize, &str)> = lf.match_indices(e.target.as_str()).collect();
+            if matches.is_empty() {
+                return Err(fail(StatusCode::BAD_REQUEST, "target_not_found", format!("Target text not found in {clean}.")));
+            }
+            if matches.len() > 1 && !e.replace_all {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "target_ambiguous",
+                    format!("Target matched {} places in {clean}; include more surrounding context or pass replaceAll: true.", matches.len()),
+                ));
+            }
+            let replacement_crlf = e.replacement.replace("\r\n", "\n").replace('\n', "\r\n");
+            let mut out = String::with_capacity(src.len() + replacement_crlf.len() * matches.len());
+            let mut cursor = 0usize;
+            for (lf_start, _) in &matches {
+                let lf_end = lf_start + e.target.len();
+                let src_start = map[*lf_start];
+                let src_end = map[lf_end];
+                out.push_str(&src[cursor..src_start]);
+                out.push_str(&replacement_crlf);
+                cursor = src_end;
+                replacements += 1;
+                if !e.replace_all {
+                    break;
+                }
+            }
+            out.push_str(&src[cursor..]);
+            src = out;
+            continue;
+        }
+
+        return Err(fail(StatusCode::BAD_REQUEST, "target_not_found", format!("Target text not found in {clean}.")));
+    }
+    Ok((src, replacements))
 }
 
 fn write_checked(root: &Path, full: &Path, clean: &str, content: &str) -> Result<(), Fail> {
@@ -820,6 +896,18 @@ pub(super) fn needs_install(root: &Path) -> bool {
     !nm.join("astro").join("dist").join("index.js").is_file() || nm.join(INSTALL_MARKER).exists()
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_FORWARDED_ENV_VARS: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+];
+
 /// A command that runs a site's own code (its packages' scripts, its build, its dev server): in the
 /// site's folder, with nothing of this computer's or Studio's environment but what is set here.
 pub(super) fn site_command(program: &Path, root: &Path, path: &str, home: &Path, site_env: &[(String, String)]) -> tokio::process::Command {
@@ -828,7 +916,7 @@ pub(super) fn site_command(program: &Path, root: &Path, path: &str, home: &Path,
     cmd.current_dir(root).env_clear().envs(site_env.iter().map(|(k, v)| (k, v))).env("PATH", path).env("HOME", home);
     #[cfg(windows)]
     {
-        for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+        for key in WINDOWS_FORWARDED_ENV_VARS {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
             }
@@ -923,7 +1011,7 @@ pub(super) async fn install_packages(config_dir: &Path, root: &Path) -> Result<S
     // If an earlier install was interrupted mid-extract, wipe the partial node_modules first so npm
     // cannot skip half-unpacked packages (e.g. missing dist/esm/index.js).
     if marker.exists() {
-        let _ = fs::remove_dir_all(&nm);
+        let _ = crate::process_guard::remove_dir_all_retry(&nm);
     }
     let _ = fs::create_dir_all(&nm);
     let _ = fs::write(&marker, b"1");
@@ -960,7 +1048,7 @@ pub(super) async fn install_packages(config_dir: &Path, root: &Path) -> Result<S
     if !output.status.success() {
         return Err(if tail.is_empty() { "npm install failed.".into() } else { format!("npm install failed:\n{tail}") });
     }
-    let _ = fs::remove_file(&marker);
+    let _ = crate::process_guard::remove_file_retry(&marker);
     Ok(tail)
 }
 
@@ -1013,7 +1101,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     };
 
     let out_dir = root.join(".preview-dist-next");
-    let _ = fs::remove_dir_all(&out_dir);
+    let _ = crate::process_guard::remove_dir_all_retry(&out_dir);
     let tmp_home = std::env::temp_dir().join("overtcms-studio-build");
     let _ = fs::create_dir_all(&tmp_home);
     let node_dir = node.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -1054,7 +1142,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     let user_env = match super::site_env::load_for_process(&st.config_dir, &conn.id, &local_site_slug) {
         Ok(v) => v,
         Err(e) => {
-            let _ = fs::remove_dir_all(&out_dir);
+            let _ = crate::process_guard::remove_dir_all_retry(&out_dir);
             return done(false, e.clone(), Some(format!("Could not read this site's environment variables: {e}")), None);
         }
     };
@@ -1078,7 +1166,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     let output = match run_site_command(&st.config_dir, "build", cmd, BUILD_TIMEOUT).await {
         Ok(o) => o,
         Err(msg) => {
-            let _ = fs::remove_dir_all(&out_dir);
+            let _ = crate::process_guard::remove_dir_all_retry(&out_dir);
             return done(false, String::new(), Some(format!("The build {msg}.")), None);
         }
     };
@@ -1089,11 +1177,11 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
         chars[chars.len().saturating_sub(8000)..].iter().collect()
     };
     if !output.status.success() || !out_dir.join("index.html").is_file() {
-        let _ = fs::remove_dir_all(&out_dir);
+        let _ = crate::process_guard::remove_dir_all_retry(&out_dir);
         return done(false, tail, Some("Build failed".into()), None);
     }
     if let Some(e) = verify_static_output(&out_dir) {
-        let _ = fs::remove_dir_all(&out_dir);
+        let _ = crate::process_guard::remove_dir_all_retry(&out_dir);
         return done(false, e.clone(), Some(e), None);
     }
     if mode == "publish" {
@@ -1119,7 +1207,7 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
             }
         }
         if let Some(e) = verify_no_loopback_urls(&out_dir, &extra_origins) {
-            let _ = fs::remove_dir_all(&out_dir);
+            let _ = crate::process_guard::remove_dir_all_retry(&out_dir);
             return done(false, e.clone(), Some(e), None);
         }
     }
@@ -1128,15 +1216,15 @@ async fn build(st: &Shared, root: &Path, conn: &Connection, mode: &str, override
     // it is packed can never take its place.
     let final_dir = root.join(if mode == "publish" { PUBLISH_DIST } else { ".preview-dist" });
     let old = root.join(format!(".preview-dist-old-{}", started.elapsed().as_nanos()));
-    if final_dir.exists() && fs::rename(&final_dir, &old).is_err() {
-        let _ = fs::remove_dir_all(&final_dir);
+    if final_dir.exists() && crate::process_guard::rename_retry(&final_dir, &old).is_err() {
+        let _ = crate::process_guard::remove_dir_all_retry(&final_dir);
     }
-    if let Err(e) = fs::rename(&out_dir, &final_dir) {
+    if let Err(e) = crate::process_guard::rename_retry(&out_dir, &final_dir) {
         return done(false, tail, Some(format!("Could not swap in the new build: {e}")), None);
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let _ = fs::remove_dir_all(old);
+        let _ = crate::process_guard::remove_dir_all_retry(&old);
     });
     let mut v = done(true, tail, None, Some(stats));
     let checked = final_dir.clone();
@@ -1629,5 +1717,85 @@ mod tests {
             assert!(crate::process_guard::list_tracked_children(&dir).is_empty());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_path_rejects_windows_reserved_names_and_invalid_ntfs_chars() {
+        let dir = std::env::temp_dir().join(format!("overtcms-safepath-win-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        for bad in [
+            "src/CON.astro",
+            "src/con",
+            "src/PRN.txt",
+            "src/AUX.css",
+            "src/nul.astro",
+            "src/COM1.js",
+            "src/lpt9.md",
+            "src/CON .astro",
+            "src/CON/page.astro",
+            "src/a<b.astro",
+            "src/a>b.astro",
+            "src/a:b.astro",
+            "src/a\"b.astro",
+            "src/a|b.astro",
+            "src/a?b.astro",
+            "src/a*b.astro",
+            "src/trailing.",
+            "src/trailing /file.astro",
+        ] {
+            assert!(safe_path(&dir, bad).is_err(), "expected safe_path to reject {bad}");
+        }
+        assert_eq!(safe_path(&dir, "src/index.astro").unwrap().1, "src/index.astro");
+        assert_eq!(safe_path(&dir, "src/context.astro").unwrap().1, "src/context.astro");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crlf_line_splitting_and_patch_preserve_crlf_line_endings() {
+        let disk = "const a = 1;\r\nconst b = 2;\r\nconst c = 3;\r\n";
+        assert_eq!(split_lines_crlf(disk), vec!["const a = 1;", "const b = 2;", "const c = 3;", ""]);
+
+        // LF target & LF replacement against CRLF file preserves CRLF on disk.
+        let edits = vec![Edit {
+            target: "const a = 1;\nconst b = 2;".into(),
+            replacement: "const a = 10;\nconst b = 20;".into(),
+            replace_all: false,
+        }];
+        let (patched, count) = apply_patch_edits(disk.to_string(), &edits, "src/a.ts").unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(patched, "const a = 10;\r\nconst b = 20;\r\nconst c = 3;\r\n");
+
+        // Ambiguous LF target still fails unless replace_all is true.
+        let dup = "row\r\nend\r\nrow\r\nend\r\n";
+        let ambig = vec![Edit {
+            target: "row\nend".into(),
+            replacement: "new\nend".into(),
+            replace_all: false,
+        }];
+        assert_eq!(apply_patch_edits(dup.to_string(), &ambig, "src/a.ts").unwrap_err().1, "target_ambiguous");
+    }
+
+    #[test]
+    fn site_command_forwards_required_windows_runtime_env_vars() {
+        for required in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMDATA", "OS", "NUMBER_OF_PROCESSORS"] {
+            assert!(WINDOWS_FORWARDED_ENV_VARS.contains(&required), "missing {required}");
+        }
+        #[cfg(windows)]
+        {
+            let cmd = site_command(Path::new("cmd.exe"), Path::new("."), r"C:\Windows\System32", Path::new(r"C:\Temp"), &[]);
+            let keys: Vec<String> = cmd
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().to_ascii_uppercase()))
+                .collect();
+            for required in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMDATA", "OS", "NUMBER_OF_PROCESSORS"] {
+                if std::env::var_os(required).is_some() {
+                    assert!(keys.contains(&required.to_string()), "site_command did not forward {required}");
+                }
+            }
+        }
     }
 }

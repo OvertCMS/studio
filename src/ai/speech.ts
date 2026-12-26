@@ -5,7 +5,97 @@
  *   with seamless fallback to the browser's built-in SpeechRecognition API on web.
  * - Cleans spoken filler words and applies site-aware vocabulary casing (brand, page titles, models).
  */
-import { isDesktop } from "../desktop/desktop";
+import { useEffect, useSyncExternalStore } from "react";
+import { desktopInfo, isDesktop } from "../desktop/desktop";
+
+type SpeechStatusState = {
+  available: boolean | null;
+  checked: boolean;
+};
+
+let statusState: SpeechStatusState = { available: null, checked: false };
+let inflight: Promise<boolean> | null = null;
+const statusListeners = new Set<() => void>();
+
+function notifySpeechStatus() {
+  for (const listener of statusListeners) listener();
+}
+
+function defaultSpeechAvailable(): boolean {
+  if (!isDesktop()) return false;
+  return desktopInfo()?.platform === "macos";
+}
+
+/** Returns the cached desktop voice dictation availability (falling back to platform defaults). */
+export function isSpeechAvailable(): boolean {
+  if (!isDesktop()) return false;
+  return statusState.available ?? defaultSpeechAvailable();
+}
+
+/** Queries and caches `/desktop-api/v1/speech/status` without throwing in browsers or tests. */
+export async function refreshSpeechStatus(force = false): Promise<boolean> {
+  if (!isDesktop()) {
+    if (statusState.available !== false || statusState.checked) {
+      statusState = { available: false, checked: false };
+      notifySpeechStatus();
+    }
+    return false;
+  }
+  if (!force && statusState.checked && statusState.available !== null) {
+    return statusState.available;
+  }
+  if (!force && inflight) return inflight;
+  inflight = (async () => {
+    try {
+      if (typeof fetch !== "function") return statusState.available ?? defaultSpeechAvailable();
+      const res = await fetch("/desktop-api/v1/speech/status", { credentials: "same-origin" });
+      if (!res.ok) return statusState.available ?? defaultSpeechAvailable();
+      const data = (await res.json().catch(() => null)) as { available?: unknown } | null;
+      if (typeof data?.available === "boolean") {
+        if (statusState.available !== data.available || !statusState.checked) {
+          statusState = { available: data.available, checked: true };
+          notifySpeechStatus();
+        }
+        return data.available;
+      }
+      return statusState.available ?? defaultSpeechAvailable();
+    } catch {
+      return statusState.available ?? defaultSpeechAvailable();
+    } finally {
+      inflight = null;
+    }
+  })();
+  return inflight;
+}
+
+/** Clears cached desktop speech status (for tests). */
+export function resetSpeechStatus(): void {
+  inflight = null;
+  if (statusState.available !== null || statusState.checked) {
+    statusState = { available: null, checked: false };
+    notifySpeechStatus();
+  }
+}
+
+function subscribeSpeechStatus(listener: () => void): () => void {
+  statusListeners.add(listener);
+  return () => statusListeners.delete(listener);
+}
+
+/** React hook reporting whether voice dictation is available in the current Studio environment. */
+export function useSpeechAvailable(): boolean {
+  const desktop = isDesktop();
+  const snap = useSyncExternalStore(
+    subscribeSpeechStatus,
+    () => (desktop ? statusState.available : false),
+    () => (desktop ? statusState.available : false),
+  );
+  useEffect(() => {
+    if (desktop) void refreshSpeechStatus();
+  }, [desktop]);
+  if (!desktop) return false;
+  return snap ?? defaultSpeechAvailable();
+}
 
 /** Strips spoken filler words and normalizes site-specific vocabulary terms. */
 export function cleanSpokenTranscript(raw: string, vocabulary: string[] = []): string {

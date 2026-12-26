@@ -141,7 +141,7 @@ impl Turns {
     /// Changed files that wait for an agent's turn to end, or may be the doing of a tool still running.
     pub fn waiting(&self, root: &Path, now: &Manifest, head: &Manifest) -> BTreeSet<String> {
         let running = self.lock();
-        let here: Vec<&Running> = running.iter().filter(|t| t.root == root).collect();
+        let here: Vec<&Running> = running.iter().filter(|t| crate::process_guard::path_eq(&t.root, root)).collect();
         if here.is_empty() {
             return BTreeSet::new();
         }
@@ -161,7 +161,10 @@ impl Turns {
         let running = self.lock();
         let mut out: BTreeMap<Option<String>, Changes> = BTreeMap::new();
         for (p, e) in files {
-            let of = running.iter().filter(|t| t.root == root).find(|t| t.agent.contains_key(&p) || t.tools.values().any(|tool| tool.names(&p)));
+            let of = running
+                .iter()
+                .filter(|t| crate::process_guard::path_eq(&t.root, root))
+                .find(|t| t.agent.contains_key(&p) || t.tools.values().any(|tool| tool.names(&p)));
             out.entry(of.and_then(|t| t.chat.clone())).or_default().insert(p, e);
         }
         out
@@ -169,12 +172,16 @@ impl Turns {
 
     /// Contents a turn still needs though no snapshot may hold them.
     pub fn held(&self, root: &Path) -> Vec<Entry> {
-        self.lock().iter().filter(|t| t.root == root).flat_map(|t| t.agent.values().flatten().cloned()).collect()
+        self.lock()
+            .iter()
+            .filter(|t| crate::process_guard::path_eq(&t.root, root))
+            .flat_map(|t| t.agent.values().flatten().cloned())
+            .collect()
     }
 
     /// Studio itself changed these files: they are no running agent's.
     pub fn changed_outside(&self, root: &Path, now: &Changes) {
-        for t in self.lock().iter_mut().filter(|t| t.root == root) {
+        for t in self.lock().iter_mut().filter(|t| crate::process_guard::path_eq(&t.root, root)) {
             for (rel, e) in now {
                 if t.known.get(rel) != e.as_ref() {
                     t.not_mine(rel, e.as_ref());
@@ -234,19 +241,33 @@ impl Turn {
 
     /// A path as an agent wrote it, as one inside the site's folder.
     fn relative(&self, raw: &str) -> Option<String> {
-        let raw = raw.strip_prefix("file://").unwrap_or(raw);
+        let raw = raw
+            .strip_prefix("file://")
+            .map(|s| {
+                let b = s.as_bytes();
+                if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                    &s[1..]
+                } else {
+                    s
+                }
+            })
+            .unwrap_or(raw);
         let full = self.0.cwd.join(raw);
         // The nearest folder that exists, by its real path, then the rest.
         let (mut base, mut rest) = (full.as_path(), vec![]);
         let real = loop {
-            if let Ok(real) = std::fs::canonicalize(base) {
+            if let Ok(real) = crate::process_guard::canonicalize_clean(base) {
                 break real;
             }
             rest.push(base.file_name()?.to_os_string());
             base = base.parent()?;
         };
         let real = rest.into_iter().rev().fold(real, |p, name| p.join(name));
-        real.strip_prefix(&self.0.repo.root).ok()?.to_str().map(str::to_string).filter(|p| !p.is_empty())
+        let root_clean = crate::process_guard::canonicalize_clean(&self.0.repo.root)
+            .unwrap_or_else(|_| crate::process_guard::strip_windows_verbatim_prefix(self.0.repo.root.clone()));
+        let rel = crate::process_guard::strip_prefix_ci(&real, &root_clean)?;
+        let s = crate::process_guard::to_slash_rel(&rel);
+        (!s.is_empty()).then_some(s)
     }
 
     /// Takes in that a tool started or finished.
@@ -341,7 +362,11 @@ impl Turn {
             let Some(at) = running.iter().position(|t| t.id == self.0.id) else { return };
             for p in changed_paths(&running[at].known, now).into_iter().filter(|p| tool.anything || tool.names(p)) {
                 let when = changed_at(&repo.root, &p);
-                let mut others = running.iter().enumerate().filter(|(i, t)| *i != at && t.root == repo.root).map(|(_, t)| t);
+                let mut others = running
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i != at && crate::process_guard::path_eq(&t.root, &repo.root))
+                    .map(|(_, t)| t);
                 if tool.names(&p) {
                     mine.push(p);
                 } else if others.clone().any(|t| t.tools.values().any(|o| o.names(&p))) {
@@ -353,7 +378,10 @@ impl Turn {
                 }
             }
             for p in &nobodys {
-                running.iter_mut().filter(|t| t.root == repo.root).for_each(|t| t.not_mine(p, now.get(p)));
+                running
+                    .iter_mut()
+                    .filter(|t| crate::process_guard::path_eq(&t.root, &repo.root))
+                    .for_each(|t| t.not_mine(p, now.get(p)));
             }
         }
         for p in mine {
@@ -363,7 +391,7 @@ impl Turn {
                 Err(_) => now.get(&p).cloned(),
             };
             let mut running = repo.turns.lock();
-            for t in running.iter_mut().filter(|t| t.root == repo.root) {
+            for t in running.iter_mut().filter(|t| crate::process_guard::path_eq(&t.root, &repo.root)) {
                 if t.id == self.0.id {
                     t.learn(&p, entry.as_ref());
                     t.agent.insert(p.clone(), entry.clone());
@@ -698,6 +726,106 @@ mod tests {
         a.change(&["src/index.astro".into()], Owner::Agent, "before", "write", || Ok(fs::write(&file, "a\n").unwrap())).unwrap();
         assert!(a.revert_turn(&before, None, false, &[]).unwrap_err().2.contains("Another chat changed these files since then: src/index.astro."));
         drop(unfinished);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turn_relative_resolves_existing_and_non_existing_paths_portably() {
+        let (base, root, repo) = site("turn-relative");
+        let turn = Turn::start(repo, "Agent").unwrap();
+
+        // Existing child file (relative, absolute, and file:// URI).
+        assert_eq!(turn.relative("src/index.astro").as_deref(), Some("src/index.astro"));
+        let abs = root.join("src/index.astro");
+        assert_eq!(turn.relative(abs.to_str().unwrap()).as_deref(), Some("src/index.astro"));
+        let uri = if cfg!(windows) {
+            format!("file:///{}", abs.to_string_lossy().replace('\\', "/"))
+        } else {
+            format!("file://{}", abs.to_string_lossy())
+        };
+        assert_eq!(turn.relative(&uri).as_deref(), Some("src/index.astro"));
+
+        // Non-existing nested child file whose parent directories do not exist yet.
+        assert_eq!(turn.relative("src/new/nested/page.astro").as_deref(), Some("src/new/nested/page.astro"));
+        let missing_abs = root.join("src/future/deep/part.astro");
+        assert_eq!(turn.relative(missing_abs.to_str().unwrap()).as_deref(), Some("src/future/deep/part.astro"));
+
+        // Workspace root itself and escaping paths return None.
+        assert_eq!(turn.relative(""), None);
+        assert_eq!(turn.relative("."), None);
+        assert_eq!(turn.relative("../outside.astro"), None);
+
+        #[cfg(windows)]
+        {
+            let s = root.to_string_lossy();
+            let swapped_drive = if let Some(first) = s.chars().next() {
+                let flipped = if first.is_ascii_lowercase() {
+                    first.to_ascii_uppercase()
+                } else {
+                    first.to_ascii_lowercase()
+                };
+                format!("{flipped}{}", &s[first.len_utf8()..])
+            } else {
+                s.to_string()
+            };
+            assert_eq!(turn.relative(&format!(r"{swapped_drive}\src/new\Card.astro")).as_deref(), Some("src/new/Card.astro"));
+            assert_eq!(turn.relative(&format!(r"\\?\{swapped_drive}\src\index.astro")).as_deref(), Some("src/index.astro"));
+            assert_eq!(turn.relative(r"src\sub\draft.astro").as_deref(), Some("src/sub/draft.astro"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turn_claim_matches_sibling_turns_across_equivalent_root_spellings() {
+        let (base, root, repo_a) = site("turn-claim-root");
+        let alt_root = {
+            #[cfg(windows)]
+            {
+                let s = root.to_string_lossy();
+                let swapped = if let Some(first) = s.chars().next() {
+                    let flipped = if first.is_ascii_lowercase() {
+                        first.to_ascii_uppercase()
+                    } else {
+                        first.to_ascii_lowercase()
+                    };
+                    format!(r"\\?\{flipped}{}", &s[first.len_utf8()..])
+                } else {
+                    s.to_string()
+                };
+                PathBuf::from(swapped)
+            }
+            #[cfg(not(windows))]
+            {
+                root.clone()
+            }
+        };
+        let repo_b = Snapshots::at(&base, &alt_root, repo_a.turns.clone());
+        let a = Turn::start(repo_a.by(Some("chat-a".into())), "A").unwrap();
+        let b = Turn::start(repo_b.by(Some("chat-b".into())), "B").unwrap();
+
+        a.touch(Touch::start("1", files("src/index.astro")));
+        fs::write(root.join("src/index.astro"), "from a\n").unwrap();
+        a.touch(Touch::done("1"));
+
+        // B overwrites what A claimed; Turn::claim must recognize A as the same workspace root.
+        b.touch(Touch::start("2", files("src/index.astro")));
+        fs::write(root.join("src/index.astro"), "from b\n").unwrap();
+        b.touch(Touch::done("2"));
+
+        {
+            let running = repo_a.turns.lock();
+            let a_state = running.iter().find(|t| t.id == a.0.id).unwrap();
+            assert!(!a_state.agent.contains_key("src/index.astro"), "Turn::claim must remove overwritten file from sibling turn");
+            assert!(a_state.others.contains("src/index.astro"), "Turn::claim must mark overwritten file as others' on sibling turn");
+        }
+
+        let out_a = a.finish("A").unwrap();
+        let out_b = b.finish("B").unwrap();
+        assert!(out_a.files.is_empty());
+        assert_eq!(out_a.kept, ["src/index.astro"]);
+        assert_eq!(out_b.files, ["src/index.astro"]);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -36,6 +36,31 @@ describe("the card of a local agent's call", () => {
     expect(approvalForAsk(store(), "Codex", "cms_purge_everything", { all: true }).rows[0]!.mono).toBe('{"all":true}');
     expect(approvalForAsk(store(), "OpenCode", "opencode_permission", { permission: "external_directory", patterns: ["/etc/*"] })).toMatchObject({ title: "Let OpenCode work outside the site folder", rows: [{ mono: "/etc/*" }] });
   });
+
+  it("extracts Windows folder and file paths cleanly in approvalForAsk", () => {
+    expect(approvalForAsk(store(), "Claude Code", "read_local_file", { path: "C:\\Users\\dev\\brief.md" })).toMatchObject({
+      title: "Let Claude Code read a local file",
+      rows: [
+        { label: "File", mono: "C:\\Users\\dev\\brief.md" },
+        { label: "Folder", mono: "C:\\Users\\dev" },
+      ],
+      sessionKey: "folder:C:\\Users\\dev",
+    });
+
+    expect(approvalForAsk(store(), "Claude Code", "read_local_file", { path: "C:\\brief.md" })).toMatchObject({
+      rows: [
+        { label: "File", mono: "C:\\brief.md" },
+        { label: "Folder", mono: "C:\\" },
+      ],
+      sessionKey: "folder:C:\\",
+    });
+
+    expect(approvalForAsk(store(), "Claude Code", "list_local_dir", { path: "C:\\Users\\dev\\" })).toMatchObject({
+      title: "Let Claude Code list a local folder",
+      rows: [{ label: "Folder", mono: "C:\\Users\\dev" }],
+      sessionKey: "folder:C:\\Users\\dev",
+    });
+  });
 });
 
 describe("in the chat", () => {

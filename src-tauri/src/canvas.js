@@ -38,7 +38,8 @@
   const POST = CFG.post;
   const KEY = CFG.key;
   const CAP = typeof CFG.cap === "string" && CFG.cap.length > 0 ? CFG.cap : null;
-  const ROOT = CFG.root || "";
+  const ROOT = (CFG.root || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const ROOT_LOWER = /^[a-zA-Z]:\//.test(ROOT) || /^\/\/[^/]/.test(ROOT) ? ROOT.toLowerCase() : "";
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
   const one = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
   let unlocked = false;
@@ -423,8 +424,18 @@
     const file = el.getAttribute("data-astro-source-file");
     if (!file) return null;
     const loc = el.getAttribute("data-astro-source-loc");
-    const norm = file.replace(/\\/g, "/");
-    return `${norm.replace(ROOT || "\u0000", "").replace(/^\/+/, "")}${loc ? `:${loc.split(":")[0]}` : ""}`;
+    let norm = file.replace(/\\/g, "/");
+    if (ROOT) {
+      if (ROOT_LOWER) {
+        const lower = norm.toLowerCase();
+        if (lower.startsWith(`${ROOT_LOWER}/`) || lower === ROOT_LOWER) {
+          norm = norm.slice(ROOT.length);
+        }
+      } else if (norm.startsWith(`${ROOT}/`) || norm === ROOT) {
+        norm = norm.slice(ROOT.length);
+      }
+    }
+    return `${norm.replace(/^\/+/, "")}${loc ? `:${loc.split(":")[0]}` : ""}`;
   };
   /** The file and line that rendered an element: its own tag, else (once, where it changes) its nearest tagged parent's. */
   function sourceTag(el, opts) {

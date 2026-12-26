@@ -107,7 +107,7 @@ fn load_or_create_creds(dir: &Path) -> Result<CoreCreds, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    crate::process_guard::rename_retry(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(creds)
 }
 
@@ -242,8 +242,8 @@ impl LocalCore {
         let log_path = logs_dir.join("core.log");
         if let Ok(meta) = fs::metadata(&log_path) {
             if meta.len() >= MAX_CORE_LOG_FILE_BYTES {
-                let _ = fs::rename(logs_dir.join("core.log.1"), logs_dir.join("core.log.2"));
-                let _ = fs::rename(&log_path, logs_dir.join("core.log.1"));
+                let _ = crate::process_guard::rename_retry(&logs_dir.join("core.log.1"), &logs_dir.join("core.log.2"));
+                let _ = crate::process_guard::rename_retry(&log_path, &logs_dir.join("core.log.1"));
             }
         }
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -352,7 +352,7 @@ impl LocalCore {
             .kill_on_drop(true);
         #[cfg(windows)]
         {
-            for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+            for key in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMDATA", "OS"] {
                 if let Some(val) = std::env::var_os(key) {
                     cmd.env(key, val);
                 }

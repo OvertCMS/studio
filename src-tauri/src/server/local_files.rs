@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -46,22 +46,37 @@ pub fn expand_user_path(raw: &str) -> Result<PathBuf, LocalFileErr> {
     Ok(expanded)
 }
 
-/// Hardcoded deny-list for credential, keychain, and secret paths that Studio never reads,
-/// regardless of permission mode.
-pub fn is_denied_secret_path(path: &Path) -> bool {
-    let lower_full = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    let components: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
+fn norm_dir_prefix(dir: &Path) -> String {
+    crate::process_guard::strip_windows_verbatim_prefix(dir.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn matches_prefix(lower_full: &str, prefix: &str, rel: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let blocked = format!("{prefix}{rel}");
+    lower_full == blocked || lower_full.starts_with(&format!("{blocked}/"))
+}
+
+fn is_denied_secret_path_with_roots(
+    path: &Path,
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+) -> bool {
+    let clean_path = crate::process_guard::strip_windows_verbatim_prefix(path.to_path_buf());
+    let lower_full = clean_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let trimmed_full = lower_full.trim_end_matches('/');
+    let components: Vec<&str> = trimmed_full.split('/').filter(|s| !s.is_empty()).collect();
 
     // Sensitive home-relative directories and files
-    if let Some(home) = home_dir() {
-        let home_lower = home.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let home_prefix = home_lower.trim_end_matches('/');
+    if let Some(home) = home {
+        let home_prefix = norm_dir_prefix(home);
         for rel in [
             "/.ssh",
             "/.aws",
@@ -83,9 +98,34 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
             "/.local/share/opencode/auth.json",
             "/.gemini/oauth_creds.json",
             "/library/keychains",
+            "/appdata/local/opencode",
+            "/appdata/roaming/opencode",
+            "/appdata/local/claude",
+            "/appdata/roaming/claude",
+            "/appdata/local/overtcms",
+            "/appdata/roaming/overtcms",
+            "/appdata/roaming/gh",
+            "/appdata/roaming/gcloud",
         ] {
-            let blocked = format!("{home_prefix}{rel}");
-            if lower_full == blocked || lower_full.starts_with(&format!("{blocked}/")) {
+            if matches_prefix(trimmed_full, &home_prefix, rel) {
+                return true;
+            }
+        }
+    }
+
+    // Windows AppData directories for CLI tools and Studio itself
+    if let Some(local) = local_app_data {
+        let prefix = norm_dir_prefix(local);
+        for rel in ["/opencode", "/claude", "/overtcms", "/gh", "/gcloud", "/op"] {
+            if matches_prefix(trimmed_full, &prefix, rel) {
+                return true;
+            }
+        }
+    }
+    if let Some(roaming) = app_data {
+        let prefix = norm_dir_prefix(roaming);
+        for rel in ["/opencode", "/claude", "/overtcms", "/gh", "/gcloud", "/op", "/azure", "/terraform.d"] {
+            if matches_prefix(trimmed_full, &prefix, rel) {
                 return true;
             }
         }
@@ -93,25 +133,25 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
 
     // Check any component for sensitive directories anywhere on disk
     for comp in &components {
-        if matches!(comp.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".azure" | "keychains") {
+        if matches!(*comp, ".ssh" | ".aws" | ".gnupg" | ".kube" | ".azure" | "keychains") {
             return true;
         }
     }
 
     // Check filename patterns
     if let Some(name) = components.last() {
-        if name == ".env" || name == ".envrc" || (name.starts_with(".env.") && !matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template")) {
+        if *name == ".env" || *name == ".envrc" || (name.starts_with(".env.") && !matches!(*name, ".env.example" | ".env.sample" | ".env.template")) {
             return true;
         }
         if matches!(
-            name.as_str(),
+            *name,
             ".netrc" | ".git-credentials" | ".vault-token" | ".pgpass" | ".my.cnf" | ".npmrc" | ".pypirc" | ".terraformrc" | "credentials.tfrc.json"
                 | "credentials.json" | ".credentials.json" | "application_default_credentials.json" | "service-account.json" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
         ) {
             return true;
         }
         // What was typed into a shell or a database prompt, passwords included.
-        if name.ends_with("_history") || name == ".zhistory" {
+        if name.ends_with("_history") || *name == ".zhistory" {
             return true;
         }
         if name.starts_with("id_rsa.") || name.starts_with("id_ed25519.") || (name.contains("credentials") && name.ends_with(".txt")) {
@@ -123,6 +163,15 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
     }
 
     false
+}
+
+/// Hardcoded deny-list for credential, keychain, and secret paths that Studio never reads,
+/// regardless of permission mode.
+pub fn is_denied_secret_path(path: &Path) -> bool {
+    let home = home_dir();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    is_denied_secret_path_with_roots(path, home.as_deref(), local_app_data.as_deref(), app_data.as_deref())
 }
 
 /// Checks both the raw path and its canonical target against the secret deny-list.
@@ -141,9 +190,9 @@ pub fn resolve_safe_local_path(raw: &str) -> Result<PathBuf, LocalFileErr> {
 
 /// True when `target` resolves inside `dir` (after canonicalization).
 pub fn is_inside_dir(target: &Path, dir: &Path) -> bool {
-    let Ok(ct) = fs::canonicalize(target) else { return false };
-    let Ok(cd) = fs::canonicalize(dir) else { return false };
-    ct.starts_with(&cd)
+    let Ok(ct) = crate::process_guard::canonicalize_clean(target) else { return false };
+    let Ok(cd) = crate::process_guard::canonicalize_clean(dir) else { return false };
+    crate::process_guard::path_starts_with(&ct, &cd)
 }
 
 /// The real path behind `raw`, when it may be read without asking: inside the site folder or one of the
@@ -196,7 +245,7 @@ pub async fn read_local_file(raw_path: &str, start_line: Option<usize>, end_line
         (String::from_utf8_lossy(&bytes).into_owned(), "text")
     };
 
-    let lines: Vec<&str> = full_text.split('\n').collect();
+    let lines: Vec<&str> = full_text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let total_lines = lines.len();
     let start = start_line.filter(|&v| v >= 1).unwrap_or(1).min(total_lines.max(1));
     let req_end = end_line.filter(|&v| v >= 1).unwrap_or(total_lines);
@@ -422,7 +471,7 @@ mod tests {
         }
         // The card shows where the path really leads.
         let (_, real) = resolve_allowed_local_path(&at("site/../docs/brief.md"), Some(&site), &[], false).unwrap_err();
-        assert_eq!(real, Some(fs::canonicalize(base.join("docs/brief.md")).unwrap()));
+        assert_eq!(real, Some(crate::process_guard::canonicalize_clean(base.join("docs/brief.md")).unwrap()));
         // One file allowed is that file, not its folder; a folder allowed is all it holds.
         assert!(code(&at("docs/brief.md"), &[at("docs/brief.md")]).is_ok());
         assert_eq!(code(&at("docs/other.md"), &[at("docs/brief.md")]), Err("approval_required"));
@@ -476,6 +525,49 @@ mod tests {
             .collect();
         assert!(names.contains(&"brief.md"));
         assert!(!names.contains(&".env"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blocks_windows_appdata_and_verbatim_secret_paths() {
+        let win_home = Path::new(r"C:\Users\Dev");
+        let local_app = Path::new(r"C:\Users\Dev\AppData\Local");
+        let roaming_app = Path::new(r"C:\Users\Dev\AppData\Roaming");
+
+        for secret in [
+            r"\\?\C:\Users\Dev\.ssh\id_rsa",
+            r"\\?\C:\Users\Dev\AppData\Local\opencode\auth.json",
+            r"C:\Users\Dev\AppData\Local\opencode\auth.json",
+            r"C:\Users\Dev\AppData\Roaming\opencode\config.json",
+            r"C:\Users\Dev\AppData\Roaming\claude\credentials.json",
+            r"C:\Users\Dev\AppData\Local\overtcms\core\credentials.json",
+            r"\\?\C:\Sites\Demo\.env",
+            r"\\?\UNC\server\share\.env.production",
+        ] {
+            assert!(
+                is_denied_secret_path_with_roots(Path::new(secret), Some(win_home), Some(local_app), Some(roaming_app)),
+                "expected secret path blocked: {secret}"
+            );
+        }
+        assert!(!is_denied_secret_path_with_roots(
+            Path::new(r"\\?\C:\Users\Dev\Documents\brief.md"),
+            Some(win_home),
+            Some(local_app),
+            Some(roaming_app),
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_local_file_strips_crlf_line_endings() {
+        let base = std::env::temp_dir().join(format!("overtcms-local-crlf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("notes.txt");
+        fs::write(&file, "Alpha\r\nBeta\r\nGamma\r\n").unwrap();
+
+        let res = read_local_file(&file.to_string_lossy(), Some(1), Some(3)).await.expect("read crlf");
+        assert_eq!(res["content"], "1: Alpha\n2: Beta\n3: Gamma");
 
         let _ = fs::remove_dir_all(&base);
     }

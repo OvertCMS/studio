@@ -213,8 +213,8 @@ fn build_search_path() -> String {
     dirs.join(";")
 }
 
-/// Resolved direct target for an npm-generated Windows `.cmd` shim, allowing Studio to spawn the
-/// real executable or Node script directly without an intermediate `cmd.exe` wrapper.
+/// Resolved direct target for an npm/pnpm/yarn Windows `.cmd` shim, allowing Studio to spawn
+/// the real executable or Node script directly without an intermediate `cmd.exe` wrapper.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum ResolvedNpmShim {
@@ -222,101 +222,217 @@ enum ResolvedNpmShim {
     NodeScript(PathBuf),
 }
 
-/// Parses standard npm `cmd-shim` files (both native `.exe` shims and Node `.js`/`.mjs`/`.cjs`
-/// shims) into a direct target path relative to `shim_dir`. Returns `None` for any non-standard
-/// batch script so unknown `.cmd` files still run normally.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_windows_npm_cmd_shim(shim_dir: &Path, content: &str) -> Option<ResolvedNpmShim> {
-    const PREFIX: &[&str] = &[
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-    ];
-    let lines: Vec<&str> = content
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() < PREFIX.len() + 1 || !PREFIX.iter().enumerate().all(|(i, expected)| lines[i] == *expected) {
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsCommandTarget {
+    Direct(PathBuf),
+    Node { node: PathBuf, script: PathBuf },
+    PowerShellScript { powershell: PathBuf, script: PathBuf },
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_safe_cmd_shim_boilerplate(line: &str) -> bool {
+    let s = line.trim().trim_start_matches('@').trim();
+    if s.is_empty() {
+        return true;
+    }
+    let low = s.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "echo off"
+            | "goto start"
+            | ":find_dp0"
+            | "set dp0=%~dp0"
+            | "exit /b"
+            | ":start"
+            | "setlocal"
+            | "call :find_dp0"
+            | "if exist \"%dp0%\\node.exe\" ("
+            | "if exist \"%~dp0\\node.exe\" ("
+            | "if exist \"%~dp0node.exe\" ("
+            | "set \"_prog=%dp0%\\node.exe\""
+            | "set \"_prog=%~dp0\\node.exe\""
+            | "set \"_prog=%~dp0node.exe\""
+            | ") else ("
+            | "else ("
+            | "set \"_prog=node\""
+            | "set pathext=%pathext:;.js;=;%"
+            | "set \"pathext=%pathext:;.js;=;%\""
+            | ")"
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_cmd_shim_endlocal_prefix(line: &str) -> &str {
+    let s = line.trim().trim_start_matches('@').trim();
+    const ENDLOCAL_PREFIX: &str = "endlocal & goto #_undefined_# 2>nul || title %comspec% &";
+    let low = s.to_ascii_lowercase();
+    if low.starts_with(ENDLOCAL_PREFIX) {
+        s[ENDLOCAL_PREFIX.len()..].trim_start()
+    } else {
+        s
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_dp0_quoted(s: &str) -> Option<(&str, &str)> {
+    let after_open = s
+        .strip_prefix("\"%dp0%")
+        .or_else(|| s.strip_prefix("\"%~dp0"))?;
+    let (rel_raw, tail) = after_open.split_once('"')?;
+    let rel = rel_raw.trim_start_matches(['\\', '/']);
+    if rel.is_empty() || rel.contains(['%', '"', '&', '|', '<', '>', '^']) {
         return None;
     }
-    let last = *lines.last()?;
-    // Native executable shim: `"%dp0%\node_modules\...\tool.exe"   %*`
-    if lines.len() == PREFIX.len() + 1 {
-        if let Some(rest) = last.strip_prefix("\"%dp0%\\") {
-            if let Some((rel, tail)) = rest.split_once('"') {
-                if !rel.contains('%')
-                    && rel.to_ascii_lowercase().ends_with(".exe")
-                    && tail.trim() == "%*"
-                {
-                    let mut p = shim_dir.to_path_buf();
-                    for seg in rel.split('\\').filter(|s| !s.is_empty()) {
-                        p.push(seg);
-                    }
-                    return Some(ResolvedNpmShim::Executable(p));
-                }
-            }
+    Some((rel, tail))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn join_windows_shim_rel(shim_dir: &Path, rel: &str) -> PathBuf {
+    let mut p = shim_dir.to_path_buf();
+    for seg in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        p.push(seg);
+    }
+    p
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_node_prog_prefix(s: &str) -> Option<&str> {
+    let low = s.to_ascii_lowercase();
+    for exact in ["\"%_prog%\"", "%_prog%", "\"%dp0%\\node.exe\"", "\"%~dp0\\node.exe\"", "\"%~dp0node.exe\""] {
+        if low.starts_with(exact) {
+            return Some(s[exact.len()..].trim_start());
         }
     }
-    // Node script shim: `"%_prog%"  "%dp0%\node_modules\...\cli.js" %*`
-    if let Some(after_prog) = last.strip_prefix("\"%_prog%\"") {
-        let after_prog = after_prog.trim_start();
-        if let Some(rest) = after_prog.strip_prefix("\"%dp0%\\") {
-            if let Some((rel, tail)) = rest.split_once('"') {
-                let lower = rel.to_ascii_lowercase();
-                if !rel.contains('%')
-                    && (lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs"))
-                    && tail.trim() == "%*"
-                {
-                    let mut p = shim_dir.to_path_buf();
-                    for seg in rel.split('\\').filter(|s| !s.is_empty()) {
-                        p.push(seg);
-                    }
-                    return Some(ResolvedNpmShim::NodeScript(p));
-                }
+    for bare in ["node.exe", "node"] {
+        if low.starts_with(bare) && s[bare.len()..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+            return Some(s[bare.len()..].trim_start());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_cmd_shim_invocation(shim_dir: &Path, line: &str) -> Option<ResolvedNpmShim> {
+    let s = strip_cmd_shim_endlocal_prefix(line);
+    if let Some((rel, tail)) = strip_dp0_quoted(s) {
+        if rel.to_ascii_lowercase().ends_with(".exe") && tail.trim() == "%*" {
+            return Some(ResolvedNpmShim::Executable(join_windows_shim_rel(shim_dir, rel)));
+        }
+    }
+    if let Some(after_prog) = strip_node_prog_prefix(s) {
+        if let Some((rel, tail)) = strip_dp0_quoted(after_prog) {
+            let lower = rel.to_ascii_lowercase();
+            if (lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs"))
+                && tail.trim() == "%*"
+            {
+                return Some(ResolvedNpmShim::NodeScript(join_windows_shim_rel(shim_dir, rel)));
             }
         }
     }
     None
 }
 
-/// Builds a `tokio::process::Command` for an agent binary. On Windows, resolves npm `.cmd` shims
-/// and `.js`/`.mjs`/`.cjs` scripts to direct executable / `node.exe` invocations so arguments never
-/// pass through `cmd.exe` escaping or length limits and the child joins Studio's Job Object directly.
-fn command_for_bin(bin: &Path) -> tokio::process::Command {
-    #[cfg(windows)]
-    {
-        let ext = bin.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
-            if let Some(node) = super::workspace::node_binary() {
-                let mut cmd = tokio::process::Command::new(node);
-                cmd.arg(bin);
-                return cmd;
-            }
+/// Parses standard npm (`%dp0%`) and pnpm/yarn (`%~dp0`) Windows `.cmd` shims (both native `.exe`
+/// shims and Node `.js`/`.mjs`/`.cjs` shims) into a direct target path relative to `shim_dir`.
+/// Returns `None` for any non-standard or tampered batch script so unknown `.cmd` files still run normally.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_npm_cmd_shim(shim_dir: &Path, content: &str) -> Option<ResolvedNpmShim> {
+    let mut invocations: Vec<ResolvedNpmShim> = Vec::new();
+    for raw_line in content.split('\n') {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
         }
-        if ext == "cmd" {
-            if let (Some(dir), Ok(content)) = (bin.parent(), std::fs::read_to_string(bin)) {
-                match parse_windows_npm_cmd_shim(dir, &content) {
-                    Some(ResolvedNpmShim::Executable(exe)) if exe.is_file() => {
-                        return tokio::process::Command::new(exe);
-                    }
-                    Some(ResolvedNpmShim::NodeScript(script)) if script.is_file() => {
-                        if let Some(node) = super::workspace::node_binary() {
-                            let mut cmd = tokio::process::Command::new(node);
-                            cmd.arg(script);
-                            return cmd;
-                        }
-                    }
-                    _ => {}
+        if is_safe_cmd_shim_boilerplate(line) {
+            continue;
+        }
+        if let Some(inv) = parse_cmd_shim_invocation(shim_dir, line) {
+            invocations.push(inv);
+        } else {
+            return None;
+        }
+    }
+    match invocations.len() {
+        1 => invocations.into_iter().next(),
+        2 if invocations[0] == invocations[1] => invocations.into_iter().next(),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_bin_target(
+    bin: &Path,
+    node_bin: Option<&Path>,
+    ps_exe: &Path,
+) -> WindowsCommandTarget {
+    let ext = bin.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+        if let Some(node) = node_bin {
+            return WindowsCommandTarget::Node {
+                node: node.to_path_buf(),
+                script: bin.to_path_buf(),
+            };
+        }
+    }
+    if ext == "ps1" {
+        return WindowsCommandTarget::PowerShellScript {
+            powershell: ps_exe.to_path_buf(),
+            script: bin.to_path_buf(),
+        };
+    }
+    if ext == "cmd" {
+        if let (Some(dir), Ok(content)) = (bin.parent(), std::fs::read_to_string(bin)) {
+            match parse_windows_npm_cmd_shim(dir, &content) {
+                Some(ResolvedNpmShim::Executable(exe)) if exe.is_file() => {
+                    return WindowsCommandTarget::Direct(exe);
                 }
+                Some(ResolvedNpmShim::NodeScript(script)) if script.is_file() => {
+                    let sibling_node = dir.join("node.exe");
+                    let node = sibling_node
+                        .is_file()
+                        .then_some(sibling_node)
+                        .or_else(|| node_bin.map(Path::to_path_buf));
+                    if let Some(node) = node {
+                        return WindowsCommandTarget::Node { node, script };
+                    }
+                }
+                _ => {}
             }
         }
     }
+    WindowsCommandTarget::Direct(bin.to_path_buf())
+}
+
+#[cfg(windows)]
+fn resolve_node_bin() -> Option<PathBuf> {
+    super::workspace::node_binary().or_else(|| find_bin(&["node"]))
+}
+
+/// Builds a `tokio::process::Command` for an agent binary. On Windows, resolves npm/pnpm/yarn `.cmd`
+/// shims, `.js`/`.mjs`/`.cjs` scripts, and `.ps1` shims to direct executable / `node.exe` / PowerShell
+/// invocations so arguments never pass through `cmd.exe` escaping or length limits and the child joins
+/// Studio's Job Object directly.
+fn command_for_bin(bin: &Path) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let ps = crate::process_guard::windows_system32(r"WindowsPowerShell\v1.0\powershell.exe");
+        match resolve_windows_bin_target(bin, resolve_node_bin().as_deref(), &ps) {
+            WindowsCommandTarget::Direct(exe) => return tokio::process::Command::new(exe),
+            WindowsCommandTarget::Node { node, script } => {
+                let mut cmd = tokio::process::Command::new(node);
+                cmd.arg(script);
+                return cmd;
+            }
+            WindowsCommandTarget::PowerShellScript { powershell, script } => {
+                let mut cmd = tokio::process::Command::new(powershell);
+                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+                cmd.arg(script);
+                return cmd;
+            }
+        }
+    }
+    #[cfg(not(windows))]
     tokio::process::Command::new(bin)
 }
 
@@ -483,11 +599,12 @@ pub(super) fn find_all_bins(names: &[&str]) -> Vec<PathBuf> {
             #[cfg(windows)]
             let candidates: Vec<PathBuf> = {
                 let d = Path::new(dir);
-                // Prefer Windows executables and npm .cmd/.bat shims before bare POSIX shell shims.
+                // Prefer Windows executables and npm/pnpm/PowerShell shims before bare POSIX shell shims.
                 vec![
                     d.join(format!("{n}.exe")),
                     d.join(format!("{n}.cmd")),
                     d.join(format!("{n}.bat")),
+                    d.join(format!("{n}.ps1")),
                     d.join(n),
                 ]
             };
@@ -796,28 +913,67 @@ fn url_regex() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"https://[^\s'\x22<>]+").expect("url pattern"))
 }
 
+fn opencode_auth_candidate_paths(
+    home_dir: &Path,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if cfg!(windows) {
+        if let Some(local) = local_app_data {
+            paths.push(local.join("opencode").join("auth.json"));
+        }
+        if let Some(roaming) = app_data {
+            paths.push(roaming.join("opencode").join("auth.json"));
+        }
+    }
+    paths.push(home_dir.join(".local").join("share").join("opencode").join("auth.json"));
+    if !cfg!(windows) {
+        if let Some(local) = local_app_data {
+            paths.push(local.join("opencode").join("auth.json"));
+        }
+        if let Some(roaming) = app_data {
+            paths.push(roaming.join("opencode").join("auth.json"));
+        }
+    }
+    paths
+}
+
+fn opencode_authenticated_providers_from(paths: &[PathBuf]) -> Vec<String> {
+    for path in paths {
+        let Ok(raw) = std::fs::read_to_string(path) else { continue };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else { continue };
+        let providers: Vec<String> = map
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let non_empty = match &v {
+                    Value::Object(o) => o.values().any(|val| match val {
+                        Value::String(s) => !s.trim().is_empty(),
+                        Value::Bool(b) => *b,
+                        Value::Number(_) => true,
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(m) => !m.is_empty(),
+                        Value::Null => false,
+                    }),
+                    Value::String(s) => !s.trim().is_empty(),
+                    _ => false,
+                };
+                non_empty.then_some(k)
+            })
+            .collect();
+        if !providers.is_empty() {
+            return providers;
+        }
+    }
+    vec![]
+}
+
 /// True when OpenCode has at least one non-empty provider credential in `auth.json`.
 fn opencode_authenticated_providers() -> Vec<String> {
-    let path = home().join(".local/share/opencode/auth.json");
-    let Ok(raw) = std::fs::read_to_string(path) else { return vec![] };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else { return vec![] };
-    map.into_iter()
-        .filter_map(|(k, v)| {
-            let non_empty = match &v {
-                Value::Object(o) => o.values().any(|val| match val {
-                    Value::String(s) => !s.trim().is_empty(),
-                    Value::Bool(b) => *b,
-                    Value::Number(_) => true,
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Object(m) => !m.is_empty(),
-                    Value::Null => false,
-                }),
-                Value::String(s) => !s.trim().is_empty(),
-                _ => false,
-            };
-            non_empty.then_some(k)
-        })
-        .collect()
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let paths = opencode_auth_candidate_paths(&home(), local.as_deref(), roaming.as_deref());
+    opencode_authenticated_providers_from(&paths)
 }
 
 fn codex_has_local_auth() -> bool {
@@ -1336,7 +1492,7 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
 
             let versions_root = root.join("versions");
             let stage_dir = versions_root.join(format!(".staging-{}-{}", asset.version, std::process::id()));
-            let _ = std::fs::remove_dir_all(&stage_dir);
+            let _ = crate::process_guard::remove_dir_all_retry(&stage_dir);
             std::fs::create_dir_all(&stage_dir).map_err(|e| format!("Could not create staging dir: {e}"))?;
 
             if asset.is_tar_gz {
@@ -1358,16 +1514,15 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
                     .output()
                     .await
                     .map_err(|e| format!("Could not extract archive: {e}"))?;
-                let _ = tokio::fs::remove_file(&download_path).await;
+                let _ = crate::process_guard::remove_file_retry(&download_path);
                 if !status.status.success() {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    let _ = crate::process_guard::remove_dir_all_retry(&stage_dir);
                     let err = String::from_utf8_lossy(&status.stderr);
                     return Err(format!("Extract failed: {}", first_line(&err)));
                 }
             } else {
                 let dest = stage_dir.join(&asset.executable_name);
-                tokio::fs::rename(&download_path, &dest)
-                    .await
+                crate::process_guard::rename_retry(&download_path, &dest)
                     .map_err(|e| format!("Could not place binary: {e}"))?;
             }
 
@@ -1389,7 +1544,7 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
                                 let cand = p.join(name);
                                 if cand.is_file() {
                                     let dest = stage_dir.join(name);
-                                    let _ = std::fs::rename(&cand, &dest);
+                                    let _ = crate::process_guard::rename_retry(&cand, &dest);
                                     found_bin = Some(dest);
                                     break;
                                 }
@@ -1401,7 +1556,7 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
             let staged_bin = match found_bin {
                 Some(p) => p,
                 None => {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    let _ = crate::process_guard::remove_dir_all_retry(&stage_dir);
                     return Err("Antigravity binary not found after extraction.".to_string());
                 }
             };
@@ -1417,7 +1572,7 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
                 .await
                 .is_some_and(|(ok, _)| ok);
             if !verified {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = crate::process_guard::remove_dir_all_retry(&stage_dir);
                 return Err("Downloaded Antigravity binary failed verification (--version).".to_string());
             }
 
@@ -1430,17 +1585,17 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
             let backup_dir = versions_root.join(format!("{}.prev-{}", asset.version, std::process::id()));
             let had_prev = ver_dir.exists();
             if had_prev {
-                let _ = std::fs::remove_dir_all(&backup_dir);
-                std::fs::rename(&ver_dir, &backup_dir).map_err(|e| {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = crate::process_guard::remove_dir_all_retry(&backup_dir);
+                crate::process_guard::rename_retry(&ver_dir, &backup_dir).map_err(|e| {
+                    let _ = crate::process_guard::remove_dir_all_retry(&stage_dir);
                     format!("Could not preserve previous version: {e}")
                 })?;
             }
-            if let Err(e) = std::fs::rename(&stage_dir, &ver_dir) {
+            if let Err(e) = crate::process_guard::rename_retry(&stage_dir, &ver_dir) {
                 if had_prev {
-                    let _ = std::fs::rename(&backup_dir, &ver_dir);
+                    let _ = crate::process_guard::rename_retry(&backup_dir, &ver_dir);
                 }
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = crate::process_guard::remove_dir_all_retry(&stage_dir);
                 return Err(format!("Could not activate staged version: {e}"));
             }
             let active_tmp = root.join("active.json.tmp");
@@ -1451,9 +1606,10 @@ async fn start_antigravity_managed_install(st: &Shared, a: &'static Agent) -> Re
             }))
             .unwrap_or_default();
             std::fs::write(&active_tmp, active_json).map_err(|e| format!("Could not save active release: {e}"))?;
-            std::fs::rename(&active_tmp, &active_path).map_err(|e| format!("Could not activate release: {e}"))?;
+            crate::process_guard::rename_retry(&active_tmp, &active_path)
+                .map_err(|e| format!("Could not activate release: {e}"))?;
             if had_prev {
-                let _ = std::fs::remove_dir_all(&backup_dir);
+                let _ = crate::process_guard::remove_dir_all_retry(&backup_dir);
             }
             push_install_line(&st2, &id, format!("Installed Antigravity {}", asset.version));
             Ok(())
@@ -1560,6 +1716,9 @@ async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
         }
     }
     let npm_prefix = home().join(".npm-global");
+    #[cfg(windows)]
+    let _ = std::fs::create_dir_all(&npm_prefix);
+    #[cfg(not(windows))]
     let _ = std::fs::create_dir_all(npm_prefix.join("bin"));
 
     let mut cmd = install_flow_command(install_cmd, &path_parts, &npm_prefix);
@@ -1625,6 +1784,64 @@ async fn start_install_flow(st: &Shared, a: &'static Agent) -> Response {
     json_response(StatusCode::OK, json!({ "started": true }))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn escape_cmd_echo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '^' => out.push_str("^^"),
+            '&' => out.push_str("^&"),
+            '|' => out.push_str("^|"),
+            '<' => out.push_str("^<"),
+            '>' => out.push_str("^>"),
+            '(' => out.push_str("^("),
+            ')' => out.push_str("^)"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sanitize_windows_batch_path_prefix(path_prefix: &str) -> String {
+    let mut parts = Vec::new();
+    for raw in path_prefix.split(';') {
+        let entry = raw.trim();
+        if entry.is_empty() || entry.contains(['"', '\r', '\n', '\0']) {
+            continue;
+        }
+        parts.push(entry.replace('%', "%%"));
+    }
+    parts.join(";")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_terminal_script(command: &str, path_prefix: &str) -> Result<String, String> {
+    if command.trim().is_empty() || command.contains(['\r', '\n', '\0']) {
+        return Err("Invalid terminal command.".to_string());
+    }
+    let safe_prefix = sanitize_windows_batch_path_prefix(path_prefix);
+    let path_line = if safe_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("set \"PATH={safe_prefix};%PATH%\"\r\n")
+    };
+    let echo_cmd = escape_cmd_echo(command);
+    Ok(format!(
+        "@echo off\r\nREM OvertCMS Studio: sign in to an AI agent you use on this computer.\r\n{path_line}echo Running: {echo_cmd}\r\necho.\r\ncall {command}\r\necho.\r\necho You can close this window and go back to OvertCMS Studio.\r\npause\r\n"
+    ))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_terminal_cmd_raw_args(script_path: &Path) -> Result<String, String> {
+    let script_str = script_path.to_string_lossy();
+    if script_str.is_empty() || script_str.contains(['"', '\r', '\n', '\0']) {
+        return Err("Invalid path for terminal launch.".to_string());
+    }
+    Ok(format!(r#"/C ""{script_str}"""#))
+}
+
 /// Opens a command in the system terminal (`.command` on macOS, `.cmd` on Windows). Only the
 /// fixed commands in `AGENTS` are ever written here.
 fn open_in_terminal(st: &Shared, id: &str, command: &str) -> Result<(), String> {
@@ -1632,15 +1849,17 @@ fn open_in_terminal(st: &Shared, id: &str, command: &str) -> Result<(), String> 
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         let _ = st;
         let file = dir.join(format!("{id}.cmd"));
-        let script = format!(
-            "@echo off\r\nREM OvertCMS Studio: sign in to an AI agent you use on this computer.\r\necho Running: {command}\r\necho.\r\n{command}\r\necho.\r\necho You can close this window and go back to OvertCMS Studio.\r\npause\r\n"
-        );
+        let script = windows_terminal_script(command, &search_path())?;
         std::fs::write(&file, script).map_err(|e| e.to_string())?;
-        let mut cmd = std::process::Command::new(crate::process_guard::windows_system32("cmd.exe"));
-        crate::process_guard::hide_console_window_std(&mut cmd);
-        cmd.args(["/C", "start", "", &file.to_string_lossy()])
+        let cmd_exe = crate::process_guard::windows_system32("cmd.exe");
+        let raw_args = windows_terminal_cmd_raw_args(&file)?;
+        let mut cmd = std::process::Command::new(&cmd_exe);
+        cmd.creation_flags(CREATE_NEW_CONSOLE)
+            .raw_arg(raw_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2206,19 +2425,54 @@ fn strip_jsonc_comments(input: &str) -> String {
     out
 }
 
-fn opencode_configured_default_model() -> Option<String> {
-    for name in ["opencode.json", "opencode.jsonc"] {
-        let p = home().join(".config/opencode").join(name);
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            let cleaned = if name.ends_with(".jsonc") { strip_jsonc_comments(&raw) } else { raw };
-            if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
-                if let Some(m) = v.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    return Some(m.to_string());
+fn opencode_config_candidate_dirs(
+    home_dir: &Path,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        if let Some(roaming) = app_data {
+            dirs.push(roaming.join("opencode"));
+        }
+        if let Some(local) = local_app_data {
+            dirs.push(local.join("opencode"));
+        }
+    }
+    dirs.push(home_dir.join(".config").join("opencode"));
+    if !cfg!(windows) {
+        if let Some(roaming) = app_data {
+            dirs.push(roaming.join("opencode"));
+        }
+        if let Some(local) = local_app_data {
+            dirs.push(local.join("opencode"));
+        }
+    }
+    dirs
+}
+
+fn opencode_configured_default_model_from(dirs: &[PathBuf]) -> Option<String> {
+    for dir in dirs {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let p = dir.join(name);
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                let cleaned = if name.ends_with(".jsonc") { strip_jsonc_comments(&raw) } else { raw };
+                if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
+                    if let Some(m) = v.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(m.to_string());
+                    }
                 }
             }
         }
     }
     None
+}
+
+fn opencode_configured_default_model() -> Option<String> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let dirs = opencode_config_candidate_dirs(&home(), local.as_deref(), roaming.as_deref());
+    opencode_configured_default_model_from(&dirs)
 }
 
 fn opencode_provider_rank(provider: &str) -> u8 {
@@ -2933,32 +3187,39 @@ struct TempFileGuard(Option<PathBuf>);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+            let _ = crate::process_guard::remove_file_retry(&p);
         }
     }
 }
 
-fn write_ephemeral_json_file(prefix: &str, cfg: &Value) -> Option<TempFileGuard> {
-    let bytes = serde_json::to_vec(cfg).ok()?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("{prefix}-{}-{stamp}.json", std::process::id()));
+fn write_ephemeral_json_file_at(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .ok()?;
-        f.write_all(&bytes).ok()?;
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, bytes).ok()?;
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)
+}
+
+fn write_ephemeral_json_file(prefix: &str, cfg: &Value) -> Option<TempFileGuard> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec(cfg).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    for _ in 0..8 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{stamp}-{seq}.json", std::process::id()));
+        match write_ephemeral_json_file_at(&path, &bytes) {
+            Ok(()) => return Some(TempFileGuard(Some(path))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    Some(TempFileGuard(Some(path)))
+    None
 }
 
 struct McpEndpoints<'a> {
@@ -3024,7 +3285,13 @@ fn claude_read_rules(approved: &[PathBuf]) -> Vec<String> {
         .take(12)
         .filter_map(|p| {
             let raw = p.to_str()?;
+            if raw.starts_with(r"\\") {
+                return None;
+            }
             let normalized = raw.replace('\\', "/");
+            if normalized.starts_with("//") {
+                return None;
+            }
             let bytes = normalized.as_bytes();
             let is_abs = normalized.starts_with('/')
                 || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/');
@@ -4333,7 +4600,7 @@ async fn finish_turn_files(turn: Option<&Turn>, agent_name: &str, tx: &tokio::sy
     }
     let refused = refused_edits(turn.repo(), &outcome);
     if !refused.is_empty() {
-        let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name} added code that can do more on this Mac than show a page: {}. It can run when Studio shows or builds the site. Undo this turn if you did not ask for it.", refused.join(", ")) })).await;
+        let _ = tx.send(json!({ "type": "notice", "message": format!("{agent_name} added code that can do more on this computer than show a page: {}. It can run when Studio shows or builds the site. Undo this turn if you did not ask for it.", refused.join(", ")) })).await;
     }
     let changed_docs: Vec<String> = outcome.files.iter().filter(|p| super::workspace::is_local_doc_path(p)).cloned().collect();
     TurnFiles {
@@ -4363,12 +4630,12 @@ fn agent_command(bin: &Path, cwd: &Path, config_dir: &Path, agent_id: &str) -> t
     set_env_path(&mut cmd, &search_path());
     cmd.current_dir(cwd)
         .env("NO_COLOR", "1")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env("MCP_TOOL_TIMEOUT", super::agent_mcp::TOOL_TIMEOUT.as_millis().to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    remove_env_ci(&mut cmd, "CLAUDECODE");
+    remove_env_ci(&mut cmd, "CLAUDE_CODE_ENTRYPOINT");
     apply_agent_env(&mut cmd, config_dir, agent_id);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -5762,12 +6029,13 @@ opencode/old-model
         std::fs::create_dir_all(base.join("docs")).unwrap();
         std::fs::write(base.join("docs/brief.md"), "x").unwrap();
         std::fs::write(base.join("docs/odd (1).md"), "x").unwrap();
-        let docs = std::fs::canonicalize(base.join("docs")).unwrap();
+        let docs = crate::process_guard::canonicalize_clean(base.join("docs")).unwrap();
+        let docs_slash = crate::process_guard::to_slash_rel(&docs);
         let att = |p: &str| ChatFileAttachment { filename: "f".into(), local_path: Some(base.join(p).to_string_lossy().to_string()), text_content: None };
         let (_, allowed) = materialize_file_attachments(&base, &[att("docs/brief.md"), att("docs/odd (1).md")]);
         assert_eq!(allowed, [docs.join("brief.md"), docs.join("odd (1).md")]);
         let rules = claude_read_rules(&[docs.join("brief.md"), docs.clone(), docs.join("odd (1).md")]);
-        assert_eq!(rules, [format!("Read({}/brief.md)", docs.display()), format!("Read({}/**)", docs.display())]);
+        assert_eq!(rules, [format!("Read({docs_slash}/brief.md)"), format!("Read({docs_slash}/**)")]);
         assert!(!rules.iter().any(|r| r.contains("Read(//")));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6179,17 +6447,31 @@ claude-opus-5-5-high          Claude Opus 5.5 (High)\n";
 
     #[test]
     fn parses_standard_windows_npm_cmd_shims_and_rejects_custom_batch_scripts() {
-        let dir = Path::new("/shims");
+        let dir = Path::new("/shims with spaces");
         let native_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.exe\"   %*\r\n";
         assert_eq!(
             parse_windows_npm_cmd_shim(dir, native_shim),
             Some(ResolvedNpmShim::Executable(dir.join("node_modules").join("@openai").join("codex").join("bin").join("codex.exe")))
         );
 
-        let node_shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+        let node_shim_with_pathext = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
         assert_eq!(
-            parse_windows_npm_cmd_shim(dir, node_shim),
+            parse_windows_npm_cmd_shim(dir, node_shim_with_pathext),
             Some(ResolvedNpmShim::NodeScript(dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js")))
+        );
+
+        // pnpm %~dp0 shim
+        let pnpm_shim = "@SETLOCAL\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  @SET \"_prog=%~dp0\\node.exe\"\r\n) ELSE (\r\n  @SET \"_prog=node\"\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n@\"%_prog%\"  \"%~dp0\\global\\5\\node_modules\\opencode-ai\\bin\\opencode.mjs\" %*\r\n";
+        assert_eq!(
+            parse_windows_npm_cmd_shim(dir, pnpm_shim),
+            Some(ResolvedNpmShim::NodeScript(dir.join("global").join("5").join("node_modules").join("opencode-ai").join("bin").join("opencode.mjs")))
+        );
+
+        // yarn %~dp0 dual-branch shim
+        let yarn_shim = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\..\\lib\\cli.cjs\" %*\r\n) ELSE (\r\n  @SETLOCAL\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\..\\lib\\cli.cjs\" %*\r\n)\r\n";
+        assert_eq!(
+            parse_windows_npm_cmd_shim(dir, yarn_shim),
+            Some(ResolvedNpmShim::NodeScript(dir.join("..").join("lib").join("cli.cjs")))
         );
 
         // Arbitrary or tampered batch scripts must not be bypassed.
@@ -6202,11 +6484,124 @@ claude-opus-5-5-high          Claude Opus 5.5 (High)\n";
             None
         );
 
-        // Windows drive paths are accepted in Claude read rules alongside POSIX paths.
+        // .ps1 and .js target resolution (including node fallback when bundled node_binary is absent).
+        let ps_exe = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let node_fallback = Path::new(r"C:\Program Files\nodejs\node.exe");
+        assert_eq!(
+            resolve_windows_bin_target(Path::new(r"C:\Users\Jane Doe\bin\opencode.ps1"), Some(node_fallback), ps_exe),
+            WindowsCommandTarget::PowerShellScript {
+                powershell: ps_exe.to_path_buf(),
+                script: PathBuf::from(r"C:\Users\Jane Doe\bin\opencode.ps1"),
+            }
+        );
+        assert_eq!(
+            resolve_windows_bin_target(Path::new(r"C:\Users\Jane Doe\bin\cli.mjs"), Some(node_fallback), ps_exe),
+            WindowsCommandTarget::Node {
+                node: node_fallback.to_path_buf(),
+                script: PathBuf::from(r"C:\Users\Jane Doe\bin\cli.mjs"),
+            }
+        );
+
+        // Windows drive paths are accepted in Claude read rules while \\?\ and // prefixes are rejected.
         assert_eq!(
             claude_read_rules(&[PathBuf::from(r"C:\Users\dev\brief.pdf"), PathBuf::from("/tmp/notes.md")]),
             vec!["Read(C:/Users/dev/brief.pdf)".to_string(), "Read(/tmp/notes.md)".to_string()]
         );
-        assert!(claude_read_rules(&[PathBuf::from(r"C:\Users\dev\bad*(glob).txt")]).is_empty());
+        assert!(claude_read_rules(&[
+            PathBuf::from(r"\\?\C:\Users\dev\brief.pdf"),
+            PathBuf::from(r"\\fileserver\share\brief.pdf"),
+            PathBuf::from("//fileserver/share/brief.pdf"),
+            PathBuf::from("///triple/slash.txt"),
+            PathBuf::from(r"C:\Users\dev\bad*(glob).txt"),
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn windows_terminal_script_embeds_search_path_and_quotes_spaces_safely() {
+        let script = windows_terminal_script(
+            "opencode auth login",
+            r#"C:\Users\Jane Doe\.npm-global;C:\Tools\100%dev;"C:\Evil";C:\A&B"#,
+        )
+        .expect("script");
+        assert!(script.starts_with("@echo off\r\n"));
+        assert!(script.contains(r#"set "PATH=C:\Users\Jane Doe\.npm-global;C:\Tools\100%%dev;C:\A&B;%PATH%""#));
+        assert!(!script.contains(r#""C:\Evil""#));
+        assert!(script.contains("echo Running: opencode auth login\r\n"));
+        assert!(script.contains("call opencode auth login\r\n"));
+
+        let escaped = windows_terminal_script("cmd & echo %PATH% (test)", r"C:\bin").expect("escaped");
+        assert!(escaped.contains("echo Running: cmd ^& echo %%PATH%% ^(test^)\r\n"));
+
+        let raw_spaces = windows_terminal_cmd_raw_args(Path::new(
+            r"C:\Users\Jane Doe\AppData\Local\Temp\overtcms-studio-agents\opencode.cmd",
+        ))
+        .expect("raw args with spaces");
+        assert_eq!(
+            raw_spaces,
+            r#"/C ""C:\Users\Jane Doe\AppData\Local\Temp\overtcms-studio-agents\opencode.cmd"""#
+        );
+
+        let raw_metachars = windows_terminal_cmd_raw_args(Path::new(
+            r"C:\Users\Jane & (Doe)\AppData\Local\Temp\overtcms-studio-agents\opencode.cmd",
+        ))
+        .expect("raw args with metachars");
+        assert_eq!(
+            raw_metachars,
+            r#"/C ""C:\Users\Jane & (Doe)\AppData\Local\Temp\overtcms-studio-agents\opencode.cmd"""#
+        );
+        assert!(!raw_metachars.contains("start "));
+        assert!(windows_terminal_cmd_raw_args(Path::new("")).is_err());
+        assert!(windows_terminal_cmd_raw_args(Path::new("C:\\bad\"quote\\opencode.cmd")).is_err());
+        assert!(windows_terminal_cmd_raw_args(Path::new("C:\\bad\nline\\opencode.cmd")).is_err());
+    }
+
+    #[test]
+    fn opencode_checks_windows_appdata_and_xdg_paths_and_ephemeral_json_guards_collisions() {
+        let base = std::env::temp_dir().join(format!("overtcms-win-oc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let fake_local = base.join("localappdata");
+        let fake_roaming = base.join("appdata");
+        std::fs::create_dir_all(fake_local.join("opencode")).unwrap();
+        std::fs::create_dir_all(fake_roaming.join("opencode")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".local/share/opencode")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".config/opencode")).unwrap();
+
+        std::fs::write(
+            fake_local.join("opencode/auth.json"),
+            r#"{"anthropic":{"type":"oauth","access":"tok"}}"#,
+        )
+        .unwrap();
+        let auth_paths = opencode_auth_candidate_paths(&fake_home, Some(&fake_local), Some(&fake_roaming));
+        assert!(auth_paths.contains(&fake_local.join("opencode/auth.json")));
+        assert!(auth_paths.contains(&fake_roaming.join("opencode/auth.json")));
+        assert!(auth_paths.contains(&fake_home.join(".local/share/opencode/auth.json")));
+        assert_eq!(opencode_authenticated_providers_from(&auth_paths), vec!["anthropic".to_string()]);
+
+        std::fs::write(
+            fake_roaming.join("opencode/opencode.jsonc"),
+            "// roaming config\n{\"model\": \"anthropic/claude-sonnet-5-5\"}\n",
+        )
+        .unwrap();
+        let cfg_dirs = opencode_config_candidate_dirs(&fake_home, Some(&fake_local), Some(&fake_roaming));
+        assert!(cfg_dirs.contains(&fake_roaming.join("opencode")));
+        assert!(cfg_dirs.contains(&fake_local.join("opencode")));
+        assert!(cfg_dirs.contains(&fake_home.join(".config/opencode")));
+        assert_eq!(
+            opencode_configured_default_model_from(&cfg_dirs),
+            Some("anthropic/claude-sonnet-5-5".to_string())
+        );
+
+        // Collision guard: writing to an existing path fails with AlreadyExists without clobbering.
+        let ephem_path = base.join("mcp-config.json");
+        let payload = serde_json::to_vec(&json!({ "winPath": r"C:\Users\dev\site" })).unwrap();
+        write_ephemeral_json_file_at(&ephem_path, &payload).expect("initial create_new write");
+        let collision = write_ephemeral_json_file_at(&ephem_path, b"{}").unwrap_err();
+        assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&ephem_path).unwrap()).unwrap();
+        assert_eq!(parsed["winPath"], r"C:\Users\dev\site");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

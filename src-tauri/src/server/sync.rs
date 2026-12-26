@@ -85,8 +85,19 @@ fn is_case_insensitive(dir: &Path) -> bool {
         return false;
     }
     let insensitive = upper.exists();
-    let _ = fs::remove_file(&probe);
+    let _ = crate::process_guard::remove_file_retry(&probe);
     insensitive
+}
+
+fn has_unsafe_ntfs_segment(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        let seg = c.as_os_str().to_string_lossy();
+        crate::process_guard::is_windows_reserved_name(&seg)
+            || seg.split('.').next().is_some_and(|stem| crate::process_guard::is_windows_reserved_name(stem.trim_end_matches(' ')))
+            || crate::process_guard::has_invalid_ntfs_chars(&seg)
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+    })
 }
 
 /// Unpacks a site's export. Entries that would leave the folder, links, hidden and build folders
@@ -100,9 +111,23 @@ pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
         if f.is_dir() || is_link {
             continue;
         }
-        if let Some(p) = f.enclosed_name() {
-            names.push((i, p));
+        let Ok(raw_name) = f.name() else { continue };
+        if raw_name.contains('\0') || raw_name.starts_with('/') || raw_name.starts_with('\\') {
+            continue;
         }
+        let norm = raw_name.replace('\\', "/");
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if parts.is_empty() || parts.iter().any(|s| *s == "..") {
+            continue;
+        }
+        if parts[0].as_bytes().get(1) == Some(&b':') && parts[0].as_bytes()[0].is_ascii_alphabetic() {
+            continue;
+        }
+        let mut p = PathBuf::new();
+        for part in parts {
+            p.push(part);
+        }
+        names.push((i, p));
     }
     // One folder around everything: strip it.
     let top = names.first().and_then(|(_, p)| p.components().next()).map(|c| c.as_os_str().to_owned());
@@ -122,7 +147,10 @@ pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
         if skip || rel.as_os_str().is_empty() {
             continue;
         }
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_str = crate::process_guard::to_slash_rel(&rel);
+        if has_unsafe_ntfs_segment(&rel) {
+            return Err(format!("Cloud's copy contains a file name this computer cannot store ({rel_str})."));
+        }
         let low = rel_str.to_lowercase();
         if let Some(prev) = seen.insert(low, rel_str.clone()) {
             if prev != rel_str && collision.is_none() {
@@ -137,7 +165,7 @@ pub(super) fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
             let insensitive = is_case_insensitive(dest);
             if insensitive {
                 if created_dest {
-                    let _ = fs::remove_dir_all(dest);
+                    let _ = crate::process_guard::remove_dir_all_retry(dest);
                 }
                 return Err(format!("Cloud's copy has two files whose names differ only in letter case ({a} and {b}), which this computer's file system cannot keep separate."));
             }
@@ -270,7 +298,7 @@ fn pull(root: &Path, snap: &Path, body: &PullBody) -> (Vec<String>, Vec<String>,
                 return Err(EDITED_SINCE.into());
             }
             if full.is_file() {
-                fs::remove_file(&full).map_err(|e| e.to_string())?;
+                crate::process_guard::remove_file_retry(&full).map_err(|e| e.to_string())?;
             }
             Ok(clean)
         })();
@@ -317,9 +345,9 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
                     .collect();
                 snaps.sort_by(|a, b| b.0.cmp(&a.0));
                 let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(600)).unwrap_or(std::time::UNIX_EPOCH);
-                for (idx, (mtime, p)) in snaps.into_iter().enumerate() {
-                    if idx >= 4 || mtime < cutoff {
-                        let _ = fs::remove_dir_all(&p);
+                for (idx, (_mtime, p)) in snaps.into_iter().enumerate() {
+                    if idx >= 4 || _mtime < cutoff {
+                        let _ = crate::process_guard::remove_dir_all_retry(&p);
                     }
                 }
             }
@@ -407,7 +435,7 @@ pub async fn workspace(st: &Shared, root: &Path, repo: &Snapshots, method: &Meth
             existing.sort();
             while existing.len() > 10 {
                 if let Some(oldest) = existing.first().cloned() {
-                    let _ = fs::remove_file(&oldest);
+                    let _ = crate::process_guard::remove_file_retry(&oldest);
                     existing.remove(0);
                 }
             }
@@ -465,7 +493,7 @@ fn link_file(st: &Shared, connection_id: &str, site_slug: &str) -> PathBuf {
 
 /// Forgets where one site is published (when the site is permanently deleted).
 pub fn forget_site_link(config_dir: &Path, connection_id: &str, site_slug: &str) -> Result<(), String> {
-    match fs::remove_file(link_path(config_dir, connection_id, site_slug)) {
+    match crate::process_guard::remove_file_retry(&link_path(config_dir, connection_id, site_slug)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
     }
@@ -519,18 +547,18 @@ pub(super) fn save_link_for(st: &Shared, connection_id: &str, site_slug: &str, v
     let tmp = file.with_extension("json.tmp");
     fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap_or_default()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &file).map_err(|e| e.to_string())
+    crate::process_guard::rename_retry(&tmp, &file).map_err(|e| e.to_string())
 }
 
 /// Forgets a connection's link (when the connection itself is forgotten).
 pub fn forget_link(st: &Shared, connection_id: &str) {
-    let _ = fs::remove_file(legacy_link_path(&st.config_dir, connection_id));
+    let _ = crate::process_guard::remove_file_retry(&legacy_link_path(&st.config_dir, connection_id));
     let safe_conn: String = connection_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let prefix = format!("{safe_conn}__");
     if let Ok(rd) = fs::read_dir(st.config_dir.join("links")) {
         for ent in rd.flatten() {
             if ent.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = fs::remove_file(ent.path());
+                let _ = crate::process_guard::remove_file_retry(&ent.path());
             }
         }
     }
@@ -570,9 +598,9 @@ pub async fn link(st: &Shared, method: &Method, req: Request<Body>) -> Response 
             }
         }
         Method::DELETE => {
-            let _ = fs::remove_file(&file);
+            let _ = crate::process_guard::remove_file_retry(&file);
             if site_slug == "default" {
-                let _ = fs::remove_file(legacy_link_path(&st.config_dir, &conn.id));
+                let _ = crate::process_guard::remove_file_retry(&legacy_link_path(&st.config_dir, &conn.id));
             }
             answer(Value::Null)
         }
@@ -760,6 +788,47 @@ mod tests {
             assert_eq!(skipped.len(), 1);
             assert_eq!(fs::read_to_string(root.join("src/Header.astro")).unwrap(), "local\n");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unpack_rejects_windows_reserved_names_and_invalid_ntfs_chars() {
+        let base = std::env::temp_dir().join(format!("studio-unpack-reserved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let make_zip = |entry: &str| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file(entry, opts).unwrap();
+                zw.write_all(b"hi").unwrap();
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        for bad in [
+            "site/src/CON.astro",
+            r"site\src\nul.txt",
+            "site/src/COM1.js",
+            "site/src/a<b.astro",
+            "site/src/a:b.astro",
+            "site/src/trailing.",
+            "site/src/trailing ",
+        ] {
+            let dest = base.join("out");
+            let res = unpack(&make_zip(bad), &dest);
+            assert!(res.is_err(), "expected unpack to reject {bad}");
+            assert!(!dest.exists());
+        }
+
+        // Backslash-separated valid archive entries normalize and extract cleanly.
+        let dest_ok = base.join("ok");
+        unpack(&make_zip(r"site\src\Card.astro"), &dest_ok).unwrap();
+        assert_eq!(fs::read_to_string(dest_ok.join("src/Card.astro")).unwrap(), "hi");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -28,7 +28,7 @@ import { variantsOf } from "../../lib/blocks";
 import { variantFields } from "../../lib/model";
 import { isObject } from "../../lib/patch";
 import { localeOfView, pageOf, siteHref, siteRoutes, viewForPath, viewKey } from "../../lib/routes";
-import { isCommandMod } from "../../lib/shortcuts";
+import { formatShortcut, isCommandMod } from "../../lib/shortcuts";
 import { store, useStore, type Store, type View } from "../../lib/store";
 import { asThemePair, parseColor, toHex } from "../../lib/theme";
 import type { Data, Field, VisibilityArtifact } from "../../lib/types";
@@ -926,13 +926,13 @@ function MoreMenu({ zoom, onZoom, dark, onTheme, liveHref, onReload, onExport, o
           <div className="menu-zoom" role="group" aria-label="Zoom" data-zoom={Math.round(zoom * 100)}>
             <Icon name="zoom" size={16} />
             <span>Zoom</span>
-            <button type="button" className="zoom-btn" onClick={() => onZoom(zoomStep(zoom, -1))} disabled={zoom <= ZOOMS[0]!} aria-label="Zoom out (⌘−)" data-tip="Zoom out" data-tip-kbd="⌘−" data-zoom-out="" autoFocus>
+            <button type="button" className="zoom-btn" onClick={() => onZoom(zoomStep(zoom, -1))} disabled={zoom <= ZOOMS[0]!} aria-label={`Zoom out (${formatShortcut("⌘−")})`} data-tip="Zoom out" data-tip-kbd="⌘−" data-zoom-out="" autoFocus>
               <Icon name="minus" size={14} />
             </button>
-            <button type="button" className="zoom-pct num" onClick={() => onZoom(1)} aria-label={`Zoom ${zoomLabel(zoom)}: reset to 100% (⌘0)`} data-tip="Reset to 100%" data-tip-kbd="⌘0" data-zoom-reset="">
+            <button type="button" className="zoom-pct num" onClick={() => onZoom(1)} aria-label={`Zoom ${zoomLabel(zoom)}: reset to 100% (${formatShortcut("⌘0")})`} data-tip="Reset to 100%" data-tip-kbd="⌘0" data-zoom-reset="">
               {zoomLabel(zoom)}
             </button>
-            <button type="button" className="zoom-btn" onClick={() => onZoom(zoomStep(zoom, 1))} disabled={zoom >= ZOOMS[ZOOMS.length - 1]!} aria-label="Zoom in (⌘=)" data-tip="Zoom in" data-tip-kbd="⌘=" data-zoom-in="">
+            <button type="button" className="zoom-btn" onClick={() => onZoom(zoomStep(zoom, 1))} disabled={zoom >= ZOOMS[ZOOMS.length - 1]!} aria-label={`Zoom in (${formatShortcut("⌘=")})`} data-tip="Zoom in" data-tip-kbd="⌘=" data-zoom-in="">
               <Icon name="plus" size={14} />
             </button>
           </div>
@@ -2020,7 +2020,7 @@ export function PreviewBrowser({ rt, site, onPoint: _onPoint, onAsk, expanded = 
         case "shrink":
           return expanded ? onExpand?.() : undefined;
         case "studio":
-          return void focusStudio().then(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: e.key, metaKey: e.meta, ctrlKey: e.ctrl, shiftKey: e.shift, bubbles: true, cancelable: true })));
+          return void focusStudio().then(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: e.key, metaKey: e.meta, ctrlKey: e.ctrl, shiftKey: e.shift, altKey: e.alt, bubbles: true, cancelable: true })));
       }
     },
     picked: (info) => {

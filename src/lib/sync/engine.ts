@@ -343,7 +343,7 @@ export async function checkSync(link: CloudLinkRecord): Promise<SyncCheck> {
   ]);
   const plan = planSync(mine, cloud, link.base, { prefer: firstSide(link), binaryUpload: caps.workspaceRawUpload });
   if (!localExportRes.ok || !cloudExportRes.ok) {
-    const which = !localExportRes.ok && !cloudExportRes.ok ? "this Mac and Cloud" : !localExportRes.ok ? "this Mac" : "Cloud";
+    const which = !localExportRes.ok && !cloudExportRes.ok ? "this computer and Cloud" : !localExportRes.ok ? "this computer" : "Cloud";
     const empty = parsePortableNDJSON("");
     const emptyPlan: ContentSyncPlan = {
       firstSync: false,

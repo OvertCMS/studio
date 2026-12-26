@@ -151,7 +151,7 @@ fn prune_cached_updates(config_dir: &Path, keep: Option<&str>) {
     let keep = keep.map(|v| update_cache_path(config_dir, v));
     for file in std::fs::read_dir(config_dir.join("updates")).into_iter().flatten().flatten() {
         if Some(file.path()) != keep {
-            let _ = std::fs::remove_file(file.path());
+            let _ = crate::process_guard::remove_file_retry(&file.path());
         }
     }
 }
@@ -175,7 +175,7 @@ async fn read_cached_update(st: &Shared, path: &Path, signature: &str) -> Option
         if archive_is_signed(&bytes, &signature, &public_key) {
             return Some(bytes);
         }
-        let _ = std::fs::remove_file(&path);
+        let _ = crate::process_guard::remove_file_retry(&path);
         None
     })
     .await
@@ -276,7 +276,22 @@ pub async fn check(st: &Shared, manual: bool) -> UpdateSnapshot {
             s.percent = None;
         });
     }
-    let updater = match st.app.updater() {
+    let st_exit = st.clone();
+    let app_handle = st.app.clone();
+    let updater = match st
+        .app
+        .updater_builder()
+        .on_before_exit(move || {
+            app_handle.cleanup_before_exit();
+            let ver = st_exit.updates.snapshot().version.unwrap_or_default();
+            if !ver.is_empty() {
+                let _ = crate::process_guard::remove_file_retry(&update_cache_path(&st_exit.config_dir, &ver));
+            }
+            prune_cached_updates(&st_exit.config_dir, None);
+            crate::cleanup_on_exit(&st_exit);
+        })
+        .build()
+    {
         Ok(u) => u,
         Err(e) => {
             if manual && !was_ready {
@@ -417,7 +432,9 @@ pub async fn download(st: &Shared) -> Result<UpdateSnapshot, String> {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp_path = cache_path.with_extension("bin.tmp");
-            if let Err(e) = std::fs::write(&tmp_path, &bytes).and_then(|_| std::fs::rename(&tmp_path, &cache_path)) {
+            if let Err(e) = std::fs::write(&tmp_path, &bytes)
+                .and_then(|_| crate::process_guard::rename_retry(&tmp_path, &cache_path))
+            {
                 let msg = format!("Could not cache downloaded update v{ver}: {e}");
                 st.updates.set(|s| {
                     s.status = "available";
@@ -493,7 +510,7 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
     st.local_core.stop_now();
 
     if let Err(e) = rel.update.install(bytes) {
-        let _ = std::fs::remove_file(pending_marker_path(&st.config_dir));
+        let _ = crate::process_guard::remove_file_retry(&pending_marker_path(&st.config_dir));
         // Bring BOTH local Core (full restart clearing cached base_url/cookies) AND the active
         // site's dev server back so local sites remain usable after a failed update.
         if let Ok(core_url) = st.local_core.restart(&st.config_dir, &st.http).await {
@@ -512,7 +529,7 @@ pub async fn install_and_restart(st: &Shared, force: bool) -> Result<UpdateSnaps
         });
         return Err((StatusCode::INTERNAL_SERVER_ERROR, "update_install_failed", msg));
     }
-    let _ = std::fs::remove_file(&cache_path);
+    let _ = crate::process_guard::remove_file_retry(&cache_path);
     *p = None;
     crate::allow_force_quit();
     st.app.restart();

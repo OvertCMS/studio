@@ -17,10 +17,7 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
-    "targets": [
-      "app",
-      "dmg"
-    ],
+    "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "Chat with your site, watch it change, publish.",
     "longDescription": "OvertCMS Studio: describe a change to your static site, watch the real site update beside the chat, then publish. The site's code, builds and preview run on this computer; content, media and versions stay in OvertCMS Core.",

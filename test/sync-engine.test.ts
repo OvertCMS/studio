@@ -179,6 +179,36 @@ describe("comparing", () => {
     await expect(checkSync(link)).rejects.toThrow(/busy/);
   });
 
+  it("reports platform-neutral export failure messages for this computer and Cloud", async () => {
+    const setupExports = (failLocal: boolean, failCloud: boolean) => {
+      answer = (c) => {
+        if (c.url.includes("/capabilities")) return json({ workspaceRawUpload: true, mediaSync: true, staticPublish: true, siteEnvVars: false });
+        if (c.url.includes("/manifest")) return json({ files: [] });
+        if (c.url.includes("/export.zip") || c.url.includes("/workspace/export")) return new Response("zip");
+        if (c.url.includes("/remote")) return json({ snapshot: "s", files: [] });
+        if (/\/sites\/[^/]+\/export/.test(c.url)) {
+          const isCloud = c.url.includes("/core/") || c.url.includes("cloud-proxy") || c.url.includes("cloud.example");
+          if ((isCloud && failCloud) || (!isCloud && failLocal)) return json({ error: { message: "export failed" } }, 500);
+          return new Response(header);
+        }
+        return undefined;
+      };
+    };
+
+    setupExports(true, false);
+    const localFail = await checkSync(link);
+    expect(localFail.contentExportError).toBe("Could not read content from this computer; only code files were compared so no edits are overwritten.");
+    expect(localFail.contentExportError).not.toContain("this Mac");
+
+    setupExports(true, true);
+    const bothFail = await checkSync(link);
+    expect(bothFail.contentExportError).toBe("Could not read content from this computer and Cloud; only code files were compared so no edits are overwritten.");
+
+    setupExports(false, true);
+    const cloudFail = await checkSync(link);
+    expect(cloudFail.contentExportError).toBe("Could not read content from Cloud; only code files were compared so no edits are overwritten.");
+  });
+
   it("prefers local content on an unpublished site so retrying a first publish never conflicts on site settings", async () => {
     const localSite = '{"type":"site","data":{"name":"Field Notes","defaultLocale":"en","locales":["en"]}}\n';
     const cloudSite = '{"type":"site","data":{"name":"Default","defaultLocale":"en","locales":["en"]}}\n';

@@ -48,6 +48,7 @@ export function formatShortcut(keys: string): string {
   return keys
     .replace(/⇧⌘/g, "Ctrl+Shift+")
     .replace(/⌘/g, "Ctrl+")
+    .replace(/⌥/g, "Alt+")
     .replace(/⇧/g, "Shift+")
     .replace(/↵/g, "Enter");
 }

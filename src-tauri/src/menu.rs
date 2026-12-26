@@ -8,7 +8,7 @@ use crate::state::Shared;
 use serde_json::json;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::menu::{MenuBuilder, MenuEvent, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::{AboutMetadata, MenuBuilder, MenuEvent, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{App, AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
@@ -16,8 +16,22 @@ use tauri_plugin_opener::OpenerExt;
 const DOCS_URL: &str = "https://docs.overtcms.com";
 static LAST_CLOSE_TAB: Mutex<Option<Instant>> = Mutex::new(None);
 
+fn build_about_metadata(version: &str) -> AboutMetadata<'static> {
+    AboutMetadata {
+        name: Some("OvertCMS Studio".into()),
+        version: Some(version.to_string()),
+        ..Default::default()
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn next_fullscreen_state(current: bool) -> bool {
+    !current
+}
+
 pub fn install(app: &App) -> tauri::Result<()> {
     let handle = app.handle();
+    let about_meta = build_about_metadata(&handle.package_info().version.to_string());
 
     #[cfg(target_os = "macos")]
     let check_updates = MenuItemBuilder::with_id("check-updates", "Check for Updates…").build(handle)?;
@@ -94,7 +108,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
 
     #[cfg(target_os = "macos")]
     let app_menu = SubmenuBuilder::new(handle, "OvertCMS Studio")
-        .item(&PredefinedMenuItem::about(handle, Some("About OvertCMS Studio"), None)?)
+        .item(&PredefinedMenuItem::about(handle, Some("About OvertCMS Studio"), Some(about_meta.clone()))?)
         .item(&check_updates)
         .separator()
         .item(&settings)
@@ -148,7 +162,8 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::select_all(handle, None)?)
         .build()?;
 
-    let view_menu = SubmenuBuilder::new(handle, "View")
+    #[allow(unused_mut)]
+    let mut view_builder = SubmenuBuilder::new(handle, "View")
         .item(&command_palette)
         .separator()
         .item(&toggle_sidebar)
@@ -162,9 +177,19 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .item(&zoom_in)
         .item(&zoom_out)
         .item(&zoom_reset)
-        .separator()
-        .item(&PredefinedMenuItem::fullscreen(handle, None)?)
-        .build()?;
+        .separator();
+    #[cfg(target_os = "macos")]
+    {
+        view_builder = view_builder.item(&PredefinedMenuItem::fullscreen(handle, None)?);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let toggle_fullscreen = MenuItemBuilder::with_id("toggle-fullscreen", "Toggle Full Screen")
+            .accelerator("F11")
+            .build(handle)?;
+        view_builder = view_builder.item(&toggle_fullscreen);
+    }
+    let view_menu = view_builder.build()?;
 
     #[allow(unused_mut)]
     let mut window_builder = SubmenuBuilder::new(handle, "Window")
@@ -190,10 +215,11 @@ pub fn install(app: &App) -> tauri::Result<()> {
     {
         help_builder = help_builder
             .separator()
-            .item(&PredefinedMenuItem::about(handle, Some("About OvertCMS Studio"), None)?);
+            .item(&PredefinedMenuItem::about(handle, Some("About OvertCMS Studio"), Some(about_meta))?);
     }
     let help_menu = help_builder.build()?;
 
+    #[allow(unused_mut)]
     let mut menu_builder = MenuBuilder::new(handle);
     #[cfg(target_os = "macos")]
     {
@@ -271,6 +297,13 @@ pub fn handle_event(app: &AppHandle, event: MenuEvent) {
                 let _ = win.set_focus();
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        "toggle-fullscreen" => {
+            if let Some(win) = app.get_window("main") {
+                let next = next_fullscreen_state(win.is_fullscreen().unwrap_or(false));
+                let _ = win.set_fullscreen(next);
+            }
+        }
         action => {
             if let Some(win) = app.get_window("main") {
                 let _ = win.show();
@@ -283,5 +316,23 @@ pub fn handle_event(app: &AppHandle, event: MenuEvent) {
                 let _ = st.events.send(json!({ "type": "menu-action", "action": action }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_metadata_includes_app_name_and_version() {
+        let meta = build_about_metadata("0.4.2");
+        assert_eq!(meta.name.as_deref(), Some("OvertCMS Studio"));
+        assert_eq!(meta.version.as_deref(), Some("0.4.2"));
+    }
+
+    #[test]
+    fn toggle_fullscreen_flips_current_state() {
+        assert!(next_fullscreen_state(false));
+        assert!(!next_fullscreen_state(true));
     }
 }

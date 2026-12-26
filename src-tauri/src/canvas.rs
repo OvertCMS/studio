@@ -12,6 +12,10 @@
 use crate::state::Shared;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
@@ -50,6 +54,8 @@ pub struct ViewState {
 struct View {
     webview: Webview,
     visible: bool,
+    #[cfg(target_os = "windows")]
+    visible_flag: Arc<AtomicBool>,
     bounds: Bounds,
     /// "dark" or "light", applied again on every page it loads.
     theme: Option<String>,
@@ -67,6 +73,7 @@ pub struct Canvas {
     /// Per-launch capability token authorizing privileged `window.__overtCanvas` bridge calls.
     cap: String,
     views: Mutex<HashMap<String, View>>,
+    loading: Mutex<HashMap<String, bool>>,
     events: broadcast::Sender<Value>,
     seen: Mutex<VecDeque<String>>,
 }
@@ -167,7 +174,29 @@ impl Canvas {
         };
         let key = random_hex();
         let cap = random_hex();
-        Self { key, cap, views: Mutex::new(HashMap::new()), events, seen: Mutex::new(VecDeque::new()) }
+        Self {
+            key,
+            cap,
+            views: Mutex::new(HashMap::new()),
+            loading: Mutex::new(HashMap::new()),
+            events,
+            seen: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn set_loading(&self, id: &str, loading: bool) {
+        if let Ok(mut map) = self.loading.lock() {
+            map.insert(id.to_string(), loading);
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn is_loading(&self, id: &str) -> bool {
+        self.loading.lock().ok().and_then(|m| m.get(id).copied()).unwrap_or(false)
+    }
+
+    fn on_page_load_event(&self, id: &str, event: PageLoadEvent) {
+        self.set_loading(id, matches!(event, PageLoadEvent::Started));
     }
 
     fn emit(&self, v: Value) {
@@ -225,6 +254,7 @@ impl Canvas {
         let builder = WebviewBuilder::new(label_of(id), WebviewUrl::External(target))
             .initialization_script(script)
             .devtools(true)
+            .browser_accelerator_keys(false)
             .profile_identifier(PROFILE)
             .focused(false)
             // A page never gets the camera or the microphone: macOS would answer with the permission
@@ -249,6 +279,7 @@ impl Canvas {
                 NewWindowResponse::Deny
             })
             .on_page_load(move |wv, payload| {
+                st_load.canvas.on_page_load_event(&id_load, payload.event());
                 let finished = matches!(payload.event(), PageLoadEvent::Finished);
                 st_load.canvas.emit(json!({ "type": "load", "canvas": id_load, "url": payload.url().as_str(), "finished": finished }));
                 if finished {
@@ -293,8 +324,33 @@ impl Canvas {
                 crate::webkit::show_dialogs(pw.inner());
             });
         }
+        #[cfg(target_os = "windows")]
+        let visible_flag = {
+            let visible_flag = Arc::new(AtomicBool::new(visible));
+            let vis_cb = visible_flag.clone();
+            let app_handle = st.app.clone();
+            let _ = webview.with_webview(move |pw| {
+                crate::webview2::setup_dialogs(&pw.controller(), app_handle, vis_cb);
+            });
+            visible_flag
+        };
+        self.set_loading(&canvas_id, false);
         if let Ok(mut v) = self.views.lock() {
-            v.insert(canvas_id, View { webview, visible, bounds, theme: None, picking: false, last: ViewState::default(), zoom: 1.0, mobile: false });
+            v.insert(
+                canvas_id,
+                View {
+                    webview,
+                    visible,
+                    #[cfg(target_os = "windows")]
+                    visible_flag,
+                    bounds,
+                    theme: None,
+                    picking: false,
+                    last: ViewState::default(),
+                    zoom: 1.0,
+                    mobile: false,
+                },
+            );
         }
         Ok(false)
     }
@@ -315,6 +371,8 @@ impl Canvas {
                 v.webview.hide().map_err(|e| e.to_string())?;
             }
             v.visible = visible;
+            #[cfg(target_os = "windows")]
+            v.visible_flag.store(visible, Ordering::Release);
         }
         Ok(())
     }
@@ -326,6 +384,8 @@ impl Canvas {
                 if v.visible {
                     let _ = v.webview.hide();
                     v.visible = false;
+                    #[cfg(target_os = "windows")]
+                    v.visible_flag.store(false, Ordering::Release);
                 }
             }
         }
@@ -333,7 +393,12 @@ impl Canvas {
 
     pub fn close(&self, id: &str) {
         let v = self.views.lock().ok().and_then(|mut v| v.remove(id));
+        if let Ok(mut map) = self.loading.lock() {
+            map.remove(id);
+        }
         if let Some(v) = v {
+            #[cfg(target_os = "windows")]
+            let _ = v.webview.with_webview(|pw| crate::webview2::clear_dialogs(&pw.controller()));
             let _ = v.webview.close();
         }
         self.emit(json!({ "type": "closed", "canvas": id }));
@@ -341,7 +406,12 @@ impl Canvas {
 
     pub fn close_all(&self) {
         let all: Vec<View> = self.views.lock().map(|mut v| v.drain().map(|(_, x)| x).collect()).unwrap_or_default();
+        if let Ok(mut map) = self.loading.lock() {
+            map.clear();
+        }
         for v in all {
+            #[cfg(target_os = "windows")]
+            let _ = v.webview.with_webview(|pw| crate::webview2::clear_dialogs(&pw.controller()));
             let _ = v.webview.close();
         }
     }
@@ -396,6 +466,7 @@ impl Canvas {
 
     pub fn stop(&self, id: &str) -> Result<()> {
         let wv = self.webview(id)?;
+        self.set_loading(id, false);
         #[cfg(target_os = "macos")]
         {
             wv.with_webview(|pw| unsafe { crate::webkit::stop(pw.inner()) }).map_err(|e| e.to_string())
@@ -537,9 +608,10 @@ impl Canvas {
         }
         #[cfg(target_os = "windows")]
         {
+            let loading = self.is_loading(id);
             let (tx, rx) = oneshot::channel();
             wv.with_webview(move |pw| {
-                let s = crate::webview2::state(&pw.controller());
+                let s = crate::webview2::state(&pw.controller(), loading);
                 let _ = tx.send(ViewState {
                     url: s.url,
                     committed: s.committed,
@@ -678,6 +750,29 @@ impl Canvas {
         if !crate::webkit::is_function_body(body) {
             return Err("The script has a syntax error: send the body of an async function.".into());
         }
+        #[cfg(target_os = "windows")]
+        {
+            let wv = self.webview(id)?;
+            let body_owned = body.to_string();
+            let (tx, rx) = oneshot::channel();
+            wv.with_webview(move |pw| {
+                crate::webview2::check_function_body(
+                    &pw.controller(),
+                    &body_owned,
+                    Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
+                );
+            })
+            .map_err(|e| e.to_string())?;
+            let valid = tokio::time::timeout(Duration::from_secs(4), rx)
+                .await
+                .map_err(|_| "The page is still loading: try again in a moment.".to_string())?
+                .map_err(|_| "The page is still loading: try again in a moment.".to_string())??;
+            if !valid {
+                return Err("The script has a syntax error: send the body of an async function.".into());
+            }
+        }
         let rid = format!("r{}", rand::random::<u32>());
         let start = format!(
             "(function(){{var c=window.__overtCanvas;if(!c)throw new Error('The page is still loading: try again in a moment.');c.start({rid},async function(){{\n{body}\n}});return c.page;}})()",
@@ -738,11 +833,24 @@ impl Canvas {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = (max_width, quality);
+            let (visible, bounds) = {
+                let views = self.views.lock().map_err(|_| "busy".to_string())?;
+                let v = views.get(id).ok_or_else(|| format!("No canvas {id}."))?;
+                (v.visible, v.bounds)
+            };
+            if !visible || bounds.w < 1.0 || bounds.h < 1.0 {
+                return Err("The Canvas is hidden or has no size.".into());
+            }
+            let dpr = wv.window().scale_factor().unwrap_or(1.0).max(1.0);
             let (tx, rx) = oneshot::channel();
             wv.with_webview(move |pw| {
                 crate::webview2::snapshot(
                     &pw.controller(),
+                    bounds.w,
+                    bounds.h,
+                    dpr,
+                    max_width,
+                    quality,
                     Box::new(move |r| {
                         let _ = tx.send(r);
                     }),
@@ -942,5 +1050,23 @@ mod tests {
         assert!(parse_drained_messages(Value::Null).is_empty());
         // Raw arrays (as a tampered JSON.stringify might try to pass) are ignored by parse_drained_messages.
         assert!(parse_drained_messages(json!([{ "type": "point" }])).is_empty());
+    }
+
+    #[test]
+    fn loading_state_tracks_started_finished_and_stop() {
+        let (tx, _rx) = broadcast::channel(8);
+        let c = Canvas::new(tx);
+        assert!(!c.is_loading("tab1"));
+
+        c.on_page_load_event("tab1", PageLoadEvent::Started);
+        assert!(c.is_loading("tab1"));
+
+        c.on_page_load_event("tab1", PageLoadEvent::Finished);
+        assert!(!c.is_loading("tab1"));
+
+        c.on_page_load_event("tab1", PageLoadEvent::Started);
+        assert!(c.is_loading("tab1"));
+        c.set_loading("tab1", false);
+        assert!(!c.is_loading("tab1"));
     }
 }

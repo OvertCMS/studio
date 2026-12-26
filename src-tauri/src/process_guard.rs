@@ -38,6 +38,212 @@ pub fn canonicalize_clean(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
 }
 
+#[cfg(windows)]
+fn component_eq_ci(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    use std::path::Component;
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => match (pa.as_os_str().to_str(), pb.as_os_str().to_str()) {
+            (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+            _ => pa == pb,
+        },
+        (Component::Normal(sa), Component::Normal(sb)) => match (sa.to_str(), sb.to_str()) {
+            (Some(xa), Some(xb)) => xa.eq_ignore_ascii_case(xb),
+            _ => sa == sb,
+        },
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        _ => false,
+    }
+}
+
+/// Compares two filesystem paths (case-insensitively across components on Windows, exact on Unix).
+pub fn path_eq(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let ca = strip_windows_verbatim_prefix(a.to_path_buf());
+        let cb = strip_windows_verbatim_prefix(b.to_path_buf());
+        let mut ia = ca.components();
+        let mut ib = cb.components();
+        loop {
+            match (ia.next(), ib.next()) {
+                (None, None) => return true,
+                (Some(xa), Some(xb)) if component_eq_ci(xa, xb) => {}
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Returns true if `path` is equal to or nested inside `root` (case-insensitive on Windows).
+pub fn path_starts_with(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        strip_prefix_ci(path, root).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+/// Strips `root` from `path` (case-insensitively on Windows), returning the relative remainder.
+pub fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let p_clean = strip_windows_verbatim_prefix(path.to_path_buf());
+        let r_clean = strip_windows_verbatim_prefix(root.to_path_buf());
+        let mut p_comps = p_clean.components();
+        for r_comp in r_clean.components() {
+            let p_comp = p_comps.next()?;
+            if !component_eq_ci(p_comp, r_comp) {
+                return None;
+            }
+        }
+        Some(p_comps.as_path().to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+}
+
+/// Normalizes path separators to forward slashes (`/`).
+pub fn to_slash_rel(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Returns true if `name` uses a Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or("");
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Returns true if `name` contains characters disallowed in NTFS filename segments (`< > : " / \ | ? *` or ASCII `< 0x20`).
+pub fn has_invalid_ntfs_chars(name: &str) -> bool {
+    name.chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20)
+}
+
+#[cfg(any(windows, test))]
+const NTFS_RETRY_BACKOFF_MS: [u64; 5] = [15, 35, 75, 150, 300];
+
+#[cfg(any(windows, test))]
+fn is_ntfs_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(any(windows, test))]
+fn clear_readonly_file(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn clear_readonly_tree(path: &Path) {
+    clear_readonly_file(path);
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                clear_readonly_tree(&p);
+            } else {
+                clear_readonly_file(&p);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn retry_on_ntfs_lock<F, R>(mut op: F, mut prepare_retry: R) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    R: FnMut(),
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_ntfs_sharing_error(&err) && attempt < NTFS_RETRY_BACKOFF_MS.len() => {
+                prepare_retry();
+                std::thread::sleep(Duration::from_millis(NTFS_RETRY_BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Renames `from` to `to`, retrying transient Windows NTFS sharing/access locks with bounded backoff.
+pub fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_on_ntfs_lock(|| fs::rename(from, to), || {})
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// Removes a file, clearing read-only attributes and retrying transient Windows NTFS locks with bounded backoff.
+pub fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_on_ntfs_lock(|| fs::remove_file(path), || clear_readonly_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
+/// Removes a directory tree, clearing read-only attributes and retrying transient Windows NTFS locks with bounded backoff.
+pub fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_on_ntfs_lock(|| fs::remove_dir_all(path), || clear_readonly_tree(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_dir_all(path)
+    }
+}
+
 /// Resolves a built-in Windows system executable under `%SystemRoot%\System32\` so spawns never
 /// depend on `PATH` ordering or the current working directory.
 #[cfg(windows)]
@@ -559,7 +765,7 @@ fn write_children_file(path: &Path, data: &RuntimeChildrenFile) {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
             }
-            let _ = fs::rename(&tmp, path);
+            let _ = rename_retry(&tmp, path);
         }
     }
 }
@@ -836,6 +1042,112 @@ mod tests {
             strip_windows_verbatim_prefix(PathBuf::from("/Users/dev/site")),
             PathBuf::from("/Users/dev/site")
         );
+    }
+
+    #[test]
+    fn normalizes_slash_paths_and_detects_reserved_or_invalid_ntfs_names() {
+        assert_eq!(to_slash_rel(Path::new(r"src\pages\index.astro")), "src/pages/index.astro");
+        assert_eq!(to_slash_rel(Path::new("src/pages/index.astro")), "src/pages/index.astro");
+
+        for reserved in ["CON", "con", "con.txt", "PRN.astro", "aux.", "nul ", "com1", "COM9.md", "lpt1", "LPT9.tar.gz"] {
+            assert!(is_windows_reserved_name(reserved), "{reserved} must be reserved");
+        }
+        for ok in ["console.astro", "a.con", "com0", "lpt10", "index.html", ""] {
+            assert!(!is_windows_reserved_name(ok), "{ok} should not be reserved");
+        }
+
+        for bad in ["a<b", "a>b", "a:b", "a\"b", "a/b", r"a\b", "a|b", "a?b", "a*b", "a\0b", "a\x1fb"] {
+            assert!(has_invalid_ntfs_chars(bad), "{bad:?} must have invalid chars");
+        }
+        for good in ["index.astro", "my-site_01.md", "spaces ok.txt"] {
+            assert!(!has_invalid_ntfs_chars(good), "{good:?} should be valid");
+        }
+    }
+
+    #[test]
+    fn path_comparison_and_prefix_helpers_work_across_platforms() {
+        let root = std::env::temp_dir().join("studio-path-root");
+        let child = root.join("src").join("index.astro");
+        let sibling = std::env::temp_dir().join("studio-path-root2").join("index.astro");
+
+        assert!(path_eq(&root, &root));
+        assert!(!path_eq(&root, &sibling));
+        assert!(path_starts_with(&child, &root));
+        assert!(path_starts_with(&root, &root));
+        assert!(!path_starts_with(&sibling, &root));
+        assert_eq!(strip_prefix_ci(&child, &root), Some(PathBuf::from("src").join("index.astro")));
+        assert_eq!(strip_prefix_ci(&sibling, &root), None);
+
+        #[cfg(windows)]
+        {
+            assert!(path_eq(Path::new(r"\\?\C:\Users\Dev\Site"), Path::new(r"c:/users/dev/site")));
+            assert!(path_starts_with(Path::new(r"C:\Users\Dev\Site\src\a.astro"), Path::new(r"c:\users\dev\site")));
+            assert!(!path_starts_with(Path::new(r"C:\Users\Dev\Site2\a.astro"), Path::new(r"c:\users\dev\site")));
+            assert_eq!(
+                strip_prefix_ci(Path::new(r"\\?\C:\Users\Dev\Site\src\a.astro"), Path::new(r"c:\users\dev\site")),
+                Some(PathBuf::from(r"src\a.astro"))
+            );
+        }
+    }
+
+    #[test]
+    fn ntfs_retry_helper_retries_sharing_errors_with_bounded_backoff_and_stops_on_other_errors() {
+        let mut attempts = 0usize;
+        let mut prep_calls = 0usize;
+        let res = retry_on_ntfs_lock(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                prep_calls += 1;
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(prep_calls, 2);
+
+        // Non-sharing errors fail immediately without sleeping/retrying.
+        let mut not_found_attempts = 0usize;
+        let err = retry_on_ntfs_lock(
+            || {
+                not_found_attempts += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(not_found_attempts, 1);
+
+        // Raw Windows sharing errors 5, 32, 33 are recognized as transient NTFS locks.
+        for code in [5, 32, 33] {
+            assert!(is_ntfs_sharing_error(&std::io::Error::from_raw_os_error(code)));
+        }
+    }
+
+    #[test]
+    fn retry_file_and_dir_ops_work_on_disk() {
+        let dir = std::env::temp_dir().join(format!("studio-pg-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let src = dir.join("a.txt");
+        let dst = dir.join("b.txt");
+        fs::write(&src, b"hello").unwrap();
+        rename_retry(&src, &dst).unwrap();
+        assert!(!src.exists() && dst.is_file());
+
+        let ro = dir.join("sub").join("ro.txt");
+        fs::write(&ro, b"locked").unwrap();
+        clear_readonly_tree(&dir);
+        remove_file_retry(&dst).unwrap();
+        assert!(!dst.exists());
+        remove_dir_all_retry(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

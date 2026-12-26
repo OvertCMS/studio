@@ -13,6 +13,23 @@ type Input = Record<string, unknown>;
 const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 const list = (v: unknown): Input[] => (Array.isArray(v) ? v.filter((x): x is Input => Boolean(x) && typeof x === "object") : []);
 
+const stripTrailingSeps = (p: string): string => {
+  if (!p) return "";
+  if (/^\/+$/.test(p)) return "/";
+  if (/^[A-Za-z]:[\\/]+$/.test(p)) return p.slice(0, 3);
+  return p.replace(/[\\/]+$/, "");
+};
+
+const dirnameOf = (p: string): string => {
+  const clean = stripTrailingSeps(p);
+  if (!clean) return "";
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  if (idx < 0) return clean;
+  if (idx === 0) return clean[0]!;
+  if (idx === 2 && /^[A-Za-z]:$/.test(clean.slice(0, 2))) return clean.slice(0, 3);
+  return clean.slice(0, idx);
+};
+
 /** Verb, button and tone of each lifecycle step Core's tools take. */
 const STEPS: Record<string, { does: string; action: string; danger?: boolean }> = {
   publish: { does: "Publish", action: "Publish" },
@@ -61,10 +78,10 @@ export function approvalForAsk(store: Store, who: string, tool: string, input: I
   const slug = text(input.slug) || text(input.id);
 
   if (tool === "read_local_file" || tool === "list_local_dir") {
-    const filePath = text(input.path).replace(/\/+$/, "");
+    const filePath = stripTrailingSeps(text(input.path));
     const dir =
-      text(input.dir).replace(/\/+$/, "") ||
-      (tool === "list_local_dir" ? filePath : filePath.includes("/") ? filePath.slice(0, filePath.lastIndexOf("/")) : filePath);
+      stripTrailingSeps(text(input.dir)) ||
+      (tool === "list_local_dir" ? filePath : dirnameOf(filePath));
     return {
       title: tool === "list_local_dir" ? `Let ${who} list a local folder` : `Let ${who} read a local file`,
       rows: [

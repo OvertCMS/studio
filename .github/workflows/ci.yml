@@ -77,4 +77,6 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: src-tauri
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --locked

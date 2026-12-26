@@ -10,7 +10,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { desktop, desktopInfo, isDesktop } from "../../desktop/desktop";
 import { mediaSrc } from "../../lib/api";
 import { setSiteEnvVar } from "../../lib/siteEnv";
-import { isCommandMod } from "../../lib/shortcuts";
+import { formatShortcut, isCommandMod } from "../../lib/shortcuts";
 import { store, useStore } from "../../lib/store";
 import { Button, Popover, SearchBox, Skeleton, cx } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -22,7 +22,7 @@ import { useProviderModels } from "../models";
 import { downscaleImageFile } from "../providers/images";
 import { detectPastedSecrets, fillPlaceholder, replaceSecretWithPlaceholder, type DetectedSecret } from "../secretDetect";
 import { historyIndex, joinDraft, splice, triggerAt } from "./composerText";
-import { startMicRecorder, transcribeAudioWav, type RecorderSession } from "../speech";
+import { startMicRecorder, transcribeAudioWav, useSpeechAvailable, type RecorderSession } from "../speech";
 import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
 import { scaled } from "../../ui/scale";
 
@@ -865,6 +865,7 @@ export function Composer({
   children?: ReactNode;
 }) {
   const s = useStore();
+  const speechAvailable = useSpeechAvailable();
   const own = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? own;
   const [uploading, setUploading] = useState<string[]>([]);
@@ -1298,7 +1299,8 @@ export function Composer({
           }),
         );
       } else if (/\.pdf$/i.test(f.name) && isDesktop()) {
-        s.toast("Use Attach → Add files, images, or folders… to share PDFs directly from disk.", "info");
+        const attachLabel = desktopInfo()?.platform !== "macos" ? "Add files or images…" : "Add files, images, or folders…";
+        s.toast(`Use Attach → ${attachLabel} to share PDFs directly from disk.`, "info");
       } else {
         s.toast(`${f.name}: attach images, text, Markdown, code files, or share a local PDF.`, "info");
       }
@@ -1549,7 +1551,7 @@ export function Composer({
                   pastedText: true,
                 }),
               );
-              s.toast(`Long text attached as ${label}. Use ⇧⌘V to paste it into the message.`, "info");
+              s.toast(`Long text attached as ${label}. Use ${formatShortcut("⇧⌘V")} to paste it into the message.`, "info");
             }
           }}
           onKeyDown={(e) => {
@@ -1669,7 +1671,7 @@ export function Composer({
             ) : null}
           </div>
           <div className="composer-right">
-            {isDesktop() && (
+            {speechAvailable && (
               <button
                 type="button"
                 className={cx("icon-btn mic-btn", recording && "recording")}
@@ -1725,7 +1727,7 @@ export function Composer({
                     className="send-btn queue-btn"
                     onClick={onQueue}
                     disabled={uploading.length > 0}
-                    data-tip="Send after this reply (⌘↵ sends now)"
+                    data-tip={`Send after this reply (${formatShortcut("⌘↵")} sends now)`}
                     aria-label="Queue follow-up"
                     data-queue=""
                   >

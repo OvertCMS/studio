@@ -213,7 +213,7 @@ impl Settings {
         fs::create_dir_all(dir)?;
         let tmp = dir.join("desktop.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        fs::rename(tmp, Self::file(dir))
+        crate::process_guard::rename_retry(&tmp, &Self::file(dir))
     }
 
     pub fn active_connection(&self) -> Option<&Connection> {
