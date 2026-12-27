@@ -26,9 +26,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-#[cfg(unix)]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Never in a snapshot, at any depth: other histories, installed packages, builds, Studio's own files.
 const IGNORED: &[&str] = &[".git", "node_modules", ".astro", "dist", ".next", ".ds_store", ".overtcms", ".agents", ".cache", ".vercel", ".netlify", ".wrangler"];
@@ -46,6 +44,13 @@ const PRIVATE_NAMES: &[&str] = &[".npmrc", ".netrc"];
 const MAX_DIFF_BYTES: usize = 64 * 1024;
 /// Text files past this are compared as binary ones.
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Never trust a cached `(size, mtime)` hash when the file was modified recently enough that
+/// two same-size edits could share one OS filesystem timestamp tick (e.g. Windows NTFS ~15.6ms).
+const RACY_STAT_WINDOW: Duration = Duration::from_secs(2);
+
+fn stat_cache_usable(modified: Option<SystemTime>, scan_started: SystemTime) -> bool {
+    modified.is_some_and(|m| scan_started.duration_since(m).is_ok_and(|age| age >= RACY_STAT_WINDOW))
+}
 
 /// Whose work a snapshot holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +515,7 @@ impl Snapshots {
     /// Every file of the site as it is now. A file or folder that cannot be read is an error: it must
     /// not look deleted.
     pub(super) fn scan(&self, mem: &mut Memory) -> Result<Manifest, String> {
+        let scan_started = SystemTime::now();
         let mut out = Manifest::new();
         let mut hashes = HashMap::new();
         let mut stack = vec![(self.root.clone(), String::new())];
@@ -537,7 +543,11 @@ impl Snapshots {
                     stack.push((ent.path(), rel));
                 } else if meta.is_file() && !private(name) {
                     let stat = stat_of(&meta);
-                    let known = mem.hashes.get(&rel).filter(|(s, _)| *s == stat).map(|(_, e)| e.clone());
+                    let known = if stat_cache_usable(stat.modified, scan_started) {
+                        mem.hashes.get(&rel).filter(|(s, _)| *s == stat).map(|(_, e)| e.clone())
+                    } else {
+                        None
+                    };
                     let entry = match known {
                         Some(e) => e,
                         None if stat.size > MAX_BLOB_BYTES => {
@@ -1638,6 +1648,27 @@ pub(super) mod tests {
             repo.revert_turn(&before, Some(&after2), false, &["src/parts/a.astro".to_string()]).unwrap();
             assert_eq!(read(&root, "src/Parts/a.astro"), "a3\n");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn racy_stat_cache_never_misses_back_to_back_same_size_writes() {
+        let now = SystemTime::now();
+        assert!(!stat_cache_usable(None, now));
+        assert!(!stat_cache_usable(Some(now), now));
+        assert!(!stat_cache_usable(Some(now + Duration::from_secs(5)), now));
+        assert!(!stat_cache_usable(Some(now - Duration::from_millis(500)), now));
+        assert!(stat_cache_usable(Some(now - RACY_STAT_WINDOW - Duration::from_millis(10)), now));
+
+        let (base, root, repo) = site("racy-stat");
+        let file = root.join("src/index.astro");
+        fs::write(&file, "a\n").unwrap();
+        let mut mem = repo.lock();
+        let first = repo.scan(&mut mem).unwrap();
+        fs::write(&file, "b\n").unwrap();
+        let second = repo.scan(&mut mem).unwrap();
+        assert_ne!(first.get("src/index.astro"), second.get("src/index.astro"));
+        drop(mem);
         let _ = fs::remove_dir_all(&base);
     }
 }
