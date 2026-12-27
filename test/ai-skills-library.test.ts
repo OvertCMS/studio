@@ -36,7 +36,7 @@ const env = (store = new Store()): ToolEnv => ({ store, api: {} as ToolEnv["api"
 const user = (role: string): User => ({ id: `u-${role}`, email: `${role}@example.com`, role });
 
 /** Words that look like a tool name: a verb Studio's tools start with, an underscore, more words. */
-const TOOLISH = /\b(?:list|get|create|update|add|move|remove|upload|publish|schedule|unpublish|trash|delete|preview|diff|pause|resume|import|test|load|restore|archive|purge|cancel|batch|search|replay|recent|translate)_[a-z_]+\b/g;
+const TOOLISH = /\b(?:list|get|create|update|add|move|remove|upload|publish|schedule|unpublish|trash|delete|preview|diff|pause|resume|import|test|load|restore|archive|purge|cancel|batch|search|replay|recent|translate|inspect|web|suggest|review|build|write|edit)_[a-z_]+\b/g;
 const KNOWN_TOOLS = new Set([...Object.values(TOOL_TABLE).flat(), "load_skill"]);
 
 describe("the index (always in the prompt)", () => {

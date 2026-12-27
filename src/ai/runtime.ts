@@ -30,7 +30,7 @@ import { activeScopeId, autoTitleThread, cleanAutoTitle, newThread, onThreadDele
 import { streamReply } from "./providers";
 import { pause, repairHistory, retryDelay, shortenHistory } from "./recover";
 import { entrySubject, envFor, runTool, specsOf, subjectOf, toolNamed, toolsFor, type ToolEnv } from "./tools";
-import { ProviderError, type AgentTurnMeta, type Approval, type ApprovalScope, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type EnvRequest, type NativeReply, type PermissionMode, type PreviewView, type ProviderConfig, type QueuedPrompt, type SentAttachment, type StreamEvent, type Thread, type ToolImage, type ToolResult, type TranscriptItem, type UserMediaAttachment, type UserQuestion, type UserQuestionAnswers, type UserQuestionRequest } from "./types";
+import { ProviderError, type AgentTurnMeta, type Approval, type ApprovalScope, type ArtifactTab, type Attachment, type ChatMessage, type EditedEntry, type EnvRequest, type HandoffCard, type NativeReply, type PermissionMode, type PreviewView, type ProviderConfig, type QueuedPrompt, type SentAttachment, type StreamEvent, type Thread, type ToolImage, type ToolResult, type TranscriptItem, type UserMediaAttachment, type UserQuestion, type UserQuestionAnswers, type UserQuestionRequest } from "./types";
 
 export const MAX_TURNS = 48;
 /** Pictures that go with one message. */
@@ -101,6 +101,9 @@ function humanCliToolLabel(name: string): string {
     studio_build_preview: "Building site preview",
     studio_dev_server_logs: "Checking dev server logs",
     studio_review_page: "Reviewing live page",
+    studio_web_fetch: "Fetching webpage",
+    studio_inspect_reference: "Inspecting reference site",
+    studio_suggest_handoff: "Preparing handoff",
     studio_browser_screenshot: "Looking at the Canvas",
     studio_browser_console: "Reading page console",
     studio_load_skill: "Reading Studio playbook",
@@ -1054,6 +1057,34 @@ export class ChatRuntime {
           void this.askFor(cfg, e, env, asks);
           return;
         }
+        if (e.type === "handoff" && e.handoff) {
+          flushDelta();
+          item = null;
+          segmentText = "";
+          const targetTid =
+            activeCliToolItem ??
+            [...cliTools.values()]
+              .reverse()
+              .find((tid) => this.thread.items.some((it) => it.id === tid && it.kind === "tool" && it.name.includes("suggest_handoff")));
+          if (targetTid) {
+            this.patch(targetTid, (i) => (i.kind === "tool" ? ({ ...i, handoff: e.handoff } as TranscriptItem) : i));
+          } else {
+            this.push({
+              kind: "tool",
+              id: uid(),
+              name: "studio_suggest_handoff",
+              tier: "read",
+              status: "done",
+              label: "Preparing handoff",
+              input: e.handoff as unknown as Record<string, unknown>,
+              handoff: e.handoff,
+              startedAt: Date.now(),
+              endedAt: Date.now(),
+            });
+          }
+          this.touch();
+          return;
+        }
         if (e.type === "usage") {
           this.thread = { ...this.thread, usage: e.usage };
           this.emitSoon();
@@ -1569,8 +1600,20 @@ export class ChatRuntime {
         }
         return added || removed ? { added, removed } : undefined;
       }, undefined);
-      this.patch(id, (i) => ({ ...i, status: "done", label: o.summary, output, tab: o.tab?.id, endedAt: Date.now(), ...(subject ? { subject } : {}), ...(words ? { words } : {}) }) as TranscriptItem);
-      const formatted = c.name === "load_skill" && o.skillSource === "studio" ? asStudioSkill(o.output ?? "") : asData(`tool:${c.name}`, o.output ?? null);
+      const handoff =
+        (o as { handoff?: HandoffCard }).handoff ??
+        (c.name === "suggest_handoff" && o.output && typeof o.output === "object"
+          ? (o.output as { handoff?: HandoffCard }).handoff
+          : undefined);
+      this.patch(id, (i) => ({ ...i, status: "done", label: o.summary, output, tab: o.tab?.id, endedAt: Date.now(), ...(subject ? { subject } : {}), ...(words ? { words } : {}), ...(handoff ? { handoff } : {}) }) as TranscriptItem);
+      const formatted =
+        c.name === "load_skill" && o.skillSource === "studio"
+          ? asStudioSkill(o.output ?? "")
+          : c.name === "inspect_reference"
+            ? asData("inspect_reference", o.output ?? null)
+            : c.name === "web_fetch"
+              ? asData("web_fetch", o.output ?? null)
+              : asData(`tool:${c.name}`, o.output ?? null);
       return { id: c.id, name: c.name, content: formatted, ...(o.images?.length ? { images: o.images } : {}) };
     }
     const error = redact(outcome.error);
@@ -1666,6 +1709,11 @@ async function generateAiThreadTitle(cfg: ProviderConfig, prompt: string, reply:
 }
 
 const DESIGN_BUILD_INTENT = /\b(build|create|design|redesign|make|landing|homepage|home page|page|section|hero|pricing|portfolio|blog|site|website|form|layout|style|theme|navigation|header|footer)\b/i;
+export const FULL_STACK_INTENT = /\b(e-?commerce|online store|shopping cart|checkout|sign[\s-]?up|log[\s-]?in|user accounts?|authentication|dashboard|saas app|database|backend|marketplace|web app|portal)\b/i;
+
+export function shouldInjectBuildBrief(prompt: string): boolean {
+  return DESIGN_BUILD_INTENT.test(prompt) && !FULL_STACK_INTENT.test(prompt);
+}
 
 /** Loads Core forms list once per turn with a strict 1-second timeout so digest never stalls on slow Core. */
 async function loadFormsSnapshotForDigest(): Promise<{ forms?: import("../lib/types").Form[]; unknown?: boolean }> {
@@ -1703,7 +1751,7 @@ export function appDeps(scope = activeScopeId()): LoopDeps {
     system: async (latestPrompt = "") => {
       const formsResult = await loadFormsSnapshotForDigest();
       const base = systemPrompt(digestOf(store, formsResult));
-      if (isWorkspaceAvailable() && DESIGN_BUILD_INTENT.test(latestPrompt)) {
+      if (isWorkspaceAvailable() && shouldInjectBuildBrief(latestPrompt)) {
         return `${base}\n\n${BUILD_BRIEF}`;
       }
       return base;

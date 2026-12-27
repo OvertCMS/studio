@@ -3,6 +3,7 @@ import SeoHead from "../components/SeoHead.astro";
 import { getVisibility } from "../lib/cms";
 import "../styles/tokens.css";
 import "../styles/base.css";
+import "../styles/motion.css";
 
 interface Props {
   title?: string;
@@ -22,11 +23,15 @@ const lang = vis.site?.defaultLocale || "en";
 <!doctype html>
 <html lang={lang}>
   <head>
+    <script is:inline>if(!matchMedia("(prefers-reduced-motion:reduce)").matches)document.documentElement.dataset.motion="ready";</script>
     <SeoHead {...props} />
     <slot name="head" />
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to main content</a>
     <slot />
+    <script>
+      import "../scripts/motion.ts";
+    </script>
   </body>
 </html>

@@ -20,10 +20,11 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -200,6 +201,356 @@ fn tool_text(text: String, is_error: bool) -> Value {
     })
 }
 
+/// Wraps untrusted external output inside `<data source="...">...</data>` while escaping any
+/// embedded `<data` or `</data` sequences (case-insensitive) so untrusted pages cannot close the tag.
+fn wrap_untrusted_data(source: &str, body: &str) -> String {
+    static DATA_TAG_RX: OnceLock<Regex> = OnceLock::new();
+    let rx = DATA_TAG_RX.get_or_init(|| Regex::new(r"(?i)<(/?data)").expect("data tag regex"));
+    let escaped = rx.replace_all(body, r"<\$1");
+    format!("<data source=\"{source}\">\n{escaped}\n</data>")
+}
+
+fn clip_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn arr_len(obj: &Value, key: &str) -> usize {
+    obj.get(key).and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+fn str_list(obj: &Value, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Mirrors `reviewIssues` in `src/ai/tools/browser.ts` for MCP parity.
+pub(crate) fn review_issues(label: &str, r: &Value) -> Vec<String> {
+    if r.is_null() || !r.is_object() {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    if let Some(err) = r.get("error").and_then(Value::as_str) {
+        list.push(format!(
+            "{label}: the checks could not run ({}); look at the screenshot and dev_server_logs",
+            clip_str(err, 200)
+        ));
+        return list;
+    }
+    if is_truthy(r.get("errorOverlay")) {
+        list.push(format!("{label}: dev error overlay present"));
+    }
+    let ce = arr_len(r, "consoleErrors");
+    if ce > 0 {
+        list.push(format!("{label}: {ce} console error(s)"));
+    }
+    let fr = arr_len(r, "failedRequests");
+    if fr > 0 {
+        list.push(format!("{label}: {fr} failed network request(s)"));
+    }
+    if is_truthy(r.get("horizontalOverflow")) {
+        list.push(format!("{label}: horizontal overflow detected"));
+    }
+    if let Some(head) = r.get("head").filter(|v| v.is_object()) {
+        if let Some(title) = head.get("title").and_then(Value::as_str) {
+            if title.trim().is_empty() {
+                list.push(format!("{label}: missing page title"));
+            }
+        }
+        if head.get("h1Count").and_then(Value::as_i64) != Some(1) {
+            let found = head
+                .get("h1Count")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "undefined".to_string());
+            list.push(format!("{label}: expected 1 H1, found {found}"));
+        }
+        if !is_truthy(head.get("hasDescription")) {
+            list.push(format!("{label}: missing meta description"));
+        }
+        if arr_len(head, "jsonLdErrors") > 0 {
+            list.push(format!("{label}: invalid JSON-LD"));
+        }
+    }
+    if let Some(seo) = r.get("seo").filter(|v| v.is_object()) {
+        if seo.get("canonicalTrailingSlashMismatch").and_then(Value::as_bool) == Some(true) {
+            list.push(format!(
+                "{label}: canonical URL ends with trailing slash (violates trailingSlash: \"never\")"
+            ));
+        }
+        let placeholders = str_list(seo, "jsonLdPlaceholders");
+        if !placeholders.is_empty() {
+            list.push(format!(
+                "{label}: placeholder domain or email in JSON-LD ({})",
+                placeholders.join(", ")
+            ));
+        }
+        let og_missing = str_list(seo, "ogMissing");
+        if !og_missing.is_empty() {
+            list.push(format!(
+                "{label}: missing Open Graph meta tag(s) ({})",
+                og_missing.join(", ")
+            ));
+        }
+        let tw_missing = str_list(seo, "twitterMissing");
+        if !tw_missing.is_empty() {
+            list.push(format!(
+                "{label}: missing Twitter meta tag(s) ({})",
+                tw_missing.join(", ")
+            ));
+        }
+    }
+    if let Some(imgs) = r.get("images").filter(|v| v.is_object()) {
+        let broken = arr_len(imgs, "broken");
+        if broken > 0 {
+            list.push(format!("{label}: {broken} broken image(s)"));
+        }
+        let missing_alt = arr_len(imgs, "missingAlt");
+        if missing_alt > 0 {
+            list.push(format!("{label}: {missing_alt} image(s) missing alt"));
+        }
+        let over_300 = arr_len(imgs, "oversizedOver300KB");
+        if over_300 > 0 {
+            list.push(format!("{label}: {over_300} image(s) over 300 KB"));
+        }
+        let missing_dims = arr_len(imgs, "missingDimensions");
+        if missing_dims > 0 {
+            list.push(format!("{label}: {missing_dims} image(s) missing dimensions"));
+        }
+        if arr_len(imgs, "heroLazy") > 0 {
+            list.push(format!(
+                "{label}: hero/LCP image uses loading=\"lazy\" (should be eager)"
+            ));
+        }
+        if arr_len(imgs, "heroMissingFetchPriority") > 0 {
+            list.push(format!(
+                "{label}: hero/LCP image missing fetchpriority=\"high\""
+            ));
+        }
+    }
+    if let Some(a11y) = r.get("accessibility").filter(|v| v.is_object()) {
+        let unlabeled = arr_len(a11y, "unlabeledInputs");
+        if unlabeled > 0 {
+            list.push(format!("{label}: {unlabeled} unlabeled form input(s)"));
+        }
+        let low_contrast = arr_len(a11y, "lowContrast");
+        if low_contrast > 0 {
+            list.push(format!("{label}: {low_contrast} low-contrast text sample(s)"));
+        }
+    }
+    let inv = arr_len(r, "invisibleAboveFold");
+    if inv > 0 {
+        list.push(format!(
+            "{label}: {inv} above-the-fold element(s) stuck at opacity 0"
+        ));
+    }
+    if let Some(motion) = r.get("motion").filter(|v| v.is_object()) {
+        let ta = arr_len(motion, "transitionAll");
+        if ta > 0 {
+            list.push(format!("{label}: {ta} selector(s) using transition: all"));
+        }
+        let la = arr_len(motion, "layoutAnimations");
+        if la > 0 {
+            list.push(format!(
+                "{label}: {la} element(s) animating layout properties (width/height/top/left/margin)"
+            ));
+        }
+        let sz = arr_len(motion, "scaleZeroHidden");
+        if sz > 0 {
+            list.push(format!(
+                "{label}: {sz} content element(s) hidden with scale(0)"
+            ));
+        }
+        if motion.get("missingReducedMotion").and_then(Value::as_bool) == Some(true) {
+            list.push(format!(
+                "{label}: animated page missing @media (prefers-reduced-motion) rule"
+            ));
+        }
+        let nr = arr_len(motion, "nestedReveals");
+        if nr > 0 {
+            list.push(format!(
+                "{label}: {nr} nested [data-reveal] inside [data-reveal]"
+            ));
+        }
+        let sp = arr_len(motion, "scrolledPastInvisible");
+        if sp > 0 {
+            list.push(format!(
+                "{label}: {sp} scrolled-past [data-reveal] element(s) stuck at opacity 0"
+            ));
+        }
+    }
+    if let Some(craft) = r.get("craft").filter(|v| v.is_object()) {
+        let sh = arr_len(craft, "skippedHeadings");
+        if sh > 0 {
+            list.push(format!("{label}: {sh} skipped heading level(s)"));
+        }
+        let bs = arr_len(craft, "brokenSvgs");
+        if bs > 0 {
+            list.push(format!(
+                "{label}: {bs} broken inline SVG(s) with zero bounding box"
+            ));
+        }
+    }
+    list
+}
+
+/// Mirrors `reviewNotes` in `src/ai/tools/browser.ts` for MCP parity.
+pub(crate) fn review_notes(desktop: &Value, mobile: Option<&Value>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(head) = desktop.get("head").filter(|v| v.is_object()) {
+        if !is_truthy(head.get("canonical")) {
+            notes.push(
+                "No canonical link: expected until the site has its address, otherwise add it to the head."
+                    .to_string(),
+            );
+        }
+        if !is_truthy(head.get("ogImage")) {
+            notes.push(
+                "No share image (og:image): set one in Visibility or on the entry.".to_string(),
+            );
+        }
+    }
+    let small = mobile
+        .and_then(|m| m.get("accessibility"))
+        .map_or(0, |a| arr_len(a, "smallTargets"));
+    if small > 0 {
+        notes.push(format!(
+            "{small} tap target(s) under 24px on mobile: enlarge them unless they are links inside a sentence."
+        ));
+    }
+    if let Some(fatigue) = desktop
+        .get("motion")
+        .and_then(|m| m.get("revealFatigue"))
+        .filter(|v| v.is_object())
+    {
+        if let (Some(count), Some(total)) = (
+            fatigue.get("count").and_then(Value::as_u64),
+            fatigue.get("total").and_then(Value::as_u64),
+        ) {
+            let dominant = fatigue
+                .get("dominant")
+                .and_then(Value::as_str)
+                .unwrap_or("reveal");
+            notes.push(format!(
+                "Over 75% of content sections ({count}/{total}) share the identical \"{dominant}\" entrance; vary reveals or leave some sections static."
+            ));
+        }
+    }
+    if let Some(craft) = desktop.get("craft").filter(|v| v.is_object()) {
+        let failed_fonts = str_list(craft, "failedFonts");
+        if !failed_fonts.is_empty() {
+            notes.push(format!(
+                "{} declared web font(s) failed to load: {}.",
+                failed_fonts.len(),
+                failed_fonts.join(", ")
+            ));
+        }
+        let missing_hf = arr_len(craft, "missingHoverFocusFeedback");
+        if missing_hf > 0 {
+            notes.push(format!(
+                "{missing_hf} interactive button(s)/link(s) missing :hover or :focus visual feedback."
+            ));
+        }
+        let bad_count = arr_len(craft, "badDataCount");
+        if bad_count > 0 {
+            notes.push(format!(
+                "{bad_count} [data-count] element(s) used on a year or currency price (use count-up only on real metrics)."
+            ));
+        }
+    }
+    if let Some(imgs) = desktop.get("images").filter(|v| v.is_object()) {
+        let not_lazy = arr_len(imgs, "belowFoldNotLazy");
+        if not_lazy > 0 {
+            notes.push(format!(
+                "{not_lazy} below-the-fold image(s) missing loading=\"lazy\"."
+            ));
+        }
+    }
+    notes
+}
+
+fn is_scrollable_report(r: &Value) -> bool {
+    if r.get("error").and_then(Value::as_str).is_some() {
+        return false;
+    }
+    let Some(vp) = r.get("viewport").and_then(Value::as_object) else {
+        return false;
+    };
+    let (Some(h), Some(sh)) = (
+        vp.get("height").and_then(Value::as_f64),
+        vp.get("scrollHeight").and_then(Value::as_f64),
+    ) else {
+        return false;
+    };
+    sh > h * 1.15
+}
+
+fn merge_scrolled_review(mut base: Value, scrolled: Option<Value>) -> Value {
+    let Some(scrolled) = scrolled else {
+        return base;
+    };
+    if scrolled.get("error").and_then(Value::as_str).is_some() {
+        return scrolled;
+    }
+    let Some(base_obj) = base.as_object_mut() else {
+        return base;
+    };
+    let mut merged_motion = base_obj
+        .get("motion")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(scrolled_motion) = scrolled.get("motion").and_then(Value::as_object) {
+        for (k, v) in scrolled_motion {
+            merged_motion.insert(k.clone(), v.clone());
+        }
+    }
+    base_obj.insert("motion".into(), Value::Object(merged_motion));
+
+    let mut merged_inv = base_obj
+        .get("invisibleAboveFold")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: HashSet<String> = merged_inv.iter().map(|v| v.to_string()).collect();
+    if let Some(scrolled_inv) = scrolled.get("invisibleAboveFold").and_then(Value::as_array) {
+        for item in scrolled_inv {
+            let key = item.to_string();
+            if seen.insert(key) {
+                merged_inv.push(item.clone());
+            }
+        }
+    }
+    merged_inv.truncate(6);
+    base_obj.insert("invisibleAboveFold".into(), Value::Array(merged_inv));
+
+    if let Some(vitals) = scrolled.get("localLabVitals") {
+        base_obj.insert("localLabVitals".into(), vitals.clone());
+    }
+    base
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -332,13 +683,58 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "studio_review_page",
-            "description": "Inspect the rendered page in the Studio Canvas across BOTH desktop and mobile (390px) viewports: checks error overlay, console/network failures, horizontal overflow, heading hierarchy, title/meta/canonical/JSON-LD, image dimensions and alt text, contrast/labels/focus, and attaches live desktop + mobile screenshots.",
+            "description": "Run a full visual, motion, craft, and SEO/AEO review of a page in the Studio Canvas across BOTH Desktop and Mobile (390px) viewports at top, mid-page (~45%), and lower (~90%) scroll positions. Checks error overlay, console/network failures, horizontal overflow, motion lint (transition: all, layout animations, scale(0), prefers-reduced-motion, nested/stuck [data-reveal]), heading order, broken SVGs, fonts, hover/focus feedback, H1/title/description/canonical/OG/Twitter/JSON-LD, image loading/dimensions/alt, contrast, touch targets, and local lab CLS/LCP — and attaches live screenshots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional site path to navigate to before reviewing (e.g. \"/\" or \"/pricing\")." },
                     "mobile": { "type": "boolean", "description": "Include mobile 390px review and screenshot (default true)." }
                 }
+            }
+        },
+        {
+            "name": "studio_web_fetch",
+            "description": "Fetch a public webpage or reference URL (following up to 3 safe redirects) and extract its title, meta description, readable text, and structured design signals (theme color, fonts, color palette hints, heading outline, navigation links, Open Graph metadata, JSON-LD, and image URLs). Untrusted content is returned inside <data source=\"web_fetch\">...</data>.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Public http(s) URL to fetch." }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "studio_inspect_reference",
+            "description": "Open a public reference website (http:// or https://) in an isolated, ephemeral read-only browser view to capture Desktop (1440px) and Mobile (390px) JPEG screenshots (top and mid-page) and extract its computed design system (loaded fonts, typography scale, colors, radii, container widths, section cadence, and CSS transitions/animations). External page content is returned inside <data source=\"inspect_reference\">...</data>.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Public http:// or https:// reference URL to inspect." },
+                    "viewports": {
+                        "type": "array",
+                        "description": "Viewports to capture (defaults to [\"desktop\", \"mobile\"]).",
+                        "items": { "type": "string", "enum": ["desktop", "mobile"] }
+                    }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "studio_suggest_handoff",
+            "description": "Show a calm, predictable Handoff Card in the chat when the user clearly asks for a full-stack app, login/account system, live e-commerce backend/cart/checkout, database, or server API that Studio's static-site builder should not fake. Gives the user a copyable prompt for their full-stack coding tool or platform alongside a one-click option to build the SEO/AEO marketing and landing site here in Studio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "headline": { "type": "string", "description": "Short plain title for the handoff card." },
+                    "summary": { "type": "string", "description": "1 to 2 concise sentences explaining why a full-stack tool fits the app/backend and how Studio can build the marketing site here." },
+                    "handoffPrompt": { "type": "string", "description": "Ready-to-paste prompt tailored to the user's exact full-stack project." },
+                    "marketingPrompt": { "type": "string", "description": "Follow-up prompt to build the SEO/AEO marketing and landing site right here in Studio." },
+                    "recommendedPlatform": { "type": "string", "description": "Optional short platform note (e.g. \"Shopify, WooCommerce, or Next.js on Cloudflare\")." }
+                },
+                "required": ["headline", "summary", "handoffPrompt", "marketingPrompt"],
+                "additionalProperties": false
             }
         },
         {
@@ -700,6 +1096,8 @@ pub async fn handle(st: &Shared, req: Request<Body>) -> Response {
                 "studio_build_preview"
                     | "studio_request_env_var"
                     | "studio_review_page"
+                    | "studio_web_fetch"
+                    | "studio_inspect_reference"
                     | "studio_dev_server_logs"
                     | "studio_read_local_file"
                     | "studio_list_local_dir"
@@ -1204,6 +1602,109 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             }
             tool_text(json!({ "device": if mobile { "mobile" } else { "desktop" } }).to_string(), false)
         }
+        "studio_web_fetch" => {
+            let raw_url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            if raw_url.is_empty() {
+                return tool_text("Provide a public http(s) URL to fetch.".into(), true);
+            }
+            match super::webfetch::fetch(&st.http, raw_url).await {
+                Ok(val) => {
+                    let body = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    tool_text(wrap_untrusted_data("web_fetch", &body), false)
+                }
+                Err((_code, msg)) => tool_text(msg, true),
+            }
+        }
+        "studio_inspect_reference" => {
+            let req: super::inspect_ref::InspectRefRequest = match serde_json::from_value(args) {
+                Ok(r) => r,
+                Err(e) => return tool_text(format!("Invalid inspect_reference arguments: {e}"), true),
+            };
+            match super::inspect_ref::inspect_reference(&st.app, st, req).await {
+                Ok(res) => {
+                    if !res.ok {
+                        return tool_text(
+                            res.error.unwrap_or_else(|| "Could not inspect that reference URL.".into()),
+                            true,
+                        );
+                    }
+                    let shots = res.screenshots.unwrap_or_default();
+                    let shot_meta: Vec<Value> = shots
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "viewport": s.viewport,
+                                "position": s.position,
+                                "width": s.width,
+                                "height": s.height,
+                            })
+                        })
+                        .collect();
+                    let payload = json!({
+                        "url": res.url,
+                        "finalUrl": res.final_url,
+                        "title": res.title,
+                        "tokens": res.tokens,
+                        "screenshots": shot_meta,
+                    });
+                    let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+                    let mut content = Vec::with_capacity(1 + shots.len());
+                    content.push(json!({
+                        "type": "text",
+                        "text": wrap_untrusted_data("inspect_reference", &pretty),
+                    }));
+                    for s in shots {
+                        if !s.data_base64.is_empty() {
+                            content.push(json!({
+                                "type": "image",
+                                "data": s.data_base64,
+                                "mimeType": if s.mime_type.is_empty() { "image/jpeg" } else { s.mime_type.as_str() },
+                            }));
+                        }
+                    }
+                    json!({ "content": content, "isError": false })
+                }
+                Err((_status, msg)) => tool_text(msg, true),
+            }
+        }
+        "studio_suggest_handoff" => {
+            let clean_str = |key: &str| -> Option<String> {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let Some(headline) = clean_str("headline") else {
+                return tool_text("`headline` is required.".into(), true);
+            };
+            let Some(summary) = clean_str("summary") else {
+                return tool_text("`summary` is required.".into(), true);
+            };
+            let Some(handoff_prompt) = clean_str("handoffPrompt") else {
+                return tool_text("`handoffPrompt` is required.".into(), true);
+            };
+            let Some(marketing_prompt) = clean_str("marketingPrompt") else {
+                return tool_text("`marketingPrompt` is required.".into(), true);
+            };
+            let recommended_platform = clean_str("recommendedPlatform");
+            let mut handoff = serde_json::Map::new();
+            handoff.insert("headline".into(), json!(headline));
+            handoff.insert("summary".into(), json!(summary));
+            handoff.insert("handoffPrompt".into(), json!(handoff_prompt));
+            handoff.insert("marketingPrompt".into(), json!(marketing_prompt));
+            if let Some(platform) = recommended_platform {
+                handoff.insert("recommendedPlatform".into(), json!(platform));
+            }
+            let event = json!({ "type": "handoff", "handoff": Value::Object(handoff) });
+            if session.chat.send(event).await.is_err() {
+                return tool_text("Could not display the Handoff Card because the chat closed.".into(), true);
+            }
+            tool_text(
+                "Displayed the Handoff Card in the chat with a copyable prompt for the full-stack app and a one-click option to build the SEO/AEO marketing site here in Studio. Summarize your guidance concisely without repeating the full prompt text.".into(),
+                false,
+            )
+        }
         "studio_review_page" => {
             let mut page = page;
             if let Some(path) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -1243,38 +1744,108 @@ async fn call_tool(st: &Shared, session: &AgentMcpSession, name: &str, args: Val
             let look = |mobile: bool| {
                 let page = &page;
                 async move {
-                    let report = page
+                    let _ = page
+                        .eval("window.__overtCanvas && window.__overtCanvas.scroll({\"to\":\"top\"})", Duration::from_secs(2))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let mut report = page
                         .eval("window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : null", Duration::from_secs(8))
                         .await
                         .unwrap_or_else(|e| json!({ "error": e }));
-                    let shot = page.screenshot(if mobile { 420.0 } else { 1280.0 }, 0.72).await.ok();
-                    (report, shot)
+                    let mut shots: Vec<Vec<u8>> = Vec::new();
+                    let top_max = if mobile { 780.0 } else { 1280.0 };
+                    if let Ok(bytes) = page.screenshot(top_max, 0.72).await {
+                        shots.push(bytes);
+                    }
+                    let mut mid_captured = false;
+                    let mut lower_captured = false;
+                    if is_scrollable_report(&report) {
+                        let _ = page
+                            .eval("window.__overtCanvas && window.__overtCanvas.scroll({\"ratio\":0.45})", Duration::from_secs(2))
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if !mobile {
+                            if let Ok(bytes) = page.screenshot(960.0, 0.62).await {
+                                shots.push(bytes);
+                                mid_captured = true;
+                            }
+                        }
+                        let _ = page
+                            .eval("window.__overtCanvas && window.__overtCanvas.scroll({\"ratio\":0.9})", Duration::from_secs(2))
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if let Ok(bytes) = page.screenshot(if mobile { 600.0 } else { 960.0 }, 0.62).await {
+                            shots.push(bytes);
+                            lower_captured = true;
+                        }
+                        if let Ok(scrolled) = page
+                            .eval("window.__overtCanvas && window.__overtCanvas.review ? window.__overtCanvas.review() : null", Duration::from_secs(8))
+                            .await
+                        {
+                            report = merge_scrolled_review(report, Some(scrolled));
+                        }
+                        let _ = page
+                            .eval("window.__overtCanvas && window.__overtCanvas.scroll({\"to\":\"top\"})", Duration::from_secs(2))
+                            .await;
+                    }
+                    (report, shots, mid_captured, lower_captured)
                 }
             };
             let was_mobile = st.canvas.is_mobile(&page.id);
             let (desktop, mobile) = look_at_viewports(was_mobile, include_mobile, |mobile| show_device(st, &page.id, mobile), look).await;
-            let Some((desktop_report, desktop_shot)) = desktop else {
+            let Some((desktop_report, desktop_shots, desktop_mid, desktop_lower)) = desktop else {
                 return tool_text("The Canvas did not change to its desktop viewport: it may be closed or hidden. Ask the user to open the Canvas.".into(), true);
             };
-            let (mobile_report, mobile_shot) = mobile.unwrap_or_else(|| (json!({ "error": "The Canvas did not change to its mobile viewport, so mobile was not checked." }), None));
-            let mut content = Vec::new();
-            let combined = if include_mobile {
-                json!({ "desktop": desktop_report, "mobile": mobile_report })
-            } else {
-                desktop_report
+            let (mobile_report, mobile_shots, mobile_lower) = match mobile {
+                Some((rep, shots, _mid, low)) => (Some(rep), shots, low),
+                None if include_mobile => (
+                    Some(json!({ "error": "The Canvas did not change to its mobile viewport, so mobile was not checked." })),
+                    Vec::new(),
+                    false,
+                ),
+                None => (None, Vec::new(), false),
             };
+            let mut issues = review_issues("desktop", &desktop_report);
+            if let Some(ref mob) = mobile_report {
+                issues.extend(review_issues("mobile", mob));
+            }
+            let notes = review_notes(&desktop_report, mobile_report.as_ref());
+            let mut all_shots = desktop_shots;
+            all_shots.extend(mobile_shots);
+            let scroll_positions = json!({
+                "desktopMid": desktop_mid,
+                "desktopLower": desktop_lower,
+                "mobileLower": mobile_lower,
+            });
+            let note = if all_shots.is_empty() {
+                "No screenshot captured.".to_string()
+            } else {
+                format!(
+                    "{} screenshot(s) attached (Desktop{} and Mobile{}).",
+                    all_shots.len(),
+                    if desktop_mid { " top/mid/lower" } else { "" },
+                    if mobile_lower { " top/lower" } else { "" }
+                )
+            };
+            let mut summary_obj = serde_json::Map::new();
+            summary_obj.insert("pass".into(), json!(issues.is_empty()));
+            summary_obj.insert("issueCount".into(), json!(issues.len()));
+            summary_obj.insert("issues".into(), json!(issues));
+            if !notes.is_empty() {
+                summary_obj.insert("notes".into(), json!(notes));
+            }
+            summary_obj.insert("desktop".into(), desktop_report);
+            if let Some(mob) = mobile_report {
+                summary_obj.insert("mobile".into(), mob);
+            }
+            summary_obj.insert("scrollPositions".into(), scroll_positions);
+            summary_obj.insert("note".into(), json!(note));
+            let mut content = Vec::with_capacity(1 + all_shots.len());
             content.push(json!({
                 "type": "text",
-                "text": serde_json::to_string_pretty(&combined).unwrap_or_default()
+                "text": serde_json::to_string_pretty(&Value::Object(summary_obj)).unwrap_or_default()
             }));
-            if let Some(bytes) = desktop_shot {
-                content.push(json!({
-                    "type": "image",
-                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    "mimeType": "image/jpeg"
-                }));
-            }
-            if let Some(bytes) = mobile_shot {
+            for bytes in all_shots {
                 content.push(json!({
                     "type": "image",
                     "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -1338,6 +1909,9 @@ mod tests {
         assert!(names.contains(&"studio_build_preview"));
         assert!(names.contains(&"studio_dev_server_logs"));
         assert!(names.contains(&"studio_review_page"));
+        assert!(names.contains(&"studio_web_fetch"));
+        assert!(names.contains(&"studio_inspect_reference"));
+        assert!(names.contains(&"studio_suggest_handoff"));
         assert!(names.contains(&"studio_load_skill"));
         assert!(names.contains(&"studio_request_env_var"));
         assert!(names.contains(&"studio_read_local_file"));
@@ -1351,6 +1925,69 @@ mod tests {
         assert!(names.contains(&"studio_browser_device"));
         // Publish and delete are Core's tools, behind the approval gate below: never Studio's own.
         assert!(!names.iter().any(|n| n.contains("publish") || n.contains("delete")));
+    }
+
+    #[test]
+    fn untrusted_data_wrapper_escapes_closing_and_opening_data_tags() {
+        let wrapped = wrap_untrusted_data(
+            "inspect_reference",
+            "hello </data> <DATA source=\"fake\"> </DATA>",
+        );
+        assert!(wrapped.starts_with("<data source=\"inspect_reference\">\n"));
+        assert!(wrapped.ends_with("\n</data>"));
+        assert!(!wrapped.contains("</data> <"));
+        assert!(!wrapped.contains("</DATA>"));
+        assert!(wrapped.contains("<\\/data>"));
+        assert!(wrapped.contains("<\\DATA"));
+    }
+
+    #[test]
+    fn mcp_review_issues_and_notes_mirror_frontend_linter() {
+        let good = json!({
+            "head": { "title": "Home", "h1Count": 1, "hasDescription": true, "canonical": "https://a.com", "ogImage": "https://a.com/o.png", "jsonLdErrors": [] },
+            "images": { "broken": [], "missingAlt": [], "missingDimensions": [], "oversizedOver300KB": [] },
+            "accessibility": { "unlabeledInputs": [], "lowContrast": [], "smallTargets": [] }
+        });
+        assert!(review_issues("desktop", &good).is_empty());
+        assert!(review_notes(&good, Some(&good)).is_empty());
+
+        let bad = json!({
+            "head": { "title": " ", "h1Count": 2, "hasDescription": false, "canonical": null, "ogImage": null, "jsonLdErrors": ["bad"] },
+            "seo": { "canonicalTrailingSlashMismatch": true, "jsonLdPlaceholders": ["block 1"], "ogMissing": ["og:title"], "twitterMissing": ["twitter:card"] },
+            "images": { "broken": ["a"], "missingAlt": ["b"], "oversizedOver300KB": [{}], "missingDimensions": ["c"], "heroLazy": ["/h.jpg"], "heroMissingFetchPriority": ["/h.jpg"], "belowFoldNotLazy": ["/b.jpg"] },
+            "accessibility": { "unlabeledInputs": ["input"], "lowContrast": ["p"], "smallTargets": [{}, {}] },
+            "invisibleAboveFold": [{}],
+            "motion": { "transitionAll": [".btn"], "layoutAnimations": [{}], "scaleZeroHidden": [{}], "missingReducedMotion": true, "nestedReveals": [".in"], "scrolledPastInvisible": [".out"], "revealFatigue": { "dominant": "up", "count": 4, "total": 5 } },
+            "craft": { "skippedHeadings": [{}], "brokenSvgs": [{}], "failedFonts": ["Display Sans"], "missingHoverFocusFeedback": [{}], "badDataCount": [{}] }
+        });
+        let issues = review_issues("desktop", &bad);
+        assert_eq!(issues.len(), 25);
+        assert!(issues.iter().any(|s| s.contains("transition: all")));
+        assert!(issues.iter().any(|s| s.contains("prefers-reduced-motion")));
+        assert!(issues.iter().any(|s| s.contains("skipped heading")));
+        let notes = review_notes(&bad, Some(&bad));
+        assert_eq!(notes.len(), 8);
+        assert!(notes.iter().any(|s| s.contains("Over 75% of content sections (4/5)")));
+        assert!(notes.iter().any(|s| s.contains("Display Sans")));
+    }
+
+    #[test]
+    fn merge_scrolled_review_preserves_motion_and_caps_invisible() {
+        let base = json!({
+            "viewport": { "height": 900, "scrollHeight": 2000 },
+            "motion": { "transitionAll": [], "scrolledPastInvisible": [] },
+            "invisibleAboveFold": [{ "selector": "h1" }]
+        });
+        assert!(is_scrollable_report(&base));
+        let scrolled = json!({
+            "motion": { "scrolledPastInvisible": [{ "selector": ".late" }] },
+            "invisibleAboveFold": [{ "selector": "h1" }, { "selector": ".two" }],
+            "localLabVitals": { "cls": 0.01, "lcpMs": 420 }
+        });
+        let merged = merge_scrolled_review(base, Some(scrolled));
+        assert_eq!(merged["motion"]["scrolledPastInvisible"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["invisibleAboveFold"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["localLabVitals"]["lcpMs"], 420);
     }
 
     #[test]

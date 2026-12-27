@@ -1028,8 +1028,88 @@
   justify-self: start;
 }
 .steps > .approval,
-.steps > .secret {
+.steps > .secret,
+.steps > .handoff-card {
   margin-top: 10px;
+}
+
+/* Predictable On-Device AI Handoff Card */
+.handoff-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  margin: 4px 0;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pop);
+  background: var(--bg-bubble);
+}
+.handoff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.handoff-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.handoff-summary {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--fs-secondary);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.handoff-agent-note {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--fs-small);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.handoff-platform {
+  margin: -4px 0 0;
+  color: var(--ink-muted);
+  font-size: var(--fs-small);
+  line-height: 1.4;
+}
+.handoff-prompt {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 96px;
+  max-height: 220px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: var(--fs-secondary);
+  line-height: 1.45;
+  resize: vertical;
+  transition: border-color var(--dur) var(--ease);
+}
+.handoff-prompt:hover {
+  border-color: var(--input-line-hover);
+}
+.handoff-prompt:focus,
+.handoff-prompt:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+}
+.handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 /* At the end of a turn that changed entries: "Edited 2 pages", each with its words, View changes. */

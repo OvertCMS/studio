@@ -5,7 +5,7 @@ export const seoAndAeo: Skill = {
   id: "seo-and-aeo",
   title: "Search, SEO and AI visibility",
   summary: "Use when writing titles, descriptions, JSON-LD structured data, sitemaps or llms.txt.",
-  body: `Engineer every static page for search engines and AI answer engines out of the box. Combine OvertCMS Core Visibility with complete semantic HTML, canonical URLs, Open Graph cards, and one escaped JSON-LD @graph per page.
+  body: `Engineer every static page for search engines and AI answer engines out of the box. Combine OvertCMS Core Visibility with complete semantic HTML, canonical URLs, Open Graph cards, Twitter cards, and one escaped JSON-LD @graph per page.
 
 ## Read first
 1. Check the digest's Core status block or call get_visibility to inspect allowIndexing, titleTemplate, defaultDescription, defaultOgImageUrl, robots, sitemap, RSS, llms.txt, llms-full.txt, crawlerPolicy, and per-model rules.
@@ -36,23 +36,23 @@ const articleLd = {
 \`\`\`
 
 - Core's Visibility already supplies Organization (or Person) and WebSite, and SeoHead adds WebPage: add only the page's own entity. Article or BlogPosting for posts; Product with offers { price, priceCurrency, availability } for goods; SoftwareApplication with applicationCategory, operatingSystem and offers for apps; FAQPage with mainEntity Question/acceptedAnswer for visible questions; BreadcrumbList via Breadcrumbs.astro.
-- Mark up only facts visibly shown on the page. Never invent ratings, review counts, prices, or FAQ items.
+- Mark up only facts visibly shown on the page. Never invent ratings, review counts, prices, or FAQ items, and never leave placeholder domains or emails such as example.com or .test in JSON-LD or meta tags.
 
 ## Sitemap, robots, RSS, and AI discovery
-- Core's /delivery/v1/sitemap.xml lists published CMS entries only — static code-only routes (/, /pricing, /contact) are NOT in Core's sitemap automatically. Always add every indexable static Astro page to STATIC_ROUTES in src/pages/sitemap.xml.ts.
-- Never replace a disabled Core artifact (404) with an empty placeholder file: keep the starter's 404 pass-through in sitemap.xml.ts, rss.xml.ts, llms.txt.ts, and llms-full.txt.ts.
-- Treat llms.txt and llms-full.txt as helpful machine-readable summaries, never as guaranteed ranking factors; do not promise rich results or AI citations.
+- Core's /delivery/v1/sitemap.xml lists published CMS entries only — static code-only routes (/, /pricing, /contact) are NOT in Core's sitemap automatically. Always add every indexable built static HTML route to STATIC_ROUTES in src/pages/sitemap.xml.ts.
+- Never replace a disabled Core artifact (404) with an empty placeholder file: keep the starter's 404 pass-through in sitemap.xml.ts, rss.xml.ts, llms.txt.ts, and llms-full.txt.ts, and ensure robots.txt never disallows / while indexing is enabled.
+- Treat llms.txt and llms-full.txt as helpful machine-readable summaries when enabled, never as guaranteed ranking factors; do not promise rich results or AI citations.
 
 ## On-page SEO, AEO, and hreflang
-- Exactly one H1 per page matching the visible topic, followed by strict H2 and H3 hierarchy inside header, nav, main, article, and footer landmarks.
-- Answer-first prose: put the direct, factual answer in the first sentence under each question-shaped heading, followed by evidence, dates, and sources.
+- Exactly one H1 per page matching the visible topic, followed by strict H2 and H3 hierarchy (never skip heading levels) inside header, nav, main, article, and footer landmarks.
+- Answer-first prose: put the direct, factual answer in the first sentence under each question-shaped heading, followed by concrete evidence, dates, and definitions so answer engines can extract clean facts.
 - Output rel="alternate" hreflang links only for translations that are actually published, always bidirectional, plus x-default pointing to the default locale (localization).
 - Call update_visibility to configure titleTemplate, defaultDescription, aeo.summary (2 to 4 plain factual sentences), and per-collection sitemap/llms inclusion (exclude utility collections). Confirm with preview_visibility_artifact.
 - Whenever a published URL changes, add a 301 redirect via create_redirect (site-architecture-and-navigation).
 
 ## Verify
-- Call review_page to confirm exactly one H1, title, meta description, canonical, og:image, and zero JSON-LD parse errors. Run build_preview after head or route changes: its problems list names missing or repeated titles and pages the sitemap leaves out.
+- Call review_page to confirm exactly one H1, strict heading order, title, meta description, canonical matching trailingSlash: "never", OG and Twitter tags, and zero JSON-LD parse errors. Run build_preview after head or route changes: its problems list names missing or repeated titles, placeholder domains, and HTML routes omitted from sitemap.xml.
 
 ## Never
-- Emit unescaped JSON.stringify() inside script tags, hardcode localhost/127.0.0.1 in canonicals or OG images, or turn off allowIndexing without explicit user confirmation.`,
+- Emit unescaped JSON.stringify() inside script tags, hardcode localhost/127.0.0.1 in canonicals or OG images, leave example.com/.test placeholders, or turn off allowIndexing without explicit user confirmation.`,
 };

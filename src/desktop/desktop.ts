@@ -81,6 +81,25 @@ export interface LocalDirListResult {
   truncated: boolean;
 }
 
+export interface InspectReferenceScreenshot {
+  viewport: "desktop" | "mobile";
+  position: "top" | "mid";
+  mimeType: "image/jpeg";
+  dataBase64: string;
+  width: number;
+  height: number;
+}
+
+export interface InspectReferenceResult {
+  ok: boolean;
+  url: string;
+  finalUrl?: string;
+  title?: string;
+  error?: string;
+  tokens?: Record<string, unknown>;
+  screenshots?: InspectReferenceScreenshot[];
+}
+
 let info: DesktopInfo | null = null;
 
 /** Reads `desktop` from Studio's config: set when the app serves Studio. */
@@ -152,6 +171,11 @@ export const desktop = {
     }),
   setBusy: (busy: boolean) => call<{ ok: boolean; busy: boolean }>("/busy", { method: "POST", body: JSON.stringify({ busy }) }),
   openExternal: (url: string) => call<{ ok: boolean }>("/open-external", { method: "POST", body: JSON.stringify({ url }) }),
+  inspectReference: (req: { url: string; viewports?: ("desktop" | "mobile")[] }) =>
+    call<InspectReferenceResult>("/inspect-reference", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
   templates: () =>
     call<{
       templates: Array<{

@@ -99,6 +99,8 @@ export interface WebFetchDesignSignals {
   colors?: string[];
   headings?: string[];
   navLinks?: string[];
+  og?: Record<string, string>;
+  jsonLd?: unknown[];
   images?: Array<{ url: string; alt?: string }>;
 }
 

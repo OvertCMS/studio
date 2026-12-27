@@ -4,7 +4,9 @@ import { clearDraft, loadDraft, saveDraft } from "../src/ai/drafts";
 import { ChatRuntime, type LoopDeps } from "../src/ai/runtime";
 import { detectPastedSecrets, replaceSecretWithPlaceholder } from "../src/ai/secretDetect";
 import { cleanSpokenTranscript, encodeWav16k } from "../src/ai/speech";
-import { MCP_CAPABLE_CLI_AGENTS } from "../src/ai/providers/agent";
+import { BUILD_BRIEF, RULES } from "../src/ai/context";
+import { buildAgentSystem, MCP_CAPABLE_CLI_AGENTS } from "../src/ai/providers/agent";
+import * as desktopModule from "../src/desktop/desktop";
 import { loadThread, newThread, saveThread, searchChats } from "../src/ai/threads";
 import { ProviderError, type AssistantTurn, type ProviderConfig, type ProviderRequest, type StreamEvent } from "../src/ai/types";
 import { Store } from "../src/lib/store";
@@ -366,5 +368,37 @@ describe("voice cleanup, WAV encoding, and Antigravity MCP parity", () => {
     expect(String.fromCharCode(...wav.slice(0, 4))).toBe("RIFF");
     expect(wav.length).toBeGreaterThan(44);
     expect(MCP_CAPABLE_CLI_AGENTS.has("antigravity")).toBe(true);
+  });
+});
+
+describe("M4 prompt contracts and MCP tool parity", () => {
+  it("RULES and BUILD_BRIEF enforce docs/DESIGN.md, two-stage scope guardrail, and non-commerce embed examples", () => {
+    expect(RULES).toContain("docs/DESIGN.md");
+    expect(RULES).toContain("inspect_reference");
+    expect(RULES).toContain("suggest_handoff");
+    expect(RULES).toContain("Can an honest, working static site fulfill this?");
+    expect(RULES).toContain("Cal.com embed ID");
+    expect(RULES).not.toContain("Stripe publishable key");
+
+    expect(BUILD_BRIEF).toContain("docs/DESIGN.md");
+    expect(BUILD_BRIEF).toContain("inspect_reference");
+    expect(BUILD_BRIEF).toContain("src/styles/motion.css");
+  });
+
+  it("buildAgentSystem maps web_fetch, inspect_reference, and suggest_handoff for MCP CLIs", () => {
+    vi.spyOn(desktopModule, "desktopInfo").mockReturnValue({
+      version: "1.0.0",
+      platform: "macos",
+      connection: { id: "local", kind: "core", name: "Local", builtin: true, coreUrl: "http://127.0.0.1:47825", workspaceDir: "/tmp/site" },
+      devServer: true,
+      localCore: true,
+      cloud: null,
+    });
+    const sys = buildAgentSystem("BASE", "claude");
+    expect(sys).toContain("studio_web_fetch");
+    expect(sys).toContain("studio_inspect_reference");
+    expect(sys).toContain("studio_suggest_handoff");
+    expect(sys).toContain("docs/DESIGN.md");
+    expect(sys).toContain("Can an honest, working static site fulfill this?");
   });
 });

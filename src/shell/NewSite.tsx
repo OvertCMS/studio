@@ -285,7 +285,7 @@ export function NewSiteDialog({ onClose }: { onClose: () => void }) {
           </FieldShell>
         )}
         <FieldShell label="Name" htmlFor="new-site-name">
-          <input id="new-site-name" className="input" value={name} maxLength={120} autoFocus autoComplete="off" onChange={(e) => setName(e.target.value)} data-new-site-name="" />
+          <input id="new-site-name" className="input" value={name} maxLength={120} autoFocus autoComplete="off" placeholder="e.g. Studio site, landing page, or blog" onChange={(e) => setName(e.target.value)} data-new-site-name="" />
         </FieldShell>
         <FieldShell label={creatingNewProject ? "Address" : "Short name"} htmlFor="new-site-slug" aside="Optional" error={slugError}>
           <div className="input-group">

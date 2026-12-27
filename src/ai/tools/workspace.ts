@@ -339,7 +339,7 @@ export const buildPreviewTool: ToolDef = {
 export const webFetchTool: ToolDef = {
   name: "web_fetch",
   tier: "read",
-  description: "Fetch a public webpage or reference URL and extract its title, meta description, readable text, and structured design signals (theme color, fonts, color palette hints, heading outline, navigation links, and image URLs). Use whenever the person shares a link for design inspiration, brand context, or reference.",
+  description: "Fetch a public webpage or reference URL (following up to 3 safe redirects) and extract its title, meta description, readable text, and structured design signals (theme color, fonts, color palette hints, heading outline, navigation links, Open Graph metadata, JSON-LD, and image URLs). Use whenever the person shares a link for design inspiration, brand context, or reference.",
   input_schema: obj({ url: str("Public http(s) URL to fetch.") }, ["url"]),
   allowed: (u) => Boolean(u),
   unfit: noWorkspace,
@@ -355,7 +355,16 @@ export const webFetchTool: ToolDef = {
     if (!/^https?:\/\//i.test(raw)) throw new ToolError("Provide a valid public http(s) URL.");
     const res = await runWorkspace(() => workspaceApi.webFetch(raw));
     return {
-      output: res,
+      output: {
+        url: res.url,
+        status: res.status,
+        contentType: res.contentType,
+        title: res.title,
+        description: res.description,
+        ...(res.design ? { design: res.design } : {}),
+        text: res.text,
+        truncated: res.truncated,
+      },
       summary: `Fetched ${res.title || new URL(res.url).host}`,
     };
   },

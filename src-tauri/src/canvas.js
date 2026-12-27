@@ -787,7 +787,10 @@
     const doc = document.scrollingElement || document.documentElement;
     if (t.to === "top") scrollTo({ top: 0, behavior: "instant" });
     else if (t.to === "bottom") scrollTo({ top: doc.scrollHeight, behavior: "instant" });
-    else scrollBy({ top: Number(t.y || 0) || innerHeight * 0.8 * (t.direction === "up" ? -1 : 1), left: Number(t.x || 0), behavior: "instant" });
+    else if (typeof t.ratio === "number" && Number.isFinite(t.ratio)) {
+      const maxY = Math.max(0, doc.scrollHeight - innerHeight);
+      scrollTo({ top: Math.round(maxY * Math.max(0, Math.min(1, t.ratio))), behavior: "instant" });
+    } else scrollBy({ top: Number(t.y || 0) || innerHeight * 0.8 * (t.direction === "up" ? -1 : 1), left: Number(t.x || 0), behavior: "instant" });
     return `Scrolled to ${Math.round(scrollY)} of ${doc.scrollHeight - innerHeight}`;
   }
   /** Settled: loaded, nothing fetching, the page not changing, for `quiet` ms. */
@@ -1446,7 +1449,31 @@
     return null;
   }
 
-  /** Comprehensive visual, SEO, accessibility, overflow, image, and local-lab perf review of the current page. */
+  const LAYOUT_PROPS = new Set([
+    "width", "height", "top", "left", "right", "bottom",
+    "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+  ]);
+  const PLACEHOLDER_RE = /(?:^|[@./\s"'])(?:example\.(?:com|org|net)|[a-z0-9-]+\.(?:test|example))(?:$|[:/?#\s"'])/i;
+  const maxDurMs = (s) => {
+    if (!s) return 0;
+    let max = 0;
+    for (const part of String(s).split(",")) {
+      const p = part.trim();
+      const n = parseFloat(p);
+      if (!Number.isFinite(n) || n <= 0) continue;
+      max = Math.max(max, p.endsWith("ms") ? n : n * 1000);
+    }
+    return max;
+  };
+  const hasPlaceholderText = (val) => {
+    if (typeof val === "string") return PLACEHOLDER_RE.test(val);
+    if (isArray(val)) return val.some(hasPlaceholderText);
+    if (val && typeof val === "object") return keysOf(val).some((k) => hasPlaceholderText(val[k]));
+    return false;
+  };
+
+  /** Comprehensive visual, SEO/AEO, accessibility, overflow, motion, craft, image, and local-lab perf review of the current page. */
   function review() {
     const doc = document.documentElement;
     const vw = innerWidth;
@@ -1455,7 +1482,7 @@
     if (scrollW > vw + 1) {
       let worstRight = vw;
       for (const el of document.querySelectorAll("body *")) {
-        if (reflectApply(setHas, SKIP, [el.tagName]) || el.id === "overt-canvas-pick" || hidden(el)) continue;
+        if (reflectApply(setHas, SKIP, [el.tagName]) || el.id === "overt-canvas-pick" || el.id === "overt-agent-cursor" || hidden(el)) continue;
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.right > worstRight + 1) {
           worstRight = r.right;
@@ -1472,9 +1499,24 @@
     const h1s = [...document.querySelectorAll("h1")].filter((el) => !hidden(el));
     const jsonLdScripts = [...document.querySelectorAll('script[type="application/ld+json"]')];
     const jsonLdErrors = [];
+    const jsonLdPlaceholders = [];
+    let jsonLdHasGraph = false;
+    let jsonLdMissingGraph = false;
     for (let i = 0; i < jsonLdScripts.length; i++) {
+      const rawLd = jsonLdScripts[i].textContent || "";
+      if (/[<>]/.test(rawLd)) {
+        jsonLdErrors.push(`block ${i + 1}: unescaped < or > inside JSON-LD script`);
+      }
       try {
-        parseJson(jsonLdScripts[i].textContent || "");
+        const parsed = parseJson(rawLd);
+        if (parsed && typeof parsed === "object" && isArray(parsed["@graph"]) && parsed["@graph"].length > 0) {
+          jsonLdHasGraph = true;
+        } else if (parsed) {
+          jsonLdMissingGraph = true;
+        }
+        if (hasPlaceholderText(parsed)) {
+          jsonLdPlaceholders.push(`block ${i + 1}`);
+        }
       } catch (err) {
         jsonLdErrors.push(`block ${i + 1}: ${err && err.message ? err.message : "invalid JSON"}`);
       }
@@ -1483,6 +1525,25 @@
     const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute("href") || "";
     const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute("content") || "";
     const robots = document.querySelector('meta[name="robots"]')?.getAttribute("content") || "";
+
+    let canonicalTrailingSlashMismatch = false;
+    if (canonical) {
+      try {
+        const cu = new URL(canonical, location.href);
+        if (cu.pathname !== "/" && cu.pathname.endsWith("/")) canonicalTrailingSlashMismatch = true;
+      } catch {
+        if (canonical !== "/" && canonical.endsWith("/")) canonicalTrailingSlashMismatch = true;
+      }
+    }
+    const metaVal = (attr, name) => (document.querySelector(`meta[${attr}="${name}"]`)?.getAttribute("content") || "").trim();
+    const ogMissing = [];
+    for (const prop of ["og:title", "og:description", "og:type"]) {
+      if (!metaVal("property", prop)) ogMissing.push(prop);
+    }
+    const twitterMissing = [];
+    for (const name of ["twitter:card", "twitter:title"]) {
+      if (!metaVal("name", name)) twitterMissing.push(name);
+    }
 
     const resSizes = new Map();
     try {
@@ -1499,6 +1560,10 @@
     const missingDimensions = [];
     const brokenImages = [];
     const oversizedImages = [];
+    const heroLazy = [];
+    const heroMissingFetchPriority = [];
+    const belowFoldNotLazy = [];
+    let checkedHeroLcp = false;
     for (const img of document.querySelectorAll("img")) {
       if (hidden(img)) continue;
       const src = img.currentSrc || img.getAttribute("src") || "";
@@ -1510,6 +1575,22 @@
       if (img.complete && img.naturalWidth === 0) brokenImages.push(clip(src, 120));
       const bytes = resSizes.get(src);
       if (bytes && bytes > 300 * 1024) oversizedImages.push({ src: clip(src, 120), kb: Math.round(bytes / 1024) });
+
+      const r = img.getBoundingClientRect();
+      const pageTop = r.top + scrollY;
+      const inChrome = Boolean(img.closest("header, nav, footer"));
+      const isSubstantial = r.width >= 150 && r.height >= 100;
+      if (!inChrome && isSubstantial) {
+        const loading = (img.getAttribute("loading") || "").toLowerCase();
+        const fp = (img.getAttribute("fetchpriority") || "").toLowerCase();
+        if (!checkedHeroLcp && pageTop < innerHeight && r.bottom + scrollY > 0) {
+          checkedHeroLcp = true;
+          if (loading === "lazy") heroLazy.push(clip(src, 120));
+          if (fp !== "high") heroMissingFetchPriority.push(clip(src, 120));
+        } else if (pageTop >= innerHeight) {
+          if (loading !== "lazy") belowFoldNotLazy.push(clip(src, 120));
+        }
+      }
     }
 
     const unlabeledInputs = [];
@@ -1556,6 +1637,276 @@
       }
     }
 
+    // ------------------------------------------------------------------ Motion & Craft Linter
+    let hasReducedMotionRule = false;
+    let hasStyleAnimations = false;
+    let readableRuleCount = 0;
+    const layoutKeyframeNames = new Set();
+    const cssTransitionAll = [];
+    const hoverSelectors = [];
+    const focusSelectors = [];
+    const collectHoverFocus = (selText, list) => {
+      for (const raw of selText.split(",")) {
+        const cleaned = raw
+          .replace(/::?(?:before|after|hover|focus-visible|focus-within|focus|active)\b/gi, "")
+          .trim();
+        list.push(cleaned || "*");
+      }
+    };
+    const walkRules = (rules, inReducedMotion, parentSel = "") => {
+      for (const rule of rules) {
+        readableRuleCount++;
+        if (rule.style && typeof rule.selectorText === "string") {
+          const rawSel = rule.selectorText;
+          const sel = parentSel
+            ? rawSel
+                .split(",")
+                .map((s) => {
+                  const t = s.trim();
+                  const p = parentSel.includes(",") ? `:is(${parentSel})` : parentSel;
+                  return t.includes("&") ? t.replace(/&/g, p) : `${p} ${t}`;
+                })
+                .join(", ")
+            : rawSel;
+          if (/overt-canvas-pick|overt-agent-cursor|astro-dev-toolbar/.test(sel)) continue;
+          if (/:hover\b/i.test(sel)) collectHoverFocus(sel, hoverSelectors);
+          if (/:focus(?:-visible|-within)?\b/i.test(sel)) collectHoverFocus(sel, focusSelectors);
+          if (!inReducedMotion) {
+            const tp = (rule.style.transitionProperty || "").toLowerCase();
+            const tdRaw = (rule.style.transitionDuration || "").trim();
+            const td = maxDurMs(tdRaw);
+            const tdActive = td > 0 || (Boolean(tdRaw) && tdRaw !== "0s" && tdRaw !== "0ms");
+            const an = (rule.style.animationName || "").toLowerCase();
+            const adRaw = (rule.style.animationDuration || "").trim();
+            const ad = maxDurMs(adRaw);
+            const adActive = ad > 0 || (Boolean(adRaw) && adRaw !== "0s" && adRaw !== "0ms");
+            if (tdActive && tp.split(",").some((p) => p.trim() === "all")) {
+              cssTransitionAll.push(clip(sel, 80));
+            }
+            if (tdActive || (an && an !== "none" && adActive)) {
+              hasStyleAnimations = true;
+            }
+          }
+          if (rule.cssRules && rule.cssRules.length) {
+            walkRules(rule.cssRules, inReducedMotion, sel);
+          }
+        } else if (rule.cssRules && typeof rule.name === "string") {
+          hasStyleAnimations = true;
+          let touchesLayout = false;
+          for (const kf of rule.cssRules) {
+            if (!kf.style) continue;
+            for (const lp of LAYOUT_PROPS) {
+              if (kf.style.getPropertyValue(lp)) {
+                touchesLayout = true;
+                break;
+              }
+            }
+            if (touchesLayout) break;
+          }
+          if (touchesLayout) layoutKeyframeNames.add(rule.name);
+        } else if (rule.cssRules) {
+          const cond = rule.conditionText || rule.media?.mediaText || "";
+          const isReduced = inReducedMotion || /prefers-reduced-motion/i.test(cond);
+          if (/prefers-reduced-motion/i.test(cond)) hasReducedMotionRule = true;
+          if (rule.cssRules.length) walkRules(rule.cssRules, isReduced, parentSel);
+        }
+      }
+    };
+    for (const sheet of document.styleSheets) {
+      const ownerId = sheet.ownerNode && sheet.ownerNode.id;
+      if (ownerId && ownerId.startsWith("overt-")) continue;
+      try {
+        if (sheet.cssRules) walkRules(sheet.cssRules, false);
+      } catch {
+        // Cross-origin stylesheet cannot be inspected.
+      }
+    }
+
+    const transitionAllSet = new Set(cssTransitionAll);
+    const layoutAnimations = [];
+    const scaleZeroHidden = [];
+    let hasComputedAnimations = false;
+    const allBodyEls = [...document.querySelectorAll("body *")];
+    for (const el of allBodyEls) {
+      if (reflectApply(setHas, SKIP, [el.tagName]) || el.id === "overt-canvas-pick" || el.id === "overt-agent-cursor") continue;
+      if (el.closest("#overt-canvas-pick, astro-dev-toolbar")) continue;
+      const cs = getComputedStyle(el);
+      const td = maxDurMs(cs.transitionDuration);
+      const ad = maxDurMs(cs.animationDuration);
+      if (td > 0) {
+        hasComputedAnimations = true;
+        const props = cs.transitionProperty.split(",").map((p) => p.trim().toLowerCase());
+        if (props.includes("all")) transitionAllSet.add(cssPath(el));
+        if (props.some((p) => LAYOUT_PROPS.has(p))) {
+          layoutAnimations.push({ selector: cssPath(el), property: props.filter((p) => LAYOUT_PROPS.has(p)).join(", ") });
+        }
+      }
+      if (ad > 0 && cs.animationName && cs.animationName !== "none") {
+        hasComputedAnimations = true;
+        for (const animName of cs.animationName.split(",")) {
+          const trimmed = animName.trim();
+          if (layoutKeyframeNames.has(trimmed)) {
+            layoutAnimations.push({ selector: cssPath(el), animation: trimmed });
+          }
+        }
+      }
+      // Detect scale(0) hiding real visible content (not aria-hidden/hidden/sr-only/closed details).
+      if (!el.hidden && el.getAttribute("aria-hidden") !== "true" && !el.closest("[hidden], [aria-hidden='true'], details:not([open]), .sr-only")) {
+        if (cs.display !== "none" && cs.visibility !== "hidden") {
+          const isZeroScale = cs.scale === "0" || cs.transform === "matrix(0, 0, 0, 0, 0, 0)" || /^matrix3d\(\s*0\s*,/.test(cs.transform);
+          if (isZeroScale && (one(el.textContent || "").length > 0 || el.querySelector("img"))) {
+            scaleZeroHidden.push({ selector: cssPath(el), text: clip(one(el.textContent || ""), 50) });
+          }
+        }
+      }
+    }
+
+    const nestedReveals = [];
+    const scrolledPastInvisible = [];
+    for (const el of document.querySelectorAll("[data-reveal]")) {
+      if (el.parentElement?.closest("[data-reveal]")) {
+        nestedReveals.push(cssPath(el));
+      }
+      if (!hidden(el) && el.getAttribute("aria-hidden") !== "true") {
+        const r = el.getBoundingClientRect();
+        // Element was scrolled past (above viewport) or is in/above viewport after scrolling, yet still at opacity 0.
+        if ((r.bottom <= 0 || (scrollY > 40 && r.top < innerHeight)) && parseFloat(getComputedStyle(el).opacity) === 0) {
+          scrolledPastInvisible.push({ selector: cssPath(el), text: clip(one(el.textContent || ""), 50) });
+        }
+      }
+    }
+
+    const hasMotionAttrs = document.querySelector("[data-reveal], [data-scroll], [data-count]") !== null;
+    const hasAnimations = hasStyleAnimations || hasComputedAnimations || hasMotionAttrs;
+    const missingReducedMotion = hasAnimations && !hasReducedMotionRule;
+
+    // Reveal fatigue: >75% of content sections (>= 3) sharing the identical entrance reveal.
+    const contentSections = [...document.querySelectorAll("main > section, main > article, body > section")].filter(
+      (s) => !s.closest("header, nav, footer") && !hidden(s),
+    );
+    let revealFatigue = null;
+    if (contentSections.length >= 3) {
+      const counts = new Map();
+      for (const sec of contentSections) {
+        const revEl = sec.hasAttribute("data-reveal") ? sec : sec.querySelector("[data-reveal]");
+        const kind = revEl ? (revEl.getAttribute("data-reveal") || "default").trim().toLowerCase() : "";
+        if (kind) counts.set(kind, (counts.get(kind) || 0) + 1);
+      }
+      let dominant = "";
+      let maxCount = 0;
+      for (const [k, c] of counts) {
+        if (c > maxCount) {
+          dominant = k;
+          maxCount = c;
+        }
+      }
+      if (maxCount >= 3 && maxCount / contentSections.length > 0.75) {
+        revealFatigue = {
+          dominant,
+          count: maxCount,
+          total: contentSections.length,
+          ratio: Number((maxCount / contentSections.length).toFixed(2)),
+        };
+      }
+    }
+
+    // Skipped heading levels (e.g. H1 -> H3).
+    const skippedHeadings = [];
+    let prevHeadingLevel = 0;
+    for (const h of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+      if (hidden(h)) continue;
+      const lvl = Number(h.tagName.slice(1));
+      if (prevHeadingLevel > 0 && lvl > prevHeadingLevel + 1) {
+        skippedHeadings.push({ from: prevHeadingLevel, to: lvl, selector: cssPath(h), text: clip(one(h.textContent || ""), 50) });
+      }
+      prevHeadingLevel = lvl;
+    }
+
+    // Broken inline SVGs (zero bounding box on rendered SVG).
+    const brokenSvgs = [];
+    for (const svg of document.querySelectorAll("body svg")) {
+      if (svg.closest("#overt-canvas-pick, #overt-agent-cursor, astro-dev-toolbar, [hidden]")) continue;
+      const cs = getComputedStyle(svg);
+      if (cs.display === "none" || cs.visibility === "hidden") continue;
+      let invisibleAncestor = false;
+      for (let p = svg.parentElement; p; p = p.parentElement) {
+        const pcs = getComputedStyle(p);
+        if (pcs.display === "none" || pcs.visibility === "hidden") {
+          invisibleAncestor = true;
+          break;
+        }
+      }
+      if (invisibleAncestor) continue;
+      const hasShapes = svg.querySelector("path, circle, ellipse, rect, line, polyline, polygon, text, use") !== null;
+      if (!hasShapes && svg.querySelector("defs, symbol")) continue;
+      const r = svg.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) {
+        brokenSvgs.push({ selector: cssPath(svg) });
+      }
+    }
+
+    // Declared web fonts that failed to load.
+    const failedFonts = [];
+    try {
+      if (document.fonts) {
+        const seenErr = new Set();
+        for (const f of document.fonts) {
+          if (f.status === "error" && !seenErr.has(f.family)) {
+            seenErr.add(f.family);
+            failedFonts.push(f.family.replace(/^["']|["']$/g, ""));
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+
+    // Interactive buttons/links missing :hover or :focus visual feedback.
+    const missingHoverFocusFeedback = [];
+    if (readableRuleCount > 0) {
+      const matchesAny = (el, selectors) => {
+        for (const s of selectors) {
+          try {
+            if (el.matches(s)) return true;
+          } catch {
+            // Skip complex selector
+          }
+        }
+        return false;
+      };
+      const interactive = [...document.querySelectorAll("a[href], button")].filter((el) => !hidden(el)).slice(0, 40);
+      for (const el of interactive) {
+        const cls = typeof el.className === "string" ? el.className : "";
+        const hasHover = matchesAny(el, hoverSelectors) || /\bhover:/.test(cls);
+        const hasFocus = matchesAny(el, focusSelectors) || /\bfocus(?:-visible)?:/.test(cls);
+        if (!hasHover || !hasFocus) {
+          missingHoverFocusFeedback.push({
+            selector: cssPath(el),
+            text: clip(nameOf(el), 40),
+            missing: !hasHover && !hasFocus ? "hover & focus" : !hasHover ? "hover" : "focus",
+          });
+        }
+      }
+    }
+
+    // data-count used on a year (e.g. 2026) or currency price.
+    const badDataCount = [];
+    for (const el of document.querySelectorAll("[data-count]")) {
+      const rawText = one(el.textContent || "");
+      const rawAttr = one(el.getAttribute("data-count") || "");
+      const prefixAttr = one(el.getAttribute("data-prefix") || "");
+      const suffixAttr = one(el.getAttribute("data-suffix") || "");
+      const prevText = el.previousSibling && el.previousSibling.nodeType === 3 ? one(el.previousSibling.textContent || "") : "";
+      const nextText = el.nextSibling && el.nextSibling.nodeType === 3 ? one(el.nextSibling.textContent || "") : "";
+      const combined = `${prefixAttr} ${rawAttr} ${rawText} ${suffixAttr}`.trim();
+      const hasAdjacentCurrency = /[$€£¥₹]\s*$/.test(prevText) || /^\s*(?:USD|EUR|GBP)\b/i.test(nextText);
+      const isCurrency = /[$€£¥₹]|\b(?:USD|EUR|GBP)\b/i.test(`${prefixAttr} ${rawText} ${suffixAttr}`) || hasAdjacentCurrency;
+      const isYear = /^\s*(?:19|20)\d{2}\s*$/.test(rawText) || /^\s*(?:19|20)\d{2}\s*$/.test(rawAttr);
+      if (isCurrency || isYear) {
+        badDataCount.push({ selector: cssPath(el), value: clip(combined, 40), reason: isCurrency ? "currency" : "year" });
+      }
+    }
+
     const consoleErrors = logs.filter((l) => l.level === "error").slice(-10).map((l) => clip(l.text, 300));
     const failedRequests = net
       .filter((r) => r.status === 0 || (typeof r.status === "number" && r.status >= 400) || r.error)
@@ -1582,16 +1933,45 @@
         jsonLdCount: jsonLdScripts.length,
         jsonLdErrors,
       },
+      seo: {
+        canonicalTrailingSlashMismatch,
+        jsonLdHasGraph,
+        jsonLdMissingGraph: jsonLdScripts.length > 0 && jsonLdMissingGraph && !jsonLdHasGraph,
+        jsonLdPlaceholders,
+        ogMissing,
+        twitterMissing,
+      },
       images: {
         missingAlt: missingAlt.slice(0, 8),
         missingDimensions: missingDimensions.slice(0, 8),
         broken: brokenImages.slice(0, 8),
         oversizedOver300KB: oversizedImages.slice(0, 8),
+        heroLazy: heroLazy.slice(0, 4),
+        heroMissingFetchPriority: heroMissingFetchPriority.slice(0, 4),
+        belowFoldNotLazy: belowFoldNotLazy.slice(0, 8),
       },
       accessibility: {
         unlabeledInputs: unlabeledInputs.slice(0, 8),
         smallTargets: smallTargets.slice(0, 8),
         lowContrast: lowContrast.slice(0, 8),
+      },
+      motion: {
+        hasAnimations,
+        hasReducedMotionRule,
+        missingReducedMotion,
+        transitionAll: [...transitionAllSet].slice(0, 8),
+        layoutAnimations: layoutAnimations.slice(0, 8),
+        scaleZeroHidden: scaleZeroHidden.slice(0, 8),
+        nestedReveals: nestedReveals.slice(0, 8),
+        scrolledPastInvisible: scrolledPastInvisible.slice(0, 8),
+        revealFatigue,
+      },
+      craft: {
+        skippedHeadings: skippedHeadings.slice(0, 8),
+        brokenSvgs: brokenSvgs.slice(0, 8),
+        failedFonts: failedFonts.slice(0, 8),
+        missingHoverFocusFeedback: missingHoverFocusFeedback.slice(0, 8),
+        badDataCount: badDataCount.slice(0, 8),
       },
       invisibleAboveFold: invisibleAtPaint.slice(0, 6),
       localLabVitals: {

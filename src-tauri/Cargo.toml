@@ -1,6 +1,6 @@
 [package]
 name = "overtcms-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "OvertCMS Studio for the desktop: chat with your site, watch it change beside you, publish."
 homepage = "https://overtcms.com"
 repository = "https://github.com/OvertCMS/studio"

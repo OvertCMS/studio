@@ -10,7 +10,7 @@ import { store } from "../../lib/store";
 import { markWorkspaceCodeDirty, refreshPreview } from "../../lib/workspace";
 import { agentLabel, isAgentId, modelLabel, readSettings, redact } from "../keys";
 import { skillsFor } from "../skills";
-import { ProviderError, type AgentTurnMeta, type AssistantTurn, type ChatMessage, type ProviderConfig, type ProviderRequest, type StreamEvent } from "../types";
+import { ProviderError, type AgentTurnMeta, type AssistantTurn, type ChatMessage, type HandoffCard, type ProviderConfig, type ProviderRequest, type StreamEvent } from "../types";
 import { userImagesToSend } from "./images";
 import { httpError, messageOf, networkError, readSse } from "./sse";
 
@@ -128,18 +128,23 @@ export function buildAgentSystem(baseSystem: string, agentId: string): string {
       ? [
           `Connected MCP servers for this turn (${conn?.coreUrl}, site slug in $OVERTCMS_SITE):`,
           "- `overtcms` (Core MCP): use `cms_get_context`, `cms_manage_schema`, `cms_create_entry`, `cms_update_entry`, `cms_upload_media`, `cms_manage_site`, `cms_manage_visibility`, `cms_manage_redirects`, and `cms_manage_forms`. Drafts, schema, media uploads, SEO/AEO Visibility, redirects and forms run directly. Publishing (`cms_transition_entry`), taking entries down, and deleting a form, model, component or redirect show the user an approval card and wait for their click: call them only when the user asked for that, and say it is waiting for them if it comes back unanswered.",
-          "- `studio` (Studio loopback MCP): use `studio_build_preview` to verify the Astro static build, `studio_dev_server_logs` for dev server errors, `studio_review_page` / `studio_browser_screenshot` / `studio_browser_console` to inspect the live Canvas, `studio_load_skill` to read playbooks, `studio_read_local_file` / `studio_list_local_dir` to read reference files on this computer (PDFs, Markdown, text, code), and `studio_ask_user` to ask concise structured questions when an important choice is ambiguous. When the site needs a key or token, `studio_list_env_vars` shows the names already set and `studio_request_env_var` asks the user for it in a secure card (never ask for a secret in the chat).",
-          "Tool name mapping from Studio skills to your MCP tools: `load_skill` -> `studio_load_skill` (or read `.overtcms/skills/<id>.md`); `build_preview` -> `studio_build_preview`; `dev_server_logs` -> `studio_dev_server_logs`; `review_page` -> `studio_review_page`; `browser_screenshot` -> `studio_browser_screenshot`; `create_form`/`update_form`/`list_forms` -> `cms_manage_forms`; `create_entry`/`create_page` -> `cms_create_entry`; `update_entry_draft`/`update_singleton_draft` -> `cms_update_entry`; `create_post_type`/`create_component` -> `cms_manage_schema`; `update_visibility` -> `cms_manage_visibility`; `create_redirect` -> `cms_manage_redirects`; `update_site_details` -> `cms_manage_site`; `publish_entries` -> `cms_transition_entry`; `list_env_vars` -> `studio_list_env_vars`; `request_env_var` -> `studio_request_env_var`.",
+          "- `studio` (Studio loopback MCP): use `studio_build_preview` to verify the Astro static build, `studio_dev_server_logs` for dev server errors, `studio_review_page` / `studio_browser_screenshot` / `studio_browser_console` to inspect the live Canvas, `studio_web_fetch` to fetch public URLs with design signals, `studio_inspect_reference` to capture isolated Desktop/Mobile screenshots and computed design tokens of a public reference site (no approval card), `studio_load_skill` to read playbooks, `studio_read_local_file` / `studio_list_local_dir` to read reference files on this computer (PDFs, Markdown, text, code), `studio_ask_user` to ask concise structured questions when an important choice is ambiguous, and `studio_suggest_handoff` to show a Handoff Card when the user clearly asks for a full-stack app or backend. When the site needs a key or token, `studio_list_env_vars` shows the names already set and `studio_request_env_var` asks the user for it in a secure card (never ask for a secret in the chat).",
+          "Tool name mapping from Studio skills to your MCP tools: `load_skill` -> `studio_load_skill` (or read `.overtcms/skills/<id>.md`); `build_preview` -> `studio_build_preview`; `dev_server_logs` -> `studio_dev_server_logs`; `review_page` -> `studio_review_page`; `browser_screenshot` -> `studio_browser_screenshot`; `web_fetch` -> `studio_web_fetch`; `inspect_reference` -> `studio_inspect_reference`; `ask_user` -> `studio_ask_user`; `suggest_handoff` -> `studio_suggest_handoff`; `create_form`/`update_form`/`list_forms` -> `cms_manage_forms`; `create_entry`/`create_page` -> `cms_create_entry`; `update_entry_draft`/`update_singleton_draft` -> `cms_update_entry`; `create_post_type`/`create_component` -> `cms_manage_schema`; `update_visibility` -> `cms_manage_visibility`; `create_redirect` -> `cms_manage_redirects`; `update_site_details` -> `cms_manage_site`; `publish_entries` -> `cms_transition_entry`; `list_env_vars` -> `studio_list_env_vars`; `request_env_var` -> `studio_request_env_var`.",
         ].join("\n")
       : hasMcp
         ? [
-            "Studio loopback MCP (`studio`) is connected (`studio_build_preview`, `studio_dev_server_logs`, `studio_review_page`, `studio_browser_screenshot`, `studio_browser_console`, `studio_load_skill`, `studio_read_local_file`, `studio_list_local_dir`, `studio_ask_user`).",
+            "Studio loopback MCP (`studio`) is connected (`studio_build_preview`, `studio_dev_server_logs`, `studio_review_page`, `studio_browser_screenshot`, `studio_browser_console`, `studio_web_fetch`, `studio_inspect_reference`, `studio_load_skill`, `studio_read_local_file`, `studio_list_local_dir`, `studio_ask_user`, `studio_suggest_handoff`).",
+            "Tool name mapping: `web_fetch` -> `studio_web_fetch`; `inspect_reference` -> `studio_inspect_reference`; `suggest_handoff` -> `studio_suggest_handoff`; `ask_user` -> `studio_ask_user`; `review_page` -> `studio_review_page`; `build_preview` -> `studio_build_preview`; `load_skill` -> `studio_load_skill`.",
             "Note: Core MCP tools (`overtcms`) are not connected for this external/non-local connection in this turn. Do not claim to have edited OvertCMS Core entries or schemas unless you actually called a live Core tool; focus on site code edits in `src/` and `public/` or ask the user to switch to a local Core site or API-key model for CMS writes.",
           ].join("\n")
         : [
             `Note: ${agentLabel(agentId)} is configured for site code edits only (no Core CMS or Studio browser MCP tools). You can edit site files directly in \`src/\` and \`public/\` and read Studio playbooks in \`.overtcms/skills/*.md\`.`,
             "Do not claim to have created or modified OvertCMS Core schemas, entries, forms, or visibility settings in this turn — tell the user to switch to Claude Code, Codex, OpenCode, or an API key for CMS edits.",
           ].join("\n"),
+    conn?.workspaceDir
+      ? "Design contract (`docs/DESIGN.md`): on new builds, major redesigns, or reference extractions (`studio_inspect_reference` / `studio_web_fetch`), write `docs/DESIGN.md` (visual thesis, OKLCH color roles & contrast pairs, typography pairing & scale, spacing/grid/radius/border rules, section rhythm, the single signature motion moment, and an explicit never list) before writing layout/CSS/pages; read `docs/DESIGN.md` on subsequent turns/pages."
+      : "",
+    "Static-first scope guardrail: Stage 1 — Always ask first: \"Can an honest, working static site fulfill this?\" (good fits: marketing, landing, portfolio, agency, blog, docs, launch/waitlist via Core Headless Forms, Cal.com/Calendly booking embeds + enquiry form, product showcases with external checkout links like Stripe Payment Links/Gumroad/Lemon Squeezy). For ambiguous requests (\"build an e-commerce store\", \"build a booking platform\"), NEVER fake a localStorage cart, mock checkout, or fake login — stop before editing files/models, explain static vs full-stack options, and call `studio_ask_user` (when connected) or ask in reply. Stage 2 — For clearly full-stack requests (sign-up/login, per-user dashboards, real-time inventory/checkout/order admin, multi-vendor marketplace, SaaS app logic, server APIs/databases), stop before editing files/models, explain warmly why Studio won't fake a backend, pivot constructively to Studio building the fast SEO/AEO marketing & landing site, and call `studio_suggest_handoff` (when connected).",
     "Respond concisely in clean Markdown. Never fabricate edits or tool checks you did not actually run.",
   ].filter(Boolean);
   return fitAgentSystem(lines.join("\n"), baseSystem, MAX_AGENT_SYSTEM_CHARS);
@@ -245,6 +250,7 @@ export async function streamLocalAgent(
           stderrTail?: string | null;
           usage?: { usedTokens: number; maxTokens?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number };
           limit?: { windowLabel: string; usedPercent: number; resetsAt?: number };
+          handoff?: HandoffCard;
         };
         try {
           parsed = JSON.parse(ev.data) as typeof parsed;
@@ -276,6 +282,16 @@ export async function streamLocalAgent(
             input: parsed.input ?? {},
             answer: (yes, result, scope) => void answerAgentAsk(agentId, ask, yes, result, scope),
           });
+        } else if (parsed.type === "handoff" && parsed.handoff && typeof parsed.handoff === "object") {
+          const h = parsed.handoff;
+          if (
+            typeof h.headline === "string" &&
+            typeof h.summary === "string" &&
+            typeof h.handoffPrompt === "string" &&
+            typeof h.marketingPrompt === "string"
+          ) {
+            onEvent({ type: "handoff", handoff: h });
+          }
         } else if (parsed.type === "usage" && parsed.usage && typeof parsed.usage.usedTokens === "number") {
           onEvent({ type: "usage", usage: parsed.usage });
         } else if (parsed.type === "rate_limit" && parsed.limit && typeof parsed.limit.usedPercent === "number") {

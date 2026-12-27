@@ -10,14 +10,15 @@ export const pageComposition: Skill = {
 ## Read first
 1. Call get_schema on the pages model (if the site has one) to inspect block types, required fields, maxLength limits, and display options.
 2. Call get_entry on two existing pages, the home page first, to preserve established patterns when editing an existing site.
-3. If the index lists a template skill, load it; on the blank starter, design the page structure freely (design-direction).
+3. If the index lists a template skill, load it; on the blank starter, read or establish docs/DESIGN.md first and design the page structure freely (design-direction).
 
 ## Plan
 - One job per page, one job per section. If you cannot name a section's job in five words, cut it.
 - Order sections by the visitor's questions: who or what this is, proof (real work, rows, metrics, photos), depth (details, posts, timeline, pricing, FAQ), next step (form, contact, action). The last section always offers a clear next step.
 - Home pages: 4 to 8 visible sections. Inner pages: 1 to 4. Past 8, move a group to its own page and link to it.
 - Open with one clear hero or opener per page. Never stack two hero sections or two primary actions in one band.
-- Alternate density: after a dense list (rows, posts, cards, table), place an airy band (editorial prose, visual showcase, callout). Never repeat the exact same grid layout back to back.
+- Alternate density and rhythm: after a dense list (rows, posts, cards, table), place an airy editorial split or tactile showcase. Never repeat the exact same grid layout or three-card trio back to back.
+- Keep motion restrained to roughly one third to one half of sections, with at most one signature scroll moment per page (motion-and-interaction).
 - Repeat a collection block only with a distinct filter and its own heading. On the home page, show 3 to 6 featured items with a link to the full archive.
 - For an open-ended redesign or new site, commit to the section plan and build it end to end in one cohesive pass instead of stopping after an outline.
 
@@ -30,11 +31,11 @@ export const pageComposition: Skill = {
 - To stage a section or retire one temporarily, use a hidden toggle rather than deleting content the person may want back.
 
 ## Verify
-- After content edits, read the page back with get_entry; after Astro code edits, call review_page to check Desktop and Mobile layout and visual rhythm before replying.
+- After content edits, read the page back with get_entry; after Astro code edits, call review_page to check Desktop and Mobile layout, contrast, and visual rhythm before replying.
 
 ## Never
 - Tell the user to ask a developer for a layout or section when the site's Astro codebase is attached — build the section component and schema cleanly yourself.
-- Put two primary actions in one section, or more than two sentences in a hero opener.
+- Put two primary actions in one section, spam eyebrow pills above every heading, or exceed two sentences in a hero opener.
 - Leave a visible section whose source collection or filter is empty.
 - Duplicate content across pages: keep one authoritative source in Core and render it where needed.`,
 };

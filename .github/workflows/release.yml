@@ -22,6 +22,7 @@ jobs:
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
       templates_sha: ${{ steps.templates.outputs.sha }}
+      core_tag: ${{ steps.core.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
 
@@ -73,6 +74,20 @@ jobs:
       - name: Record verified OvertCMS Templates SHA
         id: templates
         run: echo "sha=$(git -C _overt-cms-templates rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Resolve the latest published stable OvertCMS Core release tag once so every platform build bundles the exact same verified Core release.
+      - name: Resolve latest OvertCMS Core release tag
+        id: core
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CORE_TAG="$(gh api repos/OvertCMS/overt-cms-core/releases/latest --jq .tag_name)"
+          if [[ ! "$CORE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected OvertCMS Core release tag: $CORE_TAG" >&2
+            exit 1
+          fi
+          echo "Resolved OvertCMS Core release tag: $CORE_TAG"
+          echo "tag=$CORE_TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v7
         with:
@@ -168,11 +183,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Checkout OvertCMS Core (pinned v0.4.2)
+      - name: Checkout OvertCMS Core (${{ needs.verify.outputs.core_tag }})
         uses: actions/checkout@v7
         with:
           repository: OvertCMS/overt-cms-core
-          ref: v0.4.2
+          ref: ${{ needs.verify.outputs.core_tag }}
           path: _overt-cms-core
 
       # Pin to the exact OvertCMS/templates commit verified in the verify job.

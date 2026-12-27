@@ -1,0 +1,333 @@
+/* Progressive-enhancement motion kit. Zero-JS fallback: pre-reveal hidden states apply only when html[data-motion="ready"] is set. */
+
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+}
+
+/* Restrained reveals (hero/LCP and nested reveals are never hidden) */
+html[data-motion="ready"] [data-reveal]:not([data-reveal-state="in"]):not([data-hero]):not([data-hero] *):not(.hero):not(.hero *):not([data-reveal] [data-reveal]) {
+  opacity: 0;
+  will-change: opacity, transform, clip-path;
+}
+
+html[data-motion="ready"] [data-reveal="up"]:not([data-reveal-state="in"]):not([data-hero]):not([data-hero] *):not(.hero):not(.hero *):not([data-reveal] [data-reveal]) {
+  transform: translate3d(0, 18px, 0);
+}
+
+html[data-motion="ready"] [data-reveal="scale"]:not([data-reveal-state="in"]):not([data-hero]):not([data-hero] *):not(.hero):not(.hero *):not([data-reveal] [data-reveal]) {
+  transform: scale(0.96);
+}
+
+html[data-motion="ready"] [data-reveal="clip"]:not([data-reveal-state="in"]):not([data-hero]):not([data-hero] *):not(.hero):not(.hero *):not([data-reveal] [data-reveal]) {
+  clip-path: inset(0 0 14% 0 round var(--m-radius, 0px));
+}
+
+html[data-motion="ready"] [data-reveal] {
+  transition:
+    opacity var(--dur-slow, 560ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--dur-slow, 560ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    clip-path var(--dur-slow, 560ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+html[data-motion="ready"] [data-reveal="clip"][data-reveal-state="in"] {
+  clip-path: inset(0 0 0 0 round var(--m-radius, 0px));
+}
+
+/* Staggered group children */
+html[data-motion="ready"] [data-reveal="stagger"]:not([data-reveal-state="in"]):not([data-hero]):not([data-hero] *):not(.hero):not(.hero *):not([data-reveal] [data-reveal]) {
+  opacity: 1;
+  transform: none;
+}
+
+html[data-motion="ready"] [data-reveal="stagger"]:not([data-reveal-state="in"]):not([data-hero]):not([data-hero] *):not(.hero):not(.hero *):not([data-reveal] [data-reveal]) > * {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+}
+
+html[data-motion="ready"] [data-reveal="stagger"] > * {
+  transition:
+    opacity var(--dur-slow, 520ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--dur-slow, 520ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  transition-delay: calc(min(var(--m-i, 0), 8) * 50ms);
+}
+
+/* Scroll choreography: steps */
+[data-scroll="steps"] {
+  display: grid;
+  gap: var(--space-8, 2rem);
+}
+
+[data-scroll="steps"] [data-scroll-stage] {
+  position: relative;
+}
+
+[data-scroll="steps"] [data-scroll-step] {
+  transition: opacity var(--dur-base, 260ms) var(--ease-out, ease-out);
+}
+
+@media (min-width: 768px) {
+  [data-scroll="steps"] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+
+  [data-scroll="steps"] [data-scroll-stage] {
+    position: sticky;
+    top: var(--m-sticky-top, 5rem);
+  }
+
+  [data-scroll="steps"] [data-scroll-step]:not([data-step-active="true"]) {
+    opacity: 0.42;
+  }
+}
+
+[data-scroll="steps"] [data-step-panel] {
+  transition:
+    opacity var(--dur-base, 260ms) var(--ease-out, ease-out),
+    transform var(--dur-base, 260ms) var(--ease-out, ease-out);
+}
+
+[data-scroll="steps"] [data-step-panel]:not([data-step-active="true"]) {
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  transform: translate3d(0, 8px, 0);
+}
+
+/* Scroll choreography: pan (desktop pinned track, mobile snap rail) */
+[data-scroll="pan"] [data-scroll-track] {
+  display: flex;
+  gap: var(--space-6, 1.5rem);
+}
+
+@media (max-width: 767px) {
+  [data-scroll="pan"] [data-scroll-track] {
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: var(--space-3, 0.75rem);
+  }
+
+  [data-scroll="pan"] [data-scroll-track] > * {
+    flex: 0 0 84%;
+    scroll-snap-align: start;
+  }
+}
+
+@media (min-width: 768px) {
+  [data-scroll="pan"] {
+    position: relative;
+    min-height: var(--m-pan-height, 220svh);
+  }
+
+  [data-scroll="pan"] [data-scroll-pin] {
+    position: sticky;
+    top: 0;
+    height: 100svh;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  [data-scroll="pan"] [data-scroll-track] {
+    will-change: transform;
+    transform: translate3d(calc(var(--m-p, 0) * var(--m-pan-dist, 0px)), 0, 0);
+  }
+
+  [data-scroll="pan"] [data-scroll-track] > * {
+    flex-shrink: 0;
+  }
+}
+
+/* Scroll choreography: stack */
+[data-scroll="stack"] {
+  display: grid;
+  gap: var(--space-6, 1.5rem);
+}
+
+[data-scroll="stack"] > * {
+  position: sticky;
+  top: calc(var(--m-sticky-top, 4rem) + var(--m-i, 0) * 0.85rem);
+  transform-origin: center top;
+  transform: scale(calc(1 - var(--m-stack-depth, 0) * 0.04));
+  transition: transform 140ms linear;
+}
+
+/* Scroll choreography: grow / open (inset rounded media expanding to full bleed) */
+[data-scroll="grow"],
+[data-scroll="open"] {
+  overflow: hidden;
+  clip-path: inset(
+    calc((1 - var(--m-p, 1)) * var(--m-inset-y, 4%))
+    calc((1 - var(--m-p, 1)) * var(--m-inset-x, 7%))
+    round
+    calc((1 - var(--m-p, 1)) * var(--radius-lg, 1rem))
+  );
+  transform: scale(calc(0.95 + var(--m-p, 1) * 0.05));
+}
+
+/* Scroll choreography: gap (split headline parting around visual) */
+[data-scroll="gap"] {
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+[data-scroll="gap"] [data-gap-left] {
+  transform: translate3d(calc(var(--m-p, 0) * -2.25rem), 0, 0);
+}
+
+[data-scroll="gap"] [data-gap-right] {
+  transform: translate3d(calc(var(--m-p, 0) * 2.25rem), 0, 0);
+}
+
+[data-scroll="gap"] [data-gap-media] {
+  transform: scale(calc(0.88 + var(--m-p, 1) * 0.12));
+  opacity: calc(0.65 + var(--m-p, 1) * 0.35);
+}
+
+/* Scroll choreography: draw (inline SVG strokes) */
+[data-scroll="draw"] [data-draw-path],
+[data-scroll="draw"] path[pathLength],
+[data-scroll="draw"] line[pathLength],
+[data-scroll="draw"] circle[pathLength],
+[data-scroll="draw"] rect[pathLength],
+[data-scroll="draw"] polyline[pathLength] {
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - var(--m-p, 1));
+}
+
+/* Scroll choreography: drift / parallax (bounded inside overflow-hidden frame) */
+[data-scroll="drift"],
+[data-scroll="parallax"] {
+  overflow: hidden;
+}
+
+[data-scroll="drift"] [data-scroll-media],
+[data-scroll="parallax"] [data-scroll-media],
+[data-scroll="drift"] > img,
+[data-scroll="parallax"] > img,
+[data-scroll="drift"] > picture > img,
+[data-scroll="parallax"] > picture > img {
+  transform: scale(1.08) translate3d(0, calc((var(--m-p, 0.5) - 0.5) * -9%), 0);
+  will-change: transform;
+}
+
+/* Scroll choreography: marquee (pauses on hover and focus-within) */
+[data-scroll="marquee"] {
+  overflow: hidden;
+  mask-image: linear-gradient(to right, transparent, black 7%, black 93%, transparent);
+}
+
+[data-scroll="marquee"] [data-marquee-track] {
+  display: flex;
+  width: max-content;
+  gap: var(--space-6, 1.5rem);
+  animation: m-marquee var(--m-marquee-dur, 28s) linear infinite;
+}
+
+[data-scroll="marquee"]:hover [data-marquee-track],
+[data-scroll="marquee"]:focus-within [data-marquee-track] {
+  animation-play-state: paused;
+}
+
+@keyframes m-marquee {
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+/* Micro-interactions: label roll & tabular numeric count-up */
+.m-roll {
+  position: relative;
+  display: inline-grid;
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.m-roll > span {
+  grid-area: 1 / 1;
+  display: inline-block;
+  transition: transform var(--dur-base, 260ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.m-roll[data-label]::after {
+  content: attr(data-label);
+  grid-area: 1 / 1;
+  display: inline-block;
+  transform: translate3d(0, 110%, 0);
+  transition: transform var(--dur-base, 260ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.m-roll > span:nth-child(2) {
+  transform: translate3d(0, 110%, 0);
+}
+
+.m-roll:hover > span:first-child,
+.m-roll:focus-visible > span:first-child {
+  transform: translate3d(0, -110%, 0);
+}
+
+.m-roll:hover[data-label]::after,
+.m-roll:focus-visible[data-label]::after,
+.m-roll:hover > span:nth-child(2),
+.m-roll:focus-visible > span:nth-child(2) {
+  transform: translate3d(0, 0, 0);
+}
+
+[data-count] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Reduced motion: complete no-op */
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion="ready"] [data-reveal],
+  html[data-motion="ready"] [data-reveal] > * {
+    opacity: 1 !important;
+    transform: none !important;
+    clip-path: none !important;
+    transition: none !important;
+    animation: none !important;
+  }
+
+  [data-scroll="steps"] [data-scroll-step] {
+    opacity: 1 !important;
+  }
+
+  [data-scroll="pan"] [data-scroll-track],
+  [data-scroll="stack"] > *,
+  [data-scroll="grow"],
+  [data-scroll="open"],
+  [data-scroll="gap"] [data-gap-left],
+  [data-scroll="gap"] [data-gap-right],
+  [data-scroll="gap"] [data-gap-media],
+  [data-scroll="drift"] *,
+  [data-scroll="parallax"] * {
+    transform: none !important;
+    clip-path: none !important;
+    opacity: 1 !important;
+  }
+
+  [data-scroll="draw"] * {
+    stroke-dashoffset: 0 !important;
+  }
+
+  [data-scroll="marquee"] [data-marquee-track] {
+    animation: none !important;
+    flex-wrap: wrap;
+    width: auto;
+  }
+
+  .m-roll > span,
+  .m-roll::after {
+    transition: none !important;
+    transform: none !important;
+  }
+
+  .m-roll[data-label]::after,
+  .m-roll > span:nth-child(2) {
+    display: none;
+  }
+}

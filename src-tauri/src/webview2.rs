@@ -344,6 +344,17 @@ pub fn state(controller: &ICoreWebView2Controller, loading: bool) -> PageState {
     }
 }
 
+/// Disables default WebView2 alert/confirm/prompt dialogs so ephemeral background views can never pop modal boxes.
+#[cfg(target_os = "windows")]
+pub fn disable_dialogs(controller: &ICoreWebView2Controller) {
+    let Ok(wv) = core(controller) else {
+        return;
+    };
+    if let Ok(settings) = unsafe { wv.Settings() } {
+        let _ = unsafe { settings.SetAreDefaultScriptDialogsEnabled(false) };
+    }
+}
+
 /// Configures Canvas script-dialog handling so hidden views auto-cancel and repeated dialogs can be muted.
 #[cfg(target_os = "windows")]
 pub fn setup_dialogs(

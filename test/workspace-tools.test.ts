@@ -6,6 +6,7 @@ vi.mock("../src/desktop/desktop", async (orig) => {
 });
 import { runTool, toolsFor, type ToolEnv } from "../src/ai/tools";
 import { desktop, DesktopError } from "../src/desktop/desktop";
+import { extractWebFetchPayload, isPrivateIp, safeWebFetch } from "../scripts/workspace-middleware";
 import { Store, store } from "../src/lib/store";
 import { workspacePreviewState } from "../src/lib/workspace";
 import type { User } from "../src/lib/types";
@@ -198,5 +199,132 @@ describe("workspace code, build & web_fetch tools", () => {
 
     expect(readSpy).toHaveBeenCalledTimes(4);
     expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("extracts full web_fetch design signals (og, jsonLd, oklch, fonts, headings, navLinks, images) and blocks SSRF targets", async () => {
+    for (const blocked of ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.10", "169.254.169.254", "100.64.0.5", "::1", "fe80::1", "fc00::1", "::ffff:127.0.0.1", "::ffff:7f00:1"]) {
+      expect(isPrivateIp(blocked), blocked).toBe(true);
+    }
+    for (const pub of ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"]) {
+      expect(isPrivateIp(pub), pub).toBe(false);
+    }
+
+    for (const target of ["http://127.0.0.1:47821/", "http://localhost:4321/", "http://169.254.169.254/latest/meta-data/", "http://[::ffff:127.0.0.1]/", "file:///etc/passwd"]) {
+      const blocked = await safeWebFetch(target);
+      expect(blocked.status, target).toBeGreaterThanOrEqual(400);
+      expect("error" in blocked).toBe(true);
+    }
+
+    // Redirect handling: follows up to 3 redirects, returns final resolved URL, rejects >3 or SSRF hops
+    const pinnedLogs: Array<{ host: string; ip: string }> = [];
+    const redirectRes = await safeWebFetch("https://public.example/start", {
+      resolveHop: async (u) => {
+        if (u.hostname !== "public.example") return { status: 403, error: "Blocked non-public target address." };
+        return { addrs: [{ address: "93.184.216.34", family: 4 }] };
+      },
+      sendHop: async (u, addrs) => {
+        pinnedLogs.push({ host: u.hostname, ip: addrs[0]!.address });
+        if (u.pathname === "/start") return { status: 301, headers: { location: "/step2" }, body: "" };
+        if (u.pathname === "/step2") return { status: 302, headers: { location: "/step3" }, body: "" };
+        if (u.pathname === "/step3") return { status: 308, headers: { location: "/done" }, body: "" };
+        if (u.pathname === "/done") {
+          return {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+            body: "<html><head><title>Final Hop</title></head><body>Redirected</body></html>",
+          };
+        }
+        return { status: 404, headers: {}, body: "" };
+      },
+    });
+    expect(redirectRes.status).toBe(200);
+    expect("data" in redirectRes && redirectRes.data.url).toBe("https://public.example/done");
+    expect(pinnedLogs).toHaveLength(4);
+
+    const tooMany = await safeWebFetch("https://public.example/loop", {
+      resolveHop: async () => ({ addrs: [{ address: "93.184.216.34", family: 4 }] }),
+      sendHop: async () => ({ status: 307, headers: { location: "/loop" }, body: "" }),
+    });
+    expect(tooMany.status).toBe(403);
+
+    const ssrfRedirect = await safeWebFetch("https://public.example/evil", {
+      resolveHop: async (u) => {
+        if (u.hostname === "public.example") return { addrs: [{ address: "93.184.216.34", family: 4 }] };
+        return { status: 403, error: "Blocked non-public target address." };
+      },
+      sendHop: async () => ({ status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" }, body: "" }),
+    });
+    expect(ssrfRedirect.status).toBe(403);
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <title>Northwind Studio</title>
+  <meta name="description" content="Architectural web design">
+  <meta name="theme-color" content="#141413">
+  <meta property="og:title" content="Northwind Studio">
+  <meta property="og:type" content="website">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz@6..72&family=Plus+Jakarta+Sans:wght@400;600&display=swap">
+  <style>:root { --accent: oklch(0.62 0.19 28); } body { font-family: "Plus Jakarta Sans", sans-serif; color: #141413; }</style>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","name":"Northwind"}</script>
+  <script>window.__secret = "skip";</script>
+</head>
+<body>
+  <header><nav><a href="/work">Work</a><a href="/contact">Contact</a></nav></header>
+  <main><h1>Timeless digital craft</h1><h2>Selected case studies</h2><p>Fast static websites.</p><img src="/cover.jpg" alt="Studio cover"></main>
+</body>
+</html>`;
+    const payload = extractWebFetchPayload(html, "https://northwind.example/work", 200, "text/html; charset=utf-8");
+    expect(payload.url).toBe("https://northwind.example/work");
+    expect(payload.text).toContain("Timeless digital craft");
+    expect(payload.text).not.toContain("__secret");
+    expect(payload.text).not.toContain("oklch(");
+    expect(payload.design).toMatchObject({
+      themeColor: "#141413",
+      og: { "og:title": "Northwind Studio", "og:type": "website" },
+      jsonLd: [{ "@context": "https://schema.org", "@type": "Organization", name: "Northwind" }],
+      headings: ["H1: Timeless digital craft", "H2: Selected case studies"],
+      navLinks: ["Work (/work)", "Contact (/contact)"],
+      images: [{ url: "https://northwind.example/cover.jpg", alt: "Studio cover" }],
+    });
+    expect(payload.design?.fonts).toContain("Newsreader");
+    expect(payload.design?.fonts).toContain("Plus Jakarta Sans");
+    expect(payload.design?.colors).toContain("--accent: oklch(0.62 0.19 28)");
+
+    store.config = { workspaceEnabled: true };
+    const env: ToolEnv = { store: new Store(), api: {} as ToolEnv["api"], listSites: async () => [], compensate: () => undefined };
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200 }));
+    const res = await runTool("web_fetch", { url: "https://northwind.example/" }, env, { schemaTier: "confirm", user: owner, approve: async () => true });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect((res.outcome.output as { url: string; design?: { og?: Record<string, string> } }).url).toBe("https://northwind.example/work");
+      expect((res.outcome.output as { design?: { og?: Record<string, string> } }).design?.og?.["og:title"]).toBe("Northwind Studio");
+    }
+  });
+
+  it("calls POST /desktop-api/v1/inspect-reference via desktop.inspectReference", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          url: "https://example.com",
+          finalUrl: "https://example.com/",
+          title: "Example",
+          tokens: { fonts: { families: ["Inter"] } },
+          screenshots: [{ viewport: "desktop", position: "top", mimeType: "image/jpeg", dataBase64: "abc", width: 1280, height: 800 }],
+        }),
+        { status: 200 },
+      ),
+    );
+    const result = await desktop.inspectReference({ url: "https://example.com", viewports: ["desktop"] });
+    expect(result.ok).toBe(true);
+    expect(result.screenshots?.[0]?.mimeType).toBe("image/jpeg");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/desktop-api/v1/inspect-reference",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ url: "https://example.com", viewports: ["desktop"] }),
+      }),
+    );
   });
 });

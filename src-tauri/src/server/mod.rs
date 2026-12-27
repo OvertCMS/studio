@@ -26,6 +26,7 @@ pub mod chats;
 pub mod desktop;
 pub mod devserver;
 pub mod diagnostics;
+pub mod inspect_ref;
 pub mod jsonrpc_stdio;
 pub mod local_files;
 pub mod localadmin;

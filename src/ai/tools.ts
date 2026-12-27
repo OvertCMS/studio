@@ -36,7 +36,8 @@ import { listTranslations, translateEntry } from "./tools/languages";
 import { listWebhookDeliveries, replayWebhookDelivery, updateWebhook } from "./tools/webhooks";
 import { FORM_TOOLS } from "./tools/forms";
 import { ENV_TOOLS } from "./tools/env";
-import { BROWSER_TOOLS } from "./tools/browser";
+import { BROWSER_TOOLS, inspectReferenceTool } from "./tools/browser";
+import { suggestHandoffTool } from "./tools/handoff";
 import { WORKSPACE_TOOLS } from "./tools/workspace";
 import { isWorkspaceAvailable, workspaceApi } from "../lib/workspace";
 import {
@@ -99,7 +100,7 @@ export const TOOL_TABLE: Record<ToolTier, readonly string[]> = {
     "list_translations",
     "list_forms", "get_form", "list_form_submissions",
     "list_env_vars",
-    "list_files", "read_file", "search_files", "get_build_status", "web_fetch", "read_local_file", "list_local_dir", "ask_user",
+    "list_files", "read_file", "search_files", "get_build_status", "web_fetch", "inspect_reference", "read_local_file", "list_local_dir", "ask_user", "suggest_handoff",
     "review_page", "browser_screenshot", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_hover", "browser_navigate", "browser_wait", "browser_console", "browser_network", "browser_eval", "browser_device", "dev_server_logs",
   ],
   draft: [
@@ -1403,6 +1404,8 @@ const TOOLS: ToolDef[] = [
   ...ENV_TOOLS,
   ...WORKSPACE_TOOLS,
   ...BROWSER_TOOLS,
+  inspectReferenceTool,
+  suggestHandoffTool,
 ];
 
 // Lookup, filtering and running ---------------------------------------------------------------------

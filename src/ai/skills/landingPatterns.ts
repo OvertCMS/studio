@@ -8,9 +8,9 @@ export const landingPatterns: Skill = {
   body: `Choose a landing structure and visual concept tailored to the real subject. On the blank starter (or whenever redesigning with Astro code attached), you own the visual concept, layout architecture, and CMS models (design-direction, astro-static-site). On an existing branded template (like Ledger or Dock), respect its established layout language unless the person asks for a redesign.
 
 ## Start with the concept, not a wireframed menu
-1. Check Core status and existing entries (get_schema, list_entries) to see what real content exists.
-2. Decide the 5-line design direction (subject, reader, visual concept, token system, single signature element) before picking section order.
-3. Keep home pages to 4 to 8 purposeful sections with varied density and one primary action (page-composition, conversion-and-trust). Cut any section that has no real content rather than padding with filler.
+1. Check Core status and existing entries (get_schema, list_entries) to see what real content exists, and read docs/DESIGN.md if present.
+2. Decide the 5-line design direction (subject, reader, visual concept, token system, single signature element) and record it in docs/DESIGN.md before picking section order.
+3. Keep home pages to 4 to 8 purposeful sections with varied density, asymmetric editorial splits, tactile showcases, one primary action, and one signature scroll moment (page-composition, motion-and-interaction). Cut any section that has no real content rather than padding with filler.
 
 ## Personal / Independent
 - Visual concept: editorial ledger, studio index, or quiet specimen page led by strong type and real work.
@@ -37,5 +37,5 @@ export const landingPatterns: Skill = {
 - Flow: event name + date/venue + RSVP/ticket CTA -> what happens and who attends -> chronological schedule/speakers -> practical details & FAQ -> registration Core form (and schedule_entry with unpublishAt if temporary).
 
 ## Never
-- Pad a landing page with invented testimonials, fake partner logos, fabricated statistics, or three generic equal icon cards repeated down the page.`,
+- Pad a landing page with eyebrow pill spam, repeated 3-icon card trios, 01 and 02 filler counters, uppercase-mono label spam, gradient text, ambient glow blobs, default purple or indigo AI palettes, invented testimonials, fake partner logos, or fabricated statistics.`,
 };

@@ -11,7 +11,8 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import dns from "node:dns/promises";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
 import net from "node:net";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
@@ -29,6 +30,8 @@ const BUILD_TIMEOUT_MS = 45_000;
 const MAX_SEARCH_HITS = 80;
 const MAX_READ_LINES = 600;
 const MAX_WEB_FETCH_CHARS = 16_000;
+const MAX_WEB_FETCH_BYTES = 1024 * 1024;
+const MAX_WEB_FETCH_REDIRECTS = 3;
 
 const ALLOWED_OUTPUT_EXT = new Set([".html", ".css", ".js", ".mjs", ".json", ".xml", ".txt", ".md", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"]);
 const SCANNED_CODE_EXT = new Set([".astro", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".svelte", ".vue", ".mdx", ".html"]);
@@ -371,84 +374,446 @@ function buildWorkspaceZip(root: string, folderName: string): Buffer {
   return Buffer.concat([...locals, ...centrals, eocd]);
 }
 
-function isPrivateIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const [a = 0, b = 0] = ip.split(".").map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
+function isPrivateIpv4(clean: string): boolean {
+  const [a = 0, b = 0, c = 0, d = 0] = clean.split(".").map(Number);
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true; // Multicast / reserved
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  void d;
+  return false;
+}
+
+function parseIpv6Hextets(ip: string): number[] | null {
+  let work = ip.toLowerCase();
+  const lastColon = work.lastIndexOf(":");
+  if (lastColon !== -1 && work.slice(lastColon + 1).includes(".")) {
+    const tail = work.slice(lastColon + 1);
+    if (!net.isIPv4(tail)) return null;
+    const [a = 0, b = 0, c = 0, d = 0] = tail.split(".").map(Number);
+    const hi = ((a << 8) | b).toString(16);
+    const lo = ((c << 8) | d).toString(16);
+    work = `${work.slice(0, lastColon)}:${hi}:${lo}`;
   }
-  if (net.isIPv6(ip)) {
-    const low = ip.toLowerCase();
-    return low === "::1" || low === "::" || low.startsWith("fc") || low.startsWith("fd") || low.startsWith("fe80:");
+  const halves = work.split("::");
+  if (halves.length > 2) return null;
+  const parseGroup = (part: string): number[] | null => {
+    if (!part) return [];
+    const items = part.split(":");
+    const out: number[] = [];
+    for (const item of items) {
+      if (!/^[0-9a-f]{1,4}$/.test(item)) return null;
+      out.push(parseInt(item, 16));
+    }
+    return out;
+  };
+  const left = parseGroup(halves[0] ?? "");
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseGroup(halves[1] ?? "");
+  if (!right) return null;
+  const zeros = 8 - (left.length + right.length);
+  if (zeros < 1) return null;
+  return [...left, ...Array<number>(zeros).fill(0), ...right];
+}
+
+export function isPrivateIp(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (net.isIPv4(clean)) {
+    return isPrivateIpv4(clean);
+  }
+  if (net.isIPv6(clean)) {
+    const h = parseIpv6Hextets(clean);
+    if (!h) return true;
+    const allZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    if (allZeroPrefix && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) {
+      return true; // :: or ::1
+    }
+    if (allZeroPrefix && (h[5] === 0xffff || h[5] === 0)) {
+      const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
+      return isPrivateIpv4(v4);
+    }
+    const firstWord = h[0]!;
+    if ((firstWord & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+    if ((firstWord & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
+    if ((firstWord & 0xffc0) === 0xfec0) return true; // Deprecated site-local fec0::/10
+    if ((firstWord & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return true; // Documentation 2001:db8::/32
+    return false;
   }
   return true;
 }
 
-async function safeWebFetch(rawUrl: string) {
-  let u: URL;
+function isBlockedHostname(host: string): boolean {
+  const clean = host.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!clean) return true;
+  if (clean === "localhost" || clean.endsWith(".localhost") || clean.endsWith(".local") || clean.endsWith(".internal")) return true;
+  if (net.isIP(clean)) return isPrivateIp(clean);
+  return false;
+}
+
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'");
+}
+
+function cleanInlineText(raw: string): string {
+  return decodeHtmlEntities(raw.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+}
+
+function extractAttr(tag: string, attr: string): string | null {
+  const rx = new RegExp(`\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
+  const m = rx.exec(tag);
+  if (!m) return null;
+  const val = decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? "").trim();
+  return val || null;
+}
+
+function pushUnique(list: string[], seen: Set<string>, value: string, limit: number) {
+  if (list.length >= limit) return;
+  const clean = value.trim();
+  if (!clean) return;
+  const key = clean.toLowerCase();
+  if (!seen.has(key)) {
+    seen.add(key);
+    list.push(clean);
+  }
+}
+
+function parseGoogleFontsUrl(href: string): string[] {
   try {
-    u = new URL(rawUrl.trim());
+    const u = new URL(href);
+    const out: string[] = [];
+    for (const [k, v] of u.searchParams) {
+      if (k === "family") {
+        for (const part of v.split("|")) {
+          const name = part.split(":")[0]?.trim();
+          if (name) out.push(name);
+        }
+      }
+    }
+    return out;
   } catch {
-    return { status: 400, error: "Invalid URL." };
+    return [];
   }
-  if (u.protocol !== "https:" && u.protocol !== "http:") {
-    return { status: 400, error: "Only http(s) URLs are allowed." };
-  }
-  const addrs = await dns.lookup(u.hostname, { all: true }).catch(() => []);
-  if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
-    return { status: 403, error: "Blocked non-public target address." };
-  }
-  const res = await fetch(u.toString(), {
-    redirect: "manual",
-    headers: {
-      "User-Agent": "OvertCMS-Studio/1.0 (+https://overtcms.com)",
-      Accept: "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9",
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (res.status >= 300 && res.status < 400) {
-    return { status: 403, error: "Redirects are blocked for safety; fetch the final URL directly." };
-  }
-  const raw = (await res.text()).slice(0, 1024 * 1024);
-  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+}
+
+export function extractWebFetchPayload(raw: string, finalUrl: string, status: number, contentType: string) {
+  const ct = contentType.toLowerCase();
   let title = "";
   let description = "";
   let text = raw;
-  if (ct.includes("html") || /<html\b/i.test(raw.slice(0, 512))) {
+  let design: Record<string, unknown> | undefined;
+
+  if (ct.includes("html") || /<(?:!doctype\s+html|html|head|body)\b/i.test(raw.slice(0, 1024))) {
     const tm = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
-    if (tm) title = tm[1]!.replace(/<[^>]+>/g, "").trim();
-    const dm = /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i.exec(raw);
-    if (dm) description = dm[1]!.trim();
-    text = raw
-      .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-      .replace(/<\/?(p|div|section|article|main|header|footer|h[1-6]|li|tr|br|hr|blockquote|pre)[^>]*>/gi, "\n")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/g, " ")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
+    if (tm) title = cleanInlineText(tm[1]!);
+
+    const og: Record<string, string> = {};
+    let themeColor: string | undefined;
+    for (const m of raw.matchAll(/<meta\b[^>]*>/gi)) {
+      const tag = m[0];
+      const content = extractAttr(tag, "content");
+      if (!content) continue;
+      const name = extractAttr(tag, "name")?.toLowerCase();
+      const prop = extractAttr(tag, "property")?.toLowerCase();
+      if (name === "description" && !description) description = content;
+      if (name === "theme-color" && !themeColor) themeColor = content;
+      const ogKey = prop || name;
+      if (ogKey && ogKey.startsWith("og:") && Object.keys(og).length < 20 && !(ogKey in og)) {
+        og[ogKey] = content;
+      }
+    }
+
+    const fonts: string[] = [];
+    const fontSeen = new Set<string>();
+    for (const m of raw.matchAll(/<link\b[^>]*>/gi)) {
+      const tag = m[0];
+      const rel = (extractAttr(tag, "rel") ?? "").toLowerCase();
+      const href = extractAttr(tag, "href");
+      if (!href) continue;
+      let resolved = href;
+      try {
+        resolved = new URL(href, finalUrl).toString();
+      } catch {
+        // Keep raw href if unresolvable
+      }
+      const low = resolved.toLowerCase();
+      const isFontLink =
+        low.includes("fonts.googleapis.com") ||
+        low.includes("fonts.bunny.net") ||
+        low.includes("use.typekit.net") ||
+        low.includes("fontshare.com") ||
+        low.includes("fonts.cdnfonts.com") ||
+        (rel.includes("stylesheet") && low.includes("font")) ||
+        low.endsWith(".woff2") ||
+        low.endsWith(".woff");
+      if (isFontLink) {
+        if (low.includes("fonts.googleapis.com")) {
+          for (const fam of parseGoogleFontsUrl(resolved)) pushUnique(fonts, fontSeen, fam, 24);
+        }
+        pushUnique(fonts, fontSeen, resolved, 24);
+      }
+    }
+
+    const cssChunks: string[] = [];
+    for (const m of raw.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+      if (cssChunks.length >= 40) break;
+      cssChunks.push(m[1]!);
+    }
+    for (const m of raw.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      if (cssChunks.length >= 120) break;
+      const val = m[1] ?? m[2] ?? "";
+      if (val) cssChunks.push(val);
+    }
+    const combinedCss = cssChunks.join("\n");
+    const genericFonts = new Set(["sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace", "inherit", "initial", "unset"]);
+    for (const m of combinedCss.matchAll(/font-family\s*:\s*([^;}{"\n][^;}{]*)/gi)) {
+      for (const part of m[1]!.split(",")) {
+        const cleaned = part.trim().replace(/^["']|["']$/g, "").trim();
+        if (!cleaned || cleaned.startsWith("var(") || genericFonts.has(cleaned.toLowerCase())) continue;
+        pushUnique(fonts, fontSeen, cleaned, 24);
+      }
+    }
+
+    const colors: string[] = [];
+    const colorSeen = new Set<string>();
+    const colorLitRx = /(?:#[0-9a-f]{3,8}\b|(?:oklch|oklab|rgb|rgba|hsl|hsla|color-mix)\([^()]{1,80}\))/gi;
+    for (const m of combinedCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;}\n]{1,100})/g)) {
+      const varName = m[1]!.trim();
+      const val = m[2]!.trim();
+      if (colorLitRx.test(val)) pushUnique(colors, colorSeen, `${varName}: ${val}`, 40);
+      colorLitRx.lastIndex = 0;
+    }
+    for (const m of combinedCss.matchAll(colorLitRx)) {
+      pushUnique(colors, colorSeen, m[0], 40);
+    }
+
+    const headings: string[] = [];
+    const headingSeen = new Set<string>();
+    for (const m of raw.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h[1-3]>/gi)) {
+      const txt = cleanInlineText(m[2]!);
+      if (txt) pushUnique(headings, headingSeen, `H${m[1]}: ${txt.slice(0, 140)}`, 30);
+    }
+
+    const navLinks: string[] = [];
+    const navSeen = new Set<string>();
+    for (const m of raw.matchAll(/<(nav|header)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+      for (const a of m[2]!.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+        const label = cleanInlineText(a[2]!);
+        const href = extractAttr(a[1]!, "href") ?? "";
+        if (!label || !href || href.startsWith("javascript:")) continue;
+        pushUnique(navLinks, navSeen, `${label.slice(0, 60)} (${href})`, 24);
+      }
+    }
+
+    const jsonLd: unknown[] = [];
+    for (const m of raw.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+      if (jsonLd.length >= 10) break;
+      const body = m[1]!.trim();
+      if (!body) continue;
+      try {
+        jsonLd.push(JSON.parse(body));
+      } catch {
+        // Ignore malformed JSON-LD block
+      }
+    }
+
+    const images: Array<{ url: string; alt?: string }> = [];
+    const imgSeen = new Set<string>();
+    for (const m of raw.matchAll(/<img\b[^>]*>/gi)) {
+      if (images.length >= 20) break;
+      const tag = m[0];
+      const src = extractAttr(tag, "src") ?? extractAttr(tag, "data-src");
+      if (!src || (src.startsWith("data:") && src.length > 256)) continue;
+      let resolved = src;
+      try {
+        resolved = new URL(src, finalUrl).toString();
+      } catch {
+        // Keep raw src
+      }
+      const key = resolved.toLowerCase();
+      if (imgSeen.has(key)) continue;
+      imgSeen.add(key);
+      const alt = extractAttr(tag, "alt");
+      images.push(alt ? { url: resolved, alt } : { url: resolved });
+    }
+
+    const d: Record<string, unknown> = {};
+    if (themeColor) d.themeColor = themeColor;
+    if (fonts.length) d.fonts = fonts;
+    if (colors.length) d.colors = colors;
+    if (headings.length) d.headings = headings;
+    if (navLinks.length) d.navLinks = navLinks;
+    if (Object.keys(og).length) d.og = og;
+    if (jsonLd.length) d.jsonLd = jsonLd;
+    if (images.length) d.images = images;
+    if (Object.keys(d).length > 0) design = d;
+
+    text = decodeHtmlEntities(
+      raw
+        .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<\/?(p|div|section|article|main|header|footer|h[1-6]|li|tr|br|hr|blockquote|pre)[^>]*>/gi, "\n")
+        .replace(/<[^>]+>/g, " "),
+    )
       .replace(/[ \t]{2,}/g, " ")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
   }
+
   const truncated = text.length > MAX_WEB_FETCH_CHARS;
   return {
-    status: 200,
-    data: {
-      url: u.toString(),
-      status: res.status,
-      contentType: res.headers.get("content-type") ?? "",
-      title,
-      description,
-      text: truncated ? text.slice(0, MAX_WEB_FETCH_CHARS) : text,
-      truncated,
-    },
+    url: finalUrl,
+    status,
+    contentType,
+    title,
+    description,
+    text: truncated ? text.slice(0, MAX_WEB_FETCH_CHARS) : text,
+    truncated,
+    ...(design ? { design } : {}),
   };
+}
+
+async function resolvePublicAddrs(u: URL): Promise<{ addrs: Array<{ address: string; family: 4 | 6 }> } | { status: number; error: string }> {
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    return { status: 400, error: "Only http(s) URLs are allowed." };
+  }
+  const cleanHost = u.hostname.replace(/^\[|\]$/g, "");
+  if (isBlockedHostname(cleanHost)) {
+    return { status: 403, error: "Blocked non-public target address." };
+  }
+  if (net.isIP(cleanHost)) {
+    if (isPrivateIp(cleanHost)) return { status: 403, error: "Blocked non-public target address." };
+    return { addrs: [{ address: cleanHost, family: net.isIPv6(cleanHost) ? 6 : 4 }] };
+  }
+  const resolved = await dns.lookup(cleanHost, { all: true }).catch(() => []);
+  if (!resolved.length || resolved.some((a) => isPrivateIp(a.address))) {
+    return { status: 403, error: "Blocked non-public target address." };
+  }
+  return {
+    addrs: resolved.map((a) => ({ address: a.address, family: (a.family === 6 ? 6 : 4) as 4 | 6 })),
+  };
+}
+
+function requestPinnedHop(
+  u: URL,
+  pinnedAddrs: Array<{ address: string; family: 4 | 6 }>,
+): Promise<{ status: number; headers: IncomingMessage["headers"]; body: string }> {
+  return new Promise((resolveReq, rejectReq) => {
+    const reqFn = u.protocol === "https:" ? httpsRequest : httpRequest;
+    const pinnedLookup = (_hostname: string, options: unknown, cb: (...args: unknown[]) => void) => {
+      const opts = typeof options === "object" && options !== null ? (options as { all?: boolean }) : {};
+      if (opts.all) {
+        cb(null, pinnedAddrs);
+      } else {
+        const first = pinnedAddrs[0]!;
+        cb(null, first.address, first.family);
+      }
+    };
+    const req = reqFn(
+      u,
+      {
+        method: "GET",
+        headers: {
+          "User-Agent": "OvertCMS-Studio/1.0 (+https://overtcms.com)",
+          Accept: "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9",
+        },
+        lookup: pinnedLookup as never,
+        timeout: 15_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        res.on("data", (chunk: Buffer) => {
+          if (bytes >= MAX_WEB_FETCH_BYTES) return;
+          const remaining = MAX_WEB_FETCH_BYTES - bytes;
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          chunks.push(slice);
+          bytes += slice.length;
+        });
+        res.on("end", () => {
+          resolveReq({
+            status: res.statusCode ?? 200,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", rejectReq);
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Request timed out."));
+    });
+    req.on("error", rejectReq);
+    req.end();
+  });
+}
+
+export type WebFetchHopResponse = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
+
+export async function safeWebFetch(
+  rawUrl: string,
+  opts?: {
+    resolveHop?: (u: URL) => Promise<{ addrs: Array<{ address: string; family: 4 | 6 }> } | { status: number; error: string }>;
+    sendHop?: (u: URL, addrs: Array<{ address: string; family: 4 | 6 }>) => Promise<WebFetchHopResponse>;
+  },
+) {
+  let current: URL;
+  try {
+    current = new URL(rawUrl.trim());
+  } catch {
+    return { status: 400, error: "Invalid URL." };
+  }
+
+  let hops = 0;
+  while (true) {
+    const check = await (opts?.resolveHop ?? resolvePublicAddrs)(current);
+    if ("error" in check) return check;
+
+    const hopRes = await (opts?.sendHop ?? requestPinnedHop)(current, check.addrs);
+    const status = hopRes.status;
+    if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+      if (hops >= MAX_WEB_FETCH_REDIRECTS) {
+        return { status: 403, error: `Too many redirects (maximum ${MAX_WEB_FETCH_REDIRECTS} allowed).` };
+      }
+      const locHeader = hopRes.headers.location;
+      const loc = Array.isArray(locHeader) ? locHeader[0] : locHeader;
+      if (!loc) return { status: 502, error: "Redirect response missing Location header." };
+      try {
+        current = new URL(loc.trim(), current);
+      } catch {
+        return { status: 400, error: "Invalid redirect URL." };
+      }
+      if (current.protocol !== "https:" && current.protocol !== "http:") {
+        return { status: 403, error: "Redirect target must use http(s)." };
+      }
+      hops += 1;
+      continue;
+    }
+    if (status >= 300 && status < 400) {
+      return { status: 403, error: `Unsupported redirect status (${status}).` };
+    }
+
+    const ctHeader = hopRes.headers["content-type"];
+    const contentType = Array.isArray(ctHeader) ? ctHeader.join(", ") : (ctHeader ?? "");
+    return {
+      status: 200,
+      data: extractWebFetchPayload(hopRes.body, current.toString(), status, contentType),
+    };
+  }
 }
 
 export function workspacePlugin(env: Record<string, string>): Plugin {

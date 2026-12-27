@@ -224,6 +224,14 @@ export interface AssistantTurn {
   agentMeta?: AgentTurnMeta;
 }
 
+export interface HandoffCard {
+  headline: string;
+  summary: string;
+  handoffPrompt: string;
+  marketingPrompt: string;
+  recommendedPlatform?: string;
+}
+
 /** Streamed pieces of a reply, for the chat to show as they come. */
 export type StreamEvent =
   | { type: "text"; text: string }
@@ -234,6 +242,7 @@ export type StreamEvent =
   | { type: "toolDone"; id: string; isError?: boolean }
   /** A local agent waits for the person: an action to approve, a question to answer, or a value to enter. */
   | { type: "ask"; tool: string; input: Record<string, unknown>; answer: (approved: boolean, result?: string, scope?: ApprovalScope) => void }
+  | { type: "handoff"; handoff: HandoffCard }
   | { type: "toolInput"; id: string; partial: string }
   | { type: "usage"; usage: ContextUsage }
   | { type: "rateLimit"; limit: RateLimitInfo };
@@ -326,7 +335,7 @@ export interface EnvRequest {
 /** A line of the transcript, as the chat shows it. */
 export type TranscriptItem =
   | { kind: "user"; id: string; text: string; context?: string[]; images?: UserMediaAttachment[]; /** What was attached, to put back when the message is edited. */ sent?: SentAttachment[]; checkpointSha?: string | null }
-  | { kind: "assistant"; id: string; text: string }
+  | { kind: "assistant"; id: string; text: string; handoff?: HandoffCard }
   | { kind: "divider"; id: string; label: string }
   | {
       kind: "tool";
@@ -341,6 +350,7 @@ export type TranscriptItem =
       approval?: Approval;
       envRequest?: EnvRequest;
       questionRequest?: UserQuestionRequest;
+      handoff?: HandoffCard;
       tab?: string;
       /** What the step was about, for the run's line: "Updated Home" (ai/steps.ts). */
       subject?: StepSubject;

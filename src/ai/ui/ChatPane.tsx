@@ -28,13 +28,14 @@ import { CodeViewer } from "../../ui/CodeViewer";
 import { Button, Empty, Popover, Segmented, cx, useCopied } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { clearDraft, createDraftSaver, loadDraft, type DraftSaver } from "../drafts";
+import { useAgents } from "../agents";
 import { activeConfig } from "../keys";
 import { fetchMediaAsToolImage } from "../providers/images";
 import { rememberChat, takeAttachments, takePending } from "../pending";
 import { loadThread, runtimeFor, type ChatRuntime } from "../runtime";
 import { chatsReady, deleteThread, pinThread, renameThread, subscribeThreads, threadsVersion, useThreads } from "../threads";
 import { activeLabel, editedTitle, formatWorkedDuration, stepLabel, wordsOf, workedLabel, type Words } from "../steps";
-import type { ArtifactTab, Attachment, QueuedPrompt, TranscriptItem, UserMediaAttachment } from "../types";
+import type { ArtifactTab, Attachment, HandoffCard, QueuedPrompt, TranscriptItem, UserMediaAttachment } from "../types";
 import { Composer, withAttachment } from "./Composer";
 import { ComposerBanners } from "./ComposerBanners";
 import { heldSendState, joinDraft, type HeldSend } from "./composerText";
@@ -163,13 +164,74 @@ const RECEIPT_TOOLS = new Set([
 
 const active = (i: ToolItem) => i.status === "running" || i.status === "awaiting";
 
+function formatAgentList(names: string[]): string {
+  if (names.length === 0) return "";
+  if (names.length === 1) return names[0]!;
+  if (names.length === 2) return `${names[0]} or ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")}, or ${names.at(-1)}`;
+}
+
+/** Calm, predictable Handoff Card for full-stack requests that Studio intentionally does not fake. */
+export function HandoffCardView({
+  handoff,
+  onBuildMarketing,
+}: {
+  handoff: HandoffCard;
+  onBuildMarketing: (prompt: string) => void;
+}) {
+  const [copied, copy] = useCopied();
+  const { agents } = useAgents();
+  const detectedNames = useMemo(
+    () => agents.filter((a) => a.installed || a.appInstalled).map((a) => a.name),
+    [agents],
+  );
+  const agentGuidance =
+    detectedNames.length > 0
+      ? `Paste this prompt into ${formatAgentList(detectedNames)} on this computer to build the full-stack app.`
+      : handoff.recommendedPlatform
+        ? `Copy this prompt into a full-stack coding tool or ${handoff.recommendedPlatform} to build the app backend.`
+        : "Copy this prompt into a full-stack coding tool to build the app backend.";
+
+  return (
+    <section className="handoff-card" aria-label={handoff.headline} data-handoff-card="">
+      <div className="handoff-head">
+        <h3 className="handoff-title">{handoff.headline}</h3>
+      </div>
+      <p className="handoff-summary">{handoff.summary}</p>
+      <p className="handoff-agent-note" data-handoff-agents="">
+        {agentGuidance}
+      </p>
+      {detectedNames.length > 0 && handoff.recommendedPlatform && (
+        <p className="handoff-platform">Suggested stack: {handoff.recommendedPlatform}</p>
+      )}
+      <textarea
+        className="handoff-prompt"
+        readOnly
+        value={handoff.handoffPrompt}
+        rows={5}
+        aria-label="Prompt for full-stack app"
+        onFocus={(e) => e.currentTarget.select()}
+        data-handoff-prompt=""
+      />
+      <div className="handoff-actions">
+        <Button kind="primary" size="md" icon={copied ? "check" : "copy"} onClick={() => copy(handoff.handoffPrompt)} data-handoff-copy="">
+          {copied ? "Copied" : "Copy prompt"}
+        </Button>
+        <Button kind="outline" size="md" onClick={() => onBuildMarketing(handoff.marketingPrompt)} data-handoff-marketing="">
+          Build the marketing site here
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 /**
  * A run of consecutive tool calls as one muted line: the step at work while it runs (closed, with
  * a shimmer), then the summary of its receipts and the words it changed ("Read Home, updated Home
  * +4 −1 ›"). Open, the steps are rows of a quiet card; one step alone opens straight to its detail.
  * Approval cards and one-time secrets stay under the line, always in view; a failed run opens.
  */
-function Steps({ items, rt, onPill, working = false, forceOpen = false, activeMatchId = null }: { items: ToolItem[]; rt: ChatRuntime; onPill: (id: string) => void; working?: boolean; forceOpen?: boolean; activeMatchId?: string | null }) {
+function Steps({ items, rt, onPill, onBuildMarketing, working = false, forceOpen = false, activeMatchId = null }: { items: ToolItem[]; rt: ChatRuntime; onPill: (id: string) => void; onBuildMarketing: (prompt: string) => void; working?: boolean; forceOpen?: boolean; activeMatchId?: string | null }) {
   const [manual, setManual] = useState<boolean | null>(null);
   const running = items.some(active);
   // Between two steps of the run (the model choosing the next), the line goes on shimmering.
@@ -194,6 +256,7 @@ function Steps({ items, rt, onPill, working = false, forceOpen = false, activeMa
     const secret = rt.secrets.get(i.id);
     return secret ? [{ id: i.id, ...secret }] : [];
   });
+  const handoffs = items.flatMap((i) => (i.handoff ? [{ id: i.id, handoff: i.handoff }] : []));
   const oneAttrs = one ? { "data-tool": one.name, "data-tool-status": one.status } : {};
   return (
     <div className={cx("steps", open && "open", busy && "running", one && "one", one?.status === "error" && "error", one && one.id === activeMatchId && "find-hit-active")} data-find-item={one?.id} data-tool-group={items.length} data-tool-group-state={running ? "running" : working ? "working" : "done"} {...oneAttrs}>
@@ -215,6 +278,9 @@ function Steps({ items, rt, onPill, working = false, forceOpen = false, activeMa
       )}
       {secrets.map((x) => (
         <OneTimeSecret key={x.id} label={x.label} value={x.value} />
+      ))}
+      {handoffs.map((h) => (
+        <HandoffCardView key={h.id} handoff={h.handoff} onBuildMarketing={onBuildMarketing} />
       ))}
       {one ? (
         open && <StepDetail item={one} rt={rt} onPill={onPill} />
@@ -396,6 +462,7 @@ function Line({
   rt,
   onPill,
   onChanges,
+  onBuildMarketing,
   findQuery,
   canEdit,
   onEditTurn,
@@ -405,6 +472,7 @@ function Line({
   rt: ChatRuntime;
   onPill: (id: string) => void;
   onChanges: (ids: string[]) => void;
+  onBuildMarketing: (prompt: string) => void;
   findQuery: string;
   canEdit: boolean;
   onEditTurn?: (item: Extract<TranscriptItem, { kind: "user" }>) => void;
@@ -426,6 +494,7 @@ function Line({
       return (
         <div className="msg msg-assistant" data-msg="assistant" data-find-item={item.id}>
           <Markdown text={item.text} />
+          {item.handoff && <HandoffCardView handoff={item.handoff} onBuildMarketing={onBuildMarketing} />}
         </div>
       );
     case "divider":
@@ -440,6 +509,7 @@ function Line({
           items={[item]}
           rt={rt}
           onPill={onPill}
+          onBuildMarketing={onBuildMarketing}
           forceOpen={Boolean(q && `${item.label} ${item.output ?? ""}`.toLowerCase().includes(q))}
         />
       );
@@ -461,6 +531,7 @@ function Line({
 function Transcript({
   rt,
   onPill,
+  onBuildMarketing,
   findQuery,
   activeMatchId,
   onEditTurn,
@@ -469,6 +540,7 @@ function Transcript({
 }: {
   rt: ChatRuntime;
   onPill: (id: string) => void;
+  onBuildMarketing: (prompt: string) => void;
   findQuery: string;
   activeMatchId: string | null;
   onEditTurn: (item: Extract<TranscriptItem, { kind: "user" }>) => void;
@@ -513,6 +585,7 @@ function Transcript({
                   items={row.items}
                   rt={rt}
                   onPill={onPill}
+                  onBuildMarketing={onBuildMarketing}
                   working={latest && betweenSteps && row === lastRow}
                   activeMatchId={activeMatchId}
                   forceOpen={Boolean(q && row.items.some((it) => `${it.label} ${it.output ?? ""}`.toLowerCase().includes(q)))}
@@ -524,6 +597,7 @@ function Transcript({
                     rt={rt}
                     onPill={onPill}
                     onChanges={onChanges}
+                    onBuildMarketing={onBuildMarketing}
                     findQuery={findQuery}
                     canEdit={!running}
                     onEditTurn={onEditTurn}
@@ -906,6 +980,22 @@ function ChatPane({
     if (rt) void rt.send(clean, a);
     else startChat(site, clean, a);
   };
+  const sendMarketingPrompt = (prompt: string) => {
+    const clean = prompt.trim();
+    if (!clean) return;
+    if (!activeConfig()) {
+      setKeyModal(clean);
+      return;
+    }
+    stick.current = true;
+    setShowScrollEnd(false);
+    if (rt) {
+      if (rt.status === "running") rt.queuePrompt(clean, []);
+      else void rt.send(clean, []);
+    } else {
+      startChat(site, clean, []);
+    }
+  };
   const queue = () => {
     if (!text.trim() || !rt) return;
     const { prompt: clean, a } = consumeComposer();
@@ -1045,6 +1135,7 @@ function ChatPane({
             <Transcript
               rt={rt}
               onPill={onPill}
+              onBuildMarketing={sendMarketingPrompt}
               findQuery={findOpen ? findQuery : ""}
               activeMatchId={activeMatchId}
               onEditTurn={handleEditTurn}
@@ -1125,7 +1216,7 @@ function ChatPane({
           promptHistory={promptHistory}
           usage={rt?.thread.usage}
           onInspectImage={(url, label) => setLightbox({ images: [{ url, label }], index: 0 })}
-          placeholder={rt?.thread.items.length ? "Reply (@ for pages, / for actions)" : undefined}
+          placeholder={rt?.thread.items.length ? "Reply (@ for pages, / for actions)" : "Describe the static site, landing page, or edit you want…"}
         />
       </div>
       {lightbox && (

@@ -555,6 +555,17 @@ pub async fn handle(st: &Shared, path: String, req: Request<Body>) -> Response {
             }
         }
 
+        (Method::POST, ["inspect-reference"]) => {
+            let body: super::inspect_ref::InspectRefRequest = match read_json(req).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            match super::inspect_ref::inspect_reference(&st.app, st, body).await {
+                Ok(res) => json_response(StatusCode::OK, json!(res)),
+                Err((status, msg)) => error(status, "inspect_reference_failed", &msg),
+            }
+        }
+
         (Method::POST, ["save-download"]) => {
             let name = req
                 .uri()
