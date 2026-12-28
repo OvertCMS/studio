@@ -43,7 +43,7 @@ bytes = "1"
 http-body-util = "0.1"
 libc = "0.2"
 base64 = "0.23"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Already in the build (rustls uses it): SHA-256 for sync manifests and the sign-in PKCE challenge.
 ring = "0.17"
 # Already in the build (the updater uses it): checks a downloaded update again before it is installed.
